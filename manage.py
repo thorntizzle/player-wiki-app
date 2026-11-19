@@ -25,6 +25,24 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("init-db", help="Create or update the local SQLite auth schema.")
+    normalize = subparsers.add_parser("normalize-character-state",
+        help="Review or apply known legacy inventory defaults before preparation.")
+    normalize.add_argument("--campaign", required=True)
+    normalize.add_argument("--character", required=True)
+    normalize.add_argument("--expected-revision", type=int, required=True)
+    normalize.add_argument("--apply", action="store_true", help="Apply the reviewed shape normalization; default is dry-run.")
+    prepared = subparsers.add_parser("prepare-character-reads",
+        help="Prepare current native character sections outside display requests.")
+    prepared.add_argument("--limit", type=int, default=2)
+    prepared.add_argument("--campaign")
+    prepared.add_argument("--character", action="append", default=[])
+    prepared.add_argument("--watch-seconds", type=int, default=0)
+    worker = subparsers.add_parser("prepared-character-worker",
+        help="Run the runtime-owned scoped preparer (requires its parent pipe).")
+    worker.add_argument("--parent-pid", type=int, required=True)
+    worker.add_argument("--worker-id", required=True)
+    subparsers.add_parser("prepared-character-status",
+        help="Read aggregate current-metadata/pending/building/failed state for configured targets.")
 
     create_admin = subparsers.add_parser("create-admin", help="Create the first active admin user.")
     create_admin.add_argument("email")
@@ -185,6 +203,10 @@ def format_api_token_status(token) -> str:
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    worker_stop = None
+    if args.command == "prepared-character-worker":
+        from player_wiki.prepared_character_worker import start_parent_control
+        worker_stop = start_parent_control(args.parent_pid)
     lease = acquire_runtime_state_lease(Config.DB_PATH)
     try:
         app = create_app()
@@ -192,6 +214,11 @@ def main() -> None:
         lease.close()
         raise
 
+    if args.command in {"prepare-character-reads", "normalize-character-state", "prepared-character-worker"} and not app.config.get("SERVER_NAME"):
+        # A real worker application context needs an explicit URL adapter; it
+        # does not fabricate an HTTP request/actor to render stable references.
+        from urllib.parse import urlsplit
+        app.config["SERVER_NAME"] = urlsplit(app.config["BASE_URL"]).netloc
     with lease, app.app_context():
         store: AuthStore = app.extensions["auth_store"]
 
@@ -211,7 +238,51 @@ def main() -> None:
                 print(f"Backup verification: sha256={evidence.sha256} bytes={evidence.byte_count}")
             return
 
+        if args.command == "prepared-character-status":
+            import json
+            from player_wiki.prepared_character_worker import head_status
+            print(json.dumps(head_status(app), sort_keys=True), flush=True)
+            return
+
         init_database()
+
+        if args.command == "normalize-character-state":
+            import json
+            from player_wiki.committed_character_publication import load_for_write
+            record = load_for_write(app.extensions["character_repository"], args.campaign, args.character)
+            if record is None:
+                raise SystemExit("Character normalization target is unavailable.")
+            result = app.extensions["character_state_service"].normalize_legacy_state(
+                record, expected_revision=args.expected_revision, apply=args.apply)
+            print(json.dumps(result, sort_keys=True), flush=True)
+            return
+
+        if args.command == "prepared-character-worker":
+            from player_wiki.prepared_character_worker import run_worker
+            try:
+                run_worker(app, worker_id=args.worker_id, stop_event=worker_stop)
+            except Exception:
+                # Process supervision uses a bounded failure signal; raw source
+                # or database exception details are not published as progress.
+                raise SystemExit("Prepared worker stopped after an internal failure.") from None
+            return
+
+        if args.command == "prepare-character-reads":
+            import json
+            import time
+            from player_wiki.prepared_character_compiler import drain_pending
+            if not app.config.get("PREPARED_CHARACTER_READS"):
+                raise SystemExit("Enable prepared character reads for this local target first.")
+            if not 1 <= args.limit <= 256 or not 0 <= args.watch_seconds <= 300:
+                raise SystemExit("Use limit 1..256 and watch-seconds 0..300.")
+            deadline = time.monotonic() + args.watch_seconds
+            while True:
+                result = drain_pending(app, limit=args.limit,
+                    campaign_slug=args.campaign, character_slugs=tuple(args.character))
+                print(json.dumps(result, sort_keys=True), flush=True)
+                if not args.watch_seconds or time.monotonic() >= deadline:
+                    return
+                time.sleep(0.5)
 
         if args.command == "create-admin":
             if store.get_user_by_email(args.email) is not None:

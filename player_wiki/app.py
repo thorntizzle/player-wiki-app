@@ -21,7 +21,9 @@ import re
 import secrets
 import time
 from threading import Lock
+from types import CodeType, FunctionType
 from urllib.parse import unquote_to_bytes
+from weakref import WeakKeyDictionary
 
 from flask import (
     Flask,
@@ -152,6 +154,8 @@ from .character_page_records import (
 )
 from .character_request_context import selected_character_read_context
 from .character_read_projection import (
+    _build_session_equipment_shell_counts,
+    _ordinary_session_equipment_shell_counts,
     build_character_read_projection_cache_key,
     build_dnd_character_read_shell_projection,
     load_cached_character_read_projection,
@@ -422,7 +426,7 @@ from .character_spell_mutation_routes import (
 from .character_builder_equipment import recover_character_equipment_links
 from .character_portrait_mutation_routes import register_character_portrait_mutation_routes
 from .character_repository import CharacterRepository, load_campaign_character_config
-from .character_models import CharacterDefinition
+from .character_models import CharacterDefinition, CharacterStateRecord
 from .character_campaign_options import build_campaign_page_character_option
 from .character_builder_static_bundle import (
     _campaign_page_option_allowed_for_linked_field,
@@ -449,6 +453,8 @@ from .character_read_diagnostics import (
     measure_character_read_component,
 )
 from .character_state_service import CharacterStateService
+# Bind the opt-in write contract to native declarations before app extensions.
+from . import prepared_character_writes as _prepared_character_writes
 from .character_store import CharacterStateConflictError, CharacterStateStore, CharacterStateUnavailableError
 from .campaign_visibility import (
     CAMPAIGN_VISIBILITY_SCOPE_LABELS,
@@ -510,6 +516,311 @@ from .session_article_publisher import (
 from .repository import Repository, normalize_lookup, slugify
 from .rich_text import cleanup_request_rich_text_resources, safe_rich_html
 from .repository_store import RepositoryStore
+
+# The hybrid chooser is compiled from these native presentation recipes. A
+# replacement keeps the ordinary native call, including custom labels/output.
+# Capture before app construction, rather than on the reader's lazy import.
+from . import character_presenter as _native_session_roster_presenter
+from .prepared_character_inventory import native_policy as _native_inventory_read_policy
+from .prepared_character_inventory_full import native_policy as _native_full_inventory_read_policy
+# Eager original modules: optional full Equipment never adopts lazy custom data.
+from . import prepared_character_equipment_full as _native_full_equipment_module
+from . import prepared_character_compiler as _native_full_equipment_compiler
+from . import prepared_character_reader as _native_full_equipment_reader
+from ._native_read_policy import (
+    _capture_function_recipe as _capture_full_equipment_recipe,
+    _function_recipe_matches as _full_equipment_recipe_matches,
+)
+# Capture the finite quantity interpretation at stock import, before extensions.
+from .prepared_character_inventory_dependency import native_policy as _native_inventory_quantity_dependency_policy
+# Bind the optional write dispatcher before extensions; late replacements decline.
+from . import prepared_character_inventory_writes as _native_inventory_quantity_write_module
+from types import ModuleType as _InventoryModuleType, FunctionType as _InventoryFunctionType
+import sys as _inventory_bootstrap_sys
+# Only the first top-level pass may install ownership. This existing bootstrap
+# name is assigned below even if unavailable; reload never resets cleared slots.
+if "_inventory_quantity_namespace" not in globals():
+    _inventory_bootstrap_namespace = (vars(_native_inventory_quantity_write_module)
+        if type(_native_inventory_quantity_write_module) is _InventoryModuleType else None)
+    _inventory_bootstrap_app = _inventory_bootstrap_sys.modules.get("player_wiki.app")
+    _inventory_bootstrap_package = _inventory_bootstrap_sys.modules.get("player_wiki")
+    _inventory_bootstrap_package_namespace = (vars(_inventory_bootstrap_package)
+        if type(_inventory_bootstrap_package) is _InventoryModuleType else None)
+    _inventory_service_module = (_inventory_bootstrap_namespace.get("_state_service")
+        if _inventory_bootstrap_namespace is not None else None)
+    _inventory_writes_module = (_inventory_bootstrap_namespace.get("_writes")
+        if _inventory_bootstrap_namespace is not None else None)
+    _inventory_compiler_module = (_inventory_bootstrap_namespace.get("_compiler")
+        if _inventory_bootstrap_namespace is not None else None)
+    _inventory_service_namespace = (vars(_inventory_service_module)
+        if type(_inventory_service_module) is _InventoryModuleType else None)
+    _inventory_writes_namespace = (vars(_inventory_writes_module)
+        if type(_inventory_writes_module) is _InventoryModuleType else None)
+    _inventory_compiler_namespace = (vars(_inventory_compiler_module)
+        if type(_inventory_compiler_module) is _InventoryModuleType else None)
+    # Precheck ALL destinations before the first assignment. Never overwrite a
+    # foreign nonempty anchor; identical installed ownership needs no assignment.
+    if (_inventory_bootstrap_namespace is not None
+            and _inventory_bootstrap_namespace.get("_OWN_MODULE") is _native_inventory_quantity_write_module
+            and _inventory_bootstrap_namespace.get("_OWN_NAMESPACE") is _inventory_bootstrap_namespace
+            and type(_inventory_bootstrap_app) is _InventoryModuleType
+            and vars(_inventory_bootstrap_app) is globals()
+            and _inventory_bootstrap_package_namespace is not None
+            and _inventory_service_namespace is not None and _inventory_writes_namespace is not None
+            and _inventory_compiler_namespace is not None
+            and _inventory_bootstrap_sys.modules.get("player_wiki.character_state_service") is _inventory_service_module
+            and _inventory_bootstrap_sys.modules.get("player_wiki.prepared_character_writes") is _inventory_writes_module
+            and _inventory_bootstrap_sys.modules.get("player_wiki.prepared_character_compiler") is _inventory_compiler_module
+            and _inventory_bootstrap_package_namespace.get("character_state_service") is _inventory_service_module
+            and _inventory_bootstrap_package_namespace.get("prepared_character_writes") is _inventory_writes_module
+            and _inventory_bootstrap_package_namespace.get("prepared_character_compiler") is _inventory_compiler_module
+            and _inventory_service_namespace.get("_INVENTORY_APP_NAMESPACE") is globals()
+            and _inventory_writes_namespace.get("_INVENTORY_APP_NAMESPACE") is globals()
+            and _inventory_compiler_namespace.get("_INVENTORY_APP_NAMESPACE") is globals()
+            and _inventory_service_namespace.get("_INVENTORY_APP") is _inventory_bootstrap_app
+            and _inventory_writes_namespace.get("_INVENTORY_APP") is _inventory_bootstrap_app
+            and _inventory_compiler_namespace.get("_INVENTORY_APP") is _inventory_bootstrap_app
+            and _inventory_service_namespace.get("_INVENTORY_SYS_MODULES") is _inventory_bootstrap_sys.modules
+            and _inventory_writes_namespace.get("_INVENTORY_SYS_MODULES") is _inventory_bootstrap_sys.modules
+            and _inventory_compiler_namespace.get("_INVENTORY_SYS_MODULES") is _inventory_bootstrap_sys.modules
+            and (_inventory_service_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is None
+                 or _inventory_service_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is _native_inventory_quantity_write_module)
+            and (_inventory_writes_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is None
+                 or _inventory_writes_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is _native_inventory_quantity_write_module)
+            and (_inventory_compiler_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is None
+                 or _inventory_compiler_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is _native_inventory_quantity_write_module)):
+        if _inventory_service_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is None:
+            _inventory_service_namespace["_INVENTORY_ORIGINAL_QUANTITY_MODULE"] = _native_inventory_quantity_write_module
+        if _inventory_writes_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is None:
+            _inventory_writes_namespace["_INVENTORY_ORIGINAL_QUANTITY_MODULE"] = _native_inventory_quantity_write_module
+        if _inventory_compiler_namespace.get("_INVENTORY_ORIGINAL_QUANTITY_MODULE") is None:
+            _inventory_compiler_namespace["_INVENTORY_ORIGINAL_QUANTITY_MODULE"] = _native_inventory_quantity_write_module
+# References to the helper's independent original records, never new recipes
+# around whichever callback an extension currently exposes.
+_inventory_quantity_namespace = (vars(_native_inventory_quantity_write_module)
+    if type(_native_inventory_quantity_write_module) is _InventoryModuleType else None)
+_inventory_quantity_records = (_inventory_quantity_namespace.get("_ORIGINAL_SELF_RECIPES")
+    if _inventory_quantity_namespace is not None else None)
+_inventory_quantity_policy = (_inventory_quantity_namespace.get("_ORIGINAL_POLICY_RECIPE")
+    if _inventory_quantity_namespace is not None else None)
+_NATIVE_INVENTORY_QUANTITY_POLICY = None
+if (type(_inventory_quantity_policy) is tuple and len(_inventory_quantity_policy) == 8
+        and _inventory_quantity_policy[5] is _inventory_quantity_namespace
+        and type(_inventory_quantity_policy[0]) is _InventoryFunctionType
+        and _inventory_quantity_namespace.get("native_policy") is _inventory_quantity_policy[0]):
+    _NATIVE_INVENTORY_QUANTITY_POLICY = (
+        _native_inventory_quantity_write_module, _inventory_quantity_policy[0], _inventory_quantity_policy)
+_NATIVE_INVENTORY_QUANTITY_WRITE = None
+_NATIVE_INVENTORY_QUANTITY_BUILD = None
+_NATIVE_INVENTORY_QUANTITY_PERSIST = None
+if (type(_inventory_quantity_records) is tuple
+        and _inventory_quantity_records is _inventory_quantity_namespace.get("_SELF_RECIPES")):
+    _inventory_quantity_original = next((row[1] for row in _inventory_quantity_records
+        if type(row) is tuple and len(row) == 2 and type(row[0]) is str
+        and row[0] == "try_write_quantity"), None)
+    if (type(_inventory_quantity_original) is tuple and len(_inventory_quantity_original) == 8
+            and _inventory_quantity_original[5] is _inventory_quantity_namespace
+            and type(_inventory_quantity_original[0]) is _InventoryFunctionType
+            and _inventory_quantity_namespace.get("try_write_quantity") is _inventory_quantity_original[0]):
+        _NATIVE_INVENTORY_QUANTITY_WRITE = (
+            _native_inventory_quantity_write_module, _inventory_quantity_original[0],
+            _inventory_quantity_original[1], _inventory_quantity_original[2],
+            _inventory_quantity_original[3], _inventory_quantity_original)
+    _inventory_quantity_original = next((row[1] for row in _inventory_quantity_records
+        if type(row) is tuple and len(row) == 2 and type(row[0]) is str
+        and row[0] == "build_plan"), None)
+    if (type(_inventory_quantity_original) is tuple and len(_inventory_quantity_original) == 8
+            and _inventory_quantity_original[5] is _inventory_quantity_namespace
+            and type(_inventory_quantity_original[0]) is _InventoryFunctionType
+            and _inventory_quantity_namespace.get("build_plan") is _inventory_quantity_original[0]):
+        _NATIVE_INVENTORY_QUANTITY_BUILD = (
+            _native_inventory_quantity_write_module, _inventory_quantity_original[0],
+            _inventory_quantity_original[1], _inventory_quantity_original[2],
+            _inventory_quantity_original[3], _inventory_quantity_original)
+    _inventory_quantity_original = next((row[1] for row in _inventory_quantity_records
+        if type(row) is tuple and len(row) == 2 and type(row[0]) is str
+        and row[0] == "check_persistence"), None)
+    if (type(_inventory_quantity_original) is tuple and len(_inventory_quantity_original) == 8
+            and _inventory_quantity_original[5] is _inventory_quantity_namespace
+            and type(_inventory_quantity_original[0]) is _InventoryFunctionType
+            and _inventory_quantity_namespace.get("check_persistence") is _inventory_quantity_original[0]):
+        _NATIVE_INVENTORY_QUANTITY_PERSIST = (
+            _native_inventory_quantity_write_module, _inventory_quantity_original[0],
+            _inventory_quantity_original[1], _inventory_quantity_original[2],
+            _inventory_quantity_original[3], _inventory_quantity_original)
+_NATIVE_SESSION_INVENTORY_ALIASES = tuple((name, globals()[name]) for name in (
+    "present_dnd_character_section", "build_character_mechanics_projection",
+    "present_character_roster", "present_character_directory",
+    "build_dnd_character_read_shell_projection", "present_dnd_character_section_counts",
+))
+_NATIVE_FULL_INVENTORY_ALIASES = _NATIVE_SESSION_INVENTORY_ALIASES + tuple(
+    (name, globals()[name]) for name in (
+        "_normalize_equipment_payloads", "build_character_entry_href",
+        "build_character_inventory_item_ref", "build_shared_character_item_catalog",
+        "list_visible_character_page_records_for_store",
+    ))
+# This records stock callable identity only, never data or positive authority.
+# Keep the original outside extensions so replacing a manager cannot grant
+# itself preparation/read admission by replacing a companion callback too.
+_NATIVE_FULL_INVENTORY_MANAGERS = WeakKeyDictionary()
+_FULL_INVENTORY_MISSING = object()
+
+
+def _capture_full_inventory_manager_function(function):
+    if type(function) is not FunctionType:
+        return None
+    namespace, builtins = function.__globals__, function.__builtins__
+    if type(namespace) is not dict or type(builtins) is not dict:
+        return None
+    names, pending = set(), [function.__code__]
+    while pending:
+        code = pending.pop()
+        names.update(code.co_names)
+        pending.extend(value for value in code.co_consts if type(value) is CodeType)
+    try:
+        cells = tuple((cell, cell.cell_contents) for cell in function.__closure__ or ())
+    except ValueError:
+        return None
+    return (function, function.__code__, function.__defaults__, function.__kwdefaults__,
+        tuple((function.__kwdefaults__ or {}).items()), function.__closure__, cells,
+        namespace, builtins, tuple((name, name in namespace,
+            namespace[name] if name in namespace else builtins.get(name, _FULL_INVENTORY_MISSING))
+            for name in sorted(names)))
+
+
+def _native_full_inventory_manager_builder(app):
+    binding = _NATIVE_FULL_INVENTORY_MANAGERS.get(app)
+    if (binding is None or not _native_full_inventory_read_policy()
+            or app.extensions.get("prepared_character_inventory_manager_builder") is not binding[0]
+            or any(globals().get(name) is not value for name, value in _NATIVE_FULL_INVENTORY_ALIASES)):
+        return None
+    for recipe in binding[1]:
+        if recipe is None:
+            return None
+        function, code, defaults, keywords, values, closure, cells, namespace, builtins, names = recipe
+        if (type(function) is not FunctionType or function.__code__ is not code
+                or function.__defaults__ is not defaults or function.__kwdefaults__ is not keywords
+                or function.__closure__ is not closure or function.__globals__ is not namespace
+                or function.__builtins__ is not builtins):
+            return None
+        if keywords is not None and (len(keywords) != len(values)
+                or any(key not in keywords or keywords[key] is not value for key, value in values)):
+            return None
+        try:
+            if any(cell.cell_contents is not value for cell, value in cells):
+                return None
+        except ValueError:
+            return None
+        if any((name in namespace) is not local
+               or (namespace[name] if local else builtins.get(name, _FULL_INVENTORY_MISSING)) is not value
+               for name, local, value in names):
+            return None
+    return binding[0]
+
+
+_FULL_EQUIPMENT_NAMESPACE = vars(_native_full_equipment_module)
+_FULL_EQUIPMENT_SELF_RECIPES = _FULL_EQUIPMENT_NAMESPACE["_ORIGINAL_SELF_RECIPES"]
+_FULL_EQUIPMENT_POLICY_RECIPE = _FULL_EQUIPMENT_NAMESPACE["_ORIGINAL_POLICY_RECIPE"]
+_NATIVE_FULL_EQUIPMENT_MANAGERS = WeakKeyDictionary()
+_NATIVE_FULL_EQUIPMENT_ALIASES = _NATIVE_FULL_INVENTORY_ALIASES + tuple(
+    (name, globals()[name]) for name in (
+        "build_record_equipment_support_lookup", "resolve_weapon_wield_mode",
+        "weapon_wield_mode_label",
+    ))
+_FULL_EQUIPMENT_CAPTURE_RECIPE = _capture_full_equipment_recipe(_capture_full_inventory_manager_function)
+_FULL_EQUIPMENT_COMPILER_RECIPES = tuple(
+    (name, _capture_full_equipment_recipe(vars(_native_full_equipment_compiler).get(name)))
+    for name in ("_compile_equipment", "_selected_dto", "_json_value", "_avatar_numeric_patches"))
+
+
+def _native_full_equipment_manager_builder(app):
+    namespace = _FULL_EQUIPMENT_NAMESPACE
+    binding = _NATIVE_FULL_EQUIPMENT_MANAGERS.get(app)
+    if (binding is None or vars(_native_full_equipment_module) is not namespace
+            or namespace.get("_OWN_MODULE") is not _native_full_equipment_module
+            or namespace.get("_OWN_NAMESPACE") is not namespace
+            or _inventory_bootstrap_sys.modules.get("player_wiki.prepared_character_equipment_full") is not _native_full_equipment_module
+            or vars(_inventory_bootstrap_sys.modules["player_wiki"]).get("prepared_character_equipment_full") is not _native_full_equipment_module
+            or not _full_equipment_recipe_matches(_FULL_EQUIPMENT_POLICY_RECIPE, namespace.get("native_policy"))
+            or any(not _full_equipment_recipe_matches(recipe, namespace.get(name))
+                   for name, recipe in _FULL_EQUIPMENT_SELF_RECIPES)
+            or any(not _full_equipment_recipe_matches(recipe, vars(_native_full_equipment_compiler).get(name))
+                   for name, recipe in _FULL_EQUIPMENT_COMPILER_RECIPES)
+            or not _full_equipment_recipe_matches(_FULL_EQUIPMENT_CAPTURE_RECIPE, _capture_full_inventory_manager_function)
+            or app.extensions.get("prepared_character_equipment_manager_builder") is not binding[1]
+            or any(globals().get(name) is not value for name, value in _NATIVE_FULL_EQUIPMENT_ALIASES)):
+        return None
+    # Compare captured closures directly; never recapture replacement callbacks.
+    for recipe in binding[2]:
+        if recipe is None:
+            return None
+        function, code, defaults, keywords, values, closure, cells, namespace, builtins, names = recipe
+        if (type(function) is not FunctionType or function.__code__ is not code
+                or function.__defaults__ is not defaults or function.__kwdefaults__ is not keywords
+                or function.__closure__ is not closure or function.__globals__ is not namespace
+                or function.__builtins__ is not builtins):
+            return None
+        if keywords is not None and (len(keywords) != len(values)
+                or any(key not in keywords or keywords[key] is not value for key, value in values)):
+            return None
+        try:
+            if any(cell.cell_contents is not value for cell, value in cells):
+                return None
+        except ValueError:
+            return None
+        if any((name in namespace) is not local
+               or (namespace[name] if local else builtins.get(name, _FULL_INVENTORY_MISSING)) is not value
+               for name, local, value in names):
+            return None
+    return binding[0] if _FULL_EQUIPMENT_NAMESPACE["native_policy"]() else None
+
+
+# One bootstrap handoff to the actual early compiler. Missing/foreign slots or
+# reloads decline instead of installing a new claim of native ownership.
+if "_FULL_EQUIPMENT_HANDOFF_SEEN" not in globals():
+    _FULL_EQUIPMENT_HANDOFF_SEEN = True
+    _FULL_EQUIPMENT_HANDOFF = None
+    _full_equipment_compiler_namespace = vars(_native_full_equipment_compiler)
+    if (_inventory_bootstrap_sys.modules.get("player_wiki.prepared_character_compiler") is _native_full_equipment_compiler
+            and _full_equipment_compiler_namespace.get("_INVENTORY_APP_NAMESPACE") is globals()
+            and _full_equipment_compiler_namespace.get("_FULL_EQUIPMENT_APP_BINDING") is None
+            and _full_equipment_compiler_namespace.get("_FULL_EQUIPMENT_HELPER_NAMESPACE") is _FULL_EQUIPMENT_NAMESPACE
+            and _full_equipment_compiler_namespace.get("_FULL_EQUIPMENT_MODULE") is _native_full_equipment_compiler):
+        _FULL_EQUIPMENT_HANDOFF = (_native_full_equipment_manager_builder,
+            _capture_full_equipment_recipe(_native_full_equipment_manager_builder))
+        _full_equipment_compiler_namespace["_FULL_EQUIPMENT_APP_BINDING"] = _FULL_EQUIPMENT_HANDOFF
+
+
+_NATIVE_SESSION_ROSTER_RECIPES = tuple(
+    (name, getattr(_native_session_roster_presenter, name))
+    for name in (
+        "present_character_roster", "_present_character_roster_card",
+        "present_character_directory", "present_character_definition_directory",
+        "profile_class_level_text", "summarize_resource_value",
+        "hit_dice_summary_from_state", "build_character_mechanics_projection",
+        "is_dnd_5e_system",
+    )
+)
+
+# Session shell/count sharing must retain both app and module-local aliases.
+_NATIVE_SESSION_SHELL_COUNTS_ALIASES = tuple((name, globals()[name]) for name in (
+    "build_dnd_character_read_shell_projection", "present_dnd_character_section_counts",
+    "build_character_mechanics_projection", "_build_session_equipment_shell_counts",
+    "_ordinary_session_equipment_shell_counts", "selected_character_read_context",
+))
+
+# Fixed provider aliases captured at module import, before a caller can amend
+# native classes and then construct an app. No receiver or callback runs here.
+_NATIVE_CHECKED_HP_PROVIDER_METHODS = tuple(
+    (kind, name, declaration, function, function.__code__, function.__defaults__,
+     function.__kwdefaults__, tuple((function.__kwdefaults__ or {}).items()),
+     function.__closure__, tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+    for kind, names in ((CharacterRepository,
+                        ("get_combat_seed_character", "_load_character", "is_character_visible")),
+                       (RepositoryStore, ("get", "refresh_from_database")))
+    for name in names for declaration in (vars(kind)[name],)
+    for function in (declaration.__func__ if type(declaration) is staticmethod else declaration,)
+)
 from .session_models import (
     SESSION_ARTICLE_SOURCE_KIND_PAGE,
     SESSION_ARTICLE_SOURCE_KIND_SYSTEMS,
@@ -1861,6 +2172,24 @@ def create_app() -> Flask:
             "request_id": str(getattr(g, "request_trail_id", "") or ""),
             "method": request.method,
             "endpoint": str(request.endpoint or ""),
+            # Admission/completion of the dedicated writer, not a commit claim:
+            # interpret alongside status, write/commit and rollback metrics.
+            "prepared_character_write": getattr(g, "prepared_character_write", False) is True,
+            # Bounded branch diagnosis, not a commit or authority claim.
+            "prepared_inventory_quantity_reason": (
+                getattr(g, "prepared_inventory_quantity_reason", "")
+                if getattr(g, "prepared_inventory_quantity_reason", "") in {
+                    "request_unsupported", "current_constraints_unavailable", "plan_unavailable",
+                    "revision_changed", "state_changed", "target_unsupported", "entered", "consumed"}
+                else ""),
+            # Branch admission only; status and the closing freshness result
+            # distinguish a delivered display from a concurrent refusal.
+            "prepared_equipment_dependency": getattr(g, "prepared_equipment_dependency_admitted", False) is True,
+            "prepared_full_equipment": getattr(g, "prepared_full_equipment_admitted", False) is True,
+            "session_equipment_shell_counts_combined": getattr(g, "session_equipment_shell_counts_combined", False) is True,
+            "session_inventory_shell_counts_combined": getattr(g, "session_inventory_shell_counts_combined", False) is True,
+            "session_roster_prepared_cards": int(getattr(g, "session_roster_prepared_cards", 0)),
+            "session_roster_native_cards": int(getattr(g, "session_roster_native_cards", 0)),
             "query_count": int(query_metrics["query_count"] or 0),
             "query_time_ms": round(float(query_metrics["query_time_ms"] or 0.0), 2),
             "write_count": int(query_metrics["write_count"] or 0),
@@ -2778,11 +3107,20 @@ def create_app() -> Flask:
 
         return None
 
-    def load_character_context(campaign_slug: str, character_slug: str):
-        repository = get_repository()
-        campaign = repository.get_campaign(campaign_slug)
+    def load_character_campaign_context(campaign_slug: str, character_slug: str):
+        from .prepared_character_runtime import mutation_campaign
+        try:
+            prepared, campaign = mutation_campaign(campaign_slug, character_slug)
+        except CommittedSourceConflict:
+            abort(campaign_integrity_unavailable_response())
+        if not prepared:
+            campaign = get_repository().get_campaign(campaign_slug)
         if not campaign:
             abort(404)
+        return campaign
+
+    def load_character_context(campaign_slug: str, character_slug: str):
+        campaign = load_character_campaign_context(campaign_slug, character_slug)
 
         record = get_character_repository().get_visible_character(campaign_slug, character_slug)
         if record is None:
@@ -2832,9 +3170,7 @@ def create_app() -> Flask:
         previous = getattr(g, "character_session_admission", None)
         if previous is not None and previous.request_identity is request_identity:
             abort(403)
-        campaign = get_repository().get_campaign(campaign_slug)
-        if campaign is None:
-            abort(404)
+        campaign = load_character_campaign_context(campaign_slug, character_slug)
         record = get_character_repository().get_combat_seed_character(
             campaign_slug, character_slug,
         )
@@ -3145,6 +3481,17 @@ def create_app() -> Flask:
 
     app.extensions["character_assignment_read_projection"] = present_assignment_read
     character_state_service.authority_provider = current_character_numeric_authority
+    app.extensions["_native_character_state_authority_provider"] = current_character_numeric_authority
+    from .character_request_context import _capture_checked_hp_provider
+    app.extensions["_native_checked_hp_authority_recipe"] = _capture_checked_hp_provider(
+        (current_character_numeric_authority, prospective_character_numeric_authority,
+         get_systems_service, get_campaign_page_store, list_visible_character_page_records),
+        ((character_repository, CharacterRepository,
+          ("get_combat_seed_character", "_load_character", "is_character_visible")),
+         (repository_store, RepositoryStore, ("get", "refresh_from_database"))),
+        systems_service=systems_service, page_store=campaign_page_store,
+        native_provider_methods=_NATIVE_CHECKED_HP_PROVIDER_METHODS,
+    )
     character_publication_coordinator.numeric_authority_provider = (
         lambda prior_record, candidate_definition, prospective_state=None: prospective_character_numeric_authority(
             repository_store.get().get_campaign(candidate_definition.campaign_slug),
@@ -3278,6 +3625,7 @@ def create_app() -> Flask:
         *,
         campaign_page_records: list[object],
         item_catalog: dict[str, object] | None = None,
+        _prepared_search_url: str | None = None,
     ) -> dict[str, object]:
         item_catalog = (
             item_catalog
@@ -3349,7 +3697,7 @@ def create_app() -> Flask:
                 }
             )
         return {
-            "search_url": url_for(
+            "search_url": _prepared_search_url if _prepared_search_url is not None else url_for(
                 "character_equipment_systems_item_search",
                 campaign_slug=campaign_slug,
                 character_slug=record.definition.character_slug,
@@ -3361,6 +3709,16 @@ def create_app() -> Flask:
                 key=lambda item: (str(item["name"]).lower(), str(item["id"]).lower()),
             ),
         }
+
+    app.extensions["prepared_character_inventory_manager_builder"] = build_character_inventory_manager_context
+    _NATIVE_FULL_INVENTORY_MANAGERS[app] = (
+        build_character_inventory_manager_context,
+        tuple(_capture_full_inventory_manager_function(function)
+              for function in (build_character_inventory_manager_context,
+                  build_character_item_catalog, build_character_page_link_options,
+                  filter_character_page_records, normalize_character_page_ref,
+                  get_campaign_page_store, get_systems_service)),
+    )
 
     def build_character_equipment_state_context(
         campaign_slug: str,
@@ -3411,16 +3769,12 @@ def create_app() -> Flask:
                 support=support,
             )
             supports_weapon_wield_mode = bool(support.get("supports_weapon_wield_mode"))
-            is_equipped = bool(resolved_weapon_wield_mode) if supports_weapon_wield_mode else bool(
-                inventory_item.get("is_equipped", False)
-            )
-            equipped_label = (
-                weapon_wield_mode_label(resolved_weapon_wield_mode)
-                if supports_weapon_wield_mode and is_equipped
-                else "Equipped"
-                if is_equipped
-                else "Not equipped"
-            )
+            from .character_equipment_presentation import activation_display
+            activation = activation_display(inventory_item,
+                requires_attunement=requires_attunement,
+                supports_weapon_wield_mode=supports_weapon_wield_mode,
+                resolved_weapon_wield_mode=resolved_weapon_wield_mode,
+                weapon_wield_mode_label=weapon_wield_mode_label)
             equipment_items.append(
                 {
                     "id": item_ref,
@@ -3444,13 +3798,10 @@ def create_app() -> Flask:
                         if href
                         else ""
                     ),
-                    "is_equipped": is_equipped,
-                    "equipped_label": equipped_label,
-                    "is_attuned": bool(inventory_item.get("is_attuned", False)) if requires_attunement else False,
+                    **activation,
                     "requires_attunement": requires_attunement,
                     "supports_attunement": requires_attunement,
                     "supports_weapon_wield_mode": supports_weapon_wield_mode,
-                    "weapon_wield_mode": resolved_weapon_wield_mode,
                     "weapon_wield_options": [
                         {
                             "value": value,
@@ -3474,22 +3825,37 @@ def create_app() -> Flask:
         max_attuned_items = int(
             ((record.state_record.state or {}).get("attunement") or {}).get("max_attuned_items") or 3
         )
-        attuned_count = sum(1 for item in equipment_items if bool(item.get("is_attuned")))
-        equipped_count = sum(1 for item in equipment_items if bool(item.get("is_equipped")))
+        from .character_equipment_presentation import manager_counts
         return {
             "rows": equipment_items,
-            "attuned_count": attuned_count,
-            "equipped_count": equipped_count,
-            "max_attuned_items": max_attuned_items,
+            **manager_counts(equipment_items, max_attuned_items),
             "equipment_item_refs": [str(item.get("id") or "").strip() for item in equipment_items if str(item.get("id") or "").strip()],
             "attunable_item_refs": [
                 str(item.get("id") or "").strip()
                 for item in equipment_items
                 if bool(item.get("requires_attunement")) and str(item.get("id") or "").strip()
             ],
-            "at_attunement_limit": attuned_count >= max_attuned_items if max_attuned_items > 0 else True,
-            "over_attunement_limit": attuned_count > max_attuned_items,
         }
+
+    app.extensions["prepared_character_equipment_manager_builder"] = build_character_equipment_state_context
+
+    def build_prepared_full_equipment_manager(campaign_slug, campaign, record, *,
+                                              campaign_page_records, systems_service):
+        # Match the full route's ordinary catalog AND its Equipment page frame.
+        catalog = build_character_item_catalog(campaign_slug,
+            campaign_page_records=campaign_page_records)
+        return build_character_equipment_state_context(campaign_slug, campaign, record,
+            item_catalog=catalog, campaign_page_records=campaign_page_records,
+            systems_service=systems_service)
+
+    if _full_equipment_recipe_matches(_FULL_EQUIPMENT_CAPTURE_RECIPE, _capture_full_inventory_manager_function):
+        _NATIVE_FULL_EQUIPMENT_MANAGERS[app] = (
+            build_prepared_full_equipment_manager, build_character_equipment_state_context,
+            tuple(_capture_full_inventory_manager_function(function) for function in (
+                build_prepared_full_equipment_manager, build_character_equipment_state_context,
+                build_character_item_catalog, normalize_character_page_ref,
+                get_campaign_page_store, get_systems_service)),
+        )
 
     def build_projected_item_use_actions(campaign_slug: str, campaign, record) -> list[dict[str, object]]:
         projection = build_character_mechanics_projection(
@@ -3516,21 +3882,28 @@ def create_app() -> Flask:
         # Resolving already-applied table damage does not activate or alter transient rules.
         if normalized_action in {"end", "resolve_end_cost"}:
             return None
-        campaign = load_campaign_context(campaign_slug)
-        systems_service = get_systems_service()
-        campaign_page_records = list_visible_character_page_records(
-            campaign_slug,
-            campaign,
-        )
-
         def validate(proposed_state: dict[str, object]) -> None:
-            validate_divine_avatar_proposed_state_projection(
-                campaign=campaign,
-                definition=record.definition,
-                state=proposed_state,
-                state_revision=record.state_record.revision,
-                systems_service=systems_service,
-                campaign_page_records=campaign_page_records,
+            # The phase is bound to the reserved original, while the numeric
+            # producer receives the proposed state. Immutable source facts may
+            # be shared; the two state-specific authorities are never aliased.
+            from .character_request_context import state_action_authority
+            campaign = load_campaign_context(campaign_slug)
+            systems, page_store = get_systems_service(), get_campaign_page_store()
+            def project(phase):
+                validate_divine_avatar_proposed_state_projection(
+                    campaign=phase.campaign() if phase is not None else campaign,
+                    definition=record.definition,
+                    state=proposed_state,
+                    state_revision=record.state_record.revision,
+                    systems_service=phase.systems_view() if phase is not None else systems,
+                    campaign_page_records=(phase.character_pages() if phase is not None else
+                        list_visible_character_page_records_for_store(
+                            page_store, campaign_slug, campaign, include_body=True,
+                            excluded_sections={"Sessions"})),
+                )
+            state_action_authority(
+                character_state_service, record, campaign=campaign,
+                systems_service=systems, page_store=page_store, producer=project,
             )
 
         return validate
@@ -3793,25 +4166,31 @@ def create_app() -> Flask:
             "sections": sections,
             "search_url": url_for(
                 "character_spell_search",
+                _external=False,
                 campaign_slug=campaign_slug,
                 character_slug=record.definition.character_slug,
             ),
             "add_url": url_for(
                 "character_spell_add",
+                _external=False,
                 campaign_slug=campaign_slug,
                 character_slug=record.definition.character_slug,
             ),
             "update_url": url_for(
                 "character_spell_update",
+                _external=False,
                 campaign_slug=campaign_slug,
                 character_slug=record.definition.character_slug,
             ),
             "remove_url": url_for(
                 "character_spell_remove",
+                _external=False,
                 campaign_slug=campaign_slug,
                 character_slug=record.definition.character_slug,
             ),
         }
+
+    app.extensions["prepared_character_spell_manager_builder"] = build_character_spell_manager_context
 
     def build_character_spellcasting_placeholder(spell_manager: dict[str, object]) -> dict[str, object] | None:
         sections = [dict(section or {}) for section in list(spell_manager.get("sections") or []) if isinstance(section, dict)]
@@ -3885,10 +4264,13 @@ def create_app() -> Flask:
                 "character_portrait_asset",
                 campaign_slug=campaign.slug,
                 character_slug=definition.character_slug,
+                _external=False,
             ),
             "alt": str(portrait["alt_text"]),
             "caption": str(portrait["caption"]),
         }
+
+    app.extensions["character_portrait_context_builder"] = build_character_portrait_context
 
     def finalize_character_definition_for_write(
         campaign_slug: str,
@@ -4934,7 +5316,7 @@ def create_app() -> Flask:
             or is_character_reconciliation_protected(campaign_slug, character_slug)
         ):
             return None
-        campaign = load_campaign_context(campaign_slug)
+        campaign = load_character_campaign_context(campaign_slug, character_slug)
         drafts = [
             ("player_notes_markdown", "Your unsaved notes", notes_draft),
             ("physical_description_markdown", "Your unsaved description", physical_description_draft),
@@ -4997,6 +5379,57 @@ def create_app() -> Flask:
         response.headers["X-Live-Mutation-Outcome"] = mutation_outcome
         return response
 
+    def render_prepared_notes_error(
+        campaign_slug: str, character_slug: str, *, notes_draft,
+        physical_description_draft=None, background_draft=None,
+        status_code: int, protected_conflict: bool, session_surface: bool,
+    ):
+        # A refused Notes save needs the caller's draft and a refresh link,
+        # not reconstruction of the current character just to render an error.
+        # Reuse the established draft-only recovery surface and its protocol.
+        from .prepared_character_runtime import participating_write_request, _access_observation
+        from .prepared_character_writes import _native_notes_policies
+        if (status_code not in {400, 409} or protected_conflict
+                or request.endpoint != "character_session_notes"
+                or getattr(g, "prepared_character_write", False)
+                or (not session_surface and request.values.get("mode", "").strip().lower() == "session")
+                or type(notes_draft) is not str
+                or physical_description_draft is not None or background_draft is not None
+                or request.values.get("page", "").strip().lower() != "notes"
+                or request.values.get("confirm_rest", "").strip()
+                or not participating_write_request(campaign_slug, character_slug)
+                or not _native_notes_policies(get_character_state_service())):
+            return None
+        from .auth import clear_campaign_visibility_cache
+        from .db import get_db
+        db = get_db()
+        if db.in_transaction:
+            return None
+        db.execute("BEGIN")
+        try:
+            observation = _access_observation(db, campaign_slug)
+            clear_campaign_visibility_cache(campaign_slug)
+            allowed = observation is not None and (
+                can_access_campaign_scope(campaign_slug, "characters")
+                or can_access_own_character(campaign_slug, character_slug)
+            ) and has_session_mode_access(campaign_slug, character_slug)
+        finally:
+            db.rollback()
+        if not allowed:
+            abort(403)
+        message = (
+            "This sheet changed before your note could be saved. Keep a copy of your draft, "
+            "then refresh Notes and review the current sheet before trying again."
+            if status_code == 409 else
+            "Your note was not saved because its submission was invalid. Keep a copy of your draft, "
+            "then refresh Notes before correcting and submitting it again."
+        )
+        return render_protected_character_conflict(
+            campaign_slug, character_slug, notes_draft=notes_draft,
+            session_surface=session_surface, show_unprotected=True,
+            status_code=status_code, recovery_message=message,
+        )
+
     def render_character_page(
         campaign_slug: str,
         character_slug: str,
@@ -5017,6 +5450,30 @@ def create_app() -> Flask:
             )
             if protected_response is not None:
                 return protected_response
+        notes_error = render_prepared_notes_error(
+            campaign_slug, character_slug, notes_draft=notes_draft,
+            physical_description_draft=physical_description_draft, background_draft=background_draft,
+            status_code=status_code, protected_conflict=protected_conflict, session_surface=False,
+        )
+        if notes_error is not None:
+            return notes_error
+        from .prepared_character_runtime import participating_request
+        from .prepared_character_reader import build_character_context
+        from .prepared_character_live import LiveOverlayUnavailable
+        try:
+            prepared_context = build_character_context(campaign_slug, character_slug,
+                enabled=(participating_request(campaign_slug, character_slug)
+                    and (request.values.get("page", "").strip().lower() != "inventory"
+                         or _native_full_inventory_manager_builder(app) is not None)),
+                force_session_mode=force_session_mode, status_code=status_code,
+                protected_conflict=protected_conflict, notes_draft=notes_draft,
+                physical_description_draft=physical_description_draft,
+                background_draft=background_draft)
+        except LiveOverlayUnavailable:
+            g.prepared_character_reads = []
+            prepared_context = None
+        if prepared_context is not None:
+            return render_template("character_read.html", **prepared_context), status_code
         campaign, record = load_character_context(campaign_slug, character_slug)
         if not campaign_supports_character_read_routes(campaign):
             abort(404)
@@ -6130,6 +6587,9 @@ def create_app() -> Flask:
             user = get_current_user()
             admission_kwargs["admission"] = admission
 
+        g.pop("character_vitals_committed_result", None)
+        g.pop("character_resource_committed_result", None)
+        g.pop("character_inventory_committed_result", None)
         try:
             outcome = execute_character_session_mutation(
                 campaign_slug, character_slug, admission=admission,
@@ -6147,10 +6607,20 @@ def create_app() -> Flask:
             return outcome.response
         if outcome.kind == "conflict":
             flash("This sheet changed in another session. Refresh the page and try again.", "error")
+            session_surface = request.form.get("return_view") == "session-character"
+            ordinary_session_feedback = (
+                is_async_request() and session_surface
+                and not isinstance(outcome.error, CharacterStateUnavailableError)
+            )
             protected_response = render_protected_character_conflict(
                 campaign_slug, character_slug,
                 protected_conflict=isinstance(outcome.error, CharacterStateUnavailableError),
-                session_surface=request.form.get("return_view") == "session-character",
+                session_surface=session_surface,
+                show_unprotected=ordinary_session_feedback,
+                recovery_message=(
+                    "This sheet changed in another session. Refresh the page and try again."
+                    if ordinary_session_feedback else None
+                ),
             )
             if protected_response is not None:
                 return protected_response
@@ -6166,11 +6636,98 @@ def create_app() -> Flask:
                     campaign_slug,
                     updated_by_user_id=user.id,
                 )
+            # A character commit and its two normal notification commits are
+            # separate. Acknowledge only after the existing callbacks return;
+            # their exceptions still propagate without a receipt or replay.
+            committed = g.pop("character_vitals_committed_result", None)
+            saved = outcome.saved_state
+            if (outcome.kind == "success" and request.endpoint == "character_session_vitals"
+                    and invalidate_live_views is True
+                    and request.headers.get("X-Character-Save-Ack") == "vitals-v1"
+                    and request.form.get("mode") == "read" and request.form.get("page") == "quick"
+                    and request.values.get("mode", "").strip().lower() == "read"
+                    and request.values.get("page", "").strip().lower() == "quick"
+                    and request.values.get("return_view", "").strip().lower() != "session-character"
+                    and type(saved) is CharacterStateRecord
+                    and type(committed) is tuple and len(committed) == 2
+                    and type(committed[0]) is int and committed[0] > 0 and committed[1] is saved
+                    and saved.revision == committed[0] + 1
+                    and saved.campaign_slug == campaign_slug and saved.character_slug == character_slug
+                    and user is not None and saved.updated_by_user_id == user.id):
+                response = jsonify(kind="character-vitals-save-v1", campaign_slug=campaign_slug,
+                    character_slug=character_slug, previous_revision=committed[0], revision=saved.revision,
+                    refresh_url=url_for("character_read_view", campaign_slug=campaign_slug,
+                        character_slug=character_slug, page="quick", _anchor="session-vitals"))
+                response.headers["X-Character-Save-Ack"] = "vitals-v1"
+                response.headers["Cache-Control"] = "private, no-store"
+                return response
+            resource_commit = g.pop("character_resource_committed_result", None)
+            if (outcome.kind == "success" and request.endpoint == "character_session_resource"
+                    and invalidate_live_views is False
+                    and request.headers.get("X-Character-Save-Ack") == "resource-v1"
+                    and request.form.get("mode") == "read" and request.form.get("page") == "quick"
+                    and request.values.get("mode", "").strip().lower() == "read"
+                    and request.values.get("page", "").strip().lower() == "quick"
+                    and request.values.get("return_view", "").strip().lower() != "session-character"
+                    and type(saved) is CharacterStateRecord
+                    and type(resource_commit) is tuple and len(resource_commit) == 3
+                    and type(resource_commit[0]) is int and resource_commit[0] > 0
+                    and type(resource_commit[1]) is str and resource_commit[1]
+                    and resource_commit[1] == resource_commit[1].strip()
+                    and type(request.view_args) is dict
+                    and resource_commit[1] == request.view_args.get("resource_id")
+                    and resource_commit[2] is saved and saved.revision == resource_commit[0] + 1
+                    and saved.campaign_slug == campaign_slug and saved.character_slug == character_slug
+                    and user is not None and saved.updated_by_user_id == user.id):
+                response = jsonify(kind="character-resource-save-v1", campaign_slug=campaign_slug,
+                    character_slug=character_slug, previous_revision=resource_commit[0], revision=saved.revision,
+                    refresh_url=url_for("character_read_view", campaign_slug=campaign_slug,
+                        character_slug=character_slug, page="quick", _anchor="session-resources"),
+                    resource_id=resource_commit[1])
+                response.headers["X-Character-Save-Ack"] = "resource-v1"
+                response.headers["Cache-Control"] = "private, no-store"
+                return response
             flash(success_message, "success")
 
-        return redirect_to_character_mode(
+        # Derive the ordinary response exactly once. In particular, Inventory
+        # acknowledgement must retain its late admission/Controls checks and flash.
+        legacy_response = redirect_to_character_mode(
             campaign_slug, character_slug, anchor=anchor, **admission_kwargs,
         )
+        inventory_commit = g.pop("character_inventory_committed_result", None)
+        saved = outcome.saved_state
+        if (outcome.kind == "success" and request.endpoint == "character_session_inventory"
+                and invalidate_live_views is False
+                and request.headers.get("X-Character-Save-Ack") == "inventory-v1"
+                and not request.args
+                and request.form.get("mode") == "read" and request.form.get("page") == "inventory"
+                and request.values.get("mode", "").strip().lower() == "read"
+                and request.values.get("page", "").strip().lower() == "inventory"
+                and request.values.get("return_view", "").strip().lower() == ""
+                and request.form.get("operation") in (None, "", "quantity")
+                and request.form.get("delta") is None
+                and type(saved) is CharacterStateRecord
+                and type(inventory_commit) is tuple and len(inventory_commit) == 4
+                and type(inventory_commit[0]) is int and inventory_commit[0] > 0
+                and type(inventory_commit[1]) is str and inventory_commit[1]
+                and inventory_commit[1] == inventory_commit[1].strip()
+                and type(inventory_commit[2]) is int and inventory_commit[2] >= 0
+                and type(request.view_args) is dict
+                and inventory_commit[1] == request.view_args.get("item_id")
+                and inventory_commit[3] is saved and type(saved.revision) is int
+                and saved.revision == inventory_commit[0] + 1 and type(saved.updated_by_user_id) is int
+                and saved.campaign_slug == campaign_slug and saved.character_slug == character_slug
+                and user is not None and saved.updated_by_user_id == user.id):
+            refresh_url = url_for("character_read_view", campaign_slug=campaign_slug,
+                character_slug=character_slug, page="inventory", _anchor="session-inventory")
+            if legacy_response.status_code == 302 and legacy_response.headers.get("Location") == refresh_url:
+                response = jsonify(kind="character-inventory-save-v1", campaign_slug=campaign_slug,
+                    character_slug=character_slug, previous_revision=inventory_commit[0], revision=saved.revision,
+                    refresh_url=refresh_url, item_id=inventory_commit[1])
+                response.headers["X-Character-Save-Ack"] = "inventory-v1"
+                response.headers["Cache-Control"] = "private, no-store"
+                return response
+        return legacy_response
 
     def run_combat_character_mutation(
         campaign_slug: str,
@@ -6801,6 +7358,26 @@ def create_app() -> Flask:
         physical_description_draft: str | None = None,
         background_draft: str | None = None,
     ) -> dict[str, object]:
+        from .prepared_character_runtime import participating_request
+        from .prepared_character_reader import build_session_context
+        from .prepared_character_live import LiveOverlayUnavailable
+        try:
+            prepared_context = build_session_context(campaign_slug,
+                enabled=(participating_request(campaign_slug, selected_character_slug)
+                    and ((requested_subpage or request.args.get("page", "")).strip().lower() != "inventory"
+                         or (_native_inventory_read_policy()
+                             and all(globals().get(name) is recipe
+                                     for name, recipe in _NATIVE_SESSION_INVENTORY_ALIASES)))),
+                session_service=get_campaign_session_service(),
+                selected_character_slug=selected_character_slug,
+                requested_subpage=requested_subpage, requested_confirm_rest=requested_confirm_rest,
+                notes_draft=notes_draft, physical_description_draft=physical_description_draft,
+                background_draft=background_draft)
+        except LiveOverlayUnavailable:
+            g.prepared_character_reads = []
+            prepared_context = None
+        if prepared_context is not None:
+            return prepared_context
         campaign = load_campaign_context(campaign_slug)
         if not campaign_supports_character_session_routes(campaign):
             abort(404)
@@ -6887,20 +7464,61 @@ def create_app() -> Flask:
             )
         )
 
-        session_character_cards = []
-        for card in present_roster_with_current_context(accessible_records, campaign):
-            card_slug = str(card.get("slug") or "").strip()
-            session_character_cards.append(
-                {
-                    **card,
-                    "is_selected": card_slug == selected_character_slug,
-                    "href": url_for(
-                        "campaign_session_character_view",
-                        campaign_slug=campaign.slug,
-                        character=card_slug,
-                    ),
-                }
-            )
+        with measure_character_read_component("session-roster"):
+            session_character_cards = []
+            # Match the template's chooser predicate: a hidden one-player chooser
+            # consumes identity/count only, so it needs no mechanics projection.
+            session_roster_projection_identity = None
+            if can_manage_session or len(accessible_records) > 1:
+                from .prepared_character_reader import build_native_session_roster_cards
+                prepared_roster = build_native_session_roster_cards(
+                    campaign, accessible_records,
+                    enabled=(present_character_roster is _native_session_roster_presenter.present_character_roster
+                        and present_character_directory is _native_session_roster_presenter.present_character_directory
+                        and all(getattr(_native_session_roster_presenter, name, None) is recipe
+                                for name, recipe in _NATIVE_SESSION_ROSTER_RECIPES)),
+                    selected_character_slug=selected_character_slug,
+                    requested_subpage=requested_subpage, requested_confirm_rest=requested_confirm_rest,
+                    notes_draft=notes_draft, physical_description_draft=physical_description_draft,
+                    background_draft=background_draft,
+                )
+                if prepared_roster:
+                    native_records = [record for record in accessible_records
+                                      if record.definition.character_slug not in prepared_roster]
+                    # Each remaining card enters its ordinary producer once. Keep
+                    # native order; prepared data never selects or hides a record.
+                    native_cards = iter(present_roster_with_current_context(native_records, campaign))
+                    session_roster = [prepared_roster[record.definition.character_slug]
+                        if record.definition.character_slug in prepared_roster else next(native_cards)
+                        for record in accessible_records]
+                    # Bind every visible card, including native fallback changes,
+                    # alongside the exact consumed prepared source/live observations.
+                    session_roster_projection_identity = (
+                        [{field: card[field] for field in (
+                            "slug", "name", "class_level_text", "species", "background",
+                            "current_hp", "max_hp", "temp_hp", "resource_preview",
+                        )} for card in session_roster],
+                        tuple(getattr(g, "prepared_character_reads", ())),
+                    )
+                else:
+                    session_roster = present_roster_with_current_context(accessible_records, campaign)
+                g.session_roster_prepared_cards = len(prepared_roster)
+                g.session_roster_native_cards = len(accessible_records) - len(prepared_roster)
+            else:
+                session_roster = present_character_directory(accessible_records)
+            for card in session_roster:
+                card_slug = str(card.get("slug") or "").strip()
+                session_character_cards.append(
+                    {
+                        **card,
+                        "is_selected": card_slug == selected_character_slug,
+                        "href": url_for(
+                            "campaign_session_character_view",
+                            campaign_slug=campaign.slug,
+                            character=card_slug,
+                        ),
+                    }
+                )
 
         character = None
         character_subpage = "overview"
@@ -6993,18 +7611,49 @@ def create_app() -> Flask:
                     )
 
                     def build_session_character_shell_projection() -> dict[str, object]:
-                        shell_projection = build_dnd_character_read_shell_projection(
-                            campaign,
-                            record,
-                            systems_service=character_systems_service,
-                            campaign_page_records=character_campaign_page_manifest,
+                        combined_subpage = ""
+                        combined = bool(
+                            request.endpoint == "campaign_session_character_view"
+                            and request.method in {"GET", "HEAD"}
+                            and request.args.get("manage") != "1"
+                            and notes_draft is None and physical_description_draft is None
+                            and background_draft is None
+                            and not str(requested_confirm_rest if requested_confirm_rest is not None
+                                        else request.args.get("confirm_rest", "")).strip()
+                            and (combined_subpage := str(
+                                requested_subpage if requested_subpage is not None
+                                else request.args.get("page", "")
+                            ).strip().lower()) in {"equipment", "inventory"}
+                            and all(globals().get(name) is function
+                                    for name, function in _NATIVE_SESSION_SHELL_COUNTS_ALIASES)
+                            and _ordinary_session_equipment_shell_counts(
+                                campaign, record, systems_service=character_systems_service,
+                                page_store=character_page_store,
+                            )
                         )
-                        section_counts = present_dnd_character_section_counts(
-                            campaign,
-                            record,
-                            systems_service=character_systems_service,
-                            campaign_page_records=character_campaign_page_manifest,
-                        )
+                        if combined:
+                            shell_projection = _build_session_equipment_shell_counts(
+                                campaign, record, systems_service=character_systems_service,
+                                campaign_page_records=character_campaign_page_manifest,
+                            )
+                            section_counts = shell_projection["section_counts"]
+                            if combined_subpage == "inventory":
+                                g.session_inventory_shell_counts_combined = True
+                            else:
+                                g.session_equipment_shell_counts_combined = True
+                        else:
+                            shell_projection = build_dnd_character_read_shell_projection(
+                                campaign,
+                                record,
+                                systems_service=character_systems_service,
+                                campaign_page_records=character_campaign_page_manifest,
+                            )
+                            section_counts = present_dnd_character_section_counts(
+                                campaign,
+                                record,
+                                systems_service=character_systems_service,
+                                campaign_page_records=character_campaign_page_manifest,
+                            )
                         equipment_support_catalog = get_session_character_item_catalog()
                         _, lightweight_equipment_support = build_record_equipment_support_lookup(
                             record,
@@ -7348,7 +7997,8 @@ def create_app() -> Flask:
                         int(active_session_record.id) if active_session_record is not None else 0
                     ),
                     "projection": hashlib.sha256(
-                        repr(character_projection_identity).encode("utf-8")
+                        repr(character_projection_identity if session_roster_projection_identity is None
+                             else (character_projection_identity, session_roster_projection_identity)).encode("utf-8")
                     ).hexdigest(),
                     "access": hashlib.sha256(
                         repr(access_identity_payload).encode("utf-8")
@@ -7364,6 +8014,11 @@ def create_app() -> Flask:
                 can_manage_session=can_manage_session,
                 accessible_records=accessible_records,
             )
+
+        if session_roster_projection_identity is not None and not selected_character_slug:
+            session_character_response_identity["projection"] = hashlib.sha256(
+                repr(session_roster_projection_identity).encode("utf-8")
+            ).hexdigest()
 
         return {
             "campaign": campaign,
@@ -7450,6 +8105,13 @@ def create_app() -> Flask:
             )
             if protected_response is not None:
                 return protected_response
+        notes_error = render_prepared_notes_error(
+            campaign_slug, character_slug, notes_draft=notes_draft,
+            physical_description_draft=physical_description_draft, background_draft=background_draft,
+            status_code=status_code, protected_conflict=protected_conflict, session_surface=True,
+        )
+        if notes_error is not None:
+            return notes_error
         context = build_campaign_session_character_page_context(
             campaign_slug,
             selected_character_slug=character_slug,
@@ -10330,6 +10992,12 @@ def create_app() -> Flask:
     @app.context_processor
     def inject_helpers() -> dict[str, object]:
         def _build_loading_media_urls() -> list[str]:
+            # Prepared pages do not reconstruct a campaign graph to choose a
+            # transient loading-cover image. The current page remains usable.
+            if getattr(g, "prepared_character_reads", None):
+                return []
+            if getattr(g, "prepared_mutation_campaign", None) is not None:
+                return []
             if getattr(g, "_combat_live_fragment_rendering", False):
                 return []
             if request.endpoint in mechanics_impact_browser_endpoints:
@@ -10414,6 +11082,10 @@ def create_app() -> Flask:
             database_path=app.config["DB_PATH"],
             campaigns_dir=app.config["CAMPAIGNS_DIR"],
         )
+        supervisor = app.extensions.get("prepared_character_supervisor")
+        if supervisor is not None:
+            # Process health is distinct from per-character publication readiness.
+            payload["preparation_worker"] = supervisor.status()
         return jsonify(payload), status_code
 
     @app.get("/")
@@ -12433,4 +13105,6 @@ def create_app() -> Flask:
         ),
     )
 
+    from .prepared_character_runtime import install as install_prepared_character_runtime
+    install_prepared_character_runtime(app)
     return app

@@ -8,10 +8,13 @@ import re
 import sqlite3
 import stat
 import time
+from _sqlite3 import complete_statement as _NATIVE_COMPLETE_STATEMENT
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Sequence
 
 from flask import has_request_context, request
@@ -23,6 +26,10 @@ from .sqlite_safety import (
     ensure_migration_free_space,
     snapshot_sqlite_database,
 )
+
+
+_NATIVE_SQLITE_MODULE = sqlite3
+_SQL_SPLIT_CACHE_MAX_CHARS = 262_144
 
 
 BASELINE_SCHEMA_SQL = """
@@ -2648,6 +2655,74 @@ _COMMITTED_CHARACTER_PORTRAIT_CHECKSUM = "4dd3eb97b6a7ad6b1d3d63519f9d81271c1714
 _COMMITTED_ACTIVATION_V18_PAYLOAD = MigrationPayload(schema_sql=CURRENT_SCHEMA_SQL, transforms=())
 _COMMITTED_ACTIVATION_V18_CHECKSUM = "65136e8ea080a3e9a12604fc9e6b7d43457f1cc54afa3b0550e3ca18fb423a35"
 
+# Preserve the historical v18 payload above; this additive derived-data schema
+# is installed only through the existing guarded migration/backup owner.
+from .prepared_character_schema import PREPARED_CHARACTER_SCHEMA_SQL
+from .prepared_campaign_availability import PREPARED_CAMPAIGN_SCHEMA_SQL
+_PREPARED_READS_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_SCHEMA_SQL
+        + "\n" + PREPARED_CAMPAIGN_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_READS_CHECKSUM = "d0edc376c3c16fa6f5a8037cb4f8fcb3af2e8fbd6e147f701fbdfeb3d001018a"
+CURRENT_SCHEMA_SQL = _PREPARED_READS_PAYLOAD.schema_sql
+
+from .prepared_character_live_schema import PREPARED_CHARACTER_LIVE_SCHEMA_SQL
+_PREPARED_LIVE_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_LIVE_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_LIVE_CHECKSUM = "d4e2cc9ff619cf3c435c3dfa9bd21e330e86031cb491d369723e984bc8b79ee8"
+CURRENT_SCHEMA_SQL = _PREPARED_LIVE_PAYLOAD.schema_sql
+
+from .prepared_character_avatar_schema import PREPARED_CHARACTER_AVATAR_SCHEMA_SQL
+_PREPARED_AVATAR_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_AVATAR_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_AVATAR_CHECKSUM = "c6915705612906470628756bad820500e35f98b18dd56dd11d17f68eda624d81"
+CURRENT_SCHEMA_SQL = _PREPARED_AVATAR_PAYLOAD.schema_sql
+
+from .prepared_character_resource_schema import PREPARED_CHARACTER_RESOURCE_SCHEMA_SQL
+_PREPARED_RESOURCE_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_RESOURCE_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_RESOURCE_CHECKSUM = "4f87ab61401f74778c452ef946fdb9d1f01d4e2697075b38779d29dce8de783d"
+CURRENT_SCHEMA_SQL = _PREPARED_RESOURCE_PAYLOAD.schema_sql
+
+from .prepared_character_resource_schema_v2 import PREPARED_CHARACTER_RESOURCE_V2_SCHEMA_SQL
+_PREPARED_RESOURCE_V2_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_RESOURCE_V2_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_RESOURCE_V2_CHECKSUM = "b14e683fcd60cfb0d2cdfe10c38ad4f57290c4d8be3ae101d1accb51e3bfa32d"
+CURRENT_SCHEMA_SQL = _PREPARED_RESOURCE_V2_PAYLOAD.schema_sql
+
+from .prepared_character_notes_schema import PREPARED_CHARACTER_NOTES_SCHEMA_SQL
+_PREPARED_NOTES_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_NOTES_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_NOTES_CHECKSUM = "81358e3f98e9d3e544c6732fbe2de0c29d53c43817ebc8959b2fd0373c4e90d8"
+CURRENT_SCHEMA_SQL = _PREPARED_NOTES_PAYLOAD.schema_sql
+
+from .prepared_character_trigger_repair_schema import PREPARED_CHARACTER_TRIGGER_REPAIR_SCHEMA_SQL
+_PREPARED_TRIGGER_REPAIR_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_TRIGGER_REPAIR_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_TRIGGER_REPAIR_CHECKSUM = "87848a25647fc7fb6cf524c03645332d153527e42e7249fa761f7e2dbb22fbef"
+CURRENT_SCHEMA_SQL = _PREPARED_TRIGGER_REPAIR_PAYLOAD.schema_sql
+
+from .prepared_character_duplicate_key_schema import PREPARED_CHARACTER_DUPLICATE_KEY_SCHEMA_SQL
+_PREPARED_DUPLICATE_KEY_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_CHARACTER_DUPLICATE_KEY_SCHEMA_SQL,
+    transforms=(),
+)
+_PREPARED_DUPLICATE_KEY_CHECKSUM = "909837d580d8a3799c76abd5092befa31d7067d5ecf9c1a4c8f0f5435a9bf9fb"
+CURRENT_SCHEMA_SQL = _PREPARED_DUPLICATE_KEY_PAYLOAD.schema_sql
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _BASELINE_NAME, _BASELINE_CHECKSUM, _BASELINE_PAYLOAD),
     Migration(
@@ -2729,6 +2804,22 @@ MIGRATIONS: tuple[Migration, ...] = (
               _COMMITTED_CHARACTER_PORTRAIT_PAYLOAD),
     Migration(18, "0018_committed_source_activation", _COMMITTED_ACTIVATION_V18_CHECKSUM,
               _COMMITTED_ACTIVATION_V18_PAYLOAD),
+    Migration(19, "0019_prepared_character_reads", _PREPARED_READS_CHECKSUM,
+              _PREPARED_READS_PAYLOAD),
+    Migration(20, "0020_prepared_character_live_counters", _PREPARED_LIVE_CHECKSUM,
+              _PREPARED_LIVE_PAYLOAD),
+    Migration(21, "0021_prepared_character_avatar_lifecycle", _PREPARED_AVATAR_CHECKSUM,
+              _PREPARED_AVATAR_PAYLOAD),
+    Migration(22, "0022_prepared_character_resource_counters", _PREPARED_RESOURCE_CHECKSUM,
+              _PREPARED_RESOURCE_PAYLOAD),
+    Migration(23, "0023_prepared_character_resource_correlations", _PREPARED_RESOURCE_V2_CHECKSUM,
+              _PREPARED_RESOURCE_V2_PAYLOAD),
+    Migration(24, "0024_prepared_character_live_player_notes", _PREPARED_NOTES_CHECKSUM,
+              _PREPARED_NOTES_PAYLOAD),
+    Migration(25, "0025_prepared_character_conflict_independent_seeds", _PREPARED_TRIGGER_REPAIR_CHECKSUM,
+              _PREPARED_TRIGGER_REPAIR_PAYLOAD),
+    Migration(26, "0026_prepared_character_single_walk_duplicate_keys", _PREPARED_DUPLICATE_KEY_CHECKSUM,
+              _PREPARED_DUPLICATE_KEY_PAYLOAD),
 )
 
 
@@ -3284,11 +3375,37 @@ def _apply_transform(context: MigrationContext, transform: TransformSpec) -> Non
 
 
 def _split_sql_statements(sql_script: str) -> tuple[str, ...]:
+    # Cache immutable programs only; custom inputs keep the dynamic legacy path.
+    if (
+        type(sql_script) is str
+        and len(sql_script) <= _SQL_SPLIT_CACHE_MAX_CHARS
+        and type(sqlite3) is ModuleType
+        and sqlite3 is _NATIVE_SQLITE_MODULE
+        and vars(sqlite3).get("complete_statement") is _NATIVE_COMPLETE_STATEMENT
+    ):
+        return _cached_split_sql_statements(sql_script)
+    return _parse_sql_statements(sql_script)
+
+
+@lru_cache(maxsize=32)
+def _cached_split_sql_statements(sql_script: str) -> tuple[str, ...]:
+    # No mutable bindings or database facts participate in the cached producer.
+    return _parse_sql_statements(sql_script, _NATIVE_COMPLETE_STATEMENT)
+
+
+def _parse_sql_statements(
+    sql_script: str,
+    native_complete_statement: Callable[[str], bool] | None = None,
+) -> tuple[str, ...]:
     statements: list[str] = []
     buffer = ""
     for line in sql_script.splitlines(keepends=True):
         buffer += line
-        if sqlite3.complete_statement(buffer):
+        if (
+            sqlite3.complete_statement(buffer)
+            if native_complete_statement is None
+            else native_complete_statement(buffer)
+        ):
             statement = buffer.strip()
             if statement:
                 statements.append(statement)

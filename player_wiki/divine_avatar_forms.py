@@ -779,8 +779,14 @@ def divine_avatar_activation_kind(state, *, allow_active_end_conditions=False) -
 
 def _recorded_divine_avatar_form(definition, state, form_key, *, allow_active_end_conditions=False):
     """A supported current tracking subject, never a feature/effect grant."""
-    if (not supports_divine_avatar_forms(getattr(definition, "system", None))
-            or form_key != AVATAR_OF_MOURNING_FORM_KEY
+    return (supports_divine_avatar_forms(getattr(definition, "system", None))
+            and recorded_divine_avatar_form_state(state, form_key,
+                allow_active_end_conditions=allow_active_end_conditions))
+
+
+def recorded_divine_avatar_form_state(state, form_key, *, allow_active_end_conditions=False):
+    """Pure tracking-state predicate; neither system nor source qualification."""
+    if (form_key != AVATAR_OF_MOURNING_FORM_KEY
             or divine_avatar_activation_kind(state, allow_active_end_conditions=allow_active_end_conditions) == "unknown"):
         return False
     features = state.get("feature_states")
@@ -791,10 +797,14 @@ def _recorded_divine_avatar_form(definition, state, form_key, *, allow_active_en
             and payload.get("form_version", 1) == AVATAR_OF_MOURNING_FORM_VERSION)
 
 
-def qualified_divine_avatar_numeric_effects(definition, state, source_authority):
-    """Only current source authority admits the adapter; registration grants nothing."""
+def qualified_divine_avatar_capability(definition, source_authority):
+    """Qualify the supported source footprint independently of live activation.
+
+    This is a mechanics capability, never actor permission or write authority.
+    Callers must supply the actual current source-authority input definition.
+    """
     if (not supports_divine_avatar_forms(getattr(definition, "system", None))
-            or source_authority is None or divine_avatar_activation_kind(state) != "active"):
+            or source_authority is None):
         return {}
     from .character_reconstruction_features import reference_owner_ids
     reference_ids = reference_owner_ids(definition)
@@ -808,6 +818,18 @@ def qualified_divine_avatar_numeric_effects(definition, state, source_authority)
     row = candidates[0]
     if (not _divine_avatar_feature_effect_eligible(row)
             or _current_divine_avatar_feature_frame(row, source_authority) is None):
+        return {}
+    return {"mechanic_key": DIVINE_AVATAR_MECHANIC_KEY,
+            "mechanic_version": DIVINE_AVATAR_MECHANIC_VERSION,
+            "form_key": AVATAR_OF_MOURNING_FORM_KEY,
+            "form_version": AVATAR_OF_MOURNING_FORM_VERSION}
+
+
+def qualified_divine_avatar_numeric_effects(definition, state, source_authority):
+    """Only a qualified current source and current activation admit effects."""
+    if (not supports_divine_avatar_forms(getattr(definition, "system", None))
+            or source_authority is None or divine_avatar_activation_kind(state) != "active"
+            or not qualified_divine_avatar_capability(definition, source_authority)):
         return {}
     return deepcopy(_adapter(AVATAR_OF_MOURNING_FORM_KEY, AVATAR_OF_MOURNING_FORM_VERSION).transient_effects())
 
@@ -1592,6 +1614,32 @@ def transition_divine_avatar_form(
     return DivineAvatarTransition(next_state, normalized_action, normalized_form_key, True)
 
 
+def divine_avatar_activation_gate(
+    *, current_hp: int, max_hp: int, actions_enabled: bool,
+    active: bool, another_form_active: bool, cooldown_active: bool,
+    pending: bool, exhaustion_gate_met: bool, state_errors: list[str],
+) -> dict[str, Any]:
+    """Pure presentation gates shared by native and prepared inactive reads."""
+    hp_gate_met = max_hp > 0 and 0 < current_hp * 2 < max_hp
+    return {
+        "hp_gate_met": hp_gate_met,
+        "activation_available": bool(
+            actions_enabled and not active and not another_form_active
+            and not cooldown_active and not pending and hp_gate_met
+            and exhaustion_gate_met),
+        "activation_blocked_reason": (
+            state_errors[0] if state_errors
+            else "Another Divine Avatar Form is active." if another_form_active
+            else "Resolve the pending end cost." if pending
+            else "The form is active." if active
+            else "The 40-day cooldown is still active." if cooldown_active
+            else "Avatar of Mourning cannot be activated at fatal exhaustion."
+            if not exhaustion_gate_met
+            else "Current hit points must be above 0 and less than half the hit point maximum."
+        ),
+    }
+
+
 def present_divine_avatar_forms_state(
     definition: Any,
     state: dict[str, Any],
@@ -1606,6 +1654,32 @@ def present_divine_avatar_forms_state(
     if display_only and (not supports_divine_avatar_forms(getattr(definition, "system", None))
                          or not stored_state_present):
         return {"available": False}
+    return present_qualified_divine_avatar_forms_state(
+        state,
+        form_keys=[grant["form_key"] for grant in grants] if grants else [AVATAR_OF_MOURNING_FORM_KEY],
+        max_hp=_coerce_int((getattr(definition, "stats", {}) or {}).get("max_hp")),
+        display_only=display_only,
+        cleanup_available=_recorded_divine_avatar_form(
+            definition, state, AVATAR_OF_MOURNING_FORM_KEY, allow_active_end_conditions=True),
+        external_errors=external_errors,
+    )
+
+
+def present_qualified_divine_avatar_forms_state(
+    state: dict[str, Any],
+    *,
+    form_keys: list[str] | tuple[str, ...],
+    max_hp: int,
+    display_only: bool = False,
+    cleanup_available: bool = False,
+    external_errors: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Format lifecycle facts using already qualified display inputs.
+
+    The native wrapper owns source/system qualification. Prepared reads supply
+    their signed qualified form specification and fresh actual state instead;
+    this function constructs no definition or source-authority object.
+    """
     forms_state = divine_avatar_forms_state_from(state)
     active_form = _clean_token(forms_state.get("active_form"))
     raw_pending = forms_state.get("pending_resolution")
@@ -1647,8 +1721,6 @@ def present_divine_avatar_forms_state(
         ],
     ]
     actions_enabled = not display_only and not state_errors
-    cleanup_available = _recorded_divine_avatar_form(definition, state, AVATAR_OF_MOURNING_FORM_KEY,
-                                                    allow_active_end_conditions=True)
     raw_undo_snapshot = forms_state.get("undo_snapshot")
     undo_snapshot = (
         dict(raw_undo_snapshot) if isinstance(raw_undo_snapshot, dict) else {}
@@ -1663,17 +1735,14 @@ def present_divine_avatar_forms_state(
         == _clean_token(undo_snapshot.get("resolution_id"))
     )
     presented_forms = []
-    form_keys = [grant["form_key"] for grant in grants] if grants else [AVATAR_OF_MOURNING_FORM_KEY]
     for form_key in form_keys:
         if form_key != AVATAR_OF_MOURNING_FORM_KEY:
             continue
         payload = divine_avatar_form_state_from(state, AVATAR_OF_MOURNING_FORM_KEY)
         vitals = dict((state or {}).get("vitals") or {})
         current_hp = _coerce_int(vitals.get("current_hp"))
-        max_hp = _coerce_int((getattr(definition, "stats", {}) or {}).get("max_hp"))
         active = bool(payload.get("active"))
         cooldown_active = bool(payload.get("cooldown_active"))
-        hp_gate_met = max_hp > 0 and 0 < current_hp * 2 < max_hp
         exhaustion_gate_met = _coerce_int((state or {}).get("exhaustion_level")) < 6
         another_form_active = bool(active_form and not active)
         rounds = _coerce_int(payload.get("rounds_elapsed"))
@@ -1697,32 +1766,13 @@ def present_divine_avatar_forms_state(
                     and last_transition
                     and last_transition.get("action") == "cooldown_complete"
                 ),
-                "hp_gate_met": hp_gate_met,
+                **divine_avatar_activation_gate(
+                    current_hp=current_hp, max_hp=max_hp, actions_enabled=actions_enabled,
+                    active=active, another_form_active=another_form_active,
+                    cooldown_active=cooldown_active, pending=bool(pending),
+                    exhaustion_gate_met=exhaustion_gate_met, state_errors=state_errors,
+                ),
                 "exhaustion_gate_met": exhaustion_gate_met,
-                "activation_available": bool(
-                    actions_enabled
-                    and not active
-                    and not another_form_active
-                    and not cooldown_active
-                    and not pending
-                    and hp_gate_met
-                    and exhaustion_gate_met
-                ),
-                "activation_blocked_reason": (
-                    state_errors[0]
-                    if state_errors
-                    else "Another Divine Avatar Form is active."
-                    if another_form_active
-                    else "Resolve the pending end cost."
-                    if pending
-                    else "The form is active."
-                    if active
-                    else "The 40-day cooldown is still active."
-                    if cooldown_active
-                    else "Avatar of Mourning cannot be activated at fatal exhaustion."
-                    if not exhaustion_gate_met
-                    else "Current hit points must be above 0 and less than half the hit point maximum."
-                ),
                 "rounds_elapsed": rounds,
                 "rounds_remaining": max(0, AVATAR_OF_MOURNING_MAX_ROUNDS - rounds),
                 "end_exhaustion": rounds,

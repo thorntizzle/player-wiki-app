@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import marshal
 import re
 import sqlite3
 import sys
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timezone
 from pathlib import PurePosixPath
 from typing import Any
+from types import BuiltinFunctionType, ModuleType
 
 import yaml
 
@@ -236,14 +238,140 @@ def _parse_yaml_bytes_uncached(value: bytes) -> Any:
     return load_yaml_text(value.decode("utf-8"), parse=parse)
 
 
+# These process-local bytes are produced only from the immutable data graph
+# below. They are never loaded from SQLite, YAML, a request, or a file.
+_YAML_COMPACT = object()
+_YAML_CACHE_ABSENT = object()
+_YAML_MARSHAL = marshal
+_YAML_DUMPS, _YAML_LOADS = marshal.dumps, marshal.loads
+_YAML_NATIVE_CODEC = (
+    type(marshal) is ModuleType and type(vars(marshal).get("version")) is int
+    and vars(marshal)["version"] == 4
+    and all(type(function) is BuiltinFunctionType
+            and function.__module__ == "marshal" and function.__name__ == name
+            and function.__self__ is marshal
+            for name, function in (("dumps", _YAML_DUMPS), ("loads", _YAML_LOADS)))
+)
+
+
+def _yaml_codec_current() -> bool:
+    return (_YAML_NATIVE_CODEC and marshal is _YAML_MARSHAL
+            and type(marshal) is ModuleType
+            and type(vars(marshal).get("version")) is int and vars(marshal)["version"] == 4
+            and vars(marshal).get("dumps") is _YAML_DUMPS
+            and vars(marshal).get("loads") is _YAML_LOADS)
+
+
+def _yaml_atom(value: Any) -> bool:
+    return (type(value) in (type(None), bool, int, str, bytes)
+            or type(value) is float and math.isfinite(value))
+
+
+def _compact_yaml_mapping(mapping: dict) -> bytes | None:
+    """Snapshot exact plain data before marshal can invoke an audit callback.
+
+    Indexed nodes preserve aliases/cycles without retaining any mutable input.
+    Timestamp and configured values use the existing deepcopy representation.
+    The existing graph/depth/byte admission runs before this stricter packing.
+    """
+    indices = {id(mapping): 0}
+    pending = [mapping]
+    nodes = []
+    visits = 0
+
+    def pack(value):
+        nonlocal visits
+        visits += 1
+        if visits > _YAML_CACHE_MAX_NODES:
+            raise ValueError("Compact graph limit")
+        if type(value) in (dict, list):
+            identity = id(value)
+            if identity not in indices:
+                indices[identity] = len(pending)
+                pending.append(value)
+            return ("ref", indices[identity])
+        if not _yaml_atom(value):
+            raise ValueError("Unsupported compact atom")
+        return value
+
+    try:
+        cursor = 0
+        while cursor < len(pending):
+            value = pending[cursor]
+            if type(value) is dict:
+                pairs = []
+                for key, item in value.items():
+                    if not _yaml_atom(key):
+                        return None
+                    visits += 1
+                    pairs.append((key, pack(item)))
+                nodes.append(("dict", tuple(pairs)))
+            else:
+                nodes.append(("list", tuple(pack(item) for item in value)))
+            cursor += 1
+    except ValueError:
+        return None
+    # Audit hooks see only immutable tuples and admitted scalar data.
+    return _YAML_DUMPS(("cpw-yaml-map-v1", tuple(nodes)), 4)
+
+
+def _restore_compact_yaml(encoded: bytes) -> dict:
+    """Decode only our private immutable snapshot; allocate fresh containers."""
+    snapshot = _YAML_LOADS(encoded)
+    if (type(snapshot) is not tuple or len(snapshot) != 2
+            or snapshot[0] != "cpw-yaml-map-v1" or type(snapshot[1]) is not tuple
+            or not 0 < len(snapshot[1]) <= _YAML_CACHE_MAX_NODES):
+        raise ValueError("Invalid compact snapshot")
+    nodes = snapshot[1]
+    values = []
+    for node in nodes:
+        if (type(node) is not tuple or len(node) != 2
+                or node[0] not in ("dict", "list") or type(node[1]) is not tuple):
+            raise ValueError("Invalid compact node")
+        values.append({} if node[0] == "dict" else [])
+    if nodes[0][0] != "dict":
+        raise ValueError("Invalid compact root")
+    visits = 0
+
+    def unpack(value):
+        nonlocal visits
+        visits += 1
+        if visits > _YAML_CACHE_MAX_NODES:
+            raise ValueError("Compact graph limit")
+        if _yaml_atom(value):
+            return value
+        if (type(value) is tuple and len(value) == 2 and value[0] == "ref"
+                and type(value[1]) is int and 0 <= value[1] < len(values)):
+            return values[value[1]]
+        raise ValueError("Invalid compact value")
+
+    for node, result in zip(nodes, values):
+        if node[0] == "dict":
+            for pair in node[1]:
+                if type(pair) is not tuple or len(pair) != 2 or not _yaml_atom(pair[0]):
+                    raise ValueError("Invalid compact key")
+                visits += 1
+                result[pair[0]] = unpack(pair[1])
+        else:
+            result.extend(unpack(value) for value in node[1])
+    return values[0]
+
+
 def _load_committed_yaml(value: bytes) -> Any:
     """Reuse pure parsing only; callers must still prove every source row."""
     from flask import has_request_context, request
+    from . import pure_observations
+    stock_yaml_parser_unchanged = pure_observations.stock_yaml_parser_unchanged
 
     if (type(value) is not bytes or len(value) > _YAML_CACHE_MAX_INPUT
             or not has_request_context()):
         return _parse_yaml_bytes_uncached(value)
-    policy = (yaml.safe_load, yaml.SafeLoader, _parse_yaml_bytes_uncached)
+    policy = (yaml.safe_load, yaml.SafeLoader, _parse_yaml_bytes_uncached,
+              marshal, marshal.dumps, marshal.loads,
+              _compact_yaml_mapping, _compact_yaml_mapping.__code__,
+              _restore_compact_yaml, _restore_compact_yaml.__code__,
+              stock_yaml_parser_unchanged, stock_yaml_parser_unchanged.__code__,
+              _yaml_atom, _yaml_atom.__code__, _yaml_codec_current, _yaml_codec_current.__code__)
     cache = getattr(request, "_cpw_committed_yaml_parse_cache", None)
     previous = getattr(request, "_cpw_committed_yaml_parse_policy", None)
     if (type(cache) is not dict or type(previous) is not tuple
@@ -252,29 +380,114 @@ def _load_committed_yaml(value: bytes) -> Any:
         cache = request._cpw_committed_yaml_parse_cache = {}
         request._cpw_committed_yaml_parse_bytes = 0
         request._cpw_committed_yaml_parse_policy = policy
-    if value in cache:
-        parsed, charge = cache[value]
-        try:
-            return deepcopy(parsed)
-        except RecursionError:
+    captured_policy = request._cpw_committed_yaml_parse_policy
+    expected_entry = cache.get(value, _YAML_CACHE_ABSENT)
+
+    def current(entry=None):
+        return (getattr(request, "_cpw_committed_yaml_parse_cache", None) is cache
+                and getattr(request, "_cpw_committed_yaml_parse_policy", None) is captured_policy
+                and yaml.safe_load is policy[0] and yaml.SafeLoader is policy[1]
+                and _parse_yaml_bytes_uncached is policy[2]
+                and marshal is policy[3] and marshal.dumps is policy[4] and marshal.loads is policy[5]
+                and _compact_yaml_mapping is policy[6] and _compact_yaml_mapping.__code__ is policy[7]
+                and _restore_compact_yaml is policy[8] and _restore_compact_yaml.__code__ is policy[9]
+                and pure_observations.stock_yaml_parser_unchanged is policy[10]
+                and stock_yaml_parser_unchanged.__code__ is policy[11]
+                and _yaml_atom is policy[12] and _yaml_atom.__code__ is policy[13]
+                and _yaml_codec_current is policy[14] and _yaml_codec_current.__code__ is policy[15]
+                and cache.get(value, _YAML_CACHE_ABSENT) is (expected_entry if entry is None else entry))
+
+    def compact_ready():
+        return (current()
+                and not getattr(request, "_cpw_committed_yaml_compact_disabled", False)
+                and _yaml_codec_current() and stock_yaml_parser_unchanged(policy[0])
+                and current() and _yaml_codec_current())
+
+    def remove(entry, charge):
+        if current(entry):
             del cache[value]
             request._cpw_committed_yaml_parse_bytes -= charge
-            return _parse_yaml_bytes_uncached(value)
+
+    if value in cache:
+        entry = cache[value]
+        parsed, charge = entry
+        if type(parsed) is tuple and len(parsed) == 2 and parsed[0] is _YAML_COMPACT:
+            valid = False
+            try:
+                if type(parsed[1]) is bytes and compact_ready():
+                    detached = _restore_compact_yaml(parsed[1])
+                    valid = compact_ready() and current(entry)
+            except MemoryError:
+                raise
+            except Exception:
+                request._cpw_committed_yaml_compact_disabled = True
+            if not valid:
+                remove(entry, charge)
+                # Outside the optional-codec exception boundary: one ordinary
+                # parser entry, and its exceptions retain their normal meaning.
+                return _parse_yaml_bytes_uncached(value)
+        else:
+            try:
+                detached = deepcopy(parsed)
+            except RecursionError:
+                remove(entry, charge)
+                return _parse_yaml_bytes_uncached(value)
+        # Codec/deepcopy callbacks cannot resurrect a cache, policy or entry.
+        if current(entry):
+            del cache[value]
+            cache[value] = entry
+        return detached
+    try:
+        allow_compact = compact_ready()
+    except MemoryError:
+        raise
+    except Exception:
+        request._cpw_committed_yaml_compact_disabled = True
+        allow_compact = False
     parsed = _parse_yaml_bytes_uncached(value)
     if type(parsed) is not dict:
         return parsed
     charge = _yaml_mapping_cache_charge(value, parsed)
     if charge is None:
         return parsed
+    legacy_charge = charge
+    stored = parsed
+    try:
+        ready = allow_compact and compact_ready()
+        encoded = _compact_yaml_mapping(parsed) if ready else None
+        if encoded is not None and compact_ready() and current():
+            compact_charge = 2 * sys.getsizeof(value) + 2 * sys.getsizeof(encoded) + 512
+            if compact_charge <= _YAML_CACHE_MAX_BYTES:
+                stored = (_YAML_COMPACT, encoded)
+                charge = compact_charge
+    except MemoryError:
+        raise
+    except Exception:
+        request._cpw_committed_yaml_compact_disabled = True
+    # The first output is detached too, and cannot mutate the cached snapshot.
     try:
         detached = deepcopy(parsed)
     except RecursionError:
         return parsed
+    if not current():
+        return detached
+    if stored is not parsed:
+        try:
+            ready = compact_ready()
+        except MemoryError:
+            raise
+        except Exception:
+            request._cpw_committed_yaml_compact_disabled = True
+            ready = False
+        if not ready:
+            stored, charge = parsed, legacy_charge
+        if not current():
+            return detached
     while cache and (len(cache) >= _YAML_CACHE_MAX_ENTRIES
                      or request._cpw_committed_yaml_parse_bytes + charge > _YAML_CACHE_MAX_BYTES):
         _old_value, old_charge = cache.pop(next(iter(cache)))
         request._cpw_committed_yaml_parse_bytes -= old_charge
-    cache[value] = (parsed, charge)
+    cache[value] = (stored, charge)
     request._cpw_committed_yaml_parse_bytes += charge
     return detached
 

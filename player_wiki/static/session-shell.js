@@ -28,6 +28,10 @@
     let characterLifecycleGeneration = 0;
     let shellViewIntentId = 0;
     let shellViewIntentTarget = "";
+    let pendingPaneRead = null;
+    const isCharacterUnavailable = (pane = panes.get("character")) => (
+      pane instanceof HTMLElement && pane.dataset.sessionCharacterUnavailable === "1"
+    );
 
     const getTargetFromUrl = () => {
       const pathname = window.location.pathname || "";
@@ -45,12 +49,12 @@
       return panes.has(normalized) ? normalized : "session";
     };
 
-    const initPane = (pane) => {
+    const initPane = (pane, { freshCharacterMount = false } = {}) => {
       if (!pane) {
         return;
       }
       if (pane.dataset.sessionShellPane === "character") {
-        if (!pane.querySelector("[data-character-write-conflict]")) {
+        if (!isCharacterUnavailable(pane) && !pane.querySelector("[data-character-write-conflict]")) {
           delete pane.dataset.sessionCharacterRecovery;
         }
         if (window.__playerWikiCombatWorkspace && typeof window.__playerWikiCombatWorkspace.init === "function") {
@@ -59,6 +63,9 @@
       }
       if (window.__playerWikiSessionLive && typeof window.__playerWikiSessionLive.init === "function") {
         window.__playerWikiSessionLive.init(pane);
+      }
+      if (!freshCharacterMount && isCharacterUnavailable(pane)) {
+        disableUnavailableCharacterForms(pane);
       }
     };
 
@@ -269,6 +276,18 @@
       && identity.access === intent.access
     );
 
+    const characterNavigationIdentityMatchesIntent = (identity, intent) => Boolean(
+      identity
+      && intent
+      && identity.character === intent.character
+      && identity.page === intent.page
+      && identity.activeSession === intent.activeSession
+      && identity.access === intent.access
+      && /^(0|[1-9][0-9]*)$/.test(identity.revision)
+      && /^(0|[1-9][0-9]*)$/.test(intent.revision)
+      && BigInt(identity.revision) >= BigInt(intent.revision)
+    );
+
     const characterIdentityInvalidatesRetainedFragments = (identity, committedIdentity) => Boolean(
       identity
       && committedIdentity
@@ -347,6 +366,41 @@
       return field.tagName.toLowerCase();
     };
 
+    // Authority tokens may refresh; an action's actual resolution target may not.
+    const describeConfirmationContext = (form) => JSON.stringify([
+      form.getAttribute("action") || "",
+      String(form.method || "get").toLowerCase(),
+      form.querySelector('input[type="hidden"][name="resolution_id"]')?.value || "",
+    ]);
+
+    const describePreservedDialog = (dialog) => {
+      if (!(dialog instanceof HTMLDialogElement) || !dialog.id) {
+        return null;
+      }
+      const confirmation = dialog.querySelector("form[data-destructive-confirmation-form]");
+      return {
+        id: dialog.id,
+        confirmationContext: confirmation instanceof HTMLFormElement
+          ? describeConfirmationContext(confirmation)
+          : null,
+      };
+    };
+
+    const findPreservedDialog = (pane, description) => {
+      if (!(pane instanceof HTMLElement) || !description?.id) {
+        return null;
+      }
+      const matches = pane.querySelectorAll(`#${CSS.escape(description.id)}`);
+      if (matches.length !== 1) {
+        return null;
+      }
+      const dialog = matches[0];
+      const nextDescription = describePreservedDialog(dialog);
+      return nextDescription && nextDescription.confirmationContext === description.confirmationContext
+        ? dialog
+        : null;
+    };
+
     const describeFormBase = (form) => {
       if (!(form instanceof HTMLFormElement)) {
         return null;
@@ -367,6 +421,12 @@
         page: hiddenValue("page"),
         returnView: hiddenValue("return_view"),
         fieldSignature,
+        ...(form.matches("[data-destructive-confirmation-form]") ? {
+          confirmationContext: JSON.stringify([
+            form.closest("dialog")?.id || "",
+            describeConfirmationContext(form),
+          ]),
+        } : {}),
       };
     };
 
@@ -381,6 +441,7 @@
       && left.page === right.page
       && left.returnView === right.returnView
       && left.fieldSignature === right.fieldSignature
+      && left.confirmationContext === right.confirmationContext
     );
 
     const describeForm = (form) => {
@@ -474,12 +535,13 @@
         return null;
       }
       const focusableElements = Array.from(pane.querySelectorAll(characterFocusableSelector));
-      const dialog = element.closest("dialog[id]");
+      const dialog = element.closest("dialog");
       return {
         ...describePreservedElement(element, Math.max(0, focusableElements.indexOf(element))),
         tagName: element.tagName,
         sectionLink: String(element.dataset.sessionCharacterSectionLink || ""),
-        dialogId: dialog instanceof HTMLDialogElement ? dialog.id : "",
+        inDialog: dialog instanceof HTMLDialogElement,
+        dialog: describePreservedDialog(dialog),
         dialogInitialFocus: element.hasAttribute("data-presentation-dialog-initial-focus"),
         dialogClose: element.hasAttribute("data-presentation-dialog-close"),
       };
@@ -500,7 +562,8 @@
             open: detail.open,
           })),
         dialogs: Array.from(pane.querySelectorAll("dialog[open]"))
-          .map((dialog, index) => describePreservedElement(dialog, index)),
+          .map((dialog) => describePreservedDialog(dialog))
+          .filter(Boolean),
         paneScrollLeft: pane.scrollLeft,
         paneScrollTop: pane.scrollTop,
         viewportX: window.scrollX,
@@ -543,6 +606,7 @@
         && nextDescription.page === description.page
         && nextDescription.returnView === description.returnView
         && nextDescription.fieldSignature === description.fieldSignature
+        && nextDescription.confirmationContext === description.confirmationContext
         && nextDescription.id === description.id
         && nextDescription.focusKey === description.focusKey
         && nextDescription.ordinal === description.ordinal
@@ -727,7 +791,7 @@
     };
 
     const enqueueIntent = (intent) => {
-      if (!intent || intent.generation !== characterLifecycleGeneration) {
+      if (isCharacterUnavailable() || !intent || intent.generation !== characterLifecycleGeneration) {
         return false;
       }
       if (
@@ -766,7 +830,7 @@
     };
 
     const captureAllDirtyAutosubmits = (pane, { excludeForm = null } = {}) => {
-      if (!(pane instanceof HTMLElement)) {
+      if (!(pane instanceof HTMLElement) || isCharacterUnavailable(pane)) {
         return false;
       }
       let foundDirty = false;
@@ -821,7 +885,7 @@
     };
 
     const restoreAllQueuedDrafts = (pane) => {
-      if (!(pane instanceof HTMLElement)) {
+      if (!(pane instanceof HTMLElement) || isCharacterUnavailable(pane)) {
         return;
       }
       for (const intent of pendingMutations) {
@@ -835,7 +899,7 @@
 
     const startNextQueuedMutation = () => {
       queueDrainScheduled = false;
-      if (activeMutation || queuePausedReason || pendingMutations.length === 0) {
+      if (isCharacterUnavailable() || activeMutation || queuePausedReason || pendingMutations.length === 0) {
         return;
       }
       const pane = panes.get("character");
@@ -874,6 +938,7 @@
     const scheduleQueueDrain = () => {
       if (
         queueDrainScheduled
+        || isCharacterUnavailable()
         || activeMutation
         || queuePausedReason
         || pendingMutations.length === 0
@@ -897,6 +962,33 @@
       return true;
     };
 
+    const blockCharacterSectionNavigation = (pane) => {
+      if (isCharacterUnavailable(pane)) {
+        showCharacterSectionGuidance(pane,
+          "This sheet is unavailable here. Keep a copy of your local values before refreshing Session.");
+        return true;
+      }
+      captureAllDirtyAutosubmits(pane);
+      scheduleQueueDrain();
+      if (blockCharacterNavigationForMutations(pane)) {
+        return true;
+      }
+      if (queuePausedReason || pane.dataset.sessionCharacterRecovery === "1") {
+        showCharacterSectionGuidance(pane, "Review the unsaved sheet edit before switching sections.");
+        return true;
+      }
+      if (captureMountedPaneDrafts(pane).some((draft) => (
+        draft.form.method === "post" && draft.form.editForm === "notes"
+      ))) {
+        showCharacterSectionGuidance(
+          pane,
+          "Save your note or keep a copy of the draft before switching sections.",
+        );
+        return true;
+      }
+      return false;
+    };
+
     const invalidateMutationQueue = () => {
       const pane = panes.get("character");
       if (pane instanceof HTMLElement) {
@@ -908,10 +1000,13 @@
           }
         }
       }
-      pendingMutations.splice(0, pendingMutations.length);
-      pendingByKey.clear();
+      // Unavailable drafts remain inert, including when the copy helper failed.
+      if (!isCharacterUnavailable(pane)) {
+        pendingMutations.splice(0, pendingMutations.length);
+        pendingByKey.clear();
+      }
       activeMutation = null;
-      queuePausedReason = "";
+      queuePausedReason = isCharacterUnavailable(pane) ? "sheet-unavailable" : "";
       queueDrainScheduled = false;
     };
 
@@ -944,14 +1039,20 @@
       if (!(pane instanceof HTMLElement) || !description) {
         return null;
       }
+      // A dialog descendant must never escape its original confirmation context.
+      const dialog = description.inDialog ? findPreservedDialog(pane, description.dialog) : null;
+      if (description.inDialog && (!dialog || !dialog.open)) {
+        return null;
+      }
+      const focusRoot = dialog || pane;
       if (description.id) {
-        const byId = pane.querySelector(`#${CSS.escape(description.id)}`);
+        const byId = focusRoot.querySelector(`#${CSS.escape(description.id)}`);
         if (byId instanceof HTMLElement) {
           return byId;
         }
       }
       if (description.focusKey) {
-        const byFocusKey = pane.querySelector(
+        const byFocusKey = focusRoot.querySelector(
           `[data-live-focus-key="${CSS.escape(description.focusKey)}"]`,
         );
         if (byFocusKey instanceof HTMLElement) {
@@ -959,25 +1060,23 @@
         }
       }
       if (description.sectionLink) {
-        const bySection = pane.querySelector(
+        const bySection = focusRoot.querySelector(
           `[data-session-character-section-link="${CSS.escape(description.sectionLink)}"]`,
         );
         if (bySection instanceof HTMLElement) {
           return bySection;
         }
       }
-      if (description.dialogId && (description.dialogInitialFocus || description.dialogClose)) {
+      if (dialog && (description.dialogInitialFocus || description.dialogClose)) {
         const marker = description.dialogInitialFocus
           ? "[data-presentation-dialog-initial-focus]"
           : "[data-presentation-dialog-close]";
-        const byDialogMarker = pane.querySelector(
-          `#${CSS.escape(description.dialogId)} ${marker}`,
-        );
+        const byDialogMarker = dialog.querySelector(marker);
         if (byDialogMarker instanceof HTMLElement) {
           return byDialogMarker;
         }
       }
-      if (!allowIndexFallback) {
+      if (description.inDialog || !allowIndexFallback) {
         return null;
       }
       const indexed = Array.from(pane.querySelectorAll(characterFocusableSelector))[description.index];
@@ -1018,18 +1117,26 @@
         }
       }
       for (const dialogState of state.dialogs || []) {
-        const dialog = findPreservedElement(pane, "dialog", dialogState);
+        const dialog = findPreservedDialog(pane, dialogState);
+        const controller = window.__playerWikiPresentationController;
+        const triggers = dialog ? Array.from(pane.querySelectorAll("[data-presentation-dialog-trigger]"))
+          .filter((trigger) => (
+            trigger instanceof HTMLElement
+            && trigger.getAttribute("data-presentation-dialog-trigger") === dialog.id
+          )) : [];
         if (
           dialog instanceof HTMLDialogElement
+          && triggers.length === 1
+          && typeof controller?.openDialog === "function"
           && !(typeof dialog.matches === "function" && dialog.matches(":modal"))
         ) {
           if (dialog.open) {
             dialog.removeAttribute("open");
           }
           try {
-            dialog.showModal();
+            controller.openDialog(dialog, triggers[0]);
           } catch (_error) {
-            dialog.setAttribute("open", "");
+            // Leave unsupported dialogs closed rather than inventing a modal state.
           }
         }
       }
@@ -1096,18 +1203,6 @@
       return fragment;
     };
 
-    const normalizeCharacterFragmentForCache = (fragment) => {
-      if (!(fragment instanceof DocumentFragment)) {
-        return;
-      }
-      for (const nav of fragment.querySelectorAll("[data-session-character-section-nav]")) {
-        nav.removeAttribute("aria-busy");
-      }
-      for (const flashStack of fragment.querySelectorAll("[data-session-character-flash-stack]")) {
-        flashStack.replaceChildren();
-      }
-    };
-
     const setCharacterSectionBusy = (pane, busy) => {
       if (!(pane instanceof HTMLElement)) {
         return;
@@ -1151,6 +1246,78 @@
       }
     };
 
+    const disableUnavailableCharacterForms = (pane) => {
+      for (const form of pane.querySelectorAll("form")) {
+        if (String(form.method || "get").toLowerCase() !== "post") continue;
+        form.dataset.liveAuthorityUnavailable = "1";
+        window.clearTimeout(Number(form.dataset.characterAutosubmitTimer || "0"));
+        form.dataset.characterAutosubmitTimer = "0";
+        for (const control of form.querySelectorAll("button, input, select, textarea")) {
+          if (control instanceof HTMLTextAreaElement
+            || control instanceof HTMLInputElement
+              && ["text", "number", "email", "url", "search", "tel"].includes(control.type)) {
+            control.readOnly = true;
+          } else {
+            control.disabled = true;
+          }
+        }
+      }
+    };
+
+    const markCharacterUnavailable = (pane, intent) => {
+      if (isCharacterUnavailable(pane)) return;
+      // Latch before blur/focus handlers can queue another write. Advancing the
+      // existing lifecycle also retires reads dispatched before this denial.
+      pane.dataset.sessionCharacterUnavailable = "1";
+      characterLifecycleGeneration += 1;
+      abortCharacterSafeRead();
+      clearVisitedCharacterFragments("sheet-unavailable");
+      pane.dataset.sessionShellPaneStale = "1";
+      const root = pane.querySelector("[data-session-character-fragment-root]");
+      const recovery = document.createElement("section");
+      recovery.className = "card stack-form";
+      recovery.setAttribute("aria-label", "Unavailable sheet recovery");
+      let copied = false;
+      if (typeof liveUiTools.appendCharacterRecoveryDrafts === "function") {
+        const queuedDrafts = [intent, ...pendingMutations].filter(Boolean).flatMap((queued) => (
+          (queued.values || []).map((field) => ({
+            name: field.name,
+            label: `Queued ${queued.descriptor.editRowId || field.name}`,
+            value: Array.isArray(field.value) ? field.value.join(", ") : String(field.value),
+          }))
+        ));
+        try {
+          liveUiTools.appendCharacterRecoveryDrafts(pane, recovery, queuedDrafts);
+          copied = recovery.childElementCount > 0;
+        } catch (_error) {
+          // Keep the original fields and inert queue if copying is unavailable.
+        }
+      }
+      const note = document.createElement("p");
+      note.textContent = copied
+        ? "These are local values, not a current sheet or confirmation of a save. Keep a copy before leaving."
+        : "Local fields are retained here, but queued copies could not be displayed. Keep this page open and preserve your values before refreshing.";
+      recovery.prepend(note);
+      const refreshUrl = canonicalUrlFromMountedCharacterPane(pane);
+      if (refreshUrl) {
+        const refresh = document.createElement("a");
+        refresh.className = "button-link";
+        refresh.href = refreshUrl;
+        refresh.textContent = "Refresh Session";
+        recovery.append(refresh);
+      }
+      (root || pane).append(recovery);
+      if (!copied && intent && !pendingMutations.includes(intent)) {
+        pendingMutations.push(intent);
+        pendingByKey.set(intent.key, intent);
+      }
+      invalidateMutationQueue();
+      queuePausedReason = "sheet-unavailable";
+      disableUnavailableCharacterForms(pane);
+      showCharacterSectionGuidance(pane,
+        "This sheet is unavailable here. Keep a copy of your local values, then refresh Session or return to campaigns.");
+    };
+
     const updateCharacterHistory = (identity, url, { replace = false } = {}) => {
       if (!identity || !url) {
         return;
@@ -1175,13 +1342,13 @@
         cacheCurrent = true,
         restoreState = null,
         restoreValues = true,
-        cachedEntry = null,
         preservePreviousViewport = false,
       } = {},
     ) => {
       if (!(pane instanceof HTMLElement) || !(nodes instanceof DocumentFragment) || !nextIdentity) {
         return false;
       }
+      const wasUnavailable = isCharacterUnavailable(pane);
       const previousIdentity = currentCharacterIdentity(pane);
       const previousKey = characterIdentityKey(previousIdentity);
       const nextKey = characterIdentityKey(nextIdentity);
@@ -1193,22 +1360,24 @@
         if (characterIdentityKey(mountedIdentity) !== nextKey) {
           throw new Error("Session Character fragment identity changed during mount.");
         }
-        initPane(pane);
+        initPane(pane, { freshCharacterMount: true });
       } catch (error) {
-        const rejectedNodes = takePaneChildren(pane);
-        if (cachedEntry) {
-          cachedEntry.fragment = rejectedNodes;
-        }
+        takePaneChildren(pane);
         pane.append(previousNodes);
         restoreCharacterPaneState(pane, previousState, { restoreValues: true });
         throw error;
       }
+      // Only a freshly admitted, successfully initialized sheet clears denial.
+      delete pane.dataset.sessionCharacterUnavailable;
+      if (wasUnavailable) invalidateMutationQueue();
+      if (!pane.querySelector("[data-character-write-conflict]")) {
+        delete pane.dataset.sessionCharacterRecovery;
+      }
       if (cacheCurrent && previousKey && previousKey !== nextKey) {
-        normalizeCharacterFragmentForCache(previousNodes);
+        // Retain presentation state only. Every section navigation must mount
+        // its fresh response, including current forms, flashes and Session data.
         visitedCharacterFragments.set(previousKey, {
-          fragment: previousNodes,
-          identity: previousIdentity,
-          state: previousState,
+          state: { ...previousState, values: [] },
         });
       }
       pane.dataset.sessionShellPaneLoaded = "1";
@@ -1219,33 +1388,6 @@
         restoreCharacterViewport(pane, previousState);
       }
       return true;
-    };
-
-    const restoreVisitedCharacterFragment = (pane, key, entry) => {
-      if (!entry || !(entry.fragment instanceof DocumentFragment) || !entry.identity) {
-        return false;
-      }
-      visitedCharacterFragments.delete(key);
-      try {
-        const committed = commitCharacterNodes(
-          pane,
-          entry.fragment,
-          entry.identity,
-          {
-            cacheCurrent: true,
-            restoreState: entry.state,
-            restoreValues: true,
-            cachedEntry: entry,
-          },
-        );
-        if (!committed) {
-          visitedCharacterFragments.set(key, entry);
-        }
-        return committed;
-      } catch (_error) {
-        visitedCharacterFragments.set(key, entry);
-        return false;
-      }
     };
 
     const navigateCharacterSection = async (
@@ -1262,38 +1404,20 @@
       if (!currentIdentity || !requestedPage || !fallbackHref) {
         return false;
       }
-      captureAllDirtyAutosubmits(pane);
-      scheduleQueueDrain();
-      if (blockCharacterNavigationForMutations(pane)) {
-        return false;
-      }
       if (currentIdentity.page === requestedPage) {
+        // This click is the latest view intent even when the pane stays put.
+        abortCharacterSafeRead();
         return true;
+      }
+      if (blockCharacterSectionNavigation(pane)) {
+        return false;
       }
       const viewIntentId = shellViewIntentId;
       const lifecycleGeneration = characterLifecycleGeneration;
       const intent = { ...currentIdentity, page: requestedPage };
-      const intentKey = characterIdentityKey(intent);
+      const mountedIdentityKey = characterIdentityKey(currentIdentity);
 
       abortCharacterSafeRead();
-      const cached = visitedCharacterFragments.get(intentKey);
-      if (cached) {
-        if (!restoreVisitedCharacterFragment(pane, intentKey, cached)) {
-          link.dataset.sessionCharacterFallbackOnly = "1";
-          showCharacterSectionGuidance(
-            pane,
-            "That cached section could not be restored. Choose it again to use the full page.",
-          );
-          return false;
-        }
-        showCharacterSectionGuidance(pane, "");
-        rememberCharacterPaneUrl(fallbackHref);
-        if (!fromHistory) {
-          updateCharacterHistory(intent, fallbackHref);
-        }
-        return true;
-      }
-
       const requestId = characterReadRequestId;
       const controller = new AbortController();
       characterReadAbortController = controller;
@@ -1301,8 +1425,19 @@
       let fragmentUrl;
       try {
         fragmentUrl = new URL(fallbackHref, window.location.href);
+        const mountedUrl = new URL(canonicalUrlFromMountedCharacterPane(pane), window.location.href);
+        if (
+          fragmentUrl.origin !== window.location.origin
+          || fragmentUrl.pathname !== mountedUrl.pathname
+          || !fragmentUrl.pathname.endsWith("/session/character")
+          || fragmentUrl.searchParams.get("character") !== intent.character
+          || (fragmentUrl.searchParams.get("page") || "overview") !== requestedPage
+        ) {
+          throw new Error("Session Character navigation target does not match.");
+        }
         fragmentUrl.searchParams.set("fragment", "1");
       } catch (_error) {
+        characterReadAbortController = null;
         setCharacterSectionBusy(pane, false);
         return false;
       }
@@ -1322,6 +1457,7 @@
           || viewIntentId !== shellViewIntentId
           || lifecycleGeneration !== characterLifecycleGeneration
           || shellRoot.dataset.sessionShellActive !== "character"
+          || characterIdentityKey(currentCharacterIdentity(pane)) !== mountedIdentityKey
         ) {
           return false;
         }
@@ -1341,11 +1477,15 @@
           || viewIntentId !== shellViewIntentId
           || lifecycleGeneration !== characterLifecycleGeneration
           || shellRoot.dataset.sessionShellActive !== "character"
+          || characterIdentityKey(currentCharacterIdentity(pane)) !== mountedIdentityKey
         ) {
           return false;
         }
         const responseIdentity = parsed ? describeCharacterIdentity(parsed.root) : null;
-        if (!parsed || !characterIdentityMatchesIntent(responseIdentity, intent)) {
+        const responseUrl = new URL(response.url || fragmentUrl.href, window.location.href);
+        if (!parsed || responseUrl.origin !== window.location.origin
+          || responseUrl.pathname !== fragmentUrl.pathname
+          || !characterNavigationIdentityMatchesIntent(responseIdentity, intent)) {
           if (characterIdentityInvalidatesRetainedFragments(responseIdentity, currentIdentity)) {
             clearVisitedCharacterFragments("response-identity-mismatch");
             pane.dataset.sessionShellPaneStale = "1";
@@ -1357,12 +1497,24 @@
           );
           return false;
         }
+        if (blockCharacterSectionNavigation(pane)) {
+          return false;
+        }
+        const changedIdentity = characterIdentityInvalidatesRetainedFragments(responseIdentity, currentIdentity);
+        const cachedState = changedIdentity
+          ? null
+          : visitedCharacterFragments.get(characterIdentityKey(responseIdentity))?.state;
         try {
           commitCharacterNodes(
             pane,
             parsed.template.content,
             responseIdentity,
-            { cacheCurrent: true, preservePreviousViewport: true },
+            {
+              cacheCurrent: !changedIdentity,
+              restoreState: cachedState,
+              restoreValues: false,
+              preservePreviousViewport: true,
+            },
           );
         } catch (_error) {
           link.dataset.sessionCharacterFallbackOnly = "1";
@@ -1371,6 +1523,9 @@
             "That section could not be initialized. Choose it again to use the full page.",
           );
           return false;
+        }
+        if (changedIdentity) {
+          clearVisitedCharacterFragments("fresh-navigation-identity");
         }
         showCharacterSectionGuidance(pane, "");
         const canonicalUrl = canonicalUrlFromCharacterFragment(
@@ -1416,7 +1571,7 @@
       return pane.innerHTML.trim().length > 0;
     };
 
-    const loadPane = async (target, viewIntentId) => {
+    const loadPane = async (target) => {
       const pane = panes.get(target);
       if (!pane) {
         return false;
@@ -1431,38 +1586,56 @@
         return true;
       }
       const lifecycleGeneration = characterLifecycleGeneration;
-
-      const response = await fetch(fragmentUrl, {
-        headers: {
-          "X-Requested-With": "XMLHttpRequest",
-        },
-        cache: "no-store",
-        credentials: "same-origin",
-      });
-      if (viewIntentId !== shellViewIntentId) {
-        return true;
-      }
       if (
-        target === "character"
-        && lifecycleGeneration !== characterLifecycleGeneration
+        pendingPaneRead
+        && pendingPaneRead.target === target
+        && pendingPaneRead.url === fragmentUrl
+        && pendingPaneRead.lifecycleGeneration === lifecycleGeneration
       ) {
-        return false;
+        return pendingPaneRead.promise;
       }
-      if (!response.ok) {
-        return false;
+      if (pendingPaneRead) {
+        pendingPaneRead.controller.abort();
       }
-
-      const html = await response.text();
-      if (viewIntentId !== shellViewIntentId) {
-        return true;
-      }
-      if (
-        target === "character"
-        && lifecycleGeneration !== characterLifecycleGeneration
-      ) {
-        return false;
-      }
-      return updatePaneHtml(target, html, { lifecycleGeneration });
+      const read = {
+        target, url: fragmentUrl, lifecycleGeneration,
+        controller: new AbortController(), promise: null,
+      };
+      pendingPaneRead = read;
+      const current = () => (
+        pendingPaneRead === read
+        && shellViewIntentTarget === target
+        && !read.controller.signal.aborted
+        && (target !== "character" || lifecycleGeneration === characterLifecycleGeneration)
+      );
+      read.promise = (async () => {
+        try {
+          const response = await fetch(fragmentUrl, {
+            headers: { "X-Requested-With": "XMLHttpRequest" },
+            cache: "no-store",
+            credentials: "same-origin",
+            signal: read.controller.signal,
+          });
+          if (!current()) {
+            return true;
+          }
+          if (!response.ok) {
+            return false;
+          }
+          const html = await response.text();
+          return current() ? updatePaneHtml(target, html, { lifecycleGeneration }) : true;
+        } catch (error) {
+          if (read.controller.signal.aborted) {
+            return true;
+          }
+          throw error;
+        } finally {
+          if (pendingPaneRead === read) {
+            pendingPaneRead = null;
+          }
+        }
+      })();
+      return read.promise;
     };
 
     const showOnlyPane = (target) => {
@@ -1571,7 +1744,9 @@
       );
       event.preventDefault();
       const queuedIntent = queuedIntentByForm.get(form) || null;
-      if (characterPane.dataset.sessionCharacterRecovery === "1") {
+      if (isCharacterUnavailable(characterPane)
+        || form.dataset.liveAuthorityUnavailable === "1"
+        || characterPane.dataset.sessionCharacterRecovery === "1") {
         return;
       }
       if (queuedIntent) {
@@ -1614,6 +1789,7 @@
       form.dataset.sessionCharacterLastSubmissionAt = String(submissionTime);
       const submissionViewIntentId = shellViewIntentId;
       const submissionLifecycleGeneration = characterLifecycleGeneration;
+      const submissionCharacter = currentCharacterIdentity(characterPane)?.character || "";
       activeMutation = intent;
       abortCharacterSafeRead();
       clearVisitedCharacterFragments("mutation-start");
@@ -1653,6 +1829,13 @@
         if (submissionLifecycleGeneration !== characterLifecycleGeneration) {
           return;
         }
+        if ([403, 404].includes(response.status)) {
+          if (submissionCharacter
+            && currentCharacterIdentity(characterPane)?.character === submissionCharacter) {
+            markCharacterUnavailable(characterPane, intent);
+          }
+          return;
+        }
         const html = await response.text();
         if (submissionLifecycleGeneration !== characterLifecycleGeneration) {
           return;
@@ -1661,7 +1844,7 @@
         const responseIdentity = parsed ? describeCharacterIdentity(parsed.root) : null;
         const priorIdentity = currentCharacterIdentity(characterPane);
         if (
-          response.status === 409
+          [400, 409].includes(response.status)
           && ["character-revision-conflict", "publication-conflict"].includes(response.headers.get("X-Live-Mutation-Outcome"))
           && parsed
           && priorIdentity
@@ -1820,8 +2003,10 @@
           delete form.dataset.sessionCharacterSubmitting;
           delete form.dataset.sessionCurrencySubmitting;
           form.removeAttribute("aria-busy");
-          for (const control of submitControls) {
-            control.disabled = false;
+          if (!isCharacterUnavailable(characterPane) && form.dataset.liveAuthorityUnavailable !== "1") {
+            for (const control of submitControls) {
+              control.disabled = false;
+            }
           }
         }
       }
@@ -1877,13 +2062,17 @@
       const viewIntentId = ++shellViewIntentId;
       const lifecycleGeneration = characterLifecycleGeneration;
       shellViewIntentTarget = nextTarget;
+      if (pendingPaneRead && pendingPaneRead.target !== nextTarget) {
+        pendingPaneRead.controller.abort();
+        pendingPaneRead = null;
+      }
       if (nextTarget !== "character") {
         abortCharacterSafeRead();
       }
       shellRoot.dispatchEvent(new CustomEvent("playerWiki:session-shell-view-intent", {
         detail: { target: nextTarget },
       }));
-      const loaded = await loadPane(nextTarget, viewIntentId);
+      const loaded = await loadPane(nextTarget);
       if (
         viewIntentId !== shellViewIntentId
         || (
@@ -2029,6 +2218,20 @@
 
     const characterPane = panes.get("character");
     if (characterPane) {
+      // Stop inherited autosubmit handlers before they can arm new timers.
+      for (const eventName of ["input", "change", "focusout", "keydown", "submit"]) {
+        characterPane.addEventListener(eventName, (event) => {
+          if (!isCharacterUnavailable(characterPane)) return;
+          const form = event.target instanceof HTMLFormElement ? event.target
+            : event.target instanceof Element ? event.target.closest("form") : null;
+          if (!form || String(form.method || "get").toLowerCase() !== "post") return;
+          window.clearTimeout(Number(form.dataset.characterAutosubmitTimer || "0"));
+          form.dataset.characterAutosubmitTimer = "0";
+          if (eventName === "keydown" && event.key !== "Enter") return;
+          if (eventName === "submit" || eventName === "keydown") event.preventDefault();
+          event.stopImmediatePropagation();
+        }, true);
+      }
       characterPane.addEventListener("click", (event) => {
         const link = event.target instanceof Element
           ? event.target.closest("[data-session-character-section-link]")
@@ -2043,8 +2246,13 @@
           || event.shiftKey
           || event.altKey
           || event.button === 1
-          || link.dataset.sessionCharacterFallbackOnly === "1"
         ) {
+          return;
+        }
+        if (link.dataset.sessionCharacterFallbackOnly === "1") {
+          if (blockCharacterSectionNavigation(characterPane)) {
+            event.preventDefault();
+          }
           return;
         }
         event.preventDefault();
@@ -2069,7 +2277,8 @@
         const field = event.target instanceof Element
           ? event.target.closest("[data-session-currency-autosubmit='1']")
           : null;
-        if (!(field instanceof HTMLInputElement) || !characterPane.contains(field)) {
+        if (!(field instanceof HTMLInputElement) || !characterPane.contains(field)
+          || isCharacterUnavailable(characterPane)) {
           return;
         }
         if (field.form) {

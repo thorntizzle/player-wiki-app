@@ -2,6 +2,7 @@
 {% set projection_warnings = character.projection_warnings %}
 {% set historical_numeric_rows = character.historical_numeric_rows %}
 {% include "_character_projection_warnings.html" %}
+{% include "_prepared_character_issues.html" %}
 <template data-session-character-presentation-dialog-scope></template>
 {% macro session_character_item_description_details(item, dialog_id) %}
   {% if item.href and (item.description_html or item.notes) %}
@@ -69,7 +70,7 @@
   {% endif %}
 {% endmacro %}
 
-{% if session_character_editing_enabled %}
+{% if session_character_editing_enabled and active_session_character_panel != 'issues' %}
   {% with
     session_character_form_page = character_subpage,
     session_character_compact_controls = true,
@@ -328,7 +329,7 @@
           {% if item.tags %}
             <p class="meta">{{ item.tags | join(", ") }}</p>
           {% endif %}
-          {% set item_dialog_id = "session-equipment-item-detail-" ~ loop.index %}
+          {% set item_dialog_id = "session-equipment-item-detail-" ~ (campaign.slug | urlencode) ~ ':' ~ (character.slug | urlencode) ~ ':' ~ (item.id | string | urlencode) %}
           {{ session_character_item_description_details(item, item_dialog_id) }}
           {{ session_character_item_fallback_details(item) }}
           {% if session_character_editing_enabled %}

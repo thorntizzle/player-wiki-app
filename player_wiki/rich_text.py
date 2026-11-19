@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from hashlib import sha256
 from html import unescape
@@ -88,6 +90,23 @@ _RICH_HTML_SHARED_CACHE_MAX_VALUE_CHARS = 128 * 1024
 _RICH_HTML_SHARED_CACHE = OrderedDict()
 _RICH_HTML_SHARED_CACHE_BYTES = 0
 _RICH_HTML_SHARED_CACHE_LOCK = Lock()
+_RICH_HTML_PREPARATION_CACHE = ContextVar("rich_html_preparation_cache", default=False)
+
+
+@contextmanager
+def preparation_rich_html_cache() -> Iterator[None]:
+    """Permit bounded pure-string reuse during one synchronous compilation.
+
+    Preparation has no HTTP request. Only the compiler enables this scope;
+    source observations and their closing checks still interpret current rows.
+    No Cleaner or mutable model is shared, and all exits restore the caller's
+    enablement. Cached strings retain the existing process cache bounds/key.
+    """
+    token = _RICH_HTML_PREPARATION_CACHE.set(True)
+    try:
+        yield
+    finally:
+        _RICH_HTML_PREPARATION_CACHE.reset(token)
 
 
 def _build_rich_html_cleaner() -> bleach.sanitizer.Cleaner:
@@ -401,7 +420,8 @@ def _rich_html_shared_key(source: str):
 
 
 def _rich_html_shared_get(source: str) -> str | None:
-    if (not has_request_context() or len(source) > _RICH_HTML_SHARED_CACHE_MAX_VALUE_CHARS
+    if ((not has_request_context() and not _RICH_HTML_PREPARATION_CACHE.get())
+            or len(source) > _RICH_HTML_SHARED_CACHE_MAX_VALUE_CHARS
             or _RICH_HTML_SHARED_CACHE_MAX_ENTRIES <= 0 or _RICH_HTML_SHARED_CACHE_MAX_BYTES <= 0):
         return None
     key = _rich_html_shared_key(source)
@@ -415,7 +435,7 @@ def _rich_html_shared_get(source: str) -> str | None:
 
 def _rich_html_shared_put(source: str, sanitized: str) -> None:
     global _RICH_HTML_SHARED_CACHE_BYTES
-    if (not has_request_context() or
+    if ((not has_request_context() and not _RICH_HTML_PREPARATION_CACHE.get()) or
             max(len(source), len(sanitized)) > _RICH_HTML_SHARED_CACHE_MAX_VALUE_CHARS
             or _RICH_HTML_SHARED_CACHE_MAX_ENTRIES <= 0):
         return

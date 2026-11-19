@@ -5,12 +5,14 @@ positive issuances are deliberately outside the immutable source cache.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import fields, is_dataclass
 from datetime import datetime, date, time, timedelta, timezone
 from pathlib import PurePath
 from typing import Any
 from weakref import WeakSet
+
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 
 
 class SourceReadConflict(RuntimeError):
@@ -23,6 +25,28 @@ class SourceReadUnavailable(SourceReadConflict):
 
 _OWNED_READ = object()
 _RESERVED_READ = object()
+
+
+def _measure_source_read_component(purpose, component):
+    """Fixed request-only spans; offline and other purposes retain no-op timing."""
+    if type(purpose) is not str or purpose not in ("roster-card-read", "selected-character-read"):
+        return nullcontext()
+    from flask import has_request_context
+    if not has_request_context():
+        return nullcontext()
+    from .character_read_diagnostics import measure_character_read_component
+    prefix = "roster" if purpose == "roster-card-read" else "selected"
+    return measure_character_read_component(f"{prefix}-{component}")
+
+
+def _measure_source_phase_component(phase, component):
+    # Read the original native instance dictionary without invoking extension
+    # purpose properties or __getattribute__. Custom phases stay unmeasured.
+    if (type(phase) is not _NATIVE_SOURCE_READ_PHASE
+            or vars(_NATIVE_SOURCE_READ_PHASE).get("__dict__") is not _NATIVE_SOURCE_PHASE_DICT):
+        return nullcontext()
+    purpose = _NATIVE_SOURCE_PHASE_DICT.__get__(phase, _NATIVE_SOURCE_READ_PHASE).get("purpose")
+    return _measure_source_read_component(purpose, component)
 
 
 def _require_app_connection(connection):
@@ -187,53 +211,56 @@ class SourceReadOwner:
         phase = None
         primary = None
         try:
-            if not self._reserved:
-                begun = True
-                self._owned_transaction_active = True
-                connection.execute("BEGIN")
-            phase = SourceReadPhase(self, purpose, systems_service, campaign, record)
-            self._phase = phase
-            self.counts["phases"] += 1
+            with _measure_source_read_component(purpose, "phase-open"):
+                if not self._reserved:
+                    begun = True
+                    self._owned_transaction_active = True
+                    connection.execute("BEGIN")
+                phase = SourceReadPhase(self, purpose, systems_service, campaign, record)
+                self._phase = phase
+                self.counts["phases"] += 1
             yield phase
-            phase.finish()
+            with _measure_source_read_component(purpose, "phase-finish"):
+                phase.finish()
         except BaseException as exc:
             primary = exc
             if not isinstance(exc, SourceReadUnavailable) or self._reserved:
                 self._failed = True
             raise
         finally:
-            cleanup = []
-            try:
-                if phase is not None:
-                    phase.invalidate()
-            except BaseException as exc:
-                cleanup.append(exc)
-            try:
-                if begun and not self._rollback_failed and self._owned_transaction_active:
-                    self._rollback_owned()
-            except BaseException as exc:
-                cleanup.append(exc)
-            finally:
-                self._phase = None
-            if cleanup:
-                self._failed = True
-                from .db import SourceReadConnectionFatal
-                fatal = next((error for error in cleanup if isinstance(error, SourceReadConnectionFatal)), None)
-                if fatal is not None:
-                    others = ([primary] if primary is not None else []) + [error for error in cleanup if error is not fatal]
-                    if fatal.__cause__ is not None:
-                        others.append(fatal.__cause__)
-                    if others:
-                        raise fatal from BaseExceptionGroup("Source read primary and cleanup failures", others)
-                    raise fatal
-                if primary is not None:
-                    details = list(cleanup)
-                    if primary.__cause__ is not None:
-                        details.append(primary.__cause__)
-                    raise primary from BaseExceptionGroup("Source read cleanup failures", details)
-                if len(cleanup) == 1:
-                    raise cleanup[0]
-                raise BaseExceptionGroup("Source read cleanup failures", cleanup)
+            with _measure_source_read_component(purpose, "phase-cleanup"):
+                cleanup = []
+                try:
+                    if phase is not None:
+                        phase.invalidate()
+                except BaseException as exc:
+                    cleanup.append(exc)
+                try:
+                    if begun and not self._rollback_failed and self._owned_transaction_active:
+                        self._rollback_owned()
+                except BaseException as exc:
+                    cleanup.append(exc)
+                finally:
+                    self._phase = None
+                if cleanup:
+                    self._failed = True
+                    from .db import SourceReadConnectionFatal
+                    fatal = next((error for error in cleanup if isinstance(error, SourceReadConnectionFatal)), None)
+                    if fatal is not None:
+                        others = ([primary] if primary is not None else []) + [error for error in cleanup if error is not fatal]
+                        if fatal.__cause__ is not None:
+                            others.append(fatal.__cause__)
+                        if others:
+                            raise fatal from BaseExceptionGroup("Source read primary and cleanup failures", others)
+                        raise fatal
+                    if primary is not None:
+                        details = list(cleanup)
+                        if primary.__cause__ is not None:
+                            details.append(primary.__cause__)
+                        raise primary from BaseExceptionGroup("Source read cleanup failures", details)
+                    if len(cleanup) == 1:
+                        raise cleanup[0]
+                    raise BaseExceptionGroup("Source read cleanup failures", cleanup)
 
     def before_publication_write(self):
         self.require_live()
@@ -276,6 +303,7 @@ class SourceReadPhase:
         self._finished = False
         self._cache = {}
         self._readset = {}
+        self._catalog_eligibility = {}
         self._read_catalog_inputs = WeakSet()
         self._service = service
         self._campaign_path = None
@@ -341,6 +369,18 @@ class SourceReadPhase:
                 self.owner._failed = True
             raise
 
+    def resolve_mapping_value(self, namespace, key, loader, selection, missing, *,
+                              admit, current):
+        """Detach the complete mapping before selecting; predicates grant no shortcut."""
+        self.require_open()
+        try:
+            # Complete thaw preserves constructors and errors for unselected
+            # records as well. The outer caller still owns its selected cache.
+            return (self.resolve(namespace, key, loader) or {}).get(selection, missing)
+        except BaseException:
+            self.owner._failed = True
+            raise
+
     def store_read(self, method, args, kwargs, loader):
         self.require_open()
         identity = (method, freeze(args), freeze(kwargs))
@@ -358,8 +398,19 @@ class SourceReadPhase:
                 self._cache[identity] = loader()
                 self.owner.counts["source_loads"] += 1
             observation = self._cache[identity]
-            from .systems_feature_read_model import _plain_catalog
-            eligible = _plain_catalog(observation)
+            from . import systems_feature_read_model as feature_model
+            policy = feature_model._plain_catalog_policy()
+            previous = self._catalog_eligibility.get(identity)
+            if (policy is not None and previous is not None
+                    and previous[0] is observation and previous[1] is policy):
+                eligible = previous[2]
+                with _measure_source_phase_component(self, "catalog-shape-reuse"):
+                    pass  # A completed reuse count, not time for the preceding work.
+            else:
+                with _measure_source_phase_component(self, "catalog-shape-check"):
+                    eligible = feature_model._plain_catalog(observation)
+                if policy is not None and feature_model._plain_catalog_policy() is policy:
+                    self._catalog_eligibility[identity] = (observation, policy, eligible)
             if eligible:
                 read_key = (method, freeze(args), freeze(kwargs))
                 self._readset.setdefault(read_key, (method, read_key[1], read_key[2], observation))
@@ -372,7 +423,7 @@ class SourceReadPhase:
             raise
 
     def _observe_basis(self):
-        from .committed_publication import active, config, _page_row_facts
+        from .committed_publication import active, config, _page_row_facts, _source_phase_page_row_facts
         from .committed_character_publication import exact_character
         from .character_native_requalification import source_identity, _audit_prefix
         connection = self.owner.connection
@@ -385,13 +436,16 @@ class SourceReadPhase:
                                    (campaign, character)).fetchone()
         if generation is None or state is None:
             raise SourceReadConflict("Native character generation/state is unavailable.")
-        pages = [(dict(row), source) for row, source in
-                 _page_row_facts(campaign, connection=connection)]
+        page_facts = _source_phase_page_row_facts(self.owner, campaign, connection=connection,
+            config_source=settings_source, settings=settings)
+        if page_facts is None:
+            page_facts = _page_row_facts(campaign, connection=connection)
+        pages = [(dict(row), source) for row, source in page_facts]
         basis = {"config": (settings_source, settings), "generation": generation,
                 "state": dict(state), "pages": pages,
                 "identity": source_identity(connection, campaign, character),
                 "audit": _audit_prefix(connection, campaign, character)}
-        if self.purpose in {"selected-character-read", "ordinary-state-action"}:
+        if self.purpose in {"selected-character-read", "ordinary-state-action", "state-normalization"}:
             # Numeric witnesses query historical generations directly, outside
             # the Systems readset. Compare every column and row again freshly.
             basis["character_history"] = [dict(row) for row in connection.execute(
@@ -405,9 +459,21 @@ class SourceReadPhase:
         return thaw(self._basis)
 
     def fact(self, name):
+        return self.fact_value(name)
+
+    def fact_value(self, name, *path):
+        """Detach a small facet of the already captured, fully guarded basis."""
         self.require_open()
         for key, value in self._basis[1]:
             if thaw(key) == name:
+                for part in path:
+                    if value[0] == "sequence":
+                        value = value[2][part]
+                    elif value[0] == "dict":
+                        selected = freeze(part)
+                        value = next(child for child_key, child in value[1] if child_key == selected)
+                    else:
+                        raise SourceReadConflict("Unknown source phase facet.")
                 return thaw(value)
         raise SourceReadConflict("Unknown source phase fact.")
 
@@ -454,6 +520,7 @@ class SourceReadPhase:
             raise SourceReadConflict("Supplied source page membership differs from captured inputs.")
         for record in selected:
             self.bind_page_record(record)
+        return actual
 
     def bind_page_record(self, record):
         """Compare all rule-facing fields, including detached Page projections."""
@@ -483,16 +550,17 @@ class SourceReadPhase:
         return self._view
 
     def campaign(self):
-        self.require_open()
-        from .repository import CampaignConfig, hydrate_campaign, build_alias_index, resolve_campaign_links
-        settings = self.fact("config")[1]
-        spec = CampaignConfig(self._campaign_path, settings,
-                              self._campaign_path.parent / settings.get("player_content_dir", "content"),
-                              settings["slug"], ())
-        result = hydrate_campaign(self._campaign_path, spec, self.page_store().list_pages(self.owner.campaign_slug))
-        result.alias_index = build_alias_index(result)
-        resolve_campaign_links(result)
-        return result
+        with _measure_source_phase_component(self, "campaign"):
+            self.require_open()
+            from .repository import CampaignConfig, hydrate_campaign, build_alias_index, resolve_campaign_links
+            settings = self.fact("config")[1]
+            spec = CampaignConfig(self._campaign_path, settings,
+                                  self._campaign_path.parent / settings.get("player_content_dir", "content"),
+                                  settings["slug"], ())
+            result = hydrate_campaign(self._campaign_path, spec, self.page_store().list_pages(self.owner.campaign_slug))
+            result.alias_index = build_alias_index(result)
+            resolve_campaign_links(result)
+            return result
 
     def page_store(self):
         self.require_open()
@@ -500,16 +568,17 @@ class SourceReadPhase:
         return PhaseCampaignPageStore(self, self._service.repository_store.page_store)
 
     def page_records(self, *, include_body=True):
-        self.require_open()
-        from .models import page_sort_key
-        settings_source, settings = self.fact("config")
-        def load():
-            records = self.page_store().list_page_records(self.owner.campaign_slug, include_body=include_body)
-            return sorted((record for record in records
-                           if record.page.published and not record.page.is_deprecated_wiki_overview
-                           and record.page.reveal_after_session <= int(settings["current_session"])),
-                          key=lambda record: (*page_sort_key(record.page), record.page_ref))
-        return self.resolve("visible-character-pages", (include_body,), load)
+        with _measure_source_phase_component(self, "pages"):
+            self.require_open()
+            from .models import page_sort_key
+            settings_source, settings = self.fact("config")
+            def load():
+                records = self.page_store().list_page_records(self.owner.campaign_slug, include_body=include_body)
+                return sorted((record for record in records
+                               if record.page.published and not record.page.is_deprecated_wiki_overview
+                               and record.page.reveal_after_session <= int(settings["current_session"])),
+                              key=lambda record: (*page_sort_key(record.page), record.page_ref))
+            return self.resolve("visible-character-pages", (include_body,), load)
 
     def finish(self):
         if self._finished:
@@ -545,10 +614,14 @@ class SourceReadPhase:
             self.owner.require_live()
             if freeze(self._observe_basis()) != expected:
                 raise SourceReadConflict("Native source facts changed after the read phase.")
-            from .systems_store import ConnectionReadSystemsStore
+            from .systems_store import ConnectionReadSystemsStore, _fresh_guard_observation
             reader = ConnectionReadSystemsStore(self._service.store, connection, None)
             for method, args, kwargs, observation in reads:
-                if freeze(getattr(reader, method)(*thaw(args), **thaw(kwargs))) != observation:
+                actual, direct = _fresh_guard_observation(reader, method, args, kwargs)
+                if direct:
+                    with _measure_source_phase_component(self, "guard-catalog-direct"):
+                        pass  # Completed direct observation count, not operation timing.
+                if actual != observation:
                     raise SourceReadConflict("Captured Systems facts changed after the read phase.")
             self.owner.counts["guards"] += 1
         except BaseException as exc:
@@ -583,7 +656,7 @@ class SourceReadPhase:
                 errors.append(exc)
         self._read_catalog_inputs.clear()
         view = getattr(self, "_view", None)
-        caches = [self._cache, self._readset]
+        caches = [self._cache, self._readset, self._catalog_eligibility]
         if view is not None:
             caches.append(view._phase_subsets)
             model = view._feature_read_model
@@ -600,6 +673,20 @@ class SourceReadPhase:
             if len(errors) == 1:
                 raise errors[0]
             raise BaseExceptionGroup("Source cache invalidation failures", errors)
+
+
+# Capture native diagnostic access before extension configuration. This is not
+# source authority or recipe admission and never invokes a phase provider.
+_NATIVE_SOURCE_READ_PHASE = SourceReadPhase
+_NATIVE_SOURCE_PHASE_DICT = vars(SourceReadPhase)["__dict__"]
+
+_FROZEN_RECORD_RECIPES = tuple(_capture_function_recipe(function)
+                               for function in (freeze, thaw, fields, is_dataclass))
+
+
+def _ordinary_frozen_record_policy():
+    return all(_function_recipe_matches(recipe, function)
+               for recipe, function in zip(_FROZEN_RECORD_RECIPES, (freeze, thaw, fields, is_dataclass)))
 
 
 @contextmanager

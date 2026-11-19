@@ -303,6 +303,12 @@ def build_dnd_character_read_shell_projection(
         catalog_components=_DND_READ_SHELL_CATALOGS,
         derivation_components=_DND_READ_SHELL_DERIVATION_COMPONENTS,
     )
+    return _dnd_character_read_shell_from_projection(mechanics_projection)
+
+
+def _dnd_character_read_shell_from_projection(
+    mechanics_projection: dict[str, Any],
+) -> dict[str, Any]:
     definition = mechanics_projection["definition"]
     state = dict(mechanics_projection.get("state") or {})
     spellcasting = dict(definition.spellcasting or {})
@@ -330,3 +336,180 @@ def build_dnd_character_read_shell_projection(
             dict(mechanics_projection.get("divine_avatar_forms_state") or {})
         ),
     }
+
+
+def _build_session_equipment_shell_counts(
+    campaign: Any,
+    record: Any,
+    *,
+    systems_service: Any,
+    campaign_page_records: list[Any],
+) -> dict[str, Any]:
+    """One lexical native counts projection; only detached DTOs escape."""
+    projection = _session_counts_presenter._build_dnd_character_section_counts_projection(
+        campaign, record, systems_service=systems_service,
+        campaign_page_records=campaign_page_records,
+    )
+    shell = _dnd_character_read_shell_from_projection(projection)
+    counts = _session_counts_presenter._dnd_character_section_counts_from_projection(
+        campaign, projection, systems_service=systems_service,
+    )
+    return {**shell, "section_counts": counts}
+
+
+def _ordinary_session_equipment_shell_counts(
+    campaign: Any, record: Any, *, systems_service: Any, page_store: Any,
+) -> bool:
+    # This is admission only. Never probe a producer or replay an entered one.
+    from .character_current_inputs import _actor, _ordinary_recipes
+    from .character_request_context import (
+        QualifiedCharacterContext, _ordinary_qualification_bodies, _ordinary_record_policy,
+    )
+    from .character_models import (
+        CharacterRecord, CharacterDefinition, CharacterStateRecord, CharacterImportMetadata,
+    )
+    from .character_source_reads import SourceReadPhase, SourceReadOwner, SourceReadConflict
+    from .campaign_page_store import PhaseCampaignPageStore
+    from .systems_service import ordinary_selected_character_phase, PhaseCharacterReadSystemsService
+    from .db import get_db
+    if (not _session_shell_counts_recipe_matches()
+            or type(systems_service) is not PhaseCharacterReadSystemsService
+            or not ordinary_selected_character_phase(systems_service)
+            or not _ordinary_recipes() or not _ordinary_qualification_bodies()
+            or not _ordinary_record_policy() or not _session_counts_mechanics.ordinary_qualified_prefix()
+            or type(record) is not CharacterRecord or type(record.definition) is not CharacterDefinition
+            or type(record.state_record) is not CharacterStateRecord
+            or type(record.import_metadata) is not CharacterImportMetadata):
+        return False
+    phase = systems_service.source_read_phase
+    if (type(phase) is not SourceReadPhase or type(phase.owner) is not SourceReadOwner
+            or phase.purpose != "selected-character-read" or phase.owner._reserved
+            or phase.owner._phase is not phase or phase.owner._failed
+            or phase.owner.connection is not get_db()
+            or type(page_store) is not PhaseCampaignPageStore
+            or page_store.source_read_phase is not phase
+            or page_store._mapper is not phase._service.repository_store.page_store):
+        return False
+    phase.require_open()
+    context = phase._qualified_context
+    if (type(context) is not QualifiedCharacterContext or context.preparation
+            or context.phase is not phase or context.basis is not phase._basis
+            or phase.systems_view() is not systems_service):
+        return False
+    actor = _actor()
+    if (context.actor is None or actor is None or len(actor) != len(context.actor)
+            or any(a is not b for a, b in zip(actor[:-1], context.actor[:-1]))
+            or actor[-1] != context.actor[-1]):
+        raise SourceReadConflict("Selected Character request ownership changed.")
+    if campaign.slug != phase.owner.campaign_slug:
+        raise SourceReadConflict("Selected Character campaign ownership changed.")
+    phase.bind_record(record)
+    return True
+
+
+# Fixed native shell/count recipe, captured on ordinary module import before
+# extensions. Existing qualifier guards own the source/normalization family;
+# these declarations cover the changed reducers and shared numeric finishing.
+from . import character_models as _session_counts_models
+from . import character_request_context as _session_counts_context
+from . import character_presenter as _session_counts_presenter
+from . import character_mechanics_projection as _session_counts_mechanics
+from . import character_spell_slots as _session_counts_slots
+from . import character_infusion_recipes as _session_counts_infusions
+from . import character_feature_values as _session_counts_features
+from . import character_parent_facets as _session_counts_facets
+from . import character_feature_history as _session_counts_history
+from . import character_feature_capacities as _session_counts_capacities
+from . import character_spell_metrics as _session_counts_metrics
+from .character_request_context import _plain_recipe as _session_counts_plain_recipe
+from ._native_read_policy import _capture_class_recipe, _class_recipe_matches
+from types import FunctionType as _SessionCountsFunction, ModuleType as _SessionCountsModule
+import sys as _session_counts_sys
+
+_SESSION_SHELL_COUNTS_FUNCTIONS = tuple(
+    (module, name, declaration, function, function.__code__, function.__defaults__,
+     function.__kwdefaults__, function.__closure__,
+     _session_counts_plain_recipe((function.__defaults__, function.__kwdefaults__,
+         tuple(cell.cell_contents for cell in function.__closure__) if function.__closure__ else None)))
+    for module, names in (
+        (_session_counts_sys.modules[__name__], (
+            "build_dnd_character_read_shell_projection", "_dnd_character_read_shell_from_projection",
+            "_build_session_equipment_shell_counts", "_ordinary_session_equipment_shell_counts",
+            "build_character_mechanics_projection", "spell_slot_lanes_from_spellcasting", "is_dnd_5e_system")),
+        (_session_counts_presenter, (
+            "present_dnd_character_section_counts", "_build_dnd_character_section_counts_projection",
+            "_dnd_character_section_counts_from_projection", "build_character_mechanics_projection",
+            "_count_presented_dnd_spells", "_count_presented_dnd_features", "_count_projected_dnd_item_actions",
+            "_count_presented_reference_sections", "_campaign_markdown_has_rendered_output",
+            "resolve_projected_item_metadata", "resolve_linked_systems_entry", "spell_presentation_level",
+            "project_spell_action_state", "is_dnd_5e_system")),
+        (_session_counts_mechanics, (
+            "build_character_mechanics_projection", "build_effective_character_values",
+            "_finish_character_mechanics_projection", "_build_targeted_item_support_catalog",
+            "_normalized_definition_cache_key", "_normalized_definition_from_cache",
+            "normalize_definition_to_native_model", "merge_state_with_definition",
+            "project_legacy_read_state", "project_quarantined_activation_read_state",
+            "active_divine_avatar_transient_effects", "project_definition_with_transient_effects",
+            "project_spellcasting_item_effects", "present_divine_avatar_forms_state",
+            "build_inventory_lookup", "build_equipment_catalog_lookup", "present_arcane_armor_state",
+            "project_defensive_rules", "source_active", "builder_source_reader")),
+        (_session_counts_slots, ("spell_slot_lanes_from_spellcasting", "spell_slot_contributions",
+            "spell_slot_totals", "spell_slot_options_from_contributions")),
+        (_session_counts_infusions, ("view",)),
+        (_session_counts_features, ("build_feature_value_presentations",)),
+        (_session_counts_facets, ("presentation",)),
+        (_session_counts_history, ("presentation",)),
+        (_session_counts_capacities, ("resource_roles",)),
+        (_session_counts_metrics, ("build_spell_metric_presentations",)),
+        (_session_counts_context.QualifiedCharacterContext, ("__init__", "resolve")),
+        (_session_counts_models.CharacterRecord, ("__init__",)),
+        (_session_counts_models.CharacterStateRecord, ("__init__",)),
+        (_session_counts_models.CharacterImportMetadata, ("__init__", "to_dict", "from_dict")),
+    )
+    for name in names for declaration in (vars(module)[name],)
+    for function in (declaration.__func__ if type(declaration) is classmethod else declaration,)
+)
+_SESSION_SHELL_COUNTS_CONSTANTS = tuple(
+    (module, name, vars(module)[name])
+    for module, names in (
+        (_session_counts_sys.modules[__name__], ("_DND_READ_SHELL_COMPONENTS", "_DND_READ_SHELL_CATALOGS",
+            "_DND_READ_SHELL_DERIVATION_COMPONENTS", "NORMALIZATION_SYSTEMS_ENTRY_TYPES")),
+        (_session_counts_models, ("CharacterRecord", "CharacterStateRecord", "CharacterImportMetadata")),
+        (_session_counts_context, ("QualifiedCharacterContext",)),
+        (_session_counts_mechanics, ("ITEM_SUPPORT_DERIVATION_COMPONENTS", "FULL_CHARACTER_MECHANICS_COMPONENTS",
+            "FULL_CHARACTER_MECHANICS_CATALOGS", "FULL_DND_DERIVATION_COMPONENTS",
+            "DND_DERIVATION_COMPONENTS", "NORMALIZATION_SYSTEMS_ENTRY_TYPES", "BUILDER_STATIC_ENTRY_TYPES")),
+    ) for name in names
+)
+
+_SESSION_SHELL_COUNTS_RECORDS = tuple(
+    _capture_class_recipe(kind, functions=("__init__",) + (("to_dict",) if metadata else ()),
+        inherited=("__new__", "__getattribute__", "__setattr__", "__delattr__"),
+        absent=("__getattr__", "__dict__"), slots=True)
+    for kind, metadata in ((_session_counts_models.CharacterRecord, False),
+        (_session_counts_models.CharacterStateRecord, False),
+        (_session_counts_models.CharacterImportMetadata, True))
+)
+
+
+def _session_shell_counts_recipe_matches() -> bool:
+    if (any(type(module) not in (_SessionCountsModule, type)
+            or any(type(name) is not str for name in vars(module))
+            for module, *_rest in _SESSION_SHELL_COUNTS_FUNCTIONS)
+            or not all(_class_recipe_matches(recipe) for recipe in _SESSION_SHELL_COUNTS_RECORDS)):
+        return False
+    if not all(vars(module).get(name) is declaration and type(function) is _SessionCountsFunction
+            and function.__code__ is code and function.__defaults__ is defaults
+            and function.__kwdefaults__ is keywords and function.__closure__ is closure
+            for module, name, declaration, function, code, defaults, keywords, closure, _values
+            in _SESSION_SHELL_COUNTS_FUNCTIONS):
+        return False
+    if not all(vars(module).get(name) is value for module, name, value in _SESSION_SHELL_COUNTS_CONSTANTS):
+        return False
+    try:
+        return all(_session_counts_plain_recipe((function.__defaults__, function.__kwdefaults__,
+            tuple(cell.cell_contents for cell in function.__closure__) if function.__closure__ else None)) == values
+            for _module, _name, _declaration, function, _code, _defaults, _keywords, _closure, values
+            in _SESSION_SHELL_COUNTS_FUNCTIONS)
+    except (TypeError, ValueError, RecursionError):
+        return False

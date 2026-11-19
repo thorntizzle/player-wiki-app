@@ -1777,6 +1777,12 @@ class SystemsService(FeatureSemantics):
                 origin="shared_body",
             )
 
+        from .prepared_counter_capability import validate_optional_counter_capability
+        try:
+            validate_optional_counter_capability(dict(metadata or {}))
+        except (ValueError, TypeError) as exc:
+            raise SystemsPolicyValidationError(str(exc)) from exc
+
         if existing.entry_type in {"classfeature", "subclassfeature"}:
             from .character_feature_proficiency_grants import normalize_metadata
             try:
@@ -6744,7 +6750,9 @@ class PhaseCharacterReadSystemsService(CharacterReadSystemsService):
         result = super()._build_builder_static_revision(
             campaign_slug, library=library, entry_types=entry_types, revision=revision)
         phase = self.source_read_phase
-        if (result is None or phase.purpose not in {"selected-character-read", "ordinary-state-action"}
+        from .character_state_normalization import native_normalization_phase
+        if (result is None or (phase.purpose not in {"selected-character-read", "ordinary-state-action"}
+                              and not native_normalization_phase(phase))
                 or (phase.owner._reserved and not getattr(phase.owner, "_state_action", False))
                 or type(phase._service) is not SystemsService):
             return result

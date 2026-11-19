@@ -11,7 +11,7 @@ from typing import Any
 
 from .auth_store import isoformat, utcnow
 from .character_campaign_options import normalize_campaign_base_rule_refs
-from .db import get_db
+from .db import get_db, _source_read_function_registrar
 from ._native_read_policy import _capture_class_recipe, _class_recipe_matches
 from .models import (
     DEPRECATED_WIKI_PAGE_TYPES,
@@ -606,10 +606,10 @@ class CampaignPageStore:
         connection = get_db()
         # SQLite's built-in LOWER only folds ASCII. Use the owning Python sort
         # semantics on scalar metadata; Page/body hydration remains after LIMIT.
-        connection.create_function("cpw_page_lower", 1, lambda value: str(value or "").lower(), deterministic=True)
-        connection.create_function("cpw_page_strip_lower", 1, lambda value: str(value or "").strip().lower(), deterministic=True)
-        connection.create_function("cpw_page_section_rank", 1, lambda value: section_sort_key(str(value or ""))[0], deterministic=True)
-        connection.create_function("cpw_page_subsection_rank", 2, lambda section, subsection: subsection_sort_key(str(section or ""), str(subsection or ""))[0], deterministic=True)
+        _source_read_function_registrar(connection, "cpw_page_lower", 1, deterministic=True)("cpw_page_lower", 1, lambda value: str(value or "").lower(), deterministic=True)
+        _source_read_function_registrar(connection, "cpw_page_strip_lower", 1, deterministic=True)("cpw_page_strip_lower", 1, lambda value: str(value or "").strip().lower(), deterministic=True)
+        _source_read_function_registrar(connection, "cpw_page_section_rank", 1, deterministic=True)("cpw_page_section_rank", 1, lambda value: section_sort_key(str(value or ""))[0], deterministic=True)
+        _source_read_function_registrar(connection, "cpw_page_subsection_rank", 2, deterministic=True)("cpw_page_subsection_rank", 2, lambda section, subsection: subsection_sort_key(str(section or ""), str(subsection or ""))[0], deterministic=True)
         columns = "campaign_slug, page_ref, metadata_json, raw_link_targets_json, updated_at"
         if include_body:
             columns += ", body_markdown"
@@ -1200,7 +1200,7 @@ class PhaseCampaignPageStore:
             raise SourceReadConflict("Unproved phase page projection.")
         record = self._mapper._map_record(matching[0][0], include_body=include_body)
         record.page.committed_revision = int(matching[0][1]["revision"])
-        record.page.committed_config_revision = int(phase.fact("config")[0]["revision"])
+        record.page.committed_config_revision = int(phase.fact_value("config", 0, "revision"))
         return record
 
     def list_page_records(self, campaign_slug, *, include_body=False, content_dir=None):

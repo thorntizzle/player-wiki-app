@@ -3,19 +3,6 @@
 {% block title %}{{ character.name }} | {{ campaign.title }}{% endblock %}
 
 {% block content %}
-  {% set projection_warnings = character.projection_warnings %}
-  {% set historical_numeric_rows = character.historical_numeric_rows %}
-  {% include "_character_projection_warnings.html" %}
-  {% set repair_warning_codes = [
-    'activation_migration_required', 'conflicting_id_and_catalog_ref',
-    'missing_state_id', 'duplicate_state_id', 'orphan_or_duplicate_definition_id',
-    'malformed_inventory_row',
-    'partial_activation_row', 'missing_or_duplicate_definition_id',
-    'missing_state_row', 'new_definition_row'
-  ] %}
-  {% if can_repair_equipment_activation and projection_warnings | selectattr('code', 'in', repair_warning_codes) | list %}
-    <p><a href="{{ url_for('character_equipment_activation_repair_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Review equipment activation repair</a></p>
-  {% endif %}
   {% macro character_item_description_details(item, dialog_id) %}
     {% if item.href and (item.description_html or item.notes) %}
       <template data-character-presentation-dialog-trigger-template>
@@ -102,7 +89,7 @@
         <span data-character-read-shell-loading-message>Loading character section...</span>
       </div>
       <div data-character-read-shell-panel>
-        <header class="character-header">
+        <header class="character-header" data-character-state-revision="{{ character.state_revision }}">
         <div class="character-header__top">
           <div class="character-header__identity">
             <p class="eyebrow">Character sheet</p>
@@ -217,6 +204,20 @@
       </div>
 
       <div data-character-read-section-content>
+      {% set projection_warnings = character.projection_warnings %}
+      {% set historical_numeric_rows = character.historical_numeric_rows %}
+      {% include "_character_projection_warnings.html" %}
+      {% include "_prepared_character_issues.html" %}
+      {% set repair_warning_codes = [
+        'activation_migration_required', 'conflicting_id_and_catalog_ref',
+        'missing_state_id', 'duplicate_state_id', 'orphan_or_duplicate_definition_id',
+        'malformed_inventory_row',
+        'partial_activation_row', 'missing_or_duplicate_definition_id',
+        'missing_state_row', 'new_definition_row'
+      ] %}
+      {% if can_repair_equipment_activation and projection_warnings | selectattr('code', 'in', repair_warning_codes) | list %}
+        <p><a href="{{ url_for('character_equipment_activation_repair_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Review equipment activation repair</a></p>
+      {% endif %}
       {% if character.divine_avatar_forms_state and character.divine_avatar_forms_state.available %}
         {% with
           divine_avatar_forms_state = character.divine_avatar_forms_state,
@@ -1334,230 +1335,6 @@
 {% endblock %}
 
 {% block scripts %}
-  {% if character_subpage == 'spellcasting' and spell_manager and can_use_session_mode and not is_session_mode %}
-    <script nonce="{{ csp_nonce() }}">
-      (() => {
-        const forms = Array.from(document.querySelectorAll("[data-character-spell-search-form]"));
-        for (const form of forms) {
-          if (!(form instanceof HTMLFormElement)) {
-            continue;
-          }
-          const searchInput = form.querySelector("[data-character-spell-query]");
-          const resultsSelect = form.querySelector("[data-character-spell-results]");
-          const status = form.querySelector("[data-character-spell-status]");
-          const searchUrl = form.dataset.characterSpellSearchUrl || "";
-          const searchKind = form.dataset.characterSpellSearchKind || "spell";
-          const targetClassRowId = form.dataset.characterSpellSearchTargetRow || "";
-          const emptyLabel = form.dataset.characterSpellSearchEmptyLabel || "Search to load matching spells";
-          const promptMessage = form.dataset.characterSpellSearchPrompt || "Type at least 2 letters to search eligible class spells.";
-          if (
-            !(searchInput instanceof HTMLInputElement)
-            || !(resultsSelect instanceof HTMLSelectElement)
-            || !(status instanceof HTMLElement)
-            || !searchUrl
-          ) {
-            continue;
-          }
-
-          let searchAbortController = null;
-          let searchTimerId = 0;
-
-          const resetResults = (message) => {
-            resultsSelect.innerHTML = "";
-            const option = document.createElement("option");
-            option.value = "";
-            option.textContent = emptyLabel;
-            resultsSelect.append(option);
-            resultsSelect.disabled = true;
-            status.textContent = message || promptMessage;
-          };
-
-          const renderResults = (results, message) => {
-            if (!Array.isArray(results) || !results.length) {
-              resetResults(message || "No eligible class spells matched that search.");
-              return;
-            }
-            resultsSelect.innerHTML = "";
-            for (const result of results) {
-              const option = document.createElement("option");
-              option.value = String(result.selection_value || result.entry_slug || "");
-              option.textContent = String(result.select_label || result.title || "");
-              resultsSelect.append(option);
-            }
-            resultsSelect.disabled = false;
-            resultsSelect.selectedIndex = 0;
-            status.textContent = message || `Found ${results.length} matching spells.`;
-          };
-
-          const runSearch = async () => {
-            const query = searchInput.value.trim();
-            if (searchAbortController) {
-              searchAbortController.abort();
-            }
-            if (query.length < 2) {
-              resetResults(promptMessage);
-              return;
-            }
-
-            searchAbortController = new AbortController();
-            status.textContent = "Searching spells...";
-            try {
-              const params = new URLSearchParams({
-                kind: searchKind,
-                q: query,
-              });
-              if (targetClassRowId) {
-                params.set("target_class_row_id", targetClassRowId);
-              }
-              const response = await fetch(
-                `${searchUrl}?${params.toString()}`,
-                {
-                  headers: {
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Accept": "application/json",
-                  },
-                  cache: "no-store",
-                  credentials: "same-origin",
-                  signal: searchAbortController.signal,
-                },
-              );
-              if (!response.ok) {
-                resetResults("Could not search spells right now.");
-                return;
-              }
-
-              const payload = await response.json();
-              renderResults(payload.results, typeof payload.message === "string" ? payload.message : "");
-            } catch (error) {
-              if (error instanceof DOMException && error.name === "AbortError") {
-                return;
-              }
-              resetResults("Could not search spells right now.");
-            } finally {
-              searchAbortController = null;
-            }
-          };
-
-          searchInput.addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-            }
-          });
-          searchInput.addEventListener("input", () => {
-            window.clearTimeout(searchTimerId);
-            searchTimerId = window.setTimeout(runSearch, 250);
-          });
-
-          resetResults(status.textContent || promptMessage);
-        }
-      })();
-    </script>
-  {% endif %}
-  {% if character_subpage == 'inventory' and inventory_manager and can_use_session_mode and not is_session_mode %}
-    <script nonce="{{ csp_nonce() }}">
-      (() => {
-        const forms = Array.from(document.querySelectorAll("[data-character-systems-item-search-form]"));
-        for (const form of forms) {
-          if (!(form instanceof HTMLFormElement)) {
-            continue;
-          }
-          const searchInput = form.querySelector("[data-character-systems-item-query]");
-          const resultsSelect = form.querySelector("[data-character-systems-item-results]");
-          const status = form.querySelector("[data-character-systems-item-status]");
-          const searchUrl = form.dataset.characterSystemsItemSearchUrl || "";
-          if (
-            !(searchInput instanceof HTMLInputElement)
-            || !(resultsSelect instanceof HTMLSelectElement)
-            || !(status instanceof HTMLElement)
-            || !searchUrl
-          ) {
-            continue;
-          }
-
-          let searchAbortController = null;
-          let searchTimerId = 0;
-
-          const resetResults = (message) => {
-            resultsSelect.innerHTML = "";
-            const option = document.createElement("option");
-            option.value = "";
-            option.textContent = "Search to load matching items";
-            resultsSelect.append(option);
-            resultsSelect.disabled = true;
-            status.textContent = message;
-          };
-
-          const renderResults = (results, message) => {
-            if (!Array.isArray(results) || !results.length) {
-              resetResults(message || "No enabled Systems items matched that search.");
-              return;
-            }
-            resultsSelect.innerHTML = "";
-            for (const result of results) {
-              const option = document.createElement("option");
-              option.value = String(result.entry_slug || "");
-              option.textContent = String(result.select_label || result.title || "");
-              resultsSelect.append(option);
-            }
-            resultsSelect.disabled = false;
-            resultsSelect.selectedIndex = 0;
-            status.textContent = message || `Found ${results.length} matching Systems items.`;
-          };
-
-          const runSearch = async () => {
-            const query = searchInput.value.trim();
-            if (searchAbortController) {
-              searchAbortController.abort();
-            }
-            if (query.length < 2) {
-              resetResults("Type at least 2 letters to search enabled Systems items.");
-              return;
-            }
-
-            searchAbortController = new AbortController();
-            status.textContent = "Searching Systems items...";
-            try {
-              const response = await fetch(`${searchUrl}?q=${encodeURIComponent(query)}`, {
-                headers: {
-                  "X-Requested-With": "XMLHttpRequest",
-                  "Accept": "application/json",
-                },
-                cache: "no-store",
-                credentials: "same-origin",
-                signal: searchAbortController.signal,
-              });
-              if (!response.ok) {
-                resetResults("Could not search Systems items right now.");
-                return;
-              }
-
-              const payload = await response.json();
-              renderResults(payload.results, typeof payload.message === "string" ? payload.message : "");
-            } catch (error) {
-              if (error instanceof DOMException && error.name === "AbortError") {
-                return;
-              }
-              resetResults("Could not search Systems items right now.");
-            } finally {
-              searchAbortController = null;
-            }
-          };
-
-          searchInput.addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-            }
-          });
-          searchInput.addEventListener("input", () => {
-            window.clearTimeout(searchTimerId);
-            searchTimerId = window.setTimeout(runSearch, 250);
-          });
-
-          resetResults("Type at least 2 letters to search enabled Systems items.");
-        }
-      })();
-    </script>
-  {% endif %}
   {% include "_live_ui_helper.html" %}
   {% include "_character_read_shell_scripts.html" %}
 {% endblock %}

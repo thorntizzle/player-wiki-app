@@ -128,6 +128,29 @@ or live-data authority.
 ## Backup, Migration, And Recovery Contract
 
 - SQLite schema changes use ordered numbered migrations with recorded migration state. `manage.py init-db` applies pending migrations before the production server starts.
+- The isolated prepared-read prototype adds migration 26 for single-walk
+  duplicate-object-key detection in prepared resource metadata. It preserves
+  parent/key grouping and all surrounding validity and invalidation guards;
+  authorization and character-write transactions are unchanged. Historical
+  migrations 1-25 remain immutable. The normal cumulative schema payload runs,
+  with a final schema delta confined to the owned state-update trigger. Schema
+  changes invalidate prepared input tokens, so reprepare under the actual new
+  source/build before measuring its prepared paths. Local source acceptance,
+  isolated migration/runtime evidence and live deployment remain separate.
+- Prepared producer identity uses a canonical full lowercase Git commit ID.
+  Runtime resolution happens once; the same resolved commit and dirty state
+  feed the default build ID and worker configuration. A local abbreviated
+  override must resolve to one commit object; Gitless images require full
+  trusted build metadata. Explicit build IDs remain unchanged and must bind
+  the reviewed dirty source snapshot. Native startup can retain diagnostic
+  unknown metadata, but unknown identity cannot create reusable prepared
+  tokens, signatures, claims or publications. Keep exact token/MAC and source,
+  schema, activation, build and dirty checks. After source/build changes, use
+  normal scoped preparation of the intended characters and campaign summary;
+  do not rewrite old signed tokens or use prefix equality to admit them.
+  The local request trail's `prepared_character_write` flag identifies the
+  prepared persistence path; interpret it with response status and measured
+  write/commit/rollback counts, not as standalone evidence of a committed save.
 - Migration `0002_player_wiki_reconciliation_operations` adds the private
   publication recovery journal. Migration
   `0003_player_wiki_deletion_reconciliation_operations` adds its distinct
@@ -231,6 +254,73 @@ or live-data authority.
 - Restore publication is journaled and atomic. The runtime lease prevents concurrent state-changing operations, and startup refuses to proceed while an interrupted restore journal requires recovery.
 - `restore-status` reports a path-redacted recovery summary and fails closed for invalid or tampered journal state. `restore-resume` and `restore-rollback` require explicit confirmation and provide idempotent recovery for supported interrupted phases.
 - `restore-rehearsal` accepts legacy-v1 or verified-v2 source archives and reports their evidence level. It uses a disposable, nonempty synthetic target that forces a mandatory verified-v2 prebackup, then verifies integrity and foreign keys, migration application/current state, hashes and counts, committed/clean journal state, and cleanup. It never publishes into active application data, and active-data sentinels must remain unchanged.
+
+- The isolated prepared Session Equipment extension advances producer identity
+  and requires preparation under the actual current source/build. Worker
+  eligibility validates raw and resolved source contracts, physical ownership
+  and closed presentation outputs. Valid Inventory-owned v2 capabilities do
+  not alone exclude Equipment. No viewer permission is cached in artifacts.
+- Native equipment mutations retain baseline invalidation and existing write
+  authority. A separate display-only dependency admission can reuse same-version
+  signed Equipment for certified neutral equipped flags, while checking every
+  other source-token component, bounded audit/portrait fingerprints and the
+  existing compiled state basis. It registers current token/revision for closing
+  freshness and grants no stale-artifact write authority. Unsupported effects
+  use native presentation until ordinary renewal. No schema or live-counter
+  invalidation exemption is added. Local acceptance and bounded measurements
+  remain separate from deployment readiness.
+
+- Actual native Equipment POST campaign/access/recovery reads may use the
+  existing page batch and mapper only inside their current native lexical read
+  snapshot, with the original provider/connection/YAML/config guards and point
+  fallback. This admission ends before writer reservation or any write; a
+  recovery read obtains a fresh owner. API PATCH and other mutation endpoints
+  are not added to this exception. Equipment source proof, activation checks,
+  final validation, CAS and baseline invalidation remain unchanged.
+- Hybrid native Session Equipment chooser reads require the configured prepared
+  scope, ordinary provider and current access observation. They reuse signed,
+  current live-overlaid cards without caching permissions; every consumed card
+  is checked at response closure. Stale/unavailable cards stay native rather
+  than becoming pending placeholders. Response identity includes the visible
+  hybrid roster. Existing request diagnostics report actual reuse/fallback
+  counts; preparation coverage and first/warm timings must be distinguished.
+
+- The isolated native Session Equipment shell/count combination uses the
+  current owned selected-character read phase and ordinary producer recipes.
+  Existing request diagnostics mark successful combination; missing admission
+  keeps the original producers. It adds no worker, store, schema or persistent
+  numeric cache. Controlled native read measurements must distinguish selected
+  presentation time from whole-request costs. Native roster and source-phase
+  lifecycle work outside those spans remains unattributed; local acceptance
+  does not establish deployed or multiplayer performance.
+
+- Isolated native read attribution uses fixed purpose-labelled source spans
+  and invocation counts in the existing diagnostic headers. Source transactions,
+  closing proofs, rollback/error ownership and no-request/worker behavior stay
+  intact. Compare matched native configurations and preserve inclusive overlap;
+  native-only timings cannot establish hybrid or production performance.
+
+- The isolated normal `run.py` entry has an opt-in installed-Werkzeug request
+  profiler, disabled by default. Existing live diagnostics and an absolute,
+  existing external output directory are required. Keep the profile files
+  private and disable profiling for before/after latency measurements; this
+  targeted eager HTML diagnostic changes no default hosting or deployment.
+
+- The isolated committed-YAML request cache retains recently consumed byte
+  inputs after a successful detached cache hit. Its existing 16 MiB and 64-entry
+  bounds, parser-policy invalidation, ordinary fallback and source qualification
+  are unchanged. This is pure parsing reuse; it does not cache source authority
+  or skip generation/audit checks. Request profiling identified repeated parsing
+  as material, but a recency policy alone does not establish a latency gain.
+
+- Native source phases retain one structural eligibility result for an identical
+  immutable catalog under the unchanged stock checker policy. Fresh source
+  guards may construct the complete frozen signature directly for the four
+  native unlimited non-book catalog selectors. They still reread SQL, interpret
+  every row and compare the full source observation. Custom declarations and
+  unsupported selectors retain the ordinary reader; a policy change during an
+  entered direct read fails closed without replay. No authority/history cache,
+  source-check omission or public phase capability is introduced.
 
 ## Player Wiki Reconciliation Inspection And Apply
 

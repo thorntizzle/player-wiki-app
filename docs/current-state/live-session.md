@@ -40,6 +40,11 @@ Last updated: 2026-10-02
   at 400, while a stale 409 shows the current saved value separately from the
   draft and requires an explicit second submission.
 - `/session`, `/session/character`, and `/session/dm` share one Session shell. Enhanced tab clicks switch panes through History API without full document navigation.
+- Outer Session pane loading coalesces an identical in-flight safe GET for the
+  same pane URL and lifecycle. Switching to a different pane aborts the obsolete
+  GET, while identity checks still prevent stale HTML from being mounted. This
+  does not cancel or replay mutations, alter their recovery flow, or establish
+  that synchronous server work stopped when the browser aborted its request.
 - Player Session owns live chat, message composition, visible revealed article chat entries, and player-facing active/inactive state. Inactive sessions render a compact inactive-state card instead of the chat window and composer; chat appears only while a session is active.
 - The R15 local source candidate admits a chat post only after `BEGIN IMMEDIATE`
   and an authoritative campaign-confined reread confirms the originally
@@ -129,6 +134,49 @@ Last updated: 2026-10-02
 - Session Character can mount inside the player Session shell and also remains available as a full-page/no-JS fallback. The Session Character picker sits below the Session/Character/DM navigation and outside the character card, with `Open full character page` in the same row; the duplicate `Session Character` header is omitted inside the embedded sheet.
 - An active assigned player may open the exact owned Session Character full page or fragment while broad Session is hidden. Its standalone full page contains only the character workspace: it has no Session chat, DM pane, or Session switch link, and `/session` remains separately gated. Session-mounted editing controls depend on an active Session; the normal full Character sheet retains ordinary editing after Session closes and Session-origin writes receive the existing closed-session feedback.
 - DND-5E Session Character uses DND sheet sections and active-session controls for HP/temp HP/Hit Dice, resources, spell slots, equipment state, inventory quantities, currency, notes, and rests. Editable resource cards use the shared resource mutation and include a visible per-card `Save` action in addition to blur autosave. Rest confirmations can set final Current HP and current Hit Dice before applying the rest.
+- A Session Character save ending in `403` or `404` shows the same reason-neutral unavailable-sheet guidance. Mounted and queued local values are kept for copying, while mutations and automatic retries stay disabled until a fresh admitted sheet is mounted or the user navigates away. If queued copies cannot be displayed, guidance discloses that and retains the original fields and paused queue. The client does not infer why access is unavailable or whether a redirected save committed. Network and service ambiguity, ordinary validation/conflict recovery, and server authorization remain separate. Recovery copies use clean labels and stacked, full-width, readonly but selectable fields; local text is displayed literally.
+- The isolated prepared-rest prototype returns ordinary stale AJAX Session
+  Character submissions through the existing `409` recovery view, with the
+  stale-sheet message and explicit refresh guidance. The shell retains local
+  recovery copies and pauses queued mutations without replay. Native
+  non-AJAX redirects and protected/unavailable recovery remain unchanged.
+  Its long-rest POST may reuse the existing page batch only within the
+  current native lexical read snapshot; source/provider checks, ordered
+  page proofs and bounded-retention fallback remain in force. These are
+  local source changes; runtime verification and deployment remain separate.
+- The isolated prepared vitals, resource, spell-slot and long-rest mutation
+  routes can consume the current signed campaign summary for their minimal
+  campaign context and draft-only recovery, without constructing wiki pages
+  or choosing decorative loading images. The summary supplies public campaign
+  facts only. Current permissions, typed character loading, revision checks,
+  reserved source/access closure and atomic writes remain required. Unprepared
+  context retains native loading before any positive fact is consumed; changed
+  facts refuse. Notes, short rests and other nonparticipating routes retain
+  their existing context paths. Runtime and deployment remain separate.
+- The isolated Avatar prototype reuses the reserved, transaction-bound native
+  source-read phase for current-authority and proposed-state checks. Immutable
+  Systems/page facts can be reused in that phase; numeric authority remains
+  bound to the specific state, and fresh history/readset, access, revision and
+  atomic-write checks remain required. Its worker can issue explicit mutation
+  proof for supported independent HP, temporary-HP and ordinary-slot edits on
+  recognized active or inactive Avatar state, including retained history,
+  cooldown and pending resolution. Display variants alone grant no write
+  authority. Each independent edit preserves lifecycle state exactly; zero HP
+  still uses the native automatic-end path. Avatar resources and rests retain
+  native fallback where indirect capacity/reset dependencies are unproved.
+  Exhaustion stays bound to the worker-proved value (absence and explicit zero
+  are compatible only for reusable proof); a changed value uses native fallback.
+  Local source review, isolated runtime evidence and deployment are separate.
+- Session Character restores an open dialog only when its unique semantic
+  identity survives the pane refresh. Confirmation context includes action,
+  method and any resolution identifier; replaced context does not inherit its
+  old values, focus or queued confirmation. Disappeared dialogs never fall
+  back to another dialog's position. Surviving dialogs reopen through the shared
+  controller with their newly mounted exact trigger for keyboard return focus.
+  Equipment preview IDs use stable campaign/character/item identity. Ordinary
+  field/caret/queue handling, details restoration and server acknowledgment
+  requirements remain in force; this does not claim every Inventory preview
+  has a stable identity.
 - Session Character Inventory and Equipment reuse the compact shared item-grid convention, using up to three columns where space allows and one-column mobile stacking without losing quantity, item-detail, or equipment-state controls.
 - DND-5E Session Character item and spell detail dialogs are adopters of the shared presentation controller. The shared controller owns generic trigger, open, Close/Escape/backdrop dismissal, initial Close focus, and return to a still-connected invoker. Session retains dialog content and real links, native fallbacks, scoped initialization after initial, lazy, or mutation-response fragment insertion, query and History state, draft, focus, viewport, mounted Session, and polling behavior. Dialogs retain unique resolved heading labels.
 - If the shared controller or its `init` function is absent, Session Character leaves trigger templates inert without creating gates or setting an unavailable state; native item and spell fallbacks remain visible, and `spell-modal-js` stays inactive. A present `init` that no-ops or throws leaves hidden trigger gates in place, marks the Session Character scope unavailable, preserves the fallbacks, keeps `spell-modal-js` inactive, and allows later Session sections and forms to initialize. Success exposes every trigger atomically and idempotently.
@@ -139,6 +187,50 @@ Last updated: 2026-10-02
   DND manager path: they do not construct the DND item catalog or DND
   equipment-state manager. DND-5E Session Character continues to build the
   scoped catalogs and managers required by its selected section.
+
+- The isolated prepared-read prototype can prepare a closed, action-free
+  Session Equipment display from ordinary current-source presentation. Fully
+  validated Inventory-owned v2 casting and storage contracts can coexist with
+  that display; their actions remain owned by Inventory. Unknown contracts or
+  unsupported Equipment output use native presentation with warnings and Issues.
+  HTTP reads overlay supported counters and current form revision; permissions
+  and active-session editability remain request-time decisions.
+- Equipment writes retain native authority and baseline invalidation. A separate
+  Equipment-only dependency read may reuse signed source presentation after
+  certified neutral `is_equipped` changes, updating the shared manager labels
+  and counts from current state. Admission binds the remaining source token,
+  audit and portrait inputs, compiled counter basis, numeric custody and Armor
+  Model dependencies. Armor, hands, grants, capacities, attunement, wield and
+  other unsupported changes retain native fallback; this is not general
+  incremental numeric derivation. Avatar display still requires proved body
+  and manager equivalence. These local prototype contracts do not establish
+  deployed support or performance for every Equipment shape.
+
+- In the isolated prototype, an ordinary native Session Equipment fallback can
+  reuse current prepared chooser cards for already-authorized visible roster
+  identities. Each accepted card binds its current source and complete live
+  state/revision and participates in closing freshness. Missing, stale or
+  unsupported cards use their native numeric presentation, preserving order,
+  HP/resource previews and unknown labels. The hidden single-player chooser
+  remains a directory. Management, rest/draft/conflict and other surfaces keep
+  their original paths. Selected mechanical rendering and write authority stay
+  native; this does not implement incremental numeric derivation.
+
+- The isolated native Session Equipment read can derive its shell and section
+  counts from one ordinary counts projection inside the current selected read
+  phase. The two consumers share the same effective numeric recipe and reduce
+  independent display data after one finishing pass. Equipment itself retains
+  its distinct scoped calculation. Custom recipes and other surfaces retain
+  the original separate producers; current access, source closing, unknown
+  values and warning behavior remain authoritative. This is local computation
+  reuse, with no cross-request authority or incremental state cache.
+
+- Isolated Character read diagnostics separate the Session chooser from source
+  phase opening, finishing, cleanup, Campaign hydration and page materialization
+  for roster-card and selected-character lifetimes. Fixed numeric timing and
+  invocation headers appear only with existing live diagnostics. These spans
+  overlap: chooser includes its phases, and hydration can nest within opening
+  or producer work. They are neither additive CPU costs nor acceptance gates.
 
 ## Technical Ownership
 
@@ -541,3 +633,29 @@ Last updated: 2026-10-02
 - `player_wiki/templates/_session_character_panel.html`
 - `player_wiki/templates/_session_character_dnd_workspace.html`
 - `player_wiki/templates/_combat_workspace_scripts.html`
+
+### Re-selecting the mounted Character section
+
+Choosing the already mounted Session Character section cancels any pending
+Character safe read and clears its busy marker. The mounted panel, fields,
+focus and viewport stay in place; a delayed response for an older section
+cannot replace that latest choice. This no-op selection adds no fetch, history
+entry or state write and does not interrupt the mutation queue.
+
+### Optional prepared Inventory chooser cards
+
+In the isolated opt-in prepared-character prototype, ordinary Session Inventory
+GET/HEAD reads may reuse current prepared display cards in the character
+chooser. The authorized native directory still governs selection, visibility
+and card order. Campaign facts and the selected Inventory model, source/numeric
+checks, repair warnings, item managers and forms remain native.
+
+Inventory captures a separate optional access observation. Each adopted card
+uses signed current metadata with a detached current play overlay and remains
+subject to fresh token, live-state and access checks after rendering. A ready
+header on this mixed response describes consumed chooser facts; it does not
+mean that the selected Inventory model is prepared. Missing, stale or unsupported
+cards retain their ordinary native producer. Custom presenters/providers,
+manage/rest/draft responses and ambient transactions retain native behavior
+before optional consumption. Once a card is consumed, failed closing freshness
+checks retain the unavailable/no-store response rather than replaying a renderer.

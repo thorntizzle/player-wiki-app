@@ -37,6 +37,16 @@ def _plain_catalog(value):
     return True
 
 
+# Imported/captured before extension configuration; no custom checker is memoized.
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+_PLAIN_CATALOG_RECIPE = _capture_function_recipe(_plain_catalog)
+
+
+def _plain_catalog_policy():
+    return (_PLAIN_CATALOG_RECIPE
+            if _function_recipe_matches(_PLAIN_CATALOG_RECIPE, _plain_catalog) else None)
+
+
 def _view(value):
     if value[0] == "dict":
         return _FactMap(value)

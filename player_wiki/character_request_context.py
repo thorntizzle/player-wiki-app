@@ -310,14 +310,23 @@ def _detached_fact(value):
 
 
 class QualifiedCharacterContext:
-    def __init__(self, phase):
+    def __init__(self, phase, *, preparation=False):
         from .character_current_inputs import _actor
+        from flask import has_request_context
+        from .character_state_normalization import native_normalization_phase
+        normalizing = native_normalization_phase(phase)
+        if type(preparation) is not bool or (preparation and (
+                has_request_context() or not (phase.purpose == "selected-character-read" or normalizing))):
+            raise SourceReadConflict("Preparation qualification requires an actual worker phase.")
+        self.preparation = preparation
         from .character_source_reads import SourceReadPhase
-        ordinary_state = (phase.purpose == "ordinary-state-action"
-                          and getattr(phase.owner, "_state_action", False))
+        ordinary_state = ((phase.purpose == "ordinary-state-action"
+                           and getattr(phase.owner, "_state_action", False))
+                          or (normalizing and preparation))
         if (type(phase) is not SourceReadPhase
                 or (phase.owner._reserved and not ordinary_state)
-                or phase.purpose not in {"selected-character-read", "ordinary-state-action"}):
+                or phase.purpose not in {"selected-character-read", "ordinary-state-action", "state-normalization"}
+                or (phase.purpose == "state-normalization" and not (normalizing and preparation))):
             raise SourceReadConflict("Qualified Character context requires an owned selected read.")
         phase.require_open()
         self.phase = phase
@@ -329,7 +338,7 @@ class QualifiedCharacterContext:
         self.cache.clear()
         self.actor = self.basis = self.phase = None
 
-    def resolve(self, key, producer):
+    def resolve(self, key, producer, *, prepare_pages=False):
         from .character_current_inputs import _actor, _ordinary_recipes
         from .systems_service import ordinary_selected_character_phase
         from .character_mechanics_projection import ordinary_qualified_prefix
@@ -338,24 +347,43 @@ class QualifiedCharacterContext:
             raise SourceReadConflict("Qualified Character context has closed.")
         phase.require_open()
         actor = _actor()
-        if (self.actor is None or actor is None or len(actor) != len(self.actor)
+        if self.preparation:
+            from flask import has_request_context
+            if has_request_context() or actor is not None or self.actor is not None:
+                raise SourceReadConflict("A worker qualification cannot become an HTTP capability.")
+        elif (self.actor is None or actor is None or len(actor) != len(self.actor)
                 or any(a is not b for a, b in zip(actor[:-1], self.actor[:-1]))
-                or actor[-1] != self.actor[-1] or phase._basis is not self.basis
-                or phase._qualified_context is not self):
+                or actor[-1] != self.actor[-1]):
             raise SourceReadConflict("Qualified Character request ownership changed.")
+        if phase._basis is not self.basis or phase._qualified_context is not self:
+            raise SourceReadConflict("Qualified Character phase ownership changed.")
         if (not ordinary_selected_character_phase(phase.systems_view())
                 or not _ordinary_recipes() or not ordinary_qualified_prefix()
                 or not _ordinary_qualification_bodies()
                 or not _ordinary_record_policy()):
             return producer()
+        prepare_pages = prepare_pages and phase.purpose in {"selected-character-read", "state-normalization"}
+        if prepare_pages and (type(key) is not tuple or len(key) != 5
+                or type(key[4]) is not list
+                or any(type(record) is not _pages.CampaignPageRecord
+                       or type(record.page) is not _page_models.Page for record in key[4])):
+            return producer()
         try:
-            identity = _detached_fact((key, phase.systems_view().get_cache_context(
+            memo_key = key
+            if prepare_pages:
+                # Admit all supplied fields; authority instead consumes the
+                # complete immutable source pages owned by this exact phase.
+                _detached_fact(key[4])
+                memo_key = (*key[:4], ("complete-phase-source-pages", id(self.basis)))
+            identity = _detached_fact((memo_key, phase.systems_view().get_cache_context(
                 phase.owner.campaign_slug)))
         except (SourceReadConflict, TypeError, ValueError, RecursionError):
             return producer()
         if identity in self.cache:
+            if prepare_pages:
+                phase.bind_pages(key[4], sections={"Mechanics", "Items", "Spells"})
             return thaw(self.cache[identity])
-        result = producer()
+        result = producer(True) if prepare_pages else producer()
         # An entered producer is never replayed on representation decline.
         try:
             from .character_source_authority import SourceAuthority
@@ -372,31 +400,238 @@ class QualifiedCharacterContext:
         return result
 
 
-def qualified_character_prefix(service, key, producer):
+def qualified_character_prefix(service, key, producer, *, prepare_pages=False):
     from .systems_service import PhaseCharacterReadSystemsService
     # Legacy/custom/write contexts acquire no new provider capability probe.
     if type(service) is not PhaseCharacterReadSystemsService:
         return producer()
     phase = service.source_read_phase
-    if phase.purpose not in {"selected-character-read", "ordinary-state-action"}:
+    if phase.purpose not in {"selected-character-read", "ordinary-state-action", "state-normalization"}:
         return producer()
     phase.require_open()
     if phase.systems_view() is not service:
         raise SourceReadConflict("Qualified Character reader belongs to another view.")
     context = phase._qualified_context
-    return context.resolve(key, producer) if context is not None else producer()
+    return context.resolve(key, producer, prepare_pages=prepare_pages) if context is not None else producer()
 
 
 _STATE_ACTION = ContextVar("character_state_observation", default=None)
+
+# These aliases are not re-adopted from mutable module bindings at request time.
+_HP_RECORD_KINDS = (_models.CharacterRecord, _models.CharacterStateRecord)
+_HP_RECORD_RECIPES = tuple(_capture_class_recipe(kind, functions=("__init__",),
+    inherited=("__new__", "__getattribute__", "__setattr__", "__delattr__"),
+    absent=("__getattr__", "__dict__"), slots=True) for kind in _HP_RECORD_KINDS)
+_HP_RECORD_INIT_BODIES = tuple((vars(kind)["__init__"], vars(kind)["__init__"].__code__)
+                              for kind in _HP_RECORD_KINDS)
+
+
+def _capture_checked_hp_provider(functions, receivers, *, systems_service, page_store,
+                                 native_provider_methods):
+    """Capture the finite native HP recipe during stock app construction.
+
+    This is not provider discovery: no callable is invoked as an admission
+    probe, and an extension installed later cannot become a trusted producer.
+    """
+    from .character_state_service import CharacterStateService
+    from .character_models import CharacterRecord, CharacterStateRecord
+    from .character_source_authority import SourceAuthority, EffectiveStatus
+    from . import character_state_service as state_module
+    if (CharacterRecord is not _HP_RECORD_KINDS[0] or CharacterStateRecord is not _HP_RECORD_KINDS[1]
+            or not _ordinary_record_policy()):
+        return None
+    # App-local functions are created just before registration. Class methods
+    # additionally must match their earlier trusted module-import declarations.
+    try:
+        for name, declaration, function, code, defaults, keywords, values, closure, cells in state_module._NATIVE_CHECKED_HP_METHODS:
+            actual = (vars(CharacterStateService.update_vitals).get("__wrapped__")
+                      if name == "_update_vitals_body" else vars(CharacterStateService).get(name))
+            if (actual is not declaration or function.__code__ is not code
+                    or function.__defaults__ is not defaults or function.__kwdefaults__ is not keywords
+                    or _plain_recipe(tuple((keywords or {}).items())) != _plain_recipe(values)
+                    or function.__closure__ is not closure
+                    or any(cell.cell_contents is not value for cell, value in cells)):
+                return None
+        for kind, name, declaration, function, code, defaults, keywords, values, closure, cells in native_provider_methods:
+            if (vars(kind).get(name) is not declaration or function.__code__ is not code
+                    or function.__defaults__ is not defaults or function.__kwdefaults__ is not keywords
+                    or _plain_recipe(tuple((keywords or {}).items())) != _plain_recipe(values)
+                    or function.__closure__ is not closure
+                    or any(cell.cell_contents is not value for cell, value in cells)):
+                return None
+    except (TypeError, ValueError, RecursionError):
+        return None
+    method_names = ("current_authority", "_require_field", "update_vitals",
+                    "_apply_vitals_update", "_apply_final_hp_transition", "_replace_state")
+    methods = tuple((name, vars(CharacterStateService)[name]) for name in method_names)
+    body = vars(methods[2][1]).get("__wrapped__")
+    connection = vars(CharacterStateService)["state_store_connection"]
+    if type(connection) is not staticmethod or type(body) is not FunctionType:
+        return None
+    receiver_bindings = []
+    all_functions = [*functions, *(function for _name, function in methods), body,
+                     connection.__func__, vars(SourceAuthority)["identity"].fget,
+                     vars(EffectiveStatus)["is_effective"].fget]
+    for receiver, kind, names in receivers:
+        if type(receiver) is not kind:
+            return None
+        receiver_recipe = _capture_class_recipe(kind,
+            inherited=("__new__", "__getattribute__", "__setattr__", "__delattr__"),
+            absent=("__getattr__",), getsets=("__dict__",))
+        if receiver_recipe is None:
+            return None
+        aliases = tuple((name, vars(kind).get(name)) for name in names)
+        if any(name in vars(receiver) for name in names):
+            return None
+        receiver_bindings.append((receiver, kind, receiver_recipe, aliases))
+        all_functions.extend(function.__func__ if type(function) is staticmethod else function
+                             for _name, function in aliases)
+    aliases = tuple((name, vars(state_module).get(name)) for name in (
+        "deepcopy", "is_dnd_5e_system", "is_xianxia_system", "validate_state"))
+    all_functions.extend(function for _name, function in aliases)
+    if any(type(function) is not FunctionType for function in all_functions):
+        return None
+    try:
+        bodies = tuple((function, function.__code__, function.__defaults__, function.__kwdefaults__,
+            function.__closure__, _plain_recipe((function.__defaults__, function.__kwdefaults__)),
+            tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+            for function in all_functions)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    service_recipe = _capture_class_recipe(CharacterStateService,
+        inherited=("__new__", "__getattribute__", "__setattr__", "__delattr__"),
+        absent=("__getattr__",), getsets=("__dict__",))
+    record_recipes = tuple(zip(_HP_RECORD_KINDS, _HP_RECORD_RECIPES))
+    return (functions[0], bodies, tuple(receiver_bindings), methods, body, connection,
+            service_recipe, record_recipes, aliases, (systems_service, page_store))
+
+
+def _checked_hp_bindings(service, recipe):
+    from flask import current_app
+    from . import character_state_service as state_module
+    from .character_state_service import CharacterStateService
+    from .character_current_inputs import _ordinary_recipes
+    from .character_read_catalogs import _COPY_FUNCTION
+    if (type(service) is not CharacterStateService or type(recipe) is not tuple or len(recipe) != 10
+            or not _class_recipe_matches(recipe[6]) or not _ordinary_recipes()
+            or not _ordinary_record_policy() or not _ordinary_qualification_bodies()
+            or _models.CharacterRecord is not _HP_RECORD_KINDS[0]
+            or _models.CharacterStateRecord is not _HP_RECORD_KINDS[1]
+            or any(function.__code__ is not code for function, code in _HP_RECORD_INIT_BODIES)):
+        return False
+    provider, bodies, receivers, methods, body, connection, _service, records, aliases, providers = recipe
+    extensions = current_app.extensions
+    if (vars(service).get("authority_provider") is not provider
+            or extensions.get("_native_character_state_authority_provider") is not provider
+            or extensions.get("_native_checked_hp_authority_recipe") is not recipe
+            or extensions.get("character_state_service") is not service
+            or extensions.get("character_repository") is not receivers[0][0]
+            or extensions.get("repository_store") is not receivers[1][0]
+            or extensions.get("systems_service") is not providers[0]
+            or extensions.get("campaign_page_store") is not providers[1]
+            or vars(service).get("state_store") is not extensions.get("character_state_store")
+            or vars(state_module).get("deepcopy") is not _COPY_FUNCTION
+            or any(vars(state_module).get(name, builtin) is not builtin
+                   for name, builtin in (("dict", dict), ("int", int), ("str", str), ("bool", bool)))
+            or vars(CharacterStateService).get("state_store_connection") is not connection
+            or "state_store_connection" in vars(service)
+            or any(vars(state_module).get(name) is not value for name, value in aliases)):
+        return False
+    if (vars(methods[2][1]).get("__wrapped__") is not body
+            or any(name in vars(service) or vars(CharacterStateService).get(name) is not function
+                   for name, function in methods)
+            or any(not _class_recipe_matches(record_recipe) for _kind, record_recipe in records)):
+        return False
+    for receiver, kind, receiver_recipe, names in receivers:
+        if type(receiver) is not kind or not _class_recipe_matches(receiver_recipe) or any(name in vars(receiver)
+                or vars(kind).get(name) is not function for name, function in names):
+            return False
+    if not _stock_provider(extensions.get("systems_service"),
+                           page_store=extensions.get("campaign_page_store")):
+        return False
+    try:
+        return all(function.__code__ is code and function.__defaults__ is defaults
+            and function.__kwdefaults__ is keywords and function.__closure__ is closure
+            and _plain_recipe((defaults, keywords)) == default_values
+            and all(cell.cell_contents is value for cell, value in cells)
+            for function, code, defaults, keywords, closure, default_values, cells in bodies)
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+def _begin_checked_hp_authority(service, record, *, hp_values, excluded_values, clear_temp_hp):
+    """Admit before the first provider; custom inputs retain native evaluation."""
+    from flask import current_app
+    from threading import get_ident
+    from .character_models import CharacterRecord, CharacterStateRecord
+    from .character_store import source_writer_reserved
+    from .db import get_db
+    observation = _STATE_ACTION.get()
+    if (observation is None or observation.service is not service or observation.record is not record
+            or observation.closed or observation.declined or observation.phase is not None
+            or observation.thread != get_ident()
+            or not any(value is not None for value in hp_values[:2])
+            or any(type(value) not in (type(None), int, str) for value in hp_values)
+            or any(value is not None for value in excluded_values)
+            or type(clear_temp_hp) is not bool):
+        return None
+    recipe = current_app.extensions.get("_native_checked_hp_authority_recipe")
+    if (not _checked_hp_bindings(service, recipe) or not source_writer_reserved(get_db())
+            or type(record) is not _HP_RECORD_KINDS[0]
+            or type(record.state_record) is not _HP_RECORD_KINDS[1]):
+        return None
+    try:
+        # SourceAuthority.identity is not a deep immutability certificate.
+        # Admit the real record's bounded native representation before copying.
+        key = _detached_fact((record.definition, record.state_record.state,
+                              record.state_record.revision, record.committed_revision))
+    except (SourceReadConflict, TypeError, ValueError, RecursionError):
+        return None
+    observation.hp_recipe, observation.hp_original = recipe, key
+    return observation
+
+
+def _consume_checked_hp_authority(service, record, state):
+    observation = _STATE_ACTION.get()
+    if observation is None or observation.service is not service or observation.hp_claim is None:
+        return None
+    claim, observation.hp_claim = observation.hp_claim, None  # One consumer, including declines.
+    # HP zero can enter the automatic Avatar-end producer. That entire branch
+    # retains ordinary authority evaluation and its existing error order.
+    vitals = state.get("vitals") if type(state) is dict else None
+    if type(vitals) is not dict or type(vitals.get("current_hp")) is not int or vitals["current_hp"] <= 0:
+        return None
+    authority, identity, detached, phase, basis = claim
+    if (observation.closed or observation.declined or record is not observation.record
+            or observation.phase is not phase or phase._basis is not basis
+            or not _checked_hp_bindings(service, observation.hp_recipe)):
+        raise SourceReadConflict("Checked HP authority ownership or recipe changed.")
+    observation._check_final_bindings()
+    phase.require_open()
+    from .character_store import source_writer_reserved
+    if (not source_writer_reserved(phase.owner.connection)
+            or observation.key != observation.hp_original
+            or authority is not observation.hp_issued or authority.identity != identity
+            or _detached_fact(authority) != detached):
+        raise SourceReadConflict("Checked HP authority or original record changed.")
+    # Complete current basis/history/Systems proof, never an epoch-only guard.
+    phase._fresh_guard(phase._basis, tuple(phase._readset.values()))
+    observation._check_final_bindings()
+    if (not _checked_hp_bindings(service, observation.hp_recipe)
+            or phase._basis is not basis or authority.identity != identity
+            or _detached_fact(authority) != detached):
+        raise SourceReadConflict("Checked HP authority changed during its guard.")
+    return authority
 
 
 class _StateActionObservation:
     """Lazy, original-record authority within one captured state reservation.
 
-    The app's ordinary provider still performs its current-record checks and
-    numeric projection on every call. Equivalent qualification is shared by
-    the existing admitted prefix context. No positive
-    fact survives the first store write or an exceptional action exit.
+    Every entered provider retains its full current-record check and numeric
+    projection. One admitted HP field check can supply the adjacent proposed
+    state validation; the final full provider remains. Equivalent qualification
+    is shared by the existing prefix context. No reusable positive fact survives
+    the first store write or an exceptional action exit.
     """
 
     def __init__(self, service, record):
@@ -407,6 +642,7 @@ class _StateActionObservation:
         self.owner = self.phase = self.scope = None
         self.key = self.actor = self.policy = self.authority = None
         self.provider = None
+        self.hp_recipe = self.hp_original = self.hp_issued = self.hp_claim = None
         self.entered = False
         self.declined = self.closed = False
 
@@ -467,10 +703,26 @@ class _StateActionObservation:
             # Fresh uncached basis, complete history and Systems readset under
             # the still-held writer reservation, before consuming a prior result.
             self.phase._fresh_guard(self.phase._basis, tuple(self.phase._readset.values()))
-        # Each original full numeric producer still runs once. Its normalization,
-        # transient effects and proposed-state consumer are separate recipes;
-        # only the explicitly admitted common qualification prefix may reuse.
-        return producer(self.phase)
+        # An entered numeric producer always runs fully. The optional HP handoff
+        # captures this exact issued result; it never replays or memoizes project.
+        result = producer(self.phase)
+        if self.hp_recipe is not None and self.hp_issued is None:
+            self.hp_issued = result
+        return result
+
+    def bind_checked_hp(self, authority):
+        from .character_source_authority import SourceAuthority
+        if (self.hp_recipe is None or self.phase is None or self.closed or self.declined
+                or type(authority) is not SourceAuthority or authority is not self.hp_issued):
+            return
+        if not _checked_hp_bindings(self.service, self.hp_recipe):
+            raise SourceReadConflict("Checked HP provider changed during field validation.")
+        self._check_final_bindings()
+        try:
+            detached = _detached_fact(authority)
+        except (SourceReadConflict, TypeError, ValueError, RecursionError):
+            return  # No producer is skipped for an unsupported returned representation.
+        self.hp_claim = (authority, authority.identity, detached, self.phase, self.phase._basis)
 
     def _check_final_bindings(self):
         from threading import get_ident
@@ -515,6 +767,7 @@ class _StateActionObservation:
             self.authority = self.actor = self.key = self.policy = None
             self.phase = self.scope = self.record = self.service = None
             self.provider = None
+            self.hp_recipe = self.hp_original = self.hp_issued = self.hp_claim = None
 
     def before_write(self):
         # Finish invalidates every live cache and performs the final raw guard.
@@ -546,6 +799,28 @@ def ordinary_state_action_observation(service, record, *, enabled):
 def has_state_action_observation(service):
     observation = _STATE_ACTION.get()
     return observation is not None and observation.service_id == id(service)
+
+
+def can_reuse_checked_resource_authority(service, authority):
+    """Reuse only the adjacent native pool check, before any state mutation."""
+    from flask import current_app
+    from .character_source_authority import SourceAuthority
+    from .character_state_service import CharacterStateService, _RESOURCE_AUTHORITY_METHODS
+    observation = _STATE_ACTION.get()
+    if (type(service) is not CharacterStateService or type(authority) is not SourceAuthority
+            or observation is None or observation.service is not service
+            or observation.closed or observation.declined or observation.phase is None):
+        return False
+    provider = vars(service).get("authority_provider")
+    if (provider is not current_app.extensions.get("_native_character_state_authority_provider")
+            or provider is not observation.provider):
+        return False
+    for name, function, code in _RESOURCE_AUTHORITY_METHODS:
+        if (name in vars(service) or vars(CharacterStateService).get(name) is not function
+                or function.__code__ is not code):
+            return False
+    observation.phase.require_open()
+    return True
 
 
 def state_action_authority(service, record, *, campaign, systems_service, page_store, producer):

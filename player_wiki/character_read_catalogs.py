@@ -344,9 +344,14 @@ def read_catalog_source(service, campaign_slug, page_records=None):
         return None
     phase = view.source_read_phase
     phase.require_open()
+    from .character_state_normalization import native_normalization_phase
+    ordinary_state_read = ((phase.owner._reserved and phase.purpose == "ordinary-state-action"
+                           and getattr(phase.owner, "_state_action", False) is True)
+                          or native_normalization_phase(phase))
+    ordinary_owned_read = (not phase.owner._reserved and phase.purpose in {
+        "roster-card-read", "character-shell-read", "character-section-read", "selected-character-read", "assignment-read"})
     if (phase.systems_view() is not view or phase.owner.campaign_slug != campaign_slug
-            or phase.owner._reserved or phase.purpose not in {
-                "roster-card-read", "character-shell-read", "character-section-read", "selected-character-read", "assignment-read"}
+            or not (ordinary_state_read or ordinary_owned_read)
             or not view._ordinary_feature_source or not view.store._supports_feature_facts()):
         return None
     if not _ordinary_provider_policy():

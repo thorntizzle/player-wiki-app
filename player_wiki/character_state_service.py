@@ -3,8 +3,21 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import wraps
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any, Callable
+
+# Retain the real partial app bootstrap once; never import or adopt a later app.
+import sys as _inventory_sys
+from types import ModuleType as _InventoryModuleType, FunctionType as _InventoryFunctionType
+from ._native_read_policy import _function_recipe_matches as _inventory_recipe_matches
+_INVENTORY_SYS_MODULES = _inventory_sys.modules
+_INVENTORY_APP = _INVENTORY_SYS_MODULES.get("player_wiki.app")
+_INVENTORY_PACKAGE = _INVENTORY_SYS_MODULES.get("player_wiki")
+_INVENTORY_APP_NAMESPACE = (vars(_INVENTORY_APP)
+    if type(_INVENTORY_APP) is _InventoryModuleType else None)
+_INVENTORY_PACKAGE_NAMESPACE = (vars(_INVENTORY_PACKAGE)
+    if type(_INVENTORY_PACKAGE) is _InventoryModuleType else None)
 
 from .divine_avatar_forms import (
     DIVINE_AVATAR_CURRENT_SOURCE_ACTIONS,
@@ -94,15 +107,43 @@ class CharacterStateService:
             raise ValueError("Character numeric authority changed. Refresh before saving.")
         return authority
 
-    def _require_field(self, record: CharacterRecord, path: str) -> None:
+    def _require_field(self, record: CharacterRecord, path: str) -> Any | None:
         authority = self.current_authority(record)
         if authority is not None and not authority.field_status(path).is_effective:
             raise ValueError("This Character value needs manager repair before it can change.")
+        return authority
 
-    def _require_resource(self, record: CharacterRecord, kind: str, stable_id: str) -> None:
+    def _require_resource(self, record: CharacterRecord, kind: str, stable_id: str) -> Any | None:
         authority = self.current_authority(record)
         if authority is not None and not authority.resource_status(kind, stable_id).is_effective:
             raise ValueError("This Character pool needs manager repair before it can change.")
+        return authority
+
+    def normalize_legacy_state(
+        self, record: CharacterRecord, *, expected_revision: int, apply: bool = False,
+    ) -> dict[str, Any]:
+        """Operator-only, revision-bound normalization of known missing defaults.
+
+        Full native validation is appropriate here once, before preparation;
+        ordinary counter writes must not perform unrelated schema repair.
+        """
+        from flask import current_app, has_app_context, has_request_context
+        from .committed_publication import active
+        from .character_state_normalization import normalize_current_inventory_defaults
+
+        if (not has_app_context() or has_request_context() or not active()
+                or type(self) is not CharacterStateService
+                or type(apply) is not bool
+                or not is_dnd_5e_system(record.definition.system)
+                or record.definition.status != "active"
+                or not current_app.config.get("PREPARED_CHARACTER_READS")
+                or record.definition.campaign_slug not in current_app.config.get("PREPARED_CHARACTER_CAMPAIGNS", ())
+                or record.definition.character_slug not in current_app.config.get("PREPARED_CHARACTER_SLUGS", ())):
+            raise ValueError("Explicit normalization is unavailable for this target.")
+        if type(expected_revision) is not int or expected_revision < 1 or expected_revision != record.state_record.revision:
+            raise CharacterStateConflictError("Character state changed before normalization.")
+        return normalize_current_inventory_defaults(self, record,
+            expected_revision=expected_revision, apply=apply)
 
     def update_vitals(
         self,
@@ -126,8 +167,30 @@ class CharacterStateService:
         updated_by_user_id: int | None = None,
         commit: bool = True,
     ) -> CharacterStateRecord:
+        from .prepared_character_writes import try_write_vitals
+        prepared = try_write_vitals(
+            self, record, expected_revision=expected_revision,
+            updated_by_user_id=updated_by_user_id, commit=commit,
+            current_hp=current_hp, temp_hp=temp_hp, hp_delta=hp_delta,
+            temp_hp_delta=temp_hp_delta, clear_temp_hp=clear_temp_hp,
+            excluded_values=(current_stance, temp_stance, current_jing, current_qi,
+                             current_shen, current_yin, current_yang, current_dao, hit_dice_current),
+        )
+        if prepared is not None:
+            return prepared
+        from .character_request_context import _begin_checked_hp_authority
+        hp_observation = _begin_checked_hp_authority(
+            self, record,
+            hp_values=(current_hp, hp_delta, temp_hp, temp_hp_delta),
+            excluded_values=(current_stance, temp_stance, current_jing, current_qi,
+                             current_shen, current_yin, current_yang, current_dao, hit_dice_current),
+            clear_temp_hp=clear_temp_hp,
+        )
         if current_hp is not None or hp_delta is not None:
-            self._require_field(record, "stats.max_hp")
+            checked_hp_authority = self._require_field(record, "stats.max_hp")
+            if hp_observation is not None:
+                hp_observation.bind_checked_hp(checked_hp_authority)
+            del checked_hp_authority
         if hit_dice_current:
             for faces in hit_dice_current:
                 self._require_resource(record, "hit_die", str(faces))
@@ -263,12 +326,16 @@ class CharacterStateService:
         radiant_damage_applied: Any | None = None,
         correction: dict[str, Any] | None = None,
         proposed_state_validator: Callable[[dict[str, Any]], None] | None = None,
+        proposed_state_validator_factory: Callable[
+            [CharacterRecord, str], Callable[[dict[str, Any]], None] | None
+        ] | None = None,
         updated_by_user_id: int | None = None,
         commit: bool = True,
     ) -> CharacterStateRecord:
         definition = record.definition
         from .committed_publication import active
-        if active() and str(action or "").strip().lower().replace("-", "_") in DIVINE_AVATAR_CURRENT_SOURCE_ACTIONS:
+        activated = active()
+        if activated and str(action or "").strip().lower().replace("-", "_") in DIVINE_AVATAR_CURRENT_SOURCE_ACTIONS:
             authority = self.current_authority(record)
             if authority is None:
                 raise ValueError("Divine Avatar Form source authority is unavailable.")
@@ -283,10 +350,13 @@ class CharacterStateService:
             if not max_hp_status.is_effective:
                 raise ValueError("Character HP needs manager repair before Divine Avatar automation.")
             definition.stats["max_hp"] = max_hp_status.effective
-        if active() and proposed_state_validator is not None:
-            if self.divine_avatar_validator_factory is None:
+        if proposed_state_validator_factory is not None or proposed_state_validator is not None:
+            factory = (self.divine_avatar_validator_factory if activated
+                       else proposed_state_validator_factory)
+            if activated and factory is None:
                 raise ValueError("Current Divine Avatar source validation is unavailable.")
-            proposed_state_validator = self.divine_avatar_validator_factory(record, action)
+            if factory is not None:
+                proposed_state_validator = factory(record, action)
         transition = transition_divine_avatar_form(
             definition,
             record.state_record.state,
@@ -326,6 +396,12 @@ class CharacterStateService:
         delta: Any | None = None,
         updated_by_user_id: int | None = None,
     ) -> CharacterStateRecord:
+        from .prepared_character_writes import try_write_resource
+        prepared = try_write_resource(self, record, resource_id,
+            expected_revision=expected_revision, current=current, delta=delta,
+            updated_by_user_id=updated_by_user_id)
+        if prepared is not None:
+            return prepared
         self._require_resource(record, "resource", str(resource_id).strip())
         state = deepcopy(record.state_record.state)
         self._apply_resource_update(state, resource_id, current=current, delta=delta)
@@ -347,9 +423,19 @@ class CharacterStateService:
         delta_used: Any | None = None,
         updated_by_user_id: int | None = None,
     ) -> CharacterStateRecord:
-        self._require_resource(record, "spell_slot", f"{normalize_spell_slot_lane_id(slot_lane_id)}:{int(level)}")
+        from .prepared_character_writes import try_write_spell_slots
+        prepared = try_write_spell_slots(
+            self, record, level, slot_lane_id=slot_lane_id,
+            expected_revision=expected_revision, used=used, delta_used=delta_used,
+            updated_by_user_id=updated_by_user_id,
+        )
+        if prepared is not None:
+            return prepared
+        authority = self._require_resource(record, "spell_slot", f"{normalize_spell_slot_lane_id(slot_lane_id)}:{int(level)}")
         from .character_spell_slots import (spell_slot_contributions, spend_slot_contribution, slot_grant_intent)
-        authority = self.current_authority(record)
+        from .character_request_context import can_reuse_checked_resource_authority
+        if not can_reuse_checked_resource_authority(self, authority):
+            authority = self.current_authority(record)
         lane = normalize_spell_slot_lane_id(slot_lane_id)
         pools = [pool for pool in spell_slot_contributions(record.definition.spellcasting,
             record.state_record.state, authority) if pool["id"] == lane]
@@ -471,6 +557,60 @@ class CharacterStateService:
         delta: Any | None = None,
         updated_by_user_id: int | None = None,
     ) -> CharacterStateRecord:
+        # Optional exact-current worker proof. Unsupported/custom dispatch keeps
+        # the original native body, before its scalar or authority is entered.
+        from flask import g, has_request_context
+        if has_request_context() and getattr(g, "prepared_inventory_quantity_invocation", None) is not None:
+            # Resolve only the retained authentic completed app's raw namespace.
+            quantity_app_namespace = (_INVENTORY_APP_NAMESPACE
+                if _INVENTORY_APP_NAMESPACE is not None and _INVENTORY_PACKAGE_NAMESPACE is not None
+                and _inventory_sys.modules is _INVENTORY_SYS_MODULES
+                and _INVENTORY_SYS_MODULES.get("player_wiki.app") is _INVENTORY_APP
+                and _INVENTORY_SYS_MODULES.get("player_wiki") is _INVENTORY_PACKAGE
+                and vars(_INVENTORY_APP) is _INVENTORY_APP_NAMESPACE
+                and vars(_INVENTORY_PACKAGE) is _INVENTORY_PACKAGE_NAMESPACE
+                and _INVENTORY_PACKAGE_NAMESPACE.get("app") is _INVENTORY_APP else None)
+            quantity_original_module = globals().get("_INVENTORY_ORIGINAL_QUANTITY_MODULE")
+            quantity_module = (quantity_app_namespace.get("_native_inventory_quantity_write_module")
+                if quantity_app_namespace is not None else None)
+            quantity_namespace = None
+            if (type(quantity_original_module) is _InventoryModuleType
+                    and quantity_module is quantity_original_module
+                    and type(quantity_module) is _InventoryModuleType
+                    and _INVENTORY_SYS_MODULES.get("player_wiki.prepared_character_inventory_writes") is quantity_module
+                    and _INVENTORY_PACKAGE_NAMESPACE.get("prepared_character_inventory_writes") is quantity_module):
+                quantity_namespace = vars(quantity_module)
+                if (quantity_namespace.get("_OWN_MODULE") is not quantity_module
+                        or quantity_namespace.get("_OWN_NAMESPACE") is not quantity_namespace):
+                    quantity_namespace = None
+            quantity_original = None
+            if quantity_namespace is not None:
+                quantity_records = quantity_namespace.get("_ORIGINAL_SELF_RECIPES")
+                if type(quantity_records) is tuple and quantity_records is quantity_namespace.get("_SELF_RECIPES"):
+                    quantity_originals = [row[1] for row in quantity_records
+                        if type(row) is tuple and len(row) == 2 and type(row[0]) is str
+                        and row[0] == "try_write_quantity"]
+                    if len(quantity_originals) == 1:
+                        quantity_original = quantity_originals[0]
+            quantity_abi = (quantity_app_namespace.get("_NATIVE_INVENTORY_QUANTITY_WRITE")
+                if quantity_namespace is not None else None)
+            quantity_callback = None
+            quantity_callback_ready = False
+            if (type(quantity_original) is tuple and len(quantity_original) == 8
+                    and quantity_original[5] is quantity_namespace
+                    and type(quantity_original[0]) is _InventoryFunctionType):
+                quantity_callback = quantity_original[0]
+                quantity_callback_ready = (quantity_namespace.get("try_write_quantity") is quantity_callback
+                    and type(quantity_abi) is tuple and len(quantity_abi) == 6 and quantity_abi[0] is quantity_module
+                    and quantity_abi[1] is quantity_callback and quantity_abi[2] is quantity_original[1]
+                    and quantity_abi[3] is quantity_original[2] and quantity_abi[4] is quantity_original[3]
+                    and quantity_abi[5] is quantity_original
+                    and _inventory_recipe_matches(quantity_original, quantity_callback))
+            if quantity_callback_ready:
+                prepared = quantity_callback(self, record, item_id, expected_revision=expected_revision,
+                    quantity=quantity, delta=delta, updated_by_user_id=updated_by_user_id)
+                if prepared is not None:
+                    return prepared
         state = deepcopy(record.state_record.state)
         self._apply_inventory_quantity_update(state, item_id, quantity=quantity, delta=delta)
         return self._replace_state(
@@ -761,6 +901,12 @@ class CharacterStateService:
         notes_markdown: str,
         updated_by_user_id: int | None = None,
     ) -> CharacterStateRecord:
+        from .prepared_character_writes import try_write_player_notes
+        prepared_result = try_write_player_notes(self, record,
+            expected_revision=expected_revision, notes_markdown=notes_markdown,
+            updated_by_user_id=updated_by_user_id)
+        if prepared_result is not None:
+            return prepared_result
         state = deepcopy(record.state_record.state)
         self._apply_player_notes_update(state, notes_markdown=notes_markdown)
         return self._replace_state(
@@ -1642,6 +1788,10 @@ class CharacterStateService:
     def preview_rest(self, record: CharacterRecord, rest_type: str) -> CharacterRestPreview:
         normalized_rest = self._normalize_rest_type(rest_type)
         authority = self._require_rest_authority(record, normalized_rest)
+        return self._rest_preview_with_state(record, normalized_rest, authority)[0]
+
+    def _rest_preview_with_state(self, record, normalized_rest, authority):
+        """Native preview and its exact modeled state, sharing one evaluation."""
         state = deepcopy(record.state_record.state)
         changes = self._collect_rest_changes(
             state,
@@ -1660,23 +1810,20 @@ class CharacterStateService:
         can_apply = bool(changes) or authority is None or bool(
             authority.field_status("stats.max_hp").is_effective or hit_die_inputs_available
         )
+        modeled_state = self._modeled_rest_state(state, normalized_rest,
+            definition=record.definition, source_authority=authority)
         return CharacterRestPreview(
             rest_type=normalized_rest,
             label=self._rest_label(normalized_rest),
             changes=changes,
             adjustments=self._rest_adjustments_from_state(
-                self._modeled_rest_state(
-                    state,
-                    normalized_rest,
-                    definition=record.definition,
-                    source_authority=authority,
-                ),
+                modeled_state,
                 record.definition,
                 source_authority=authority,
             ),
             skipped=skipped,
             can_apply=can_apply,
-        )
+        ), modeled_state
 
     def apply_rest(
         self,
@@ -1689,6 +1836,12 @@ class CharacterStateService:
         updated_by_user_id: int | None = None,
     ) -> CharacterStateRecord:
         normalized_rest = self._normalize_rest_type(rest_type)
+        from .prepared_character_writes import try_write_rest
+        prepared_result = try_write_rest(self, record, normalized_rest,
+            expected_revision=expected_revision, current_hp=current_hp,
+            hit_dice_current=hit_dice_current, updated_by_user_id=updated_by_user_id)
+        if prepared_result is not None:
+            return prepared_result
         authority = self._require_rest_authority(record, normalized_rest)
         if current_hp is not None:
             self._require_field(record, "stats.max_hp")
@@ -1932,7 +2085,10 @@ class CharacterStateService:
                 or any(value is not None for value in (item_spell_intent, slot_grant_intent,
                     initial_item_charge_id, item_action_intent, prepared_item_intent))):
             raise ValueError("An assignment action owns one authenticated, exclusive ledger transition.")
-        authority = self.current_authority(record)
+        from .character_request_context import _consume_checked_hp_authority
+        authority = _consume_checked_hp_authority(self, record, state)
+        if authority is None:
+            authority = self.current_authority(record)
         if authority is not None:
             # Validate before the CAS, then re-read current source policy and
             # audit witnesses immediately before the write boundary.
@@ -2296,7 +2452,20 @@ class CharacterStateService:
         return match
 
 
+_RESOURCE_AUTHORITY_METHODS = tuple(
+    (name, getattr(CharacterStateService, name), getattr(CharacterStateService, name).__code__)
+    for name in ("current_authority", "_require_resource")
+)
+
+
 def _committed_state_action(method):
+    routine_action = method.__name__ in {
+        "update_vitals", "update_currency", "update_player_notes", "update_spell_slots"}
+    # Stale counters must not reconstruct Character authority before rejection.
+    # Keep fresh-resource observation/reuse separate from this early guard.
+    early_revision_action = routine_action or method.__name__ in {"update_resource", "normalize_legacy_state", "apply_rest"}
+    method_signature = signature(method) if early_revision_action else None
+
     @wraps(method)
     def wrapped(self, record: CharacterRecord, *args, **kwargs):
         from .committed_publication import active
@@ -2305,6 +2474,14 @@ def _committed_state_action(method):
         from .committed_character_publication import load_for_write
         from .db import get_db
         owns_reservation = not get_db().in_transaction
+        native_notes_invocation = False
+        native_vitals_invocation = False
+        native_resource_invocation = False
+        native_resource_id = None
+        native_inventory_quantity_invocation = False
+        native_inventory_receipt_invocation = False
+        native_inventory_item_id = None
+        native_inventory_quantity = None
         with source_write_transaction():
             current = load_for_write(
                 SimpleNamespace(state_store=self.state_store),
@@ -2318,16 +2495,298 @@ def _committed_state_action(method):
                 raise CharacterStateConflictError(
                     "Character source or state changed before the requested action."
                 )
+            native_routine = (routine_action and type(self) is CharacterStateService
+                              and is_dnd_5e_system(current.definition.system))
+            native_avatar = (method.__name__ == "update_divine_avatar_form"
+                             and type(self) is CharacterStateService
+                             and is_dnd_5e_system(current.definition.system))
+            native_revision_check = (early_revision_action and type(self) is CharacterStateService
+                                     and is_dnd_5e_system(current.definition.system))
+            expected = kwargs.get("expected_revision")
+            if (native_revision_check and type(expected) is int and expected > 0
+                    and expected != current.state_record.revision):
+                try:
+                    method_signature.bind(self, current, *args, **kwargs)
+                except TypeError:
+                    # Preserve Python argument errors without entering the body.
+                    return method(self, current, *args, **kwargs)
+                raise CharacterStateConflictError("Character state changed before the requested action.")
             from .character_request_context import ordinary_state_action_observation
+            if owns_reservation and native_routine and method.__name__ == "update_player_notes":
+                from flask import has_request_context
+                if has_request_context():
+                    from .prepared_character_writes import _native_policies, _native_notes_policies
+                    native_notes_invocation = _native_policies(self) and _native_notes_policies(self)
+            if owns_reservation and native_routine and method.__name__ == "update_vitals":
+                from flask import has_request_context, request
+                absolute_values = (kwargs.get("current_hp"), kwargs.get("temp_hp"))
+                if (has_request_context() and request.endpoint == "character_session_vitals"
+                        and current.definition.system == "DND-5E" and current.definition.status == "active"
+                        and not args and kwargs.get("commit", True) is True
+                        and kwargs.get("clear_temp_hp", False) is False
+                        and type(expected) is int and expected > 0
+                        and type(kwargs.get("updated_by_user_id")) is int
+                        and kwargs["updated_by_user_id"] > 0
+                        and sum(value is not None for value in absolute_values) == 1
+                        and all(type(value) in (type(None), int, str)
+                                and (type(value) is not str or value.strip()) for value in absolute_values)
+                        and all(kwargs.get(name) is None for name in (
+                            "hp_delta", "temp_hp_delta", "hit_dice_current", "current_stance", "temp_stance",
+                            "current_jing", "current_qi", "current_shen", "current_yin", "current_yang", "current_dao"))
+                        and type(current.state_record.state) is dict
+                        and type(current.state_record.state.get("vitals")) is dict
+                        and type(current.state_record.state["vitals"].get("current_hp")) is int
+                        and current.state_record.state["vitals"]["current_hp"] > 0):
+                    from .prepared_character_writes import _native_policies
+                    native_vitals_invocation = _native_policies(self)
+            if (owns_reservation and method.__name__ == "update_resource"
+                    and type(self) is CharacterStateService):
+                from flask import has_request_context, request
+                resource_id = args[0] if len(args) == 1 else None
+                rows = (current.state_record.state.get("resources")
+                        if type(current.state_record.state) is dict else None)
+                matches = ([row for row in rows if type(row) is dict and row.get("id") == resource_id]
+                           if type(rows) is list else [])
+                if (has_request_context() and request.endpoint == "character_session_resource"
+                        and current.definition.system == "DND-5E" and current.definition.status == "active"
+                        and type(resource_id) is str and resource_id and resource_id == resource_id.strip()
+                        and type(request.view_args) is dict
+                        and request.view_args.get("resource_id") == resource_id
+                        and type(expected) is int and expected > 0
+                        and type(kwargs.get("updated_by_user_id")) is int
+                        and kwargs["updated_by_user_id"] > 0
+                        and type(kwargs.get("current")) in (int, str)
+                        and str(kwargs["current"]).strip() and kwargs.get("delta") is None
+                        and len(matches) == 1 and type(matches[0].get("max")) is int and matches[0]["max"] > 0
+                        and type(matches[0].get("current")) is int
+                        and 0 <= matches[0]["current"] <= matches[0]["max"]):
+                    from .prepared_character_writes import _native_policies
+                    native_resource_invocation = _native_policies(self)
+                    native_resource_id = resource_id
+            if (owns_reservation and method.__name__ == "update_inventory_quantity"
+                    and type(self) is CharacterStateService):
+                from flask import g, has_request_context, request
+                if has_request_context():
+                    from .auth_store import SessionRecord, UserAccount
+                    user = getattr(g, "current_user", None)
+                    session = getattr(g, "current_session_record", None)
+                    item_id = args[0] if len(args) == 1 else None
+                    rows = (current.state_record.state.get("inventory")
+                            if type(current.state_record.state) is dict else None)
+                    matches = ([row for row in rows if type(row) is dict and row.get("id") == item_id]
+                               if type(rows) is list else [])
+                    if (request.method == "POST" and request.endpoint == "character_session_inventory"
+                            and request.form.get("page") == "inventory"
+                            and ((request.form.get("mode") == "session"
+                                  and request.form.get("return_view") == "session-character")
+                                 or (request.form.get("mode") == "read"
+                                     and request.form.get("return_view") in (None, "")))
+                            and request.form.get("operation") in (None, "", "quantity")
+                            and current.definition.system == "DND-5E" and current.definition.status == "active"
+                            and type(request.view_args) is dict
+                            and request.view_args.get("campaign_slug") == current.definition.campaign_slug
+                            and request.view_args.get("character_slug") == current.definition.character_slug
+                            and type(item_id) is str and item_id and item_id == item_id.strip()
+                            and request.view_args.get("item_id") == item_id
+                            and set(kwargs) <= {"expected_revision", "quantity", "delta", "updated_by_user_id"}
+                            and type(expected) is int and expected > 0
+                            and type(kwargs.get("updated_by_user_id")) is int
+                            and kwargs["updated_by_user_id"] > 0
+                            and type(user) is UserAccount and type(user.id) is int
+                            and user.id == kwargs["updated_by_user_id"]
+                            and getattr(g, "authenticated_user", None) is user
+                            and getattr(g, "current_auth_source", None) == "browser_session"
+                            and getattr(g, "current_api_token_record", None) is None
+                            and type(session) is SessionRecord and session.user_id == user.id
+                            and type(kwargs.get("quantity")) in (int, str)
+                            and str(kwargs["quantity"]).strip() and kwargs.get("delta") is None
+                            and len(matches) == 1 and type(matches[0].get("quantity")) is int
+                            and matches[0]["quantity"] >= 0):
+                        from .prepared_character_writes import (_native_policies,
+                            _native_inventory_quantity_policies)
+                        native_inventory_quantity_invocation = (
+                            _native_policies(self) and _native_inventory_quantity_policies(self))
+                        if (native_inventory_quantity_invocation
+                                and expected != current.state_record.revision):
+                            # A stale negative decision needs no numeric authority.
+                            # Preserve the native body/error path for invalid input.
+                            try:
+                                valid_quantity = int(kwargs["quantity"]) >= 0
+                            except (TypeError, ValueError):
+                                valid_quantity = False
+                            if valid_quantity:
+                                raise CharacterStateConflictError(
+                                    "Character state changed before the requested action.")
+                            native_inventory_quantity_invocation = False
+                        # Receipt admission only narrows the already-proved native
+                        # invocation. It never changes write/validation/error order.
+                        if (native_inventory_quantity_invocation
+                                and request.headers.get("X-Character-Save-Ack") == "inventory-v1"
+                                and not request.args
+                                and request.form.get("mode") == "read"
+                                and request.form.get("return_view") in (None, "")
+                                and {"_csrf_token", "expected_revision", "mode", "page", "quantity"} <= set(request.form)
+                                and set(request.form) <= {"_csrf_token", "expected_revision", "mode", "page",
+                                                        "quantity", "operation", "return_view"}
+                                and bool(request.form.get("_csrf_token"))
+                                and all(len(request.form.getlist(key)) == 1 for key in request.form)
+                                and type(kwargs.get("quantity")) is str
+                                and request.form.get("quantity") == kwargs["quantity"]):
+                            try:
+                                submitted_revision = int(request.form.get("expected_revision", ""))
+                                submitted_quantity = int(request.form["quantity"])
+                            except (TypeError, ValueError):
+                                pass  # The native body retains its ordinary input feedback.
+                            else:
+                                if submitted_revision == expected and submitted_quantity >= 0:
+                                    native_inventory_receipt_invocation = True
+                                    native_inventory_item_id = item_id
+                                    native_inventory_quantity = submitted_quantity
+            # Proven native absolute edits may share reserved source facts;
+            # every numeric producer and fresh prewrite guard still runs.
             with ordinary_state_action_observation(self, current, enabled=(
-                    owns_reservation and type(self) is CharacterStateService
-                    and method.__name__ in {"update_vitals", "update_currency", "update_player_notes"}
-                    and is_dnd_5e_system(current.definition.system))):
-                return method(self, current, *args, **kwargs)
+                    (owns_reservation and native_routine) or native_avatar
+                    or native_resource_invocation or native_inventory_quantity_invocation)):
+                if native_inventory_quantity_invocation:
+                    g.pop("prepared_inventory_quantity_consumed", None)
+                    g.prepared_inventory_quantity_invocation = (
+                        self, current, expected, item_id, kwargs.get("quantity"),
+                        kwargs.get("delta"), kwargs.get("updated_by_user_id"))
+                try:
+                    result = method(self, current, *args, **kwargs)
+                except BaseException:
+                    if native_inventory_quantity_invocation:
+                        g.pop("prepared_inventory_quantity_consumed", None)
+                    raise
+                finally:
+                    if native_inventory_quantity_invocation:
+                        g.pop("prepared_inventory_quantity_invocation", None)
+                if native_inventory_quantity_invocation:
+                    consumed_quantity = g.pop("prepared_inventory_quantity_consumed", None)
+                    if consumed_quantity is not None:
+                        # Resolve only the retained authentic completed app's raw namespace.
+                        quantity_app_namespace = (_INVENTORY_APP_NAMESPACE
+                            if _INVENTORY_APP_NAMESPACE is not None and _INVENTORY_PACKAGE_NAMESPACE is not None
+                            and _inventory_sys.modules is _INVENTORY_SYS_MODULES
+                            and _INVENTORY_SYS_MODULES.get("player_wiki.app") is _INVENTORY_APP
+                            and _INVENTORY_SYS_MODULES.get("player_wiki") is _INVENTORY_PACKAGE
+                            and vars(_INVENTORY_APP) is _INVENTORY_APP_NAMESPACE
+                            and vars(_INVENTORY_PACKAGE) is _INVENTORY_PACKAGE_NAMESPACE
+                            and _INVENTORY_PACKAGE_NAMESPACE.get("app") is _INVENTORY_APP else None)
+                        quantity_original_module = globals().get("_INVENTORY_ORIGINAL_QUANTITY_MODULE")
+                        quantity_module = (quantity_app_namespace.get("_native_inventory_quantity_write_module")
+                            if quantity_app_namespace is not None else None)
+                        quantity_namespace = None
+                        if (type(quantity_original_module) is _InventoryModuleType
+                                and quantity_module is quantity_original_module
+                                and type(quantity_module) is _InventoryModuleType
+                                and _INVENTORY_SYS_MODULES.get("player_wiki.prepared_character_inventory_writes") is quantity_module
+                                and _INVENTORY_PACKAGE_NAMESPACE.get("prepared_character_inventory_writes") is quantity_module):
+                            quantity_namespace = vars(quantity_module)
+                            if (quantity_namespace.get("_OWN_MODULE") is not quantity_module
+                                    or quantity_namespace.get("_OWN_NAMESPACE") is not quantity_namespace):
+                                quantity_namespace = None
+                        quantity_original = None
+                        if quantity_namespace is not None:
+                            quantity_original = quantity_namespace.get("_ORIGINAL_POLICY_RECIPE")
+                        quantity_abi = (quantity_app_namespace.get("_NATIVE_INVENTORY_QUANTITY_POLICY")
+                            if quantity_namespace is not None else None)
+                        quantity_callback = None
+                        quantity_callback_ready = False
+                        if (type(quantity_original) is tuple and len(quantity_original) == 8
+                                and quantity_original[5] is quantity_namespace
+                                and type(quantity_original[0]) is _InventoryFunctionType):
+                            quantity_callback = quantity_original[0]
+                            quantity_callback_ready = (quantity_namespace.get("native_policy") is quantity_callback
+                                and type(quantity_abi) is tuple and len(quantity_abi) == 3 and quantity_abi[0] is quantity_module
+                                and quantity_abi[1] is quantity_callback and quantity_abi[2] is quantity_original
+                                and _inventory_recipe_matches(quantity_original, quantity_callback))
+                        if (type(consumed_quantity) is not tuple or len(consumed_quantity) != 3
+                                or consumed_quantity[0] is not self or consumed_quantity[1] is not current
+                                or consumed_quantity[2] is not result or not quantity_callback_ready
+                                or not quantity_callback()):
+                            # Metadata only: the intended CAS invalidated the old head.
+                            raise CharacterStateConflictError("Prepared Inventory recipe changed before commit.")
+                if (native_inventory_quantity_invocation
+                        and not (_native_policies(self) and _native_inventory_quantity_policies(self))):
+                    # Still inside the owned transaction: recipe drift rolls
+                    # back any state/epoch write rather than replaying the body.
+                    raise CharacterStateConflictError("Character source recipe changed before saving.")
+                from .prepared_character_runtime import close_prepared_write_context
+                close_prepared_write_context(current.definition.campaign_slug,
+                                             current.definition.character_slug)
+        # This is a historical commit receipt, never current read authority.
+        # An ambient reservation, custom service/store or failed commit cannot
+        # acknowledge a Notes save. Exiting the owned context above commits.
+        if (native_notes_invocation and _native_policies(self) and _native_notes_policies(self)
+                and type(self.state_store) is CharacterStateStore
+                and type(result) is CharacterStateRecord
+                and type(expected) is int and result.revision == expected + 1
+                and result.campaign_slug == current.definition.campaign_slug
+                and result.character_slug == current.definition.character_slug
+                and result.updated_by_user_id == kwargs.get("updated_by_user_id")
+                and not get_db().in_transaction):
+            from flask import g, has_request_context
+            if has_request_context():
+                g.character_notes_committed_result = (expected, result)
+        # Vitals has its own narrow invocation proof. The adapter must also
+        # finish its ordinary live notifications before acknowledging this result.
+        if (native_vitals_invocation and _native_policies(self)
+                and type(self.state_store) is CharacterStateStore
+                and type(result) is CharacterStateRecord
+                and type(expected) is int and result.revision == expected + 1
+                and result.campaign_slug == current.definition.campaign_slug
+                and result.character_slug == current.definition.character_slug
+                and result.updated_by_user_id == kwargs.get("updated_by_user_id")
+                and type(result.state) is dict and type(result.state.get("vitals")) is dict
+                and type(result.state["vitals"].get("current_hp")) is int
+                and result.state["vitals"]["current_hp"] > 0
+                and not get_db().in_transaction):
+            from flask import g
+            g.character_vitals_committed_result = (expected, result)
+        if (native_resource_invocation and _native_policies(self)
+                and type(self.state_store) is CharacterStateStore
+                and type(result) is CharacterStateRecord
+                and type(expected) is int and result.revision == expected + 1
+                and result.campaign_slug == current.definition.campaign_slug
+                and result.character_slug == current.definition.character_slug
+                and result.updated_by_user_id == kwargs.get("updated_by_user_id")
+                and not get_db().in_transaction):
+            rows = result.state.get("resources") if type(result.state) is dict else None
+            matches = ([row for row in rows if type(row) is dict and row.get("id") == native_resource_id]
+                       if type(rows) is list else [])
+            # Shape only narrows acknowledgement; the native action owns authority/range.
+            if (len(matches) == 1 and type(matches[0].get("max")) is int and matches[0]["max"] > 0
+                    and type(matches[0].get("current")) is int
+                    and 0 <= matches[0]["current"] <= matches[0]["max"]):
+                from flask import g
+                g.character_resource_committed_result = (expected, native_resource_id, result)
+        if (native_inventory_receipt_invocation and _native_policies(self)
+                and _native_inventory_quantity_policies(self)
+                and type(self.state_store) is CharacterStateStore
+                and type(result) is CharacterStateRecord
+                and type(expected) is int and expected > 0
+                and type(result.revision) is int and result.revision == expected + 1
+                and type(result.updated_by_user_id) is int
+                and result.campaign_slug == current.definition.campaign_slug
+                and result.character_slug == current.definition.character_slug
+                and result.updated_by_user_id == kwargs.get("updated_by_user_id")
+                and not get_db().in_transaction):
+            rows = result.state.get("inventory") if type(result.state) is dict else None
+            matches = ([row for row in rows if type(row) is dict and row.get("id") == native_inventory_item_id]
+                       if type(rows) is list else [])
+            if (len(matches) == 1 and type(matches[0].get("quantity")) is int
+                    and matches[0]["quantity"] >= 0 and matches[0]["quantity"] == native_inventory_quantity):
+                from flask import g
+                # Historical owned commit proof; never current numeric/read authority.
+                g.character_inventory_committed_result = (
+                    expected, native_inventory_item_id, native_inventory_quantity, result)
+        return result
     return wrapped
 
 
 for _action_name in (
+    "normalize_legacy_state",
     "update_vitals", "update_xianxia_dying_rounds", "update_xianxia_active_state",
     "update_feature_state", "update_divine_avatar_form", "update_resource",
     "update_spell_slots", "flexible_casting", "use_spell_slot_item_action", "update_inventory_quantity", "update_item_uses", "item_spell_action", "use_item_action", "prepared_item_action", "artificer_assignment_action",
@@ -2341,3 +2800,78 @@ for _action_name in (
         CharacterStateService, _action_name,
         _committed_state_action(getattr(CharacterStateService, _action_name)),
     )
+
+
+# Trusted import-time declarations, before app construction or extensions.
+# Keyword defaults here are only native None/bool atoms; keep their values as
+# well as their dict identities so an in-place edit cannot be adopted later.
+_NATIVE_CHECKED_HP_METHODS = tuple(
+    (name, declaration, function, function.__code__, function.__defaults__,
+     function.__kwdefaults__, tuple((function.__kwdefaults__ or {}).items()),
+     function.__closure__, tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+    for name, declaration in tuple((name, vars(CharacterStateService)[name]) for name in (
+        "current_authority", "_require_field", "update_vitals", "_apply_vitals_update",
+        "_apply_final_hp_transition", "_replace_state", "state_store_connection"))
+        + (("_update_vitals_body", CharacterStateService.update_vitals.__wrapped__),)
+    for function in (declaration.__func__ if type(declaration) is staticmethod else declaration,)
+)
+
+
+_NATIVE_CHECKED_SLOT_METHODS = tuple(
+    (name, function, function.__code__, function.__defaults__, function.__kwdefaults__,
+     tuple((function.__kwdefaults__ or {}).items()), function.__closure__,
+     tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+    for name, function in tuple((name, vars(CharacterStateService)[name]) for name in (
+        "_require_resource", "update_spell_slots", "_apply_spell_slots_update"))
+        + (("_update_spell_slots_body", CharacterStateService.update_spell_slots.__wrapped__),)
+)
+
+
+_NATIVE_CHECKED_RESOURCE_METHODS = tuple(
+    (name, declaration, function, function.__code__, function.__defaults__,
+     function.__kwdefaults__, tuple((function.__kwdefaults__ or {}).items()),
+     function.__closure__, tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+    for name, declaration in tuple((name, vars(CharacterStateService)[name]) for name in (
+        "_require_resource", "update_resource", "_apply_resource_update", "_find_by_id"))
+        + (("_update_resource_body", CharacterStateService.update_resource.__wrapped__),)
+    for function in (declaration.__func__ if type(declaration) is staticmethod else declaration,)
+)
+
+
+_NATIVE_CHECKED_INVENTORY_QUANTITY_METHODS = tuple(
+    (name, declaration, function, function.__code__, function.__defaults__,
+     function.__kwdefaults__, tuple((function.__kwdefaults__ or {}).items()),
+     function.__closure__, tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+    for name, declaration in tuple((name, vars(CharacterStateService)[name]) for name in (
+        "update_inventory_quantity", "_apply_inventory_quantity_update", "_find_by_id"))
+        + (("_update_inventory_quantity_body", CharacterStateService.update_inventory_quantity.__wrapped__),)
+    for function in (declaration.__func__ if type(declaration) is staticmethod else declaration,)
+)
+
+
+_NATIVE_CHECKED_NOTES_METHODS = tuple(
+    (name, declaration, function, function.__code__, function.__defaults__,
+     function.__kwdefaults__, tuple((function.__kwdefaults__ or {}).items()),
+     function.__closure__, tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+    for name, declaration in tuple((name, vars(CharacterStateService)[name]) for name in (
+        "update_player_notes", "_apply_player_notes_update"))
+        + (("_update_player_notes_body", CharacterStateService.update_player_notes.__wrapped__),)
+    for function in (declaration.__func__ if type(declaration) is staticmethod else declaration,)
+)
+_NATIVE_CHECKED_NOTES_SANITIZER = (sanitize_rich_markdown, sanitize_rich_markdown.__code__)
+
+
+_NATIVE_CHECKED_REST_METHODS = tuple(
+    (name, declaration, function, function.__code__, function.__defaults__,
+     function.__kwdefaults__, tuple((function.__kwdefaults__ or {}).items()),
+     function.__closure__, tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
+    for name, declaration in tuple((name, vars(CharacterStateService)[name]) for name in (
+        "preview_rest", "_rest_preview_with_state", "apply_rest", "_require_rest_authority",
+        "_modeled_rest_state", "_collect_rest_changes", "_skipped_rest_targets",
+        "_rest_adjustments_from_state", "_rest_hit_dice_state", "_rest_item_use_rows",
+        "_qualified_item_hd_bonus", "_verified_hit_die_faces", "_verified_character_level",
+        "_hit_dice_authorized", "_should_reset_resource", "_reset_resource_value",
+        "_normalize_rest_type", "_rest_label", "_resource_value_text", "_spell_level_label"))
+        + (("_apply_rest_body", CharacterStateService.apply_rest.__wrapped__),)
+    for function in (declaration.__func__ if type(declaration) in (staticmethod, classmethod) else declaration,)
+)

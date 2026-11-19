@@ -758,8 +758,11 @@
         ) {
           continue;
         }
-        const label = Array.from(field.labels || []).map((item) => item.textContent.trim()).join(" ")
-          || field.getAttribute("aria-label") || field.name;
+        const label = Array.from(field.labels || []).map((item) => {
+          const copy = item.cloneNode(true);
+          for (const control of copy.querySelectorAll("input, textarea, select, button")) control.remove();
+          return copy.textContent.replace(/\s+/g, " ").trim();
+        }).filter(Boolean).join(" ") || field.getAttribute("aria-label") || field.name;
         const value = field instanceof HTMLInputElement && ["checkbox", "radio"].includes(field.type)
           ? (field.checked ? "Yes" : "No")
           : field instanceof HTMLSelectElement && field.multiple
@@ -769,7 +772,7 @@
       }
       drafts.push(...queuedDrafts);
       const section = document.createElement("section");
-      section.className = "card";
+      section.className = "card stack-form";
       section.setAttribute("aria-label", "Local values kept for copying");
       const heading = document.createElement("h2");
       heading.textContent = "Local values kept for copying";
@@ -782,7 +785,10 @@
         }
         seen.add(key);
         const label = document.createElement("label");
-        label.textContent = draft.label;
+        label.className = "field";
+        const title = document.createElement("span");
+        title.textContent = draft.label;
+        label.append(title);
         const copy = document.createElement("textarea");
         copy.dataset.characterLocalDraft = draft.name;
         copy.readOnly = true;

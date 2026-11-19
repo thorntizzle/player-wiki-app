@@ -366,6 +366,13 @@ def prepare_campaign_page_write(
     ):
         raise CampaignContentError("Overview wiki pages are deprecated. Choose a supported section.")
 
+    if normalized_section.casefold() == "mechanics":
+        from .prepared_counter_capability import validate_optional_counter_capability
+        try:
+            validate_optional_counter_capability(normalized_metadata)
+        except (ValueError, TypeError) as exc:
+            raise CampaignContentError(str(exc)) from exc
+
     page_payload = page_store.validate_page_upsert(
         campaign.slug,
         normalized_page_ref,

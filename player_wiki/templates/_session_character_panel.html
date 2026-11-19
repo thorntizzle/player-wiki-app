@@ -659,6 +659,9 @@
                   {% if card.species %}{{ card.species }}{% endif %}
                   {% if card.background %}{% if card.species %} | {% endif %}{{ card.background }}{% endif %}
                 </p>
+                {% if card.details_pending %}
+                  <p class="meta" data-character-details-pending="{{ card.slug }}">Sheet details are awaiting preparation.</p>
+                {% else %}
                 <p class="meta">HP {{ card.current_hp }} / {{ card.max_hp }}{% if card.temp_hp %} | Temp {{ card.temp_hp }}{% endif %}</p>
                 {% if card.resource_preview %}
                   <ul class="plain-list resource-preview-list">
@@ -669,6 +672,7 @@
                       </li>
                     {% endfor %}
                   </ul>
+                {% endif %}
                 {% endif %}
                 <div class="hero-actions">
                   <a class="{% if card.is_selected %}button-link{% else %}ghost-button{% endif %}" href="{{ card.href }}">

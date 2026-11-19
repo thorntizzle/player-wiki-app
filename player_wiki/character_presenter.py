@@ -35,7 +35,7 @@ from .character_mechanics_projection import (
     project_spell_action_state,
     resolve_projected_item_metadata,
 )
-from .character_models import CharacterRecord
+from .character_models import CharacterDefinition, CharacterRecord
 from .character_page_companion import blocks_page_companion_heuristics
 from .character_hit_dice import hit_dice_summary_from_state
 from .character_profile import (
@@ -269,6 +269,7 @@ DND_COMMON_PRESENTATION_FIELDS = (
     "hit_dice",
     "numeric_statuses",
     "historical_numeric_rows",
+    "projection_warnings",
     "hp_edit_allowed",
     "hit_dice_edit_allowed",
     "max_hp_raw",
@@ -500,9 +501,13 @@ def _presented_spell_remove_label(*, mode: str, is_cantrip: bool, is_prepared: b
 
 def present_character_directory(records: list[CharacterRecord]) -> list[dict[str, str]]:
     """Identity-only directory; mechanics and diagnostics belong to the opened sheet."""
+    return present_character_definition_directory([record.definition for record in records])
+
+
+def present_character_definition_directory(definitions: list[CharacterDefinition]) -> list[dict[str, str]]:
+    """The native identity labels shared by ordinary and prepared directories."""
     cards = []
-    for record in records:
-        definition = record.definition
+    for definition in definitions:
         profile = definition.profile
         class_level_text = profile_class_level_text(profile)
         species = str(profile.get("species") or "")
@@ -766,6 +771,23 @@ def present_dnd_character_section(
     )
 
 
+def present_prepared_dnd_character_section(campaign, record, *, section,
+        mechanics_projection, systems_service=None, campaign_page_records=None):
+    """Worker formatter for qualified arithmetic, using the actual record/state.
+
+    This accepts presentation inputs, never write authority. Native request
+    entry points continue acquiring their own ordinary mechanics projection.
+    """
+    from flask import has_request_context
+    if has_request_context() or section not in DND_SECTION_DEPENDENCY_MANIFEST:
+        raise ValueError("Prepared section formatting requires a worker scope")
+    if not is_dnd_5e_system(record.definition.system):
+        raise ValueError("Prepared section formatting requires a DND character")
+    return _present_character_detail(campaign, record, dnd_scope=section,
+        include_player_notes_section=False, systems_service=systems_service,
+        campaign_page_records=campaign_page_records, _prepared_projection=mechanics_projection)
+
+
 def present_dnd_character_section_counts(
     campaign: Campaign,
     record: CharacterRecord,
@@ -773,9 +795,25 @@ def present_dnd_character_section_counts(
     systems_service: Any | None = None,
     campaign_page_records: list[Any] | None = None,
 ) -> dict[str, int]:
+    mechanics_projection = _build_dnd_character_section_counts_projection(
+        campaign, record, systems_service=systems_service,
+        campaign_page_records=campaign_page_records,
+    )
+    return _dnd_character_section_counts_from_projection(
+        campaign, mechanics_projection, systems_service=systems_service,
+    )
+
+
+def _build_dnd_character_section_counts_projection(
+    campaign: Campaign,
+    record: CharacterRecord,
+    *,
+    systems_service: Any | None,
+    campaign_page_records: list[Any] | None,
+) -> dict[str, Any]:
     if not is_dnd_5e_system(record.definition.system):
         raise ValueError("DND section counts are available only for DND-5E characters.")
-    mechanics_projection = build_character_mechanics_projection(
+    return build_character_mechanics_projection(
         campaign=campaign,
         definition=record.definition,
         state=record.state_record.state or {},
@@ -803,6 +841,14 @@ def present_dnd_character_section_counts(
             }
         ),
     )
+
+
+def _dnd_character_section_counts_from_projection(
+    campaign: Campaign,
+    mechanics_projection: dict[str, Any],
+    *,
+    systems_service: Any | None,
+) -> dict[str, int]:
     definition = mechanics_projection["definition"]
     state = mechanics_projection["state"]
     stats = dict(definition.stats or {})
@@ -1289,8 +1335,41 @@ def _count_top_level_feature_entries(
     )
 
 
+def _is_empty_import_metadata_feature(feature):
+    """Recognize a closed parser heading; unknown content stays visible."""
+    if type(feature) is not dict or set(feature) - {
+        "id", "name", "category", "source", "description_markdown",
+        "activation_type", "authority_status", "mechanics_suppressed",
+    }:
+        return False
+    name, identity = feature.get("name"), feature.get("id")
+    if type(name) is not str or type(identity) is not str:
+        return False
+    if any(type(feature.get(key, "")) is not str or feature.get(key, "").strip()
+           for key in ("description_markdown", "source")):
+        return False
+    activation = feature.get("activation_type", "passive")
+    if type(activation) is not str or activation not in {
+        "", "passive", "action", "bonus_action", "reaction", "special",
+    }:
+        return False
+    if ("authority_status" in feature and type(feature["authority_status"]) is not str
+            or "mechanics_suppressed" in feature and type(feature["mechanics_suppressed"]) is not bool):
+        return False
+    from .character_importer import is_standalone_metadata_feature
+    from .repository import slugify
+    if not is_standalone_metadata_feature(name):
+        return False
+    category = feature.get("category")
+    prefix = "feats" if category == "feat" else "actions" if category == "class_feature" else ""
+    return bool(prefix and re.fullmatch(
+        re.escape(prefix + "-" + slugify(name)) + r"-[1-9][0-9]*", identity))
+
+
 def hide_noncontributing_feature(feature, parent_facet=None, current_value=None):
     """Hide proved history/redundancy, not passive rules or temporary unavailability."""
+    if _is_empty_import_metadata_feature(feature):
+        return True
     if parent_facet and (parent_facet.get("historical_only") or parent_facet.get("parent_summary")):
         return True
     if _suppressed_activated_feature(feature) and feature.get("authority_status") == "REPLACED":
@@ -1492,6 +1571,7 @@ def _present_character_detail(
     systems_service: Any | None = None,
     campaign_page_records: list[Any] | None = None,
     dnd_scope: str | None = None,
+    _prepared_projection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scope_dependency = (
         DND_SECTION_DEPENDENCY_MANIFEST[dnd_scope]
@@ -1516,7 +1596,13 @@ def _present_character_detail(
                 "derivation_components": scope_dependency.derivation_components,
             }
         )
-    mechanics_projection = build_character_mechanics_projection(**projection_kwargs)
+    if _prepared_projection is not None:
+        from flask import has_request_context
+        if has_request_context():
+            raise ValueError("Prepared arithmetic cannot replace native request qualification")
+        mechanics_projection = _prepared_projection
+    else:
+        mechanics_projection = build_character_mechanics_projection(**projection_kwargs)
     definition = mechanics_projection["definition"]
     state = mechanics_projection["state"]
     full_presentation = scope_dependency is None
@@ -1562,10 +1648,15 @@ def _present_character_detail(
             row = source_authority.resource_status(kind, stable_id)
         else:
             row = source_authority.field_status(path)
+        if not resource and path in mechanics_projection.get("display_numeric_statuses", {}):
+            return deepcopy(mechanics_projection["display_numeric_statuses"][path])
         status = "NEEDS ATTENTION" if row.status == "CONFLICT" else (
             "NEEDS REPAIR" if not row.is_effective else row.status
         )
-        return {"status": status, "raw": row.raw, "effective": row.effective,
+        effective = row.effective
+        if not resource and row.is_effective:
+            effective = mechanics_projection.get("display_numeric_values", {}).get(path, effective)
+        return {"status": status, "raw": row.raw, "effective": deepcopy(effective),
                 "needs_repair": not row.is_effective}
 
     def numeric_display(path: str, effective: Any, raw: Any, *, signed: bool = False) -> str:
@@ -1580,27 +1671,8 @@ def _present_character_detail(
         for row in (*getattr(source_authority, "field_statuses", ()),
                     *getattr(source_authority, "resource_statuses", ()))
     }
-    historical_numeric_rows = []
-    for path, status in sorted(numeric_statuses.items()):
-        if path.startswith("resource:") and path.split(":", 1)[1] in retired_tracker_ids:
-            continue
-        if not status["needs_repair"]:
-            continue
-        raw = status["raw"]
-        if isinstance(raw, dict):
-            summary = ", ".join(
-                f"{key} {raw[key]}" for key in
-                ("score", "bonus", "proficiency_level", "current", "max", "reset_on")
-                if raw.get(key) is not None
-            ) or "recorded row"
-        elif raw is None:
-            summary = "no recorded value"
-        else:
-            summary = str(raw)
-        historical_numeric_rows.append({
-            "label": path.replace("stats.", "").replace("_", " "),
-            "raw": summary[:160], "status": status["status"],
-        })
+    from .character_numeric_presentation import historical_numeric_rows as render_numeric_history
+    historical_numeric_rows = render_numeric_history(numeric_statuses, retired_tracker_ids)
     profile = dict(definition.profile or {})
     is_xianxia_character = bool(mechanics_projection.get("is_xianxia_character"))
     hit_dice = (
@@ -1879,7 +1951,7 @@ def _present_character_detail(
     native_choice_accounting = build_spellcasting and has_native_grants(record.definition)
     # Use the rebuilt authority, never a copied/imported projection field.
     native_choice_ledger = (
-        source_authority.spell_choice_ledger
+        mechanics_projection.get("display_spell_choice_ledger", source_authority.spell_choice_ledger)
         if native_choice_accounting and source_authority is not None
         else {"choices": [], "pools": []}
     )

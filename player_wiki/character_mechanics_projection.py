@@ -469,6 +469,7 @@ def build_effective_character_values(
     selected_catalogs: frozenset[str],
     selected_derivation_components: frozenset[str],
     _failure_diagnostics: _CharacterProjectionDiagnostics | None = None,
+    _prepare_avatar: bool = False,
 ) -> dict[str, Any]:
     """Derive read-only effective values from durable inputs and approved sources.
 
@@ -489,7 +490,7 @@ def build_effective_character_values(
         )
         activation_warnings = list(activation_warnings) + list(legacy_warnings)
     normalization_page_records = _normalization_page_records(campaign_page_records, campaign=campaign)
-    def qualify_sources():
+    def qualify_sources(_complete_phase_pages=False):
         source_authority = None
         if activated and not is_xianxia_system(projected_definition.system):
             try:
@@ -521,6 +522,7 @@ def build_effective_character_values(
                 verified_manual_actions=tuple(verified_manual_actions),
                 verified_numeric_actions=tuple(verified_numeric_actions),
                 state_revision=state_revision,
+                **({"_canonical_phase_pages": True} if _complete_phase_pages else {}),
             )
         return projected_definition, list(activation_warnings), source_authority
 
@@ -529,11 +531,17 @@ def build_effective_character_values(
         systems_service,
         (definition, projected_definition, state, state_revision, normalization_page_records),
         qualify_sources,
+        prepare_pages=True,
     )
     source_warnings = ([{"code": code, "message": message}
                         for code, message in source_authority.warnings]
                        if source_authority is not None else [])
     authority_input_definition = projected_definition
+    original_source_authority = source_authority
+    if _prepare_avatar:
+        from flask import has_request_context
+        if has_request_context():
+            raise ValueError("Avatar numeric preparation requires a worker context")
     projected_state = deepcopy(state or {})
     projection_warnings: list[dict[str, str]] = list(activation_warnings) + source_warnings
     scoped_item_catalog: dict[str, Any] | None = None
@@ -703,6 +711,26 @@ def build_effective_character_values(
                 }
             )
 
+    avatar_preparation_basis = None
+    from .divine_avatar_forms import qualified_divine_avatar_capability
+    if (_prepare_avatar and original_source_authority is not None
+            and qualified_divine_avatar_capability(authority_input_definition, original_source_authority)):
+        # This is a real durable binding against the unchanged actual input,
+        # captured before current-state numeric binding can consume its recipe.
+        durable_candidate = deepcopy(projected_definition)
+        durable_authority = original_source_authority.bind_projected_numbers(
+            durable_candidate, item_catalog=scoped_item_catalog,
+            systems_service=systems_service, campaign_page_records=normalization_page_records,
+            input_definition=authority_input_definition, input_state=state, formula_scope="durable")
+        avatar_preparation_basis = {
+            "definition": authority_input_definition,
+            "normalized_definition": deepcopy(projected_definition),
+            "authority": original_source_authority,
+            "durable_definition": durable_authority.suppress_unknown_numbers(
+                durable_candidate, item_catalog=scoped_item_catalog),
+            "durable_authority": durable_authority,
+            "spell_catalog": scoped_spell_catalog,
+        }
     transient_effects: dict[str, Any] = {}
     if "divine_avatar" in selected_components:
         try:
@@ -781,6 +809,7 @@ def build_effective_character_values(
         "item_catalog": scoped_item_catalog,
         "campaign_page_records": normalization_page_records,
         "transient_effects": transient_effects,
+        "_avatar_preparation_basis": avatar_preparation_basis,
     }
 
 
@@ -789,6 +818,7 @@ def build_character_numeric_projection(
     state_revision: int | None, systems_service: Any | None = None,
     campaign_page_records: list[Any] | None = None,
     _failure_diagnostics: _CharacterProjectionDiagnostics | None = None,
+    _prepare_avatar: bool = False,
 ) -> dict[str, Any]:
     """Use the full numeric recipe without constructing display-only outputs.
 
@@ -805,6 +835,7 @@ def build_character_numeric_projection(
         selected_catalogs=FULL_CHARACTER_MECHANICS_CATALOGS,
         selected_derivation_components=FULL_DND_DERIVATION_COMPONENTS,
         _failure_diagnostics=_failure_diagnostics,
+        _prepare_avatar=_prepare_avatar,
     )
 
 
@@ -821,6 +852,7 @@ def build_character_mechanics_projection(
     derivation_components: frozenset[str] | None = None,
     include_assignment_observations: bool = False,
     _failure_diagnostics: _CharacterProjectionDiagnostics | None = None,
+    _prepare_avatar: bool = False,
 ) -> dict[str, Any]:
     from .committed_publication import active
     if (source_active(systems_service) and systems_service is not None
@@ -874,10 +906,29 @@ def build_character_mechanics_projection(
         selected_catalogs=selected_catalogs,
         selected_derivation_components=selected_derivation_components,
         _failure_diagnostics=_failure_diagnostics,
+        _prepare_avatar=_prepare_avatar,
     )
+    return _finish_character_mechanics_projection(
+        campaign=campaign, definition=definition, state=state,
+        systems_service=systems_service, selected_components=selected_components,
+        selected_derivation_components=selected_derivation_components,
+        include_assignment_observations=include_assignment_observations,
+        effective_values=effective_values,
+    )
+
+
+def _finish_character_mechanics_projection(
+    *, campaign, definition, state, systems_service, selected_components,
+    selected_derivation_components, include_assignment_observations, effective_values,
+):
     projected_definition = effective_values["definition"]
     projected_state = effective_values["state"]
     projection_warnings = effective_values["projection_warnings"]
+    preparation_basis = effective_values.get("_avatar_preparation_basis")
+    if preparation_basis is not None:
+        # Worker variants run this finishing stage once each. Preserve its
+        # input warnings before appending scoped item/property/numeric warnings.
+        preparation_basis["pre_finish_projection_warnings"] = deepcopy(projection_warnings)
     source_authority = effective_values["source_authority"]
     from .character_infusion_recipes import view as recipe_view
     artificer_recipes = recipe_view(effective_values["source_authority_definition"], state,
@@ -1065,6 +1116,8 @@ def build_character_mechanics_projection(
         "definition": projected_definition,
         "state": projected_state,
         "is_xianxia_character": is_xianxia_character,
+        "_avatar_preparation_basis": effective_values.get("_avatar_preparation_basis"),
+        "_avatar_item_catalog": effective_values.get("item_catalog") if effective_values.get("_avatar_preparation_basis") else None,
         "inventory_lookup": inventory_lookup,
         "equipment_catalog_lookup": equipment_catalog_lookup,
         "arcane_armor_state": arcane_armor_state,
@@ -1088,6 +1141,75 @@ def build_character_mechanics_projection(
         "source_authority_identity": source_authority.identity if source_authority is not None else "",
         "xianxia": xianxia_projection,
     }
+
+
+def _avatar_refusal(stage, **details):
+    print(__import__("json").dumps({"event": "avatar_variant_refusal", "stage": stage, **details}), flush=True)
+    return None
+
+
+def prepare_avatar_numeric_projections(*, campaign, record, projection, systems_service,
+        campaign_page_records, components, derivation_components,
+        include_assignment_observations=True, allow_scoped_aggregate_downgrade=False):
+    """Calculate detached display variants from one actual qualified baseline."""
+    from flask import has_request_context
+    from .divine_avatar_forms import (qualified_divine_avatar_capability,
+        divine_avatar_activation_kind, _mourning_transient_effects)
+    if has_request_context():
+        raise ValueError("Avatar numeric variants require worker preparation")
+    basis = projection.get("_avatar_preparation_basis")
+    state = record.state_record.state
+    if type(basis) is not dict or divine_avatar_activation_kind(state) not in {"inactive", "active"}:
+        return _avatar_refusal("basis_or_activation", components=sorted(components))
+    capability = qualified_divine_avatar_capability(basis["definition"], basis["authority"])
+    authority = basis["durable_authority"]
+    maximum = authority.field_status("stats.max_hp")
+    if not capability or not maximum.is_effective or type(maximum.effective) is not int or maximum.effective <= 0:
+        return _avatar_refusal("capability_or_max_hp", components=sorted(components))
+    outputs = {}
+    for kind, effects in (("inactive", {}), ("active", _mourning_transient_effects())):
+        direct_effects = effects if "divine_avatar" in components else {}
+        candidate = deepcopy(basis["normalized_definition"])
+        if direct_effects:
+            # Retained item observations require the actual canonical custody
+            # frame, not the already suppressed durable display projection.
+            candidate = project_definition_with_transient_effects(
+                deepcopy(basis["definition"]), direct_effects, derivation_components=derivation_components,
+                item_catalog=projection.get("_avatar_item_catalog"), spell_catalog=basis["spell_catalog"],
+                systems_service=systems_service, campaign_page_records=campaign_page_records,
+                source_authority=authority)
+        candidate.spellcasting = authority.annotate_spellcasting(
+            dict(candidate.spellcasting or {}), definition=record.definition)
+        display = basis["authority"].avatar_scoped_display_numbers(
+            candidate, input_definition=basis["definition"], input_state=state,
+            baseline_authority=authority, kind=kind,
+            allow_scoped_aggregate_downgrade=allow_scoped_aggregate_downgrade,
+            item_catalog=projection.get("_avatar_item_catalog"), systems_service=systems_service,
+            campaign_page_records=campaign_page_records)
+        if display is None:
+            return _avatar_refusal("scoped_display", kind=kind, components=sorted(components))
+        candidate, numeric_values, numeric_statuses = display
+        if kind == "active" and candidate.stats.get("ability_scores", {}).get("wis", {}).get("score") != 26:
+            return _avatar_refusal("active_wisdom", kind=kind, components=sorted(components))
+        values = {
+            "definition": candidate, "state": deepcopy(projection["state"]),
+            "projection_warnings": deepcopy(basis["pre_finish_projection_warnings"]),
+            "source_authority": authority, "source_authority_definition": basis["definition"],
+            "item_catalog": projection.get("_avatar_item_catalog"),
+            "campaign_page_records": campaign_page_records, "transient_effects": direct_effects,
+        }
+        result = _finish_character_mechanics_projection(
+            campaign=campaign, definition=record.definition, state=state,
+            systems_service=systems_service, selected_components=frozenset(components),
+            selected_derivation_components=frozenset(derivation_components),
+            include_assignment_observations=include_assignment_observations, effective_values=values)
+        result["display_numeric_values"] = numeric_values
+        result["display_numeric_statuses"] = numeric_statuses
+        result["display_spell_choice_ledger"] = authority.avatar_spell_allowance_display(
+            basis["definition"], state, candidate, systems_service=systems_service)
+        outputs[kind] = result
+    return {"schema_version": 1, **capability, "max_hp": maximum.effective,
+            "projections": outputs}
 
 
 def validate_divine_avatar_proposed_state_projection(

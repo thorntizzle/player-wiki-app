@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping
@@ -38,11 +39,37 @@ def _run_git_command(base_dir: Path, *arguments: str) -> str | None:
     return value or None
 
 
+def is_canonical_git_sha(value: Any) -> bool:
+    """Full lowercase Git object identity, including SHA-256 repositories."""
+    return (type(value) is str and len(value) in (40, 64)
+            and re.fullmatch(r"[0-9a-f]+", value) is not None
+            and value != "0" * len(value))
+
+
 def resolve_git_sha(base_dir: Path) -> str:
-    override = os.getenv("PLAYER_WIKI_GIT_SHA", "").strip()
+    override = os.getenv("PLAYER_WIKI_GIT_SHA", "").strip().lower()
     if override:
-        return override
-    return _run_git_command(base_dir, "rev-parse", "--short=12", "HEAD") or "unknown"
+        # Full build metadata is a trusted assertion even in images without
+        # .git. Abbreviations need actual unique local object/commit evidence;
+        # neither revision expressions nor matching HEAD prefixes suffice.
+        if re.fullmatch(r"[0-9a-f]{4,64}", override) is None:
+            return "unknown"
+        object_format = _run_git_command(base_dir, "rev-parse", "--show-object-format")
+        full_length = {"sha1": 40, "sha256": 64}.get(object_format)
+        if full_length is None:
+            return override if is_canonical_git_sha(override) else "unknown"
+        if len(override) == full_length:
+            return override if is_canonical_git_sha(override) else "unknown"
+        if len(override) > full_length:
+            return "unknown"
+        matches = _run_git_command(base_dir, "rev-parse", "--disambiguate=" + override)
+        if not is_canonical_git_sha(matches):
+            return "unknown"
+        if _run_git_command(base_dir, "cat-file", "-t", matches) != "commit":
+            return "unknown"
+        return matches
+    resolved = _run_git_command(base_dir, "rev-parse", "--verify", "HEAD^{commit}")
+    return resolved if is_canonical_git_sha(resolved) else "unknown"
 
 
 def resolve_git_dirty(base_dir: Path) -> bool:
@@ -58,15 +85,19 @@ def resolve_git_dirty(base_dir: Path) -> bool:
     return bool(status_output)
 
 
-def resolve_build_id(base_dir: Path) -> str:
+def resolve_build_id(base_dir: Path, *, git_sha: str | None = None,
+                     git_dirty: bool | None = None) -> str:
     override = os.getenv("PLAYER_WIKI_BUILD_ID", "").strip()
     if override:
         return override
 
-    git_sha = resolve_git_sha(base_dir)
+    if git_sha is None:
+        git_sha = resolve_git_sha(base_dir)
     if git_sha == "unknown":
         return "unknown"
-    if resolve_git_dirty(base_dir):
+    if git_dirty is None:
+        git_dirty = resolve_git_dirty(base_dir)
+    if git_dirty:
         return f"{git_sha}-dirty"
     return git_sha
 

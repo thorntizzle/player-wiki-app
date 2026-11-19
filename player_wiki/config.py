@@ -49,6 +49,13 @@ class Config:
     DEBUG = APP_ENV == "development"
     TESTING = APP_ENV == "testing"
     LIVE_DIAGNOSTICS = env_bool("PLAYER_WIKI_LIVE_DIAGNOSTICS", False)
+    PREPARED_CHARACTER_READS = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_READS", False)
+    PREPARED_CHARACTER_WORKER = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_WORKER", False)
+    PREPARED_CHARACTER_WRITES = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_WRITES", False)
+    PREPARED_CHARACTER_CAMPAIGNS = tuple(value.strip() for value in
+        os.getenv("PLAYER_WIKI_PREPARED_CHARACTER_CAMPAIGNS", "").split(",") if value.strip())
+    PREPARED_CHARACTER_SLUGS = tuple(value.strip() for value in
+        os.getenv("PLAYER_WIKI_PREPARED_CHARACTER_SLUGS", "").split(",") if value.strip())
     REQUEST_TRAIL_ENABLED = env_bool("PLAYER_WIKI_REQUEST_TRAIL_ENABLED", False)
     INCIDENT_DIAGNOSTICS_ENABLED = env_bool("PLAYER_WIKI_INCIDENT_DIAGNOSTICS_ENABLED", True)
     REQUEST_SLOW_LOG_THRESHOLD_MS = env_float(
@@ -72,7 +79,7 @@ class Config:
     APP_VERSION = read_app_version(BASE_DIR)
     APP_GIT_SHA = resolve_git_sha(BASE_DIR)
     APP_GIT_DIRTY = resolve_git_dirty(BASE_DIR)
-    APP_BUILD_ID = resolve_build_id(BASE_DIR)
+    APP_BUILD_ID = resolve_build_id(BASE_DIR, git_sha=APP_GIT_SHA, git_dirty=APP_GIT_DIRTY)
     APP_RUNTIME = resolve_runtime()
     APP_INSTANCE_NAME = resolve_instance_name()
     CAMPAIGNS_DIR = Path(os.getenv("PLAYER_WIKI_CAMPAIGNS_DIR", str(BASE_DIR / "campaigns")))

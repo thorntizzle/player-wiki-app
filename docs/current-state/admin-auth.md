@@ -38,6 +38,16 @@ Last updated: 2026-10-02
 - Only admins can set `private`.
 - Current Linden Pass defaults are campaign/wiki `public`, systems/session/combat `players`, and DM Content/characters `dm`.
 - Campaign system policy can override unconfigured per-scope defaults before SQLite visibility rows exist.
+- GET/HEAD campaign source checks repeat the ordinary config, complete page
+  proof and redirect interpretation in their existing snapshot and error order.
+  Equal database observations do not substitute for these producers. Actor
+  permissions, membership, assignment, visibility, audiences and View As remain
+  separate fresh evaluations. Reconstruction scopes retain their complete
+  repository witness; no request-local positive source-facts memo is used.
+  Configuring SQLite hooks through the connection facade, or obtaining its raw
+  handle through a cursor or facade attribute, conservatively disables native
+  optimizations for that handle; delegation and callback evaluation remain on the
+  ordinary path. Native internal unwrapping retains its explicit stock recipe.
 
 ## Admin Contract
 

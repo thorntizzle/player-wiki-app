@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime
@@ -18,6 +19,7 @@ from pathlib import Path
 from uuid import uuid4
 from functools import lru_cache, wraps
 from contextvars import ContextVar
+from types import FunctionType, ModuleType
 
 import yaml
 from flask import has_app_context, has_request_context, request
@@ -424,7 +426,14 @@ def _page_row_facts(campaign_slug, *, connection=None):
 
 
 def _page_batch_supported(campaign_slug, connection):
-    if (not has_request_context() or request.method not in {"GET", "HEAD"}
+    if not has_request_context():
+        return False
+    rest_post = (request.method == "POST" and request.endpoint == "character_session_rest"
+                 and (request.view_args or {}).get("rest_type") == "long")
+    equipment_post = (request.method == "POST"
+                      and request.endpoint == "character_equipment_state_update")
+    native_read_post = rest_post or equipment_post
+    if (request.method not in {"GET", "HEAD"} and not native_read_post
             or type(campaign_slug) is not str
             or any(globals()[name] is not provider for name, provider in _PAGE_BATCH_PROVIDERS)
             or any(getattr(module, name) is not provider
@@ -432,16 +441,21 @@ def _page_batch_supported(campaign_slug, connection):
             or not _page_batch_yaml_policy_matches()
             or not _page_batch_ordinary_config_cache()):
         return False
+    # These native POST prefixes may batch only their existing lexical read snapshot.
+    # A writer or changed snapshot retains the ordinary point-read path.
+    if native_read_post and not _snapshot_owner_current(_read_snapshot_owner.get(), connection):
+        return False
     return _page_batch_connection_supported(connection)
 
 
 def _page_batch_connection_supported(connection):
     if type(connection) is _InstrumentedConnection:
-        if (set(vars(connection)) != {"_connection"}
+        if (not _page_mapper_db._stock_facade_declarations()
+                or set(vars(connection)) != {"_connection"}
                 or any(getattr(_InstrumentedConnection, name) is not provider
                        for name, provider in _PAGE_BATCH_CONNECTION_PROVIDERS)):
             return False
-        raw = connection._connection
+        raw = object.__getattribute__(connection, "_connection")
     else:
         raw = connection
     return (type(raw) is sqlite3.Connection and raw.row_factory is sqlite3.Row
@@ -687,17 +701,17 @@ _MAPPER_OWNER_ACTIVE = _MAPPER_OWNER_NAMESPACE.get("active") if _MAPPER_OWNER_RE
 _MAPPER_CONNECTION_TYPE = _InstrumentedConnection
 _MAPPER_CURSOR_TYPE = _InstrumentedCursor
 _MAPPER_CONNECTION_RECIPE = _capture_class_recipe(
-    _InstrumentedConnection, functions=("__init__", "execute", "cursor", "__getattr__"),
-    inherited=("__new__", "__setattr__", "__getattribute__"),
+    _InstrumentedConnection, functions=("__init__", "execute", "cursor", "__getattr__", "__getattribute__"),
+    inherited=("__new__", "__setattr__"),
     absent=("_connection", "in_transaction", "total_changes"), getsets=("__dict__",),
 )
 _MAPPER_CURSOR_RECIPE = _capture_class_recipe(
-    _InstrumentedCursor, functions=("__init__", "execute", "__getattr__"),
-    inherited=("__new__", "__setattr__", "__getattribute__"),
+    _InstrumentedCursor, functions=("__init__", "execute", "__getattr__", "__getattribute__"),
+    inherited=("__new__", "__setattr__"),
     absent=("_cursor", "fetchone", "fetchall"), getsets=("__dict__",),
 )
 _PAGE_BATCH_CONNECTION_PROVIDERS = tuple((name, getattr(_InstrumentedConnection, name))
-                                        for name in ("execute", "cursor", "__getattr__"))
+                                        for name in ("execute", "cursor", "__getattr__", "__getattribute__"))
 _PAGE_BATCH_SQLITE_ADAPTERS = tuple(sqlite3.adapters.items())
 _PAGE_BATCH_SQLITE_CONVERTERS = tuple(sqlite3.converters.items())
 _PAGE_BATCH_GET_DB = get_db
@@ -708,6 +722,10 @@ from . import campaign_page_refresh as _page_batch_refresh
 
 _PAGE_BATCH_EXTERNAL_PROVIDERS = tuple(
     (module, name, getattr(module, name)) for module, names in (
+        (_page_mapper_db, ("_connection_handle", "_cursor_handle", "_cursor_connection_owner", "_stock_connection", "_stock_cursor",
+                           "_stock_declaration", "_stock_facade_declarations",
+                           "_source_read_function_registrar", "_SOURCE_READ_FUNCTIONS", "_SOURCE_READ_FUNCTION_ROWS",
+                           "_stock_handle_access", "_STOCK_CONNECTION_ACCESS", "_STOCK_CURSOR_ACCESS")),
         (_page_batch_source_store, ("_validate_config_payload", "_decode_mapping", "_load_committed_yaml",
                                     "_parse_yaml_bytes_uncached", "_yaml_mapping_cache_charge")),
         (_page_batch_repository, ("parse_frontmatter",)),
@@ -738,6 +756,117 @@ def _page_batch_yaml_policy_matches():
                     or any(old is not new for old, new in zip(items, current_value))):
                 return False
     return True
+
+
+# This entry is private to SourceReadPhase's complete basis observations. Its
+# finite declarations are captured at ordinary module import, before extensions.
+from . import character_source_reads as _phase_page_reads
+from . import pure_observations as _phase_page_observations
+
+_PHASE_PAGE_OWNER = _phase_page_reads.SourceReadOwner
+_PHASE_PAGE_OWNER_RECIPE = _capture_class_recipe(
+    _PHASE_PAGE_OWNER, functions=("__init__", "require_live"),
+    inherited=("__new__", "__getattribute__", "__setattr__"),
+    absent=("__getattr__", "connection", "campaign_slug", "_reserved", "_owned_transaction_active",
+            "_open", "_failed", "_write_started", "_reserved_changes"),
+    getsets=("__dict__",),
+)
+
+
+def _phase_page_function_state(function):
+    """Direct code/default/closure bindings for this fixed provider set only."""
+    if type(function) is not FunctionType:
+        return None
+    defaults, keywords = function.__defaults__, function.__kwdefaults__
+    if ((defaults is not None and type(defaults) is not tuple)
+            or (keywords is not None and type(keywords) is not dict)):
+        return None
+    try:
+        cells = tuple(cell.cell_contents for cell in function.__closure__ or ())
+    except ValueError:
+        return None
+    return (function.__code__, defaults, tuple((keywords or {}).items()), cells)
+
+
+_PHASE_PAGE_BINDINGS = (
+    tuple((globals(), name) for name, _provider in _PAGE_BATCH_PROVIDERS)
+    + tuple((vars(module), name) for module, name, provider in _PAGE_BATCH_EXTERNAL_PROVIDERS
+            if type(provider) is FunctionType)
+    + tuple((globals(), name) for name in (
+        "_batch_page_facts", "_validated_config_parts", "_page_row_facts",
+        "_snapshot_connection_supported", "_page_batch_yaml_policy_matches",
+        "_page_batch_ordinary_config_cache", "get_db"))
+    + tuple((vars(_page_batch_source_store), name) for name in (
+        "_validated_character_dir", "normalize_system_code"))
+    + ((vars(_phase_page_observations), "load_yaml_text"),
+       (vars(_phase_page_reads), "_require_app_connection"),
+       (vars(_PHASE_PAGE_OWNER), "__init__"),
+       (vars(_PHASE_PAGE_OWNER), "require_live"))
+)
+_PHASE_PAGE_FUNCTIONS = tuple(
+    (namespace, name, namespace[name], _phase_page_function_state(namespace[name]))
+    for namespace, name in _PHASE_PAGE_BINDINGS
+)
+# read_snapshot's wrapped function is an actual reached provider too. Keep this
+# one declared decorator layer; do not discover a transitive callback graph.
+_PHASE_PAGE_FUNCTIONS += tuple(
+    (vars(function), "__wrapped__", vars(function)["__wrapped__"],
+     _phase_page_function_state(vars(function)["__wrapped__"]))
+    for _namespace, _name, function, _state in _PHASE_PAGE_FUNCTIONS
+    if type(function) is FunctionType and "__wrapped__" in vars(function)
+)
+_PHASE_PAGE_MODULES = tuple((module.__name__, module) for module in (
+    _page_batch_source_store, _phase_page_reads, _phase_page_observations,
+))
+
+
+def _source_phase_page_row_facts(owner, campaign_slug, *, connection, config_source, settings):
+    """None declines before batch work; [] is a completed empty observation."""
+    if (type(_phase_page_reads) is not ModuleType
+            or vars(_phase_page_reads).get("SourceReadOwner") is not _PHASE_PAGE_OWNER
+            or type(owner) is not _PHASE_PAGE_OWNER
+            or not _class_recipe_matches(_PHASE_PAGE_OWNER_RECIPE)
+            or type(sys.modules) is not dict
+            or any(sys.modules.get(name) is not module for name, module in _PHASE_PAGE_MODULES)
+            or any(globals().get(name) is not provider for name, provider in _PAGE_BATCH_PROVIDERS)
+            or any(type(module) is not ModuleType or vars(module).get(name) is not provider
+                   for module, name, provider in _PAGE_BATCH_EXTERNAL_PROVIDERS)):
+        return None
+    for namespace, name, function, expected in _PHASE_PAGE_FUNCTIONS:
+        if namespace.get(name) is not function or expected is None:
+            return None
+        actual = _phase_page_function_state(function)
+        if (actual is None or actual[0] is not expected[0] or actual[1] is not expected[1]
+                or len(actual[2]) != len(expected[2]) or len(actual[3]) != len(expected[3])
+                or any(k is not old_k or v is not old_v
+                       for (k, v), (old_k, old_v) in zip(actual[2], expected[2]))
+                or any(value is not old for value, old in zip(actual[3], expected[3]))):
+            return None
+    if (not _page_batch_yaml_policy_matches() or not _snapshot_connection_supported(connection)
+            or get_db is not _PAGE_BATCH_GET_DB or _page_mapper_db.get_db is not _PAGE_BATCH_GET_DB
+            or not has_app_context() or type(campaign_slug) is not str
+            or "require_live" in vars(owner) or owner.connection is not connection
+            or type(owner.campaign_slug) is not str or owner.campaign_slug != campaign_slug
+            or not connection.in_transaction
+            or not (owner._reserved is True or owner._owned_transaction_active is True)):
+        return None
+    # Valid also before owner._phase is assigned and after phase.invalidate().
+    # require_live proves the exact app connection and reservation/write state.
+    owner.require_live()
+    if has_request_context():
+        if not _page_batch_ordinary_config_cache():
+            return None
+    else:
+        if type(config_source) is not dict or type(settings) is not dict:
+            return None
+        raw = config_source.get("primary_bytes")
+        if (type(raw) is not bytes
+                or _page_batch_source_store._yaml_mapping_cache_charge(raw, settings) is None):
+            return None
+    refs = connection.execute(
+        "SELECT object_ref FROM committed_source_current WHERE campaign_slug=? AND object_kind='page'",
+        (campaign_slug,)).fetchall()
+    return _batch_page_facts(campaign_slug, connection, refs, include_sources=True)
 
 
 def revision(campaign_slug, kind, ref="", *, connection=None):

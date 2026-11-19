@@ -45,8 +45,16 @@ Last updated: 2026-10-19
   cleared by the owning Systems mutation paths.
 - Shared committed page proofs reuse bounded pure projection construction,
   while each use still proves current source and projection rows. Pure HTML
-  sanitation can reuse exact text under the same policy across HTTP requests;
-  it does not reuse character values or authority. Ordinary character reads
+  sanitation can reuse exact text under the same policy across HTTP requests.
+  In the isolated prepared-read prototype, each normal native compilation also
+  explicitly enables that bounded pure-string cache through its closing source
+  checks, then restores its prior enablement on every exit. It retains the
+  existing 8,192-entry / 16 MiB / 128 * 1024 characters per-value limits and
+  complete current
+  sanitizer-policy key. Preparation keeps fresh row interpretation, source and
+  live-state checks; no Cleaner, mutable model, character value or authority is
+  reused. Other nonrequest operations keep their ordinary uncached behavior.
+  Ordinary character reads
   also avoid filesystem mirror diagnostics; the diagnostic consumer observes
   those mirrors on demand. The Flask character roster is an identity directory:
   name, class/level, species, background, search and sheet links. It retains the
@@ -80,6 +88,19 @@ Last updated: 2026-10-19
   selected records, with full producers/readsets and fresh guards retained.
   Missing records, explicit disabled overrides and all enabled checks remain
   distinct; no authority or historical-witness result is cached across calls.
+- Native confirmed requalification verification performs canonical generation
+  production at each original consumer boundary. Raw-byte equality does not skip
+  model conversion or canonicalization. Every witness still checks its actor,
+  revision, raw digest, ownership and unique generation; historical validation
+  and the closing source/history guard remain.
+  Phase dictionary lookups thaw the complete map before selecting, preserving
+  constructor effects and errors for unselected records. The existing outer
+  selected-result cache slot, complete producers/readsets and detached public
+  results remain in use. Page mapping still reads the captured config revision
+  as a scalar. Unsupported providers retain ordinary behavior.
+- Normal Character Inventory and Spellcasting search initialization is owned by
+  the idempotent read-shell initializer for both initial and mounted panels.
+  Initial documents do not attach a second inline set of search handlers.
 - Ordinary owned assignment/Features authority calculations can compile a small
   staged set of current reconstruction inputs within that single invocation:
   optional weapon labels/basis, the validated instrument basis, and the original
@@ -96,6 +117,30 @@ Last updated: 2026-10-19
   detached result leaves the phase after the fresh guard. Other sections,
   noneligible reads and writes retain their existing paths. Activated shell
   projection caching remains disabled.
+- Ordinary Session Character Equipment and Inventory GET/HEAD reads can derive
+  the shell and section counts from one native counts projection under the same
+  exact stock recipe, actor and source-phase guards. The counts projection
+  supplies the shell fields as well as navigation counts; selected Inventory
+  and native roster producers remain separate. Fresh source checks and detached
+  results are retained. Management, rest-confirmation, draft, custom and ambient
+  paths retain the original fallback. Request diagnostics distinguish Equipment
+  and Inventory combined-branch admission; neither flag claims delivery or speed.
+- Ordinary Session Character absolute Inventory quantity saves can share private
+  detached source-qualification facts within their owned writer reservation under
+  exact stock quantity method, provider, store, actor, target, form and
+  current-revision guards. Both
+  complete numeric authority producers, state validators, fresh closing proofs,
+  revision CAS and structural prepared-baseline invalidation remain. Quantity
+  recipes are checked again before commit; no final numeric result or proposed
+  state is shared. Under the same exact native invocation proof, a positive
+  mismatched revision with an integer-coercible nonnegative absolute quantity
+  is refused after the current Character source/state reload and actor/target
+  checks, before positive numeric reconstruction. This negative decision grants
+  no authority and retains ordinary conflict feedback and its fresh response
+  reads. Stale malformed/negative quantities, delta, custom, ambient, API, full
+  Character and other item actions retain their original paths. This does not
+  add a prepared quantity writer, change save feedback or promise a latency
+  improvement.
 - Ordinary committed page-list batches establish activation once inside their
   exact snapshot while preserving every canonical per-row proof and current
   page/config revision read. They still allocate fresh Page objects through
@@ -290,6 +335,12 @@ source/history/Systems guards and actor/provider checks close the observation
 before the first state-store write. Borrowed nested/publication reservations
 retain their prior path. No durable Character snapshot is introduced.
 
+An owned native absolute Resource edit can use the same lazy observation only
+after its stock service, route, actor and finite resource-row checks succeed.
+All three native numeric projections, resource authority and range validation,
+and fresh source guards still run. Ready prepared writes remain lazy; custom,
+ambient, delta and unsupported Resource paths retain their existing fallback.
+
 ## Route And Component Ownership
 
 - System capability and route-lane dispatch belongs in `player_wiki/system_policy.py`.
@@ -328,6 +379,47 @@ is withheld for separate operator reconciliation. The older initialization
 notes below continue to describe Xianxia and the pre-cutover Foundation slice.
 
 - Writes are server-validated and revision-checked.
+- In the isolated prepared-read prototype, the normal read-mode Notes shell
+  negotiates a direct committed-save acknowledgement from the stock Notes
+  writer after its owned source transaction commits. Other callers retain the
+  existing redirect and validation/conflict behavior. The acknowledgement is a
+  historical save result, not current read, source or access authority.
+  The shell refreshes with a separate GET. If that read is pending or interrupted,
+  it says the note was saved, offers `Refresh sheet`, and never offers to repeat
+  the acknowledged write. Newer drafts and distinct queued changes remain intact;
+  the queue waits for an admitted fresh sheet at or beyond the committed revision.
+  When that read includes a later update, already queued revision-bearing changes
+  retain the browser's own committed revision as their expected revision, including
+  on retries. The ordinary server conflict then preserves the newer saved state
+  and offers local drafts for copying before a fresh reload and review. A newer
+  read does not silently authorize overwriting another update. An exact own-revision
+  read still permits normal queued continuation.
+  Common header revision metadata permits that check on read-only panes too;
+  it must agree with any revision-bearing forms in the same response.
+  Navigation keeps ownership of its chosen pane. A stale revision or an unknown
+  POST outcome still uses the existing conflict or unconfirmed-result safeguards.
+- The prototype also negotiates a distinct committed Vitals receipt for an ordinary
+  absolute HP or Temp HP edit on the read-mode Quick page, with positive HP before
+  and after. It requires a proved owned native commit and the actual typed action
+  result, then returns only after the usual Combat and Session notification calls
+  complete. Those are separate commits; notification errors still propagate with
+  no receipt or replay. The shell says `Vitals saved` while a separate refresh is
+  pending and retains the same read floor and queued revision pins as Notes.
+  Hit Dice, delta/clear actions, zero-HP transitions, other modes/pages/actions and
+  custom or ambient unproved callers keep their existing response behavior.
+- An ordinary absolute resource-current edit on read-mode Quick can negotiate
+  its own committed receipt. It requires the native resource policies before
+  and after the owned commit, the actual typed action result, and a unique
+  canonical resource ID with a finite positive capacity and an integer current
+  within range. These shape checks only narrow acknowledgement; current native
+  authority and validation still decide whether the write is allowed. The
+  seven-field resource receipt binds that target ID to the captured form row
+  and exact action path; Notes and Vitals retain their six-field protocols.
+  The shell says `Resource saved` while a GET-only refresh is pending and uses
+  the existing read floor and queued revision pins. Resource saves add no
+  Vitals notifications. Delta, unbounded/zero-capacity, unsupported, custom or
+  ambient unproved cases keep legacy responses, including ordinary CAS
+  redirect-and-error feedback rather than a new HTTP status contract.
 - The spell-slot form POST reuses one noninitializing Character admission through
   mutation and return construction. Its trusted context is bound to the request,
   actor and target; a missing state row returns 404 without creating state.
@@ -487,3 +579,166 @@ notes below continue to describe Xianxia and the pre-cutover Foundation slice.
 - `player_wiki/templates/_session_character_dnd_workspace.html`
 - `player_wiki/templates/_combat_workspace_scripts.html`
 - `docs/api-v1.md`
+
+
+### Native request YAML cache
+
+The isolated prepared-read prototype keeps the existing request-local committed
+YAML cache limits (16 MiB, 64 entries, 256 KiB per input) and source/numeric
+qualification. Stock-parser plain mappings may use a compact process-local
+immutable graph, so repeated history documents fit without retaining mutable
+character models. Every result has fresh mutable containers; graph references
+preserve YAML aliases and cycles. Dictionary order and scalar values are kept.
+The original graph/depth admission still applies. Configured parsers, dates,
+custom values and declined shapes retain the ordinary deepcopy cache path.
+
+The compact bytes are generated internally from exact admitted immutable data,
+never read from a database, file or client. Marshal format 4 is an ephemeral
+implementation detail of the pinned Python process, not a storage format or
+input interface. Native codec bindings and the unchanged stock YAML recipe are
+checked around codec audit callbacks. An optional codec error disables this
+representation for the rest of that request; memory exhaustion and cancellation
+propagate. No authority result, character model or current play state is cached
+by this representation. Runtime performance remains evidence-specific.
+
+### Native roster invocation inputs
+
+Ordinary roster-card source phases may use the same bounded invocation-local
+reconstruction inputs as selected reads. Full source and numeric qualification,
+warnings and authority identity remain fresh for each card. Only already
+validated optional/instrument facts and the completed Constitution input basis
+are shared inside that one authority invocation; public nested values remain
+detached. Custom providers, unsupported inputs and language-outcome HP tails
+keep their existing fallback. Phase closing guards still run before a card
+leaves its snapshot. This does not retain a prepared character base or reuse
+authority across cards or requests.
+
+### Native grant digest validation
+
+Native grant validation checks each current input and still returns detached
+models. Exact builtin strings use a bounded native scan for the existing
+64-character lowercase hexadecimal shape. Ordinary builtin bindings are proved
+before that path; string subclasses, other inputs and changed predicate bindings
+retain the original ordered predicate and its exceptions. No model validation,
+source qualification or authority result is shared between spells or batches.
+
+### Prepared Session Inventory
+
+The isolated prepared-read prototype can publish an optional complete Session
+Inventory display through the native Inventory-scoped mechanics projection.
+Current requests retain permissions, source tokens, live observations and closing
+checks. They overlay HP, temporary HP, qualified slot usage and independent
+resource usage on detached display data. Complete qualified slot pools retain
+exhausted slots so restoring usage restores paid-casting and storage choices;
+independent item free-use budgets retain their native eligibility and reasons.
+The native mutation handlers still qualify every submitted action.
+
+Missing, stale or unsupported selected models, changed native helpers, management
+requests and unsupported Avatar numeric-selector transitions retain native
+fallback. Quantity, currency, charges, activation, storage and infusion changes
+remain baseline-invalidating. Unsupported nonselected chooser cards use the
+existing prepared chooser's pending-details presentation.
+
+Full-character Inventory can use a separate complete prepared section containing
+the native Inventory display, its add/edit/removal manager and qualified external
+spell-storage choices. The request evaluates editor and manager permissions
+freshly; external choices appear only for a current content manager. Native
+published/revealed page options, supplemental observations and repair warnings
+are retained. Missing, stale, incomplete or changed-provider sections decline
+before selected consumption to the complete native page; management requests
+and rest confirmation stay native. Session's prepared pane is not substituted
+for an incomplete full page.
+
+An ordinary absolute inventory-quantity save from full Character read mode can
+use the same invocation-local native source observations and early valid-input
+stale rejection as Session Inventory. It remains limited to the exact browser
+form, actor, physical row, revision and unchanged native recipes. Numeric/source
+validation, fresh prewrite checks, CAS, rollback, redirects and queue pins remain
+native. Quantity changes still invalidate the prepared base, including a later
+restoration to the original quantity. An optional full-Inventory-only dependency
+plan may reuse the same signed metadata/display version for strictly certified
+ordinary gear after a positive-to-positive quantity edit. It proves the complete
+remaining state and current source/audit/portrait basis, then overlays only those
+quantities and existing supported live counters on detached results. The old
+head stays stale for other panes and Session; the exception is display-only.
+Zero boundaries, effect-bearing/uncertified rows, changed providers, source or
+unsupported state changes retain complete native fallback. Normal preparation
+still publishes the next current complete model. This dependency grants no write
+authority or live quantity/currency exemption.
+
+In this isolated, unintegrated prototype, an optional current-snapshot quantity
+write plan extends the signed constraints to schema 6. A normal worker validates
+the actual complete old state with full native authority and ordinary custody
+checks; strict neutral-source eligibility is only an additional target filter.
+The independent write plan binds the complete old state, raw definition and exact
+worker revision. Only an ordinary authenticated browser-session full Read
+Inventory positive absolute edit can consume it, once, with current signed-head,
+source/access, reservation and protected CAS checks. Every intervening write,
+even a same-value or HP/Notes save, makes the old quantity plan unavailable.
+Feature states, Avatar proof, infusion rows, zero/effect-bearing/unsupported
+quantities and custom behavior retain native fallback. Existing counter paths do
+not consume this new plan. The native scalar runs once on detached state; only a
+comparison copy restores its old quantity for the fixed-point proof. All other
+leaves and native no-intent ledgers remain preserved. Normal invalidation still
+runs, and a subsequent quantity write uses native authority until preparation
+publishes a new current plan. This does not update prepared mechanics
+incrementally or establish a latency improvement without actual measurements.
+Optional dispatch requires the retained authentic app/package/module objects,
+three independently held caller module anchors installed once by trusted app
+bootstrap, and original helper recipes before callbacks run. Candidate helper
+identity is checked before its namespace or declarations can establish trust. Native neutral-row
+producer provenance is checked before and after preparation; unsupported startup
+or custom dispatch declines, while drift after action entry raises without replay.
+
+Stock full-read absolute Inventory quantity forms can negotiate `inventory-v1`
+acknowledgement after an owned native commit. The exact item/result/revision
+proof is separate from current read
+permission or mechanics authority. Ordinary flash, late response-admission and
+Controls checks run before the canonical full Inventory redirect may be replaced
+with the receipt. Session, delta, other item actions, unsupported form or custom
+service/provider paths and nonnegotiated requests retain their legacy responses.
+Any ordinary authenticated HTTP client with the supported real form/header may
+negotiate this protocol. Notes, Vitals and
+Resource protocols are unchanged; native fallback quantity writes can still
+take seconds.
+
+The read shell shows status beside the matching quantity form. Only a validated
+receipt confirms the captured submitted quantity; newer local/queued values and
+newer server values are described separately. A pending or interrupted read
+keeps that historical acknowledgement and offers GET-only Refresh sheet,
+without repeating the POST or taking navigation ownership. Unknown results stay
+unconfirmed. Existing fresh-read revision floors, draft retention and pinned
+queued revisions remain in force. Source/runtime acceptance and observed case
+coverage belong to the external prototype checkpoint, not release readiness.
+
+Prepared display coverage does not establish production latency,
+competing-writer or sustained-load safety.
+
+The opt-in full Character Equipment read can consume a separately signed
+`equipment_full` display only at its current input head. Preparation must retain
+the native scoped presentation and the complete native manager built with the
+full route's ordinary catalog and Equipment page frame. A closed native provider
+check runs before projection and before/after manager construction; existing
+Session Equipment artifacts alone cannot qualify this path. Common live and
+Avatar display overlays remain detached, with fresh access and native forms.
+No retained Equipment dependency pair or state-epoch exemption is used here.
+Missing, stale, unsupported or custom full artifacts use native rendering before
+selected consumption. Manage, rest and unproved mode variants also remain native.
+Native writers, action applicability, source guards and repair warnings are
+unchanged. This improves eligible ready-state reads; it does not implement
+incremental reconstruction after an item or armor change.
+
+Prepared counter and Notes write admission declines to the ordinary native writer
+when its initial current access observation has no active campaign Session. Full
+Character editing therefore remains available after Session close. Session-origin
+routes retain their active-Session gate, and an admitted prepared write still
+requires the same fresh active Session and exact access observation before commit.
+
+Historical reconstruction-origin validation evaluates the complete native producer
+for each retained field. Callback-aware database facade admission does not treat
+a public raw-handle probe as proof of a reusable native result. Configured,
+marked, unowned and otherwise unproved provider contexts retain ordinary full
+evaluation; no historical authority result is memoized by this path. Canonical
+generation validation also retains full per-consumer native production. Positive
+campaign source-facts reuse and selected-only map thaw are likewise declined;
+these four omitted-work optimizations carry no retained performance credit.

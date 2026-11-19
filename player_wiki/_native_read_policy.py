@@ -4,7 +4,7 @@ These callers run at stock application import, before extension configuration.
 Unsupported declarations disable reuse; no descriptor is resolved or unwrapped.
 This module is not a class registry or a public provider admission API.
 """
-from types import FunctionType, GetSetDescriptorType, MemberDescriptorType
+from types import CodeType, FunctionType, GetSetDescriptorType, MemberDescriptorType
 
 
 _MISSING = object()
@@ -61,3 +61,48 @@ def _class_recipe_matches(recipe):
     if any(type(name) is not str for name in namespace):
         return False
     return all(namespace.get(name, _MISSING) is value for name, value in entries)
+
+
+def _capture_function_recipe(function):
+    """Finite import-time recipe for skipped stock read interpretation only."""
+    if type(function) is not FunctionType or function.__closure__ is not None:
+        return None
+    defaults = function.__defaults__
+    keywords = function.__kwdefaults__
+    atoms = (type(None), bool, int, float, str, bytes)
+    if ((defaults is not None and (type(defaults) is not tuple
+            or any(type(value) not in atoms for value in defaults)))
+            or (keywords is not None and (type(keywords) is not dict
+                or any(type(key) is not str or type(value) not in atoms
+                       for key, value in keywords.items())))):
+        return None
+    namespace, builtins = function.__globals__, function.__builtins__
+    if type(namespace) is not dict or type(builtins) is not dict:
+        return None
+    pending, names = [function.__code__], set()
+    while pending:
+        code = pending.pop()
+        names.update(code.co_names)
+        pending.extend(item for item in code.co_consts if type(item) is CodeType)
+    bindings = tuple((name, name in namespace,
+        namespace[name] if name in namespace else builtins.get(name, _MISSING))
+        for name in sorted(names))
+    return (function, function.__code__, defaults, keywords,
+            tuple((keywords or {}).items()), namespace, builtins, bindings)
+
+
+def _function_recipe_matches(recipe, function):
+    if recipe is None or function is not recipe[0]:
+        return False
+    original, code, defaults, keywords, values, namespace, builtins, bindings = recipe
+    if (function.__code__ is not code or function.__defaults__ is not defaults
+            or function.__kwdefaults__ is not keywords or function.__closure__ is not None
+            or function.__globals__ is not namespace or function.__builtins__ is not builtins):
+        return False
+    if keywords is not None:
+        if (len(keywords) != len(values) or any(type(name) is not str for name in keywords)
+                or any(name not in keywords or keywords[name] is not value for name, value in values)):
+            return False
+    return all((name in namespace) is local
+        and (namespace[name] if local else builtins.get(name, _MISSING)) is value
+        for name, local, value in bindings)

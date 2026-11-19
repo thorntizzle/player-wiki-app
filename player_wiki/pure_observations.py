@@ -751,6 +751,11 @@ def clear_pure_content():
         _CHARGE = 0
 
 
+def stock_yaml_parser_unchanged(parse):
+    """Admit the same stock parser recipe without changing cache state."""
+    return parse is _STOCK_PARSE and _RECIPE is not None and _RECIPE.matches()
+
+
 def load_yaml_text(text, *, parse=_MISSING):
     """The ordinary parser once, or detached stock pure content.
 

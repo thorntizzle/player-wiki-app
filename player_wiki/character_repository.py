@@ -855,6 +855,31 @@ class CharacterRepository:
     def list_visible_characters(self, campaign_slug: str) -> list[CharacterRecord]:
         return [record for record in self.list_characters(campaign_slug) if self.is_character_visible(record)]
 
+    def list_committed_character_directory(self, campaign_slug: str) -> list[CharacterDefinition]:
+        """Worker identity input from real committed definitions, without state."""
+        from .committed_publication import active
+        if not active():
+            raise ValueError("Prepared identity directory requires committed sources.")
+        definitions = []
+        with self._committed_character_snapshot(campaign_slug) as (connection, _, settings, pointers):
+            if len(pointers) > SESSION_READINESS_CHARACTER_LIMIT:
+                raise ValueError("Character directory definitions exceed their cap.")
+            definition_bytes = 0
+            for slug in sorted(pointers):
+                source = self._committed_source(campaign_slug, slug, pointers[slug], connection)
+                if source["tombstone"]:
+                    continue
+                payload = source["primary_bytes"]
+                if (len(payload) > SOURCE_HEALTH_DEFINITION_FILE_MAX_BYTES
+                        or definition_bytes + len(payload) > SOURCE_HEALTH_DEFINITION_AGGREGATE_MAX_BYTES):
+                    raise ValueError("Character directory definitions exceed their byte cap.")
+                definition_bytes += len(payload)
+                raw = self._committed_definition(campaign_slug, slug, source, settings)
+                definition = CharacterDefinition.from_dict(raw)
+                if definition.status == "active":
+                    definitions.append(definition)
+        return definitions
+
     def summarize_session_readiness_characters(
         self,
         campaign_slug: str,

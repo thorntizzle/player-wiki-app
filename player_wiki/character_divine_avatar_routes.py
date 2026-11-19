@@ -65,18 +65,13 @@ def register_character_divine_avatar_route(
         )
 
         def update_avatar_state(record, expected_revision, user_id):
-            validator = (
-                dependencies.build_proposed_state_validator(
-                    campaign_slug,
-                    record,
-                    normalized_action,
-                )
-                if dependencies.build_proposed_state_validator is not None
-                else None
-            )
+            # Construct the validator only after the service has reserved and
+            # reloaded the original record. Activated services select their
+            # current factory there; do not build a callback they must discard.
             validator_arguments = (
-                {"proposed_state_validator": validator}
-                if validator is not None
+                {"proposed_state_validator_factory": lambda current, action: (
+                    dependencies.build_proposed_state_validator(campaign_slug, current, action))}
+                if dependencies.build_proposed_state_validator is not None
                 else {}
             )
             return dependencies.get_character_state_service().update_divine_avatar_form(

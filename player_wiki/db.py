@@ -21,18 +21,58 @@ from .sqlite_safety import SQLiteSnapshotEvidence, snapshot_sqlite_database
 
 SCHEMA = CURRENT_SCHEMA_SQL
 
+_SQLITE_CURSOR_TYPE = sqlite3.Cursor
+_SQLITE_CURSOR_CONNECTION = sqlite3.Cursor.connection
+_UNKNOWN_CURSOR_OWNER = object()
+_SOURCE_READ_FUNCTIONS = frozenset({
+    ("cpw_page_lower", 1), ("cpw_page_strip_lower", 1),
+    ("cpw_page_section_rank", 1), ("cpw_page_subsection_rank", 2),
+    ("cpw_normalize_lookup", 1), ("cpw_visibility_choice", 1),
+})
+_SOURCE_READ_FUNCTION_ROWS = frozenset((name, 0, "s", "utf8", narg, 2048)
+                                      for name, narg in _SOURCE_READ_FUNCTIONS)
+
+
+def _cursor_connection_owner(cursor):
+    """Inspect SQLite ownership without invoking a configured cursor getter."""
+    kind = type(cursor)
+    if type(kind) is not type:
+        return _UNKNOWN_CURSOR_OWNER
+    if any(base is _SQLITE_CURSOR_TYPE
+           for base in type.__getattribute__(kind, "__mro__")):
+        return _SQLITE_CURSOR_CONNECTION.__get__(cursor)
+    return _UNKNOWN_CURSOR_OWNER
+
 
 class _InstrumentedCursor:
     def __init__(self, cursor: sqlite3.Cursor) -> None:
         self._cursor = cursor
 
+    def __getattribute__(self, name: str):
+        value = object.__getattribute__(self, name)
+        if name == "_cursor" and _stock_cursor(self) and has_app_context():
+            owner = g.get("db_connection")
+            if (_stock_connection(owner)
+                    and (actual := _cursor_connection_owner(value)) is not _UNKNOWN_CURSOR_OWNER
+                    and vars(owner).get("_connection") is actual):
+                owner._source_read_callbacks = True
+        return value
+
     def __getattr__(self, name: str):
-        return getattr(self._cursor, name)
+        if name == "connection" and _stock_cursor(self) and has_app_context():
+            owner = g.get("db_connection")
+            if (_stock_connection(owner)
+                    and (actual := _cursor_connection_owner(_cursor_handle(self))) is not _UNKNOWN_CURSOR_OWNER
+                    and vars(owner).get("_connection") is actual):
+                # A public raw-handle escape can configure otherwise opaque
+                # SQLite hooks. Retain delegation, but decline native reuse.
+                owner._source_read_callbacks = True
+        return getattr(_cursor_handle(self), name)
 
     def execute(self, sql: str, parameters=()):
         started_at = time.perf_counter()
         try:
-            self._cursor.execute(sql, parameters)
+            _cursor_handle(self).execute(sql, parameters)
             return self
         finally:
             _record_db_query(
@@ -43,7 +83,7 @@ class _InstrumentedCursor:
     def executemany(self, sql: str, seq_of_parameters):
         started_at = time.perf_counter()
         try:
-            self._cursor.executemany(sql, seq_of_parameters)
+            _cursor_handle(self).executemany(sql, seq_of_parameters)
             return self
         finally:
             _record_db_query(
@@ -54,7 +94,7 @@ class _InstrumentedCursor:
     def executescript(self, sql_script: str):
         started_at = time.perf_counter()
         try:
-            self._cursor.executescript(sql_script)
+            _cursor_handle(self).executescript(sql_script)
             return self
         finally:
             _record_db_query(
@@ -67,11 +107,25 @@ class _InstrumentedConnection:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
 
+    def __getattribute__(self, name: str):
+        if name == "_connection" and _stock_connection(self):
+            object.__setattr__(self, "_source_read_callbacks", True)
+        return object.__getattribute__(self, name)
+
     def __getattr__(self, name: str):
-        return getattr(self._connection, name)
+        if name in {
+            "create_function", "create_aggregate", "create_window_function", "create_collation",
+            "set_authorizer", "set_progress_handler", "set_trace_callback",
+            "enable_load_extension", "load_extension",
+        } and _stock_connection(self):
+            # No wrapper/replay of the caller's callback. Existing native
+            # connection recipes require only _connection in this facade, so
+            # this conservative lifetime mark restores their original paths.
+            object.__setattr__(self, "_source_read_callbacks", True)
+        return getattr(_connection_handle(self), name)
 
     def __enter__(self):
-        self._connection.__enter__()
+        _connection_handle(self).__enter__()
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -88,7 +142,11 @@ class _InstrumentedConnection:
         return False
 
     def cursor(self, *args, **kwargs) -> _InstrumentedCursor:
-        return _InstrumentedCursor(self._connection.cursor(*args, **kwargs))
+        if (args or kwargs) and _stock_connection(self):
+            # An explicit factory may expose an opaque raw handle. Mark before
+            # invoking it, without probing arguments, getters or metaclasses.
+            object.__setattr__(self, "_source_read_callbacks", True)
+        return _InstrumentedCursor(_connection_handle(self).cursor(*args, **kwargs))
 
     def execute(self, sql: str, parameters=()):
         return self.cursor().execute(sql, parameters)
@@ -100,21 +158,103 @@ class _InstrumentedConnection:
         return self.cursor().executescript(sql_script)
 
     def close(self) -> None:
-        self._connection.close()
+        _connection_handle(self).close()
 
     def commit(self) -> None:
         started_at = time.perf_counter()
         try:
-            self._connection.commit()
+            _connection_handle(self).commit()
         finally:
             _record_db_commit((time.perf_counter() - started_at) * 1000)
 
     def rollback(self) -> None:
         started_at = time.perf_counter()
         try:
-            self._connection.rollback()
+            _connection_handle(self).rollback()
         finally:
             _record_db_rollback((time.perf_counter() - started_at) * 1000)
+
+
+_STOCK_CONNECTION = _InstrumentedConnection
+_STOCK_CURSOR = _InstrumentedCursor
+_STOCK_CONNECTION_DECLARATION = (_STOCK_CONNECTION.__bases__, tuple(vars(_STOCK_CONNECTION).items()))
+_STOCK_CURSOR_DECLARATION = (_STOCK_CURSOR.__bases__, tuple(vars(_STOCK_CURSOR).items()))
+_STOCK_CONNECTION_ACCESS = (vars(_STOCK_CONNECTION)["__getattribute__"], vars(_STOCK_CONNECTION)["__dict__"])
+_STOCK_CURSOR_ACCESS = (vars(_STOCK_CURSOR)["__getattribute__"], vars(_STOCK_CURSOR)["__dict__"])
+
+
+def _stock_declaration(kind, recipe):
+    bases, expected = recipe
+    current = vars(kind)
+    return (kind.__bases__ == bases and len(current) == len(expected)
+            and all(type(name) is str for name in current)
+            and all(current.get(name) is value for name, value in expected))
+
+
+def _stock_connection(connection):
+    return type(connection) is _STOCK_CONNECTION and _stock_declaration(_STOCK_CONNECTION, _STOCK_CONNECTION_DECLARATION)
+
+
+def _stock_cursor(cursor):
+    return type(cursor) is _STOCK_CURSOR and _stock_declaration(_STOCK_CURSOR, _STOCK_CURSOR_DECLARATION)
+
+
+def _stock_facade_declarations():
+    return (_stock_declaration(_STOCK_CONNECTION, _STOCK_CONNECTION_DECLARATION)
+            and _stock_declaration(_STOCK_CURSOR, _STOCK_CURSOR_DECLARATION))
+
+
+def _stock_handle_access(value, kind, name, recipe):
+    """Fresh routing checks for internal access, never native fact admission."""
+    if type(value) is not kind or type(kind) is not type:
+        return False
+    bases = kind.__bases__
+    namespace = vars(kind)
+    if (len(bases) != 1 or bases[0] is not object
+            or any(type(key) is not str for key in namespace)
+            or namespace.get("__getattribute__") is not recipe[0]
+            or namespace.get("__dict__") is not recipe[1]
+            or name in namespace):
+        return False
+    state = recipe[1].__get__(value, kind)
+    return (type(state) is dict and all(type(key) is str for key in state)
+            and name in state)
+
+
+def _connection_handle(connection):
+    """Bypass only the known internal marker; keep native admission separate."""
+    if _stock_handle_access(connection, _STOCK_CONNECTION, "_connection", _STOCK_CONNECTION_ACCESS):
+        return object.__getattribute__(connection, "_connection")
+    # Preserve the original malformed/custom fallback, including missing-handle
+    # AttributeError rather than entering the facade's delegated __getattr__.
+    if _stock_connection(connection):
+        return object.__getattribute__(connection, "_connection")
+    return connection._connection  # Preserve original custom attribute dispatch.
+
+
+def _cursor_handle(cursor):
+    if _stock_handle_access(cursor, _STOCK_CURSOR, "_cursor", _STOCK_CURSOR_ACCESS):
+        return object.__getattribute__(cursor, "_cursor")
+    if _stock_cursor(cursor):
+        return object.__getattribute__(cursor, "_cursor")
+    return cursor._cursor
+
+
+def _source_read_function_registrar(connection, name, narg, *, deterministic=False):
+    """Acquire the fixed search registrar before its original call operands.
+
+    These names are not consumed by the campaign admission/batch proof. Public
+    callback acquisition, unknown names and configured facades keep their
+    original delegation and conservative native-reuse disable marker.
+    """
+    target = connection
+    if (_stock_connection(connection) and type(name) is str and type(narg) is int
+            and deterministic is True
+            and (name, narg) in _SOURCE_READ_FUNCTIONS):
+        raw = object.__getattribute__(connection, "_connection")
+        if type(raw) is sqlite3.Connection:
+            target = raw
+    return target.create_function
 
 
 def reset_db_query_metrics() -> None:

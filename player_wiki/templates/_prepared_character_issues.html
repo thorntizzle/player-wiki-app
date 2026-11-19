@@ -1,0 +1,24 @@
+{% if prepared_character_view %}
+  {% if character_subpage == 'issues' %}
+    <section class="read-section" data-session-character-section-root data-session-character-section="issues">
+      <div class="section-heading"><h2>Issues</h2></div>
+      {% set issues = character.prepared_issues %}
+      {% if issues.entries %}
+        <p class="meta">{{ issues.count }} issue{% if issues.count != 1 %}s{% endif %} need review. Unproved automatic benefits are withheld.</p>
+        <ul class="plain-list">
+          {% for issue in issues.entries %}
+            <li><strong>{{ issue.entry }}</strong>: {{ issue.message }} <span class="meta">{{ issue.status }} · {{ issue.reason }}</span></li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <p class="meta">No preparation issues were found.</p>
+      {% endif %}
+      {% if prepared_character_repair_href %}
+        <p><a href="{{ prepared_character_repair_href }}">Open character repair controls</a></p>
+      {% endif %}
+    </section>
+  {% endif %}
+  {% if prepared_character_manager_href %}
+    <p class="meta"><a href="{{ prepared_character_manager_href }}">Open full character controls</a></p>
+  {% endif %}
+{% endif %}

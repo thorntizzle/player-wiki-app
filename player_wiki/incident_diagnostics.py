@@ -88,6 +88,13 @@ def emit_incident(
         }
         if status is not None:
             payload["status"] = _number(status, 599)
+        if (event == "request_outcome" and request.method == "POST"
+                and request.endpoint == "character_session_rest"
+                and (request.view_args or {}).get("rest_type") == "long"):
+            payload["counter_write_path"] = (
+                "prepared" if getattr(g, "prepared_character_write", False) is True
+                else "native_or_refused"
+            )
         for key, value, allowed in (
             ("decision", decision, _DECISIONS),
             ("reason", reason, _REASONS),

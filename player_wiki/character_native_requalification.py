@@ -209,6 +209,8 @@ def _generation(connection: Any, campaign: str, character: str, digest: str,
     return found[0]
 
 
+
+
 def _confirmed_history(connection: Any, campaign: str, character: str) -> list[dict[str, Any]]:
     """Audit/generation joins are evidence; a current YAML marker is not."""
     rows = connection.execute(
@@ -874,9 +876,21 @@ def native_requalification_state(record, result, actor_id, *, source_read_phase=
 def retained_requalification_inputs(proof):
     """Losslessly expand compact headers before any historical validation."""
     retained = proof.get("retained_inputs") if isinstance(proof, dict) else None
+    if isinstance(retained, dict):
+        if (type(retained) is not dict or type(proof.get("schema_version")) is not int
+                or proof["schema_version"] != 2
+                or set(retained) != {"encoding", "origin_headers", "inputs"}
+                or type(retained["encoding"]) is not str
+                or retained["encoding"] != "origin_headers_v1"):
+            _fail()
+        return _expand_retained_origins(retained["origin_headers"], retained["inputs"])
     if not isinstance(proof, dict) or proof.get("schema_version") not in {3, 4, 5, 6, 7, 8}:
         return retained
-    headers = proof.get("origin_headers")
+    return _expand_retained_origins(proof.get("origin_headers"), retained)
+
+
+def _expand_retained_origins(headers, retained):
+    """Share the same strict historical envelope checks for both wire layouts."""
     header_keys = {"audit_id", "actor_user_id", "event_type", "metadata_sha256", "generation"}
     input_keys = {"origin_ref", "target_kind", "target_id", "metric", "input_digest"}
     from .character_source_repair import _sha256_hex
@@ -2224,6 +2238,13 @@ def _prepare_native_requalification(*, record: Any, systems_service: Any,
         provenance["current_resource_inputs"] = current_resource_inputs
         provenance["historical_capacity_inputs"] = historical_capacity_inputs
         _historical_capacity_keys(definition, candidate, provenance, state=state, history=history)
+    if provenance["schema_version"] == 2:
+        headers, compact_inputs = _compact_retained_origins(retained)
+        provenance["retained_inputs"] = {
+            "encoding": "origin_headers_v1", "origin_headers": headers, "inputs": compact_inputs,
+        }
+        if retained_requalification_inputs(provenance) != retained:
+            _fail()
     if source_identity(db, campaign, character) != identity:
         _fail()
     result = NativeRequalification(candidate, tuple(batch), provenance, final, spell_checkpoint, atomic_item_adoption)
@@ -2443,6 +2464,9 @@ def _verified_requalification_batch(connection: Any, campaign: str, character: s
         if historical_capacity_keys:
             values = {key: value for key, value in values.items() if key not in historical_capacity_keys}
         retained_keys = []
+        # Re-evaluate the full origin batch per retained field. Public raw-handle
+        # access marks the native facade, and a snapshot alone does not prove
+        # that configured historical reconstruction callbacks may be skipped.
         for item in retained:
             old = by_audit.get(item.get("audit_id")) if isinstance(item, dict) else None
             if old is None or any(item.get(key) != old[key] for key in (

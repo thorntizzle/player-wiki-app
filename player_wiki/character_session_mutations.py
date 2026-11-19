@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from .character_models import CharacterStateRecord
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError
 from .character_session_admission import CharacterSessionAdmission, validate_session_admission
@@ -13,6 +14,7 @@ class CharacterSessionMutationOutcome:
     kind: str
     response: Any = None
     error: Exception | None = None
+    saved_state: CharacterStateRecord | None = None
 
 
 def parse_session_expected_revision(raw_value: str) -> int:
@@ -45,9 +47,11 @@ def execute_character_session_mutation(
         return CharacterSessionMutationOutcome("inactive", response=inactive_response)
     try:
         expected_revision = parse_session_expected_revision(raw_expected_revision)
-        action(record, expected_revision, user_id)
+        saved_state = action(record, expected_revision, user_id)
     except CharacterStateConflictError as exc:
         return CharacterSessionMutationOutcome("conflict", error=exc)
     except (CharacterStateValidationError, ValueError) as exc:
         return CharacterSessionMutationOutcome("invalid", error=exc)
-    return CharacterSessionMutationOutcome("success")
+    return CharacterSessionMutationOutcome(
+        "success", saved_state=(saved_state if type(saved_state) is CharacterStateRecord else None),
+    )

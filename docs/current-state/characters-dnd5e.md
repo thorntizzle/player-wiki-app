@@ -1094,6 +1094,11 @@ still reject malformed or removed adopted relations; presentation is not mutatio
 authority.
 
 All DND feature surfaces share the same contribution-based visibility rule.
+Empty parser-owned feat/action metadata headings such as `1 Reaction` are
+omitted from feature cards and section counts when the retained row has no
+prose, source, links, tracker, mechanic payload or other meaningful content.
+The original definition/history remains unchanged. Manual rows and potentially
+meaningful source-repair features remain visible.
 Qualified redundant parent summaries and positively replaced mechanics are also
 omitted, as are earlier members of a qualified scaling family. Filtering happens
 before nesting so a hidden historical container cannot remove contributing

@@ -19,6 +19,26 @@ CHARACTER_READ_COMPONENTS = (
     "managers",
     "template",
 )
+_CHARACTER_READ_ATTRIBUTION_COMPONENTS = (
+    "session-roster",
+    "roster-phase-open",
+    "roster-phase-finish",
+    "roster-phase-cleanup",
+    "roster-campaign",
+    "roster-pages",
+    "selected-phase-open",
+    "selected-phase-finish",
+    "selected-phase-cleanup",
+    "selected-campaign",
+    "selected-pages",
+    "roster-catalog-shape-check",
+    "roster-catalog-shape-reuse",
+    "roster-guard-catalog-direct",
+    "selected-catalog-shape-check",
+    "selected-catalog-shape-reuse",
+    "selected-guard-catalog-direct",
+)
+CHARACTER_READ_COMPONENTS += _CHARACTER_READ_ATTRIBUTION_COMPONENTS
 CHARACTER_READ_ROUTE_CLASSES = frozenset(
     {
         "character-document",
@@ -87,6 +107,9 @@ class CharacterReadDiagnostics:
     )
     outcome: str = "pending"
     access_complete: bool = False
+    component_count: dict[str, int] = field(
+        default_factory=lambda: {component: 0 for component in CHARACTER_READ_COMPONENTS}
+    )
 
     def __post_init__(self) -> None:
         if self.route_class not in CHARACTER_READ_ROUTE_CLASSES:
@@ -96,6 +119,7 @@ class CharacterReadDiagnostics:
     def measure(self, component: str) -> Iterator[None]:
         if component not in self.component_ms:
             raise ValueError("Unsupported Character read timing component.")
+        self.component_count[component] = self.component_count.get(component, 0) + 1
         started_at = time.perf_counter()
         try:
             yield
@@ -158,7 +182,10 @@ def mark_character_read_access_complete() -> None:
 
 def measure_character_read_component(component: str):
     diagnostics = get_character_read_diagnostics()
-    if diagnostics is None:
+    if diagnostics is None or (
+        component in _CHARACTER_READ_ATTRIBUTION_COMPONENTS
+        and component not in diagnostics.component_ms
+    ):
         return nullcontext()
     return diagnostics.measure(component)
 
@@ -228,4 +255,10 @@ def attach_character_read_diagnostics(
     for component, duration_ms in values.items():
         header_component = component.title().replace("-", "-")
         response.headers[f"X-Character-Read-{header_component}-Ms"] = f"{duration_ms:.2f}"
+    for component in CHARACTER_READ_COMPONENTS:
+        header_component = component.title()
+        count = min(2_147_483_647, _safe_nonnegative_integer(
+            diagnostics.component_count.get(component, 0)
+        ))
+        response.headers[f"X-Character-Read-{header_component}-Count"] = str(count)
     return response

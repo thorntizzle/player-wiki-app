@@ -9,7 +9,7 @@ from typing import Any
 
 from .auth_store import isoformat, parse_timestamp, utcnow
 from .campaign_visibility import normalize_visibility_choice
-from .db import get_db
+from .db import get_db, _source_read_function_registrar
 from .dnd5e_rules_reference import DND5E_RULES_REFERENCE_SOURCE_ID
 from .rich_text import sanitize_nested_html_fields, sanitize_rich_html
 from .repository import normalize_lookup
@@ -1364,7 +1364,7 @@ class SystemsStore:
             identity_parameters.extend(normalized_exact_titles)
 
         connection = (connection if connection is not None else get_db())
-        connection.create_function(
+        _source_read_function_registrar(connection, "cpw_normalize_lookup", 1, deterministic=True)(
             "cpw_normalize_lookup",
             1,
             lambda value: normalize_lookup(str(value or "")),
@@ -1524,7 +1524,7 @@ class SystemsStore:
             limit_clause = " LIMIT ? OFFSET ?"
             parameters.extend([limit, offset])
         connection = (connection if connection is not None else get_db())
-        connection.create_function(
+        _source_read_function_registrar(connection, "cpw_visibility_choice", 1, deterministic=True)(
             "cpw_visibility_choice", 1, normalize_visibility_choice, deterministic=True
         )
         rows = connection.execute(
@@ -2335,6 +2335,29 @@ def _native_entry_layout_matches():
                     for name, value in _NATIVE_ENTRY_LAYOUT))
 
 
+def _ordinary_feature_store(store):
+    """The existing native backing-store recipe, without phase capability."""
+    return (SystemsStore is _NATIVE_STORE_CLASS
+        and type(store) is _NATIVE_STORE_CLASS
+        and SystemsStore.__getattribute__ is _NATIVE_STORE_ACCESS
+        and vars(SystemsStore).get("__dict__") is _NATIVE_STORE_DICT
+        and not any(name in object.__getattribute__(store, "__dict__")
+                    for name in _NATIVE_FEATURE_METHODS)
+        and all(vars(SystemsStore).get(name) is original
+                for name, original in _NATIVE_FEATURE_METHODS.items())
+        and SystemsEntryRecord is _NATIVE_ENTRY_CLASS
+        and SystemsEntryRecord.__init__ is _NATIVE_ENTRY_INIT
+        and _native_entry_layout_matches()
+        and all(getattr(SystemsEntryRecord, name) is value
+                for name, value in _NATIVE_ENTRY_PROTOCOLS.items())
+        and len(fields(SystemsEntryRecord)) == len(_NATIVE_ENTRY_FIELDS)
+        and all(field is original and field.name is name and field.init is init
+                for field, (original, name, init) in zip(fields(SystemsEntryRecord), _NATIVE_ENTRY_FIELDS))
+        and all(actual is expected for actual, expected in zip(
+            (sanitize_nested_html_fields, sanitize_rich_html, parse_timestamp, utcnow),
+            _NATIVE_INTERPRETERS)))
+
+
 class ConnectionReadSystemsStore:
     """Closed composition view: no seed, refresh or mutation forwarding."""
 
@@ -2476,3 +2499,91 @@ def ordinary_current_input_store(store):
                    for name, original in _CURRENT_INPUT_CONNECTION_METHODS)):
         return False
     return _CURRENT_INPUT_CONNECTION_SUPPORT(store)
+
+
+# These declarations are captured once at ordinary module import. The guard
+# still performs fresh SQL/interpretation; only its stock output representation
+# may omit an intermediate record list. Unknown hooks retain ordinary reads.
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from . import character_source_reads as _source_observations
+_GUARD_CONNECTION_CLASS = ConnectionReadSystemsStore
+_GUARD_CONNECTION_DECLARATIONS = tuple((name, vars(ConnectionReadSystemsStore).get(name, _NATIVE_SLOT_CACHE_ABSENT))
+    for name in ("__new__", "__init__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__",
+                 "__dict__", "__slots__", "_store", "_connection", "_phase", "_read", "list_entries_for_campaign", "_supports_feature_facts"))
+_GUARD_STORE_FUNCTIONS = tuple((name, value, _capture_function_recipe(value))
+    for name, value in _NATIVE_FEATURE_METHODS.items())
+_GUARD_CONNECTION_FUNCTIONS = tuple((name, vars(ConnectionReadSystemsStore)[name],
+    _capture_function_recipe(vars(ConnectionReadSystemsStore)[name]))
+    for name in ("__init__", "__getattr__", "_read", "list_entries_for_campaign", "_supports_feature_facts"))
+_GUARD_NATIVE_STORE_HELPER = _ordinary_feature_store
+_GUARD_SOURCE_FREEZER_HELPER = _source_observations._ordinary_frozen_record_policy
+_GUARD_INTERPRETATION_FUNCTIONS = tuple((function, _capture_function_recipe(function))
+    for function in (_NATIVE_ENTRY_INIT, _native_entry_layout_matches,
+                     _ordinary_feature_store, _GUARD_SOURCE_FREEZER_HELPER))
+
+
+def _native_catalog_guard_policy(reader):
+    if (SystemsStore is not _NATIVE_STORE_CLASS or SystemsEntryRecord is not _NATIVE_ENTRY_CLASS
+            or ConnectionReadSystemsStore is not _GUARD_CONNECTION_CLASS
+            or _ordinary_feature_store is not _GUARD_NATIVE_STORE_HELPER
+            or _source_observations._ordinary_frozen_record_policy is not _GUARD_SOURCE_FREEZER_HELPER
+            or type(reader) is not _GUARD_CONNECTION_CLASS
+            or any(vars(_GUARD_CONNECTION_CLASS).get(name, _NATIVE_SLOT_CACHE_ABSENT) is not value
+                   for name, value in _GUARD_CONNECTION_DECLARATIONS)
+            or not all(_function_recipe_matches(recipe, vars(_GUARD_CONNECTION_CLASS).get(name))
+                       for name, original, recipe in _GUARD_CONNECTION_FUNCTIONS)
+            or not all(_function_recipe_matches(recipe, vars(SystemsStore).get(name))
+                       for name, original, recipe in _GUARD_STORE_FUNCTIONS)
+            or not all(_function_recipe_matches(recipe, function)
+                       for function, recipe in _GUARD_INTERPRETATION_FUNCTIONS)):
+        return False
+    # Attribute access is now the captured stock slots/object implementation.
+    return (reader._phase is None and _source_observations._ordinary_frozen_record_policy()
+            and _native_entry_layout_matches() and _ordinary_feature_store(reader._store))
+
+
+def _native_catalog_guard_selector(args, kwargs):
+    """Inspect only the closed frozen scalar/container argument shape."""
+    def scalar(value, kind):
+        return (type(value) is tuple and len(value) == 3 and type(value[0]) is str
+                and value[0] == "scalar" and value[1] is kind and type(value[2]) is kind)
+    def sequence(value, kind):
+        return (type(value) is tuple and len(value) == 3 and type(value[0]) is str
+                and value[0] == "sequence" and value[1] is kind and type(value[2]) is tuple)
+    if not sequence(args, tuple) or len(args[2]) != 3:
+        return False
+    campaign, library, sources = args[2]
+    if (not scalar(campaign, str) or not scalar(library, str)
+            or not sequence(sources, list) or not all(scalar(source, str) for source in sources[2])
+            or type(kwargs) is not tuple or len(kwargs) != 2
+            or type(kwargs[0]) is not str or kwargs[0] != "dict" or type(kwargs[1]) is not tuple):
+        return False
+    options = {}
+    for item in kwargs[1]:
+        if type(item) is not tuple or len(item) != 2 or not scalar(item[0], str):
+            return False
+        name, value = item[0][2], item[1]
+        if name not in {"entry_type", "query", "limit", "offset"} or name in options:
+            return False
+        options[name] = value
+    kind = options.get("entry_type")
+    if not scalar(kind, str) or kind[2] not in {"classfeature", "subclassfeature", "item", "spell"}:
+        return False
+    return (("query" not in options or (scalar(options["query"], str) and options["query"][2] == ""))
+        and ("limit" not in options or scalar(options["limit"], type(None)))
+        and ("offset" not in options or (scalar(options["offset"], int) and options["offset"][2] == 0)))
+
+
+def _fresh_guard_observation(reader, method, args, kwargs):
+    """Fresh full facts; fallback retains getter-before-argument-thaw ordering."""
+    if (type(method) is str and method == "list_entries_for_campaign"
+            and _native_catalog_guard_policy(reader) and _native_catalog_guard_selector(args, kwargs)):
+        positional, keywords = _source_observations.thaw(args), _source_observations.thaw(kwargs)
+        observation = reader._store._feature_catalog_facts(
+            *positional, **keywords, connection=reader._connection)
+        if not _native_catalog_guard_policy(reader):
+            raise _source_observations.SourceReadConflict(
+                "Native catalog interpretation changed during the freshness read.")
+        return observation, True
+    return _source_observations.freeze(getattr(reader, method)(
+        *_source_observations.thaw(args), **_source_observations.thaw(kwargs))), False

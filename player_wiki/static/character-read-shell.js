@@ -1251,18 +1251,29 @@
     // Mutations and navigation have separate lifetimes. A POST is never cancelled or
     // repeated by transport recovery; a later navigation always owns the visible pane.
     const pendingMutations = [];
+    const inventoryFeedback = new Map();
     const draftSections = new Map();
     const fileIdentities = new WeakMap();
     let nextFileIdentity = 0;
     let activeMutation = null;
     let pausedMutation = null;
+    let committedSaveRefresh = null;
     let queuePaused = false;
     let publicationConflictPending = false;
     let accessBlocked = false;
     let navigationIntent = 0;
     let mutationEpoch = 0;
     let deferredNavigation = null;
-    let knownRevision = getSectionContent()?.querySelector("input[name='expected_revision']")?.value || "";
+    const revisionFromNodes = (panel, header) => {
+      const revisions = new Set(Array.from(panel?.querySelectorAll("input[name='expected_revision']") || [])
+        .map((field) => field.value).filter(Boolean));
+      if (header?.hasAttribute("data-character-state-revision")) {
+        revisions.add(header.getAttribute("data-character-state-revision") || "");
+      }
+      const value = revisions.size === 1 ? Array.from(revisions)[0] : "";
+      return /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value)) ? value : "";
+    };
+    let knownRevision = revisionFromNodes(getPanel(), getPanel()?.querySelector(".character-header"));
     const characterPath = window.location.pathname;
     const initialCsrf = shellRoot.querySelector("input[name='_csrf_token']")?.value || "";
     const recovery = document.createElement("div");
@@ -1328,8 +1339,101 @@
       }
       return field.value !== field.defaultValue;
     };
+    const inventoryRequestId = (form, payload) => {
+      if (form.dataset.characterSheetEditForm !== "inventory") return "";
+      const itemId = String(form.dataset.characterSheetEditRowId || "");
+      const allowed = new Set(["_csrf_token", "expected_revision", "mode", "page", "quantity", "operation", "return_view"]);
+      if (!itemId || itemId !== itemId.trim() || Array.from(payload.keys()).some((name) => !allowed.has(name))
+        || Array.from(allowed).some((name) => payload.getAll(name).length > 1)
+        || ["_csrf_token", "expected_revision", "mode", "page", "quantity"].some((name) => payload.getAll(name).length !== 1)
+        || typeof payload.get("_csrf_token") !== "string" || !payload.get("_csrf_token")
+        || payload.get("mode") !== "read" || payload.get("page") !== "inventory"
+        || ![null, ""].includes(payload.get("return_view"))
+        || ![null, "", "quantity"].includes(payload.get("operation"))
+        || typeof payload.get("quantity") !== "string" || !/^[0-9]+$/.test(payload.get("quantity"))) return "";
+      try {
+        const action = new URL(form.getAttribute("action") || "", document.baseURI);
+        return action.origin === window.location.origin && !action.search && !action.hash
+          && action.pathname === `${characterPath}/session/inventory/${encodeURIComponent(itemId)}` ? itemId : "";
+      } catch (_error) { return ""; }
+    };
+    const inventoryQuantityLabel = (value) => typeof value === "string" && /^[0-9]{1,64}$/.test(value)
+      ? `quantity ${value}` : "quantity";
+    const refreshInventoryFeedback = () => {
+      const panel = getPanel();
+      if (!panel || accessBlocked) return;
+      for (const [key, entry] of inventoryFeedback) {
+        const form = matchingForm(panel, key);
+        if (!form || form.dataset.characterSheetEditForm !== "inventory"
+          || String(form.dataset.characterSheetEditRowId || "") !== entry.intent.inventoryId) continue;
+        let status = form.querySelector("[data-character-inventory-save-status]");
+        if (!status) {
+          status = document.createElement("p");
+          status.className = "meta";
+          status.dataset.characterInventorySaveStatus = "";
+          status.setAttribute("role", "status");
+          status.setAttribute("aria-live", "polite");
+          status.setAttribute("aria-atomic", "true");
+          form.append(status);
+        }
+        const current = captureFormFields(form);
+        const differs = entry.intent.fields.some((prior) => {
+          const value = current.find((candidate) => candidate.name === prior.name
+            && candidate.type === prior.type && candidate.index === prior.index);
+          return !value || !sameValue(prior.value, value.value);
+        });
+        const lastQueued = pendingMutations.findLast((intent) => intent.key === key);
+        const queued = !!lastQueued && lastQueued !== entry.intent;
+        const dirty = current.some((value) => isDirtyField(value.field));
+        const submitted = inventoryQuantityLabel(entry.intent.inventoryQuantity);
+        const newer = queued ? " A newer quantity change is waiting to be saved."
+          : differs && (entry.phase !== "saved" || dirty) ? " Newer edits have not been saved." : "";
+        let message = entry.phase === "pending"
+          ? `Submitted ${submitted} saved. Sheet refresh pending; you do not need to save it again.`
+          : entry.phase === "saved" ? `Submitted ${submitted} saved.`
+          : entry.phase === "saving" ? `Saving submitted ${submitted}...`
+          : entry.phase === "queued" ? `Quantity change waiting to be saved.`
+          : entry.phase === "review" ? "Review the quantity save feedback before trying again."
+          : "Quantity save result unconfirmed. Check the sheet before repeating the change.";
+        if (entry.phase === "saved" && differs && !newer) {
+          const value = current.find((candidate) => candidate.name === "quantity");
+          message += ` The current sheet shows ${inventoryQuantityLabel(value?.value)}.`;
+        }
+        status.dataset.characterInventorySavePhase = entry.phase;
+        let text = status.querySelector("[data-character-inventory-save-message]");
+        if (!text) {
+          text = document.createElement("span");
+          text.dataset.characterInventorySaveMessage = "";
+          status.append(text);
+        }
+        const nextText = message + newer;
+        if (text.textContent !== nextText) text.textContent = nextText;
+        let button = status.querySelector("[data-character-inventory-refresh]");
+        if (entry.phase === "pending" && !publicationConflictPending && !button) {
+          button = document.createElement("button");
+          button.type = "button";
+          button.dataset.characterInventoryRefresh = "";
+          button.textContent = "Refresh sheet";
+          button.addEventListener("click", () => {
+            if (activeMutation || window._characterReadShellAbortController || accessBlocked
+              || !getPanel()?.contains(form)) return;
+            void updateHistoryFromSubpage({ href: getHistoryKey(window.location.href),
+              replaceHistory: true, forceRefresh: true });
+          });
+          status.append(" ", button);
+        } else if (button && (entry.phase !== "pending" || publicationConflictPending)) {
+          button.remove();
+        }
+      }
+    };
+    const setInventoryFeedback = (intent, phase) => {
+      if (!intent?.inventoryId) return;
+      inventoryFeedback.set(intent.key, { intent, phase });
+      refreshInventoryFeedback();
+    };
     const captureDrafts = (section, acknowledged = null) => {
       if (!section) return [];
+      acknowledged = acknowledged || committedSaveRefresh?.intent;
       return Array.from(section.querySelectorAll("form")).map((form) => {
         const key = formKey(form);
         const values = captureFormFields(form).filter((value) => {
@@ -1409,18 +1513,31 @@
       const csrf = parsed.responsePanel.querySelector("input[name='_csrf_token']")?.value || "";
       return !initialCsrf || !csrf || csrf === initialCsrf;
     };
-    const responseRevision = (parsed) => {
-      const revisions = new Set(Array.from(parsed.responsePanel.querySelectorAll("input[name='expected_revision']"))
-        .map((field) => field.value).filter(Boolean));
-      const value = revisions.size === 1 ? Array.from(revisions)[0] : "";
-      return /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value)) ? value : "";
-    };
+    const responseRevision = (parsed) => revisionFromNodes(parsed?.responsePanel, parsed?.responseHeader);
     const showRecovery = (message) => {
+      refreshInventoryFeedback();
       recovery.replaceChildren();
       const guidance = document.createElement("p");
-      guidance.textContent = message;
+      const savedRefresh = committedSaveRefresh && !accessBlocked && !publicationConflictPending;
+      guidance.textContent = savedRefresh
+        ? `${committedSaveRefresh.intent.committedSaveLabel || "Change saved"}. The refreshed sheet is not ready yet. You do not need to save it again.`
+          + (pendingMutations.length ? " Additional changes are waiting for a fresh sheet."
+            : captureDrafts(getSectionContent()).length ? " Newer edits have not been saved." : "")
+        : message;
       recovery.append(guidance);
       recovery.hidden = false;
+      if (savedRefresh) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "Refresh sheet";
+        button.addEventListener("click", () => {
+          if (activeMutation || window._characterReadShellAbortController || accessBlocked) return;
+          void updateHistoryFromSubpage({ href: getHistoryKey(window.location.href),
+            replaceHistory: true, forceRefresh: true });
+        });
+        recovery.append(button);
+        return;
+      }
       if (!knownRevision || accessBlocked || publicationConflictPending) return;
       const addContinuation = (label, repeat) => {
         const button = document.createElement("button");
@@ -1440,6 +1557,11 @@
       if (pendingMutations.length) addContinuation("Continue queued changes", false);
     };
     const stopForAccess = () => {
+      const savedLabel = committedSaveRefresh
+        ? (committedSaveRefresh.intent.committedSaveLabel || "Change saved") : "";
+      committedSaveRefresh = null;
+      inventoryFeedback.clear();
+      for (const status of getPanel()?.querySelectorAll("[data-character-inventory-save-status]") || []) status.remove();
       accessBlocked = true;
       queuePaused = true;
       knownRevision = "";
@@ -1448,7 +1570,9 @@
       draftSections.clear();
       sectionMountedStateCache.clear();
       getPanel().hidden = true;
-      showRecovery("Character access could not be confirmed. Reload the page to sign in or check access before editing.");
+      showRecovery(savedLabel
+        ? `${savedLabel}, but access to the refreshed sheet could not be confirmed. Reload to check access before editing.`
+        : "Character access could not be confirmed. Reload the page to sign in or check access before editing.");
     };
     const isProtectedConflict = (parsed, response, expectedHref) => {
       if (![400, 409].includes(response.status)
@@ -1506,6 +1630,7 @@
       }
       const recoveryMessage = parsed.responsePanel.querySelector(".lede")?.textContent?.trim()
         || "This Character is temporarily unavailable. Refresh and review it before another update.";
+      setInventoryFeedback(intent, "review");
       showRecovery(`${recoveryMessage} Queued changes are paused.`);
       if (!mount) recovery.append(parsed.responseContent);
     };
@@ -1592,10 +1717,28 @@
       }
     };
     const pauseUnknownMutation = async (intent, { reconcile = true } = {}) => {
+      // A failed read/mount after an explicit commit receipt cannot undo it or
+      // turn the acknowledged action back into a replayable unknown mutation.
+      if (Number.isSafeInteger(intent.committedRevision)) {
+        queuePaused = true;
+        pausedMutation = null;
+        knownRevision = "";
+        if (accessBlocked || publicationConflictPending) return;
+        committedSaveRefresh = { intent, revision: intent.committedRevision };
+        setInventoryFeedback(intent, "pending");
+        try {
+          showRecovery("");
+        } catch (_error) {
+          recovery.textContent = `${intent.committedSaveLabel || "Change saved"}. The sheet refresh is pending. You do not need to save it again.`;
+          recovery.hidden = false;
+        }
+        return;
+      }
       mutationEpoch += 1;
       queuePaused = true;
       pausedMutation = intent;
       knownRevision = "";
+      setInventoryFeedback(intent, "unknown");
       rememberDrafts();
       sectionMountedStateCache.clear();
       showRecovery("The save result could not be confirmed. Inspect the current sheet before repeating the action. Queued changes are paused.");
@@ -1618,15 +1761,24 @@
       const key = formKey(form);
       const fingerprint = fingerprintPayload(payload);
       const lastForForm = pendingMutations.findLast((intent) => intent.key === key)
-        || (activeMutation?.key === key ? activeMutation : null);
+        || (activeMutation?.key === key ? activeMutation : null)
+        || (committedSaveRefresh?.intent.key === key ? committedSaveRefresh.intent : null);
       if (lastForForm?.fingerprint === fingerprint) return;
       form.dataset.characterAutosubmitState = buildAutosubmitFormState(form);
-      pendingMutations.push({
+      const inventoryId = inventoryRequestId(form, payload);
+      const intent = {
         form, key, payload, fingerprint, fields: captureFormFields(form),
+        inventoryId, inventoryQuantity: inventoryId ? payload.get("quantity") : "",
         action: new URL(form.getAttribute("action") || "", document.baseURI).href,
+        resourceId: form.dataset.characterSheetEditForm === "resource"
+          ? String(form.dataset.characterSheetEditRowId || "") : "",
         href: getHistoryKey(window.location.href),
         navigationIntent, focusKey: String(form.dataset.postSubmitFocusKey || "").trim(),
-      });
+      };
+      pendingMutations.push(intent);
+      const feedback = inventoryFeedback.get(key);
+      if (inventoryId && !["saving", "pending"].includes(feedback?.phase)) setInventoryFeedback(intent, "queued");
+      else refreshInventoryFeedback();
       if (queuePaused) showRecovery("Inspect the current sheet before repeating the action. Queued changes are paused.");
       void drainMutations();
     };
@@ -1638,6 +1790,72 @@
         }
       }
     };
+    const readSaveReceipt = async (response, intent, protocol) => {
+      if (response.headers.get("X-Character-Save-Ack") !== protocol.header) return null;
+      const action = new URL(intent.action);
+      const actual = new URL(response.url);
+      if (response.status !== 200 || response.redirected || actual.href !== action.href
+        || actual.origin !== window.location.origin
+        || action.pathname !== `${characterPath}/session/${protocol.action}`
+        || String(response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase() !== "application/json") {
+        throw new Error("Invalid Character save receipt");
+      }
+      const receipt = await response.json();
+      const fields = ["kind", "campaign_slug", "character_slug", "previous_revision", "revision", "refresh_url",
+        ...(protocol.resourceId ? ["resource_id"] : []), ...(protocol.itemId ? ["item_id"] : [])];
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)
+        || Object.keys(receipt).length !== fields.length || fields.some((name) => !Object.hasOwn(receipt, name))
+        || typeof receipt.campaign_slug !== "string" || typeof receipt.character_slug !== "string"
+        || typeof receipt.refresh_url !== "string"
+        || (protocol.resourceId && (typeof receipt.resource_id !== "string"
+          || receipt.resource_id !== protocol.resourceId))
+        || (protocol.itemId && (typeof receipt.item_id !== "string" || receipt.item_id !== protocol.itemId))) {
+        throw new Error("Invalid Character receipt schema");
+      }
+      const previous = Number(intent.payload.get("expected_revision"));
+      const refresh = new URL(receipt.refresh_url, window.location.origin);
+      if (receipt.kind !== protocol.kind
+        || !Number.isSafeInteger(previous) || previous < 1
+        || receipt.previous_revision !== previous
+        || !Number.isSafeInteger(receipt.revision) || receipt.revision !== previous + 1
+        || characterPath !== `/campaigns/${encodeURIComponent(receipt.campaign_slug)}/characters/${encodeURIComponent(receipt.character_slug)}`
+        || refresh.origin !== window.location.origin || refresh.pathname !== characterPath
+        || refresh.searchParams.get("page") !== protocol.page
+        || ![null, "read"].includes(refresh.searchParams.get("mode"))
+        || Array.from(refresh.searchParams.keys()).some((key) => !["mode", "page"].includes(key))
+        || (protocol.itemId && refresh.href !== new URL(`${characterPath}?page=inventory#session-inventory`, window.location.origin).href)) {
+        throw new Error("Mismatched Character save receipt");
+      }
+      return receipt;
+    };
+    const finishCommittedSaveRefresh = (receipt, revision) => {
+      // Admission/revision are captured before mounting transfers the parsed
+      // form/nav nodes out of their response document. Settle only that receipt.
+      if (!receipt || committedSaveRefresh !== receipt || accessBlocked
+        || publicationConflictPending || !revision || Number(revision) < receipt.revision) return;
+      // A newer read cannot authorize rebasing an older queued write. Keep
+      // the last owned commit as its CAS input, including on any later retry.
+      // The server then supplies the ordinary protected conflict and drafts.
+      if (Number(revision) > receipt.revision) {
+        for (const queued of pendingMutations) {
+          if (queued.payload.has("expected_revision")) {
+            queued.pinnedExpectedRevision ??= String(receipt.revision);
+          }
+        }
+      }
+      knownRevision = revision;
+      setInventoryFeedback(receipt.intent, "saved");
+      const hasNewerDrafts = captureDrafts(getSectionContent()).length > 0;
+      const status = document.createElement("p");
+      status.textContent = hasNewerDrafts
+        ? `${receipt.intent.committedSubmittedLabel || "Submitted change saved"}. Newer edits have not been saved.`
+        : `${receipt.intent.committedSaveLabel || "Change saved"}.`;
+      recovery.replaceChildren(status);
+      recovery.hidden = false;
+      committedSaveRefresh = null;
+      queuePaused = false;
+      if (!activeMutation) void drainMutations();
+    };
     const drainMutations = async () => {
       if (activeMutation || queuePaused || accessBlocked || !pendingMutations.length) return;
       const intent = pendingMutations.shift();
@@ -1645,13 +1863,77 @@
       const form = intent.form;
       form.dataset.characterReadSubmitting = "1";
       form.setAttribute("aria-busy", "true");
-      if (knownRevision && intent.payload.has("expected_revision")) intent.payload.set("expected_revision", knownRevision);
+      setInventoryFeedback(intent, "saving");
+      const expectedRevision = intent.pinnedExpectedRevision ?? knownRevision;
+      if (expectedRevision && intent.payload.has("expected_revision")) intent.payload.set("expected_revision", expectedRevision);
       mutationEpoch += 1;
       try {
+        const actionPath = new URL(intent.action).pathname;
+        const readMode = intent.payload.get("mode") === "read";
+        let resourceAction = "";
+        let inventoryAction = "";
+        try {
+          if (intent.inventoryId && inventoryRequestId(form, intent.payload) === intent.inventoryId) {
+            inventoryAction = `inventory/${encodeURIComponent(intent.inventoryId)}`;
+          }
+          if (intent.resourceId && intent.resourceId === intent.resourceId.trim()) {
+            resourceAction = `resources/${encodeURIComponent(intent.resourceId)}`;
+          }
+        } catch (_error) { /* Unsupported row encoding keeps the legacy response path. */ }
+        const protocol = readMode && actionPath === `${characterPath}/session/notes`
+          && intent.payload.get("page") === "notes"
+          ? { action: "notes", page: "notes", header: "notes-v1", kind: "character-notes-save-v1",
+            savedLabel: "Note saved", submittedLabel: "Submitted note saved" }
+          : readMode && actionPath === `${characterPath}/session/vitals` && intent.payload.get("page") === "quick"
+            ? { action: "vitals", page: "quick", header: "vitals-v1", kind: "character-vitals-save-v1",
+              savedLabel: "Vitals saved", submittedLabel: "Submitted vitals saved" }
+            : readMode && intent.payload.get("page") === "quick" && resourceAction
+              && actionPath === `${characterPath}/session/${resourceAction}`
+              ? { action: resourceAction, page: "quick", header: "resource-v1", kind: "character-resource-save-v1",
+                resourceId: intent.resourceId, savedLabel: "Resource saved", submittedLabel: "Submitted resource saved" }
+              : readMode && intent.payload.get("page") === "inventory" && inventoryAction
+                && actionPath === `${characterPath}/session/${inventoryAction}`
+                ? { action: inventoryAction, page: "inventory", header: "inventory-v1", kind: "character-inventory-save-v1",
+                  itemId: intent.inventoryId, savedLabel: `Submitted ${inventoryQuantityLabel(intent.inventoryQuantity)} saved`,
+                  submittedLabel: `Submitted ${inventoryQuantityLabel(intent.inventoryQuantity)} saved` } : null;
         let response = await fetch(intent.action, {
-          method: "POST", headers: { "X-Requested-With": "XMLHttpRequest", "Accept": "text/html" },
+          method: "POST", headers: { "X-Requested-With": "XMLHttpRequest", "Accept": "text/html",
+            ...(protocol ? { "X-Character-Save-Ack": protocol.header } : {}) },
           body: intent.payload, cache: "no-store", credentials: "same-origin",
         });
+        const receipt = protocol && await readSaveReceipt(response, intent, protocol);
+        if (receipt) {
+          intent.committedSaveLabel = protocol.savedLabel;
+          intent.committedSubmittedLabel = protocol.submittedLabel;
+          intent.committedRevision = receipt.revision;
+          mutationEpoch += 1;
+          pausedMutation = null;
+          queuePaused = true;
+          // The receipt proves a past commit, not current read/access authority.
+          knownRevision = "";
+          committedSaveRefresh = { intent, revision: receipt.revision };
+          // The Inventory write is complete; its separate read remains busy.
+          if (intent.inventoryId) form.removeAttribute("aria-busy");
+          setInventoryFeedback(intent, "pending");
+          if (accessBlocked) {
+            committedSaveRefresh = null;
+            showRecovery(`${protocol.savedLabel}, but access to the refreshed sheet could not be confirmed. Reload to check access before editing.`);
+            return;
+          }
+          rememberDrafts(intent);
+          sectionMountedStateCache.clear();
+          showRecovery("");
+          if (!window._characterReadShellAbortController) {
+            const href = intent.navigationIntent === navigationIntent
+              && intent.href === getHistoryKey(window.location.href)
+              ? receipt.refresh_url : getHistoryKey(window.location.href);
+            await updateHistoryFromSubpage({ href, replaceHistory: true, forceRefresh: true });
+          }
+          return;
+        }
+        // Legacy HTML may retain its original confirmation/queue behavior, but
+        // only this protocol's strict receipt can paint local Inventory Saved.
+        setInventoryFeedback(intent, "unknown");
         const refresh = await retryBusyPostSaveRefresh(response, intent.href, intent.action);
         response = refresh.response;
         if (refresh.attempted && !window._characterReadShellAbortController) clearSubpageBusy();
@@ -1697,6 +1979,7 @@
           if (intent.focusKey && restoreFocusKey) restoreFocusKey(getPanel(), intent.focusKey);
         }
         if (feedback) {
+          setInventoryFeedback(intent, "review");
           queuePaused = true;
           pausedMutation = intent;
           if (!stillCurrent) replaceFlashStack(parsed.flashStackHtml);
@@ -1711,6 +1994,7 @@
         delete form.dataset.characterReadSubmitting;
         form.removeAttribute("aria-busy");
         activeMutation = null;
+        refreshInventoryFeedback();
         if (!queuePaused) void drainMutations();
         resumeDeferredNavigation();
       }
@@ -1722,7 +2006,7 @@
       void updateHistoryFromSubpage(navigation);
     };
 
-    const updateHistoryFromSubpage = async ({ href, replaceHistory = false, fromHistory = false }) => {
+    const updateHistoryFromSubpage = async ({ href, replaceHistory = false, fromHistory = false, forceRefresh = false }) => {
       flushAutosubmits(getSectionContent());
       deferredNavigation = null;
       navigationIntent += 1;
@@ -1730,7 +2014,8 @@
       const targetState = parseModeAndPageFromUrl(href);
       const currentState = getShellState();
       cancelActiveSubpageRequest();
-      if (currentState.mode === targetState.mode && currentState.subpage === targetState.page) {
+      if (!forceRefresh && !committedSaveRefresh
+        && currentState.mode === targetState.mode && currentState.subpage === targetState.page) {
         if (fromHistory || replaceHistory) {
           syncShellState(currentState);
           updateHistory({ href: targetState.href, replace: true });
@@ -1746,13 +2031,18 @@
       });
       const committedSection = getSectionContent();
       const committedSnapshot = cacheCurrentSection();
-      if (restoreFromCache(targetKey, targetState)) {
+      if (committedSaveRefresh) {
+        rememberDrafts();
+        sectionMountedStateCache.clear();
+      }
+      if (!committedSaveRefresh && restoreFromCache(targetKey, targetState)) {
         if (!fromHistory) {
           commitHistory({
             canonical: targetKey,
             replace: replaceHistory,
           });
         }
+        refreshInventoryFeedback();
         return;
       }
 
@@ -1800,6 +2090,13 @@
           stopForAccess();
           return;
         }
+        const refreshingSave = committedSaveRefresh;
+        const refreshRevision = refreshingSave && parsed ? responseRevision(parsed) : "";
+        if (refreshingSave && (!response.ok || !admitResponse(parsed, response)
+          || !refreshRevision || Number(refreshRevision) < refreshingSave.revision)) {
+          showUnavailableAfterRequest = true;
+          return;
+        }
         if (parsed && (!activeMutation || queuePaused)) {
           const revision = responseRevision(parsed);
           if (revision && (!knownRevision || Number(revision) >= Number(knownRevision))) knownRevision = revision;
@@ -1809,6 +2106,10 @@
           fallbackPath: targetState.path,
         });
         if (!switched) {
+          if (committedSaveRefresh) {
+            showUnavailableAfterRequest = true;
+            return;
+          }
           window.location.assign(targetState.href);
           return;
         }
@@ -1879,12 +2180,14 @@
         cacheSectionState(shellStateFromHref, switched.content, null);
         draftSections.delete(shellStateFromHref);
         completeMountedSectionTransition(transitionToken);
+        finishCommittedSaveRefresh(refreshingSave, refreshRevision);
+        refreshInventoryFeedback();
       } catch (error) {
         rollbackMountedSectionTransition(controller);
         if (error instanceof DOMException && error.name === "AbortError") {
           return;
         }
-        if (admittedMount) {
+        if (admittedMount || committedSaveRefresh) {
           showUnavailableAfterRequest = true;
           return;
         }
@@ -1971,6 +2274,8 @@
 
     shellRoot.addEventListener("click", clickHandler);
     shellRoot.addEventListener("submit", submitHandler);
+    shellRoot.addEventListener("input", refreshInventoryFeedback);
+    shellRoot.addEventListener("change", refreshInventoryFeedback);
     window.addEventListener("popstate", () => {
       const stateHref = window.history.state && typeof window.history.state.characterReadHref === "string"
         ? window.history.state.characterReadHref

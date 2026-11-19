@@ -7,6 +7,11 @@ access: the caller supplies independently verified manager audit witnesses.
 
 from __future__ import annotations
 
+def _avatar_refusal(stage, **details):
+    print(__import__("json").dumps({"event": "avatar_variant_refusal", "stage": stage, **details}), flush=True)
+    return None
+
+
 from .character_catalog_operations import native_catalog, catalog_index, catalog_rows, catalog_field
 from .character_read_foundation import build_read_spell_catalog, read_enabled_spell_entries
 
@@ -69,11 +74,7 @@ _FEATURE_EFFECT_FIELDS = frozenset({
     "campaign_option", "spell_manager", "spell_source_authorization",
     "additional_spells", "spell_support", "mechanic_effects", "modeled_effects",
 })
-NATIVE_BASELINE_FIELDS = frozenset({
-    "stats.armor_class", "stats.initiative_bonus", "stats.speed", "stats.passive_perception",
-    "stats.passive_insight", "stats.passive_investigation",
-    "stats.carrying_capacity", "stats.push_drag_lift",
-})
+from .character_numeric_presentation import NATIVE_BASELINE_FIELDS
 
 
 def _unqualified_native_aggregate_adjustments(stats: dict[str, Any]) -> frozenset[str]:
@@ -1324,25 +1325,14 @@ class SourceAuthority:
             for value in matches if isinstance(value, str)
         )
 
-    def bind_projected_numbers(self, definition: CharacterDefinition, *,
-                               item_catalog: dict[str, Any] | None = None,
-                               systems_service: Any | None = None,
-                               campaign_page_records: list[Any] | None = None,
-                               historical_resource_custody: bool = False,
-                               input_definition: CharacterDefinition | None = None,
-                               input_state: dict[str, Any] | None = None,
-                               formula_scope: str = "current") -> SourceAuthority:
-        """Bind formula results only after every required input has an owner."""
-        if type(formula_scope) is not str or formula_scope not in {"durable", "current"}:
-            raise ValueError("Unknown numeric formula scope")
+    def _projected_numeric_field_rows(self, definition, *, context, recipe_scores,
+            historical_resource_custody=False, item_catalog=None,
+            systems_service=None, campaign_page_records=None):
+        """Private arithmetic shared by binding and worker display; returns rows only."""
         stats = dict(definition.stats or {})
         abilities = dict(stats.get("ability_scores") or {})
         projected_inputs = dict(dict(stats.get("ability_inputs") or {}).get("scores") or {})
         field_rows = {row.path: row for row in self.field_statuses}
-        context = (None if historical_resource_custody else
-            self._numeric_context(input_definition, input_state, formula_scope=formula_scope))
-        recipe_scores = (None if historical_resource_custody else _qualified_spell_capacity_scores(
-            self, input_definition, input_state, formula_scope=formula_scope) if context["valid"] else {})
         for key, label in (("str", "strength"), ("dex", "dexterity"),
                            ("con", "constitution"), ("int", "intelligence"),
                            ("wis", "wisdom"), ("cha", "charisma")):
@@ -1405,7 +1395,30 @@ class SourceAuthority:
                 if expected is not None and stats.get(path.removeprefix("stats.")) == expected:
                     field_rows[path] = EffectiveStatus(path, VERIFIED, field_rows[path].raw,
                         expected, "derived_from_qualified_native_recipe")
-        bound = replace(current_inputs, field_statuses=tuple(field_rows.values()))
+        return tuple(field_rows.values())
+
+    def bind_projected_numbers(self, definition: CharacterDefinition, *,
+                               item_catalog: dict[str, Any] | None = None,
+                               systems_service: Any | None = None,
+                               campaign_page_records: list[Any] | None = None,
+                               historical_resource_custody: bool = False,
+                               input_definition: CharacterDefinition | None = None,
+                               input_state: dict[str, Any] | None = None,
+                               formula_scope: str = "current") -> SourceAuthority:
+        """Bind formula results only after every required input has an owner."""
+        if type(formula_scope) is not str or formula_scope not in {"durable", "current"}:
+            raise ValueError("Unknown numeric formula scope")
+        context = (None if historical_resource_custody else
+            self._numeric_context(input_definition, input_state, formula_scope=formula_scope))
+        recipe_scores = (None if historical_resource_custody else _qualified_spell_capacity_scores(
+            self, input_definition, input_state, formula_scope=formula_scope) if context["valid"] else {})
+        rows = self._projected_numeric_field_rows(definition, context=context,
+            recipe_scores=recipe_scores, historical_resource_custody=historical_resource_custody,
+            item_catalog=item_catalog, systems_service=systems_service,
+            campaign_page_records=campaign_page_records)
+        bound = replace(self, field_statuses=rows,
+            verified_formula_rows=(frozenset() if context is not None
+                and "__spellcasting__" in context["blocked"] else self.verified_formula_rows))
         # Activation's closed/projected custody comparison does not publish or
         # expose current managed capacities. Its raw snapshots retain the prior
         # resource-owner evidence; ordinary reads and services always bind it.
@@ -1421,9 +1434,17 @@ class SourceAuthority:
             resource_definition, _ = effective_definition(input_definition, input_state)
             if numeric_value_digest(resource_definition.to_dict()) != self.definition_digest:
                 resource_definition = None
+        durable_resource_scores = None
+        if (context["valid"] and formula_scope == "current"
+                and context["effects"].get("ability_score_overrides")):
+            # Tracker formulas use durable inputs, as ordinary derivation does.
+            # Resolve from the actual pre-current binding, never an active total.
+            durable_resource_scores = _qualified_spell_capacity_scores(
+                self, input_definition, input_state, formula_scope="durable")
         bound = replace(bound, resource_statuses=_current_managed_resource_statuses(
             bound, resource_definition, systems_service=systems_service,
             campaign_page_records=campaign_page_records,
+            durable_ability_scores=durable_resource_scores,
         ))
         from .character_spell_slots import refresh_slot_grant_statuses
         from .character_item_casting import bind_context
@@ -1473,7 +1494,8 @@ class SourceAuthority:
                              + ", ".join(unresolved))
 
     def suppress_unknown_numbers(self, definition: CharacterDefinition, *,
-                                 item_catalog: dict[str, Any] | None = None) -> CharacterDefinition:
+                                 item_catalog: dict[str, Any] | None = None,
+                                 _avatar_display_candidate: bool = False) -> CharacterDefinition:
         """Return a read-only effective sheet with disputed arithmetic withheld.
 
         This runs after the legacy normalizer has built its internal formula
@@ -1493,6 +1515,12 @@ class SourceAuthority:
                 row = dict(abilities.get(alias) or {})
                 for metric in ("score", "modifier", "save_bonus"):
                     status = self.field_status(f"stats.ability_scores.{key}.{metric}")
+                    if (_avatar_display_candidate and status.is_effective
+                            and status.reason in {"baseline_authorized", "derived_from_authorized_score",
+                                                  "derived_from_authorized_inputs"}):
+                        # Explicit arithmetic candidate for a qualified Avatar
+                        # display, never a replacement numeric authority.
+                        continue
                     if status.reason == "baseline_authorized" and status.is_effective:
                         row[metric] = deepcopy(status.effective)
                         continue
@@ -1508,13 +1536,17 @@ class SourceAuthority:
             status = self.field_status(f"stats.{key}")
             if not status.is_effective:
                 stats[key] = None
-            elif status.reason != "baseline_authorized":
+            elif (status.reason != "baseline_authorized" and not (
+                    _avatar_display_candidate
+                    and status.reason == "derived_from_qualified_native_recipe")):
                 stats[key] = deepcopy(status.effective)
         # Rebuild formatted reminder strings after input qualification; the
         # historical strings may already contain an unqualified numeric DC.
         from .character_builder_equipment import _derive_attack_reminder_state_from_character_inputs
         reminder_definition = self.effective_definition(definition)
-        reminder_scores = {key: self.field_status(f"stats.ability_scores.{key}.score").effective
+        reminder_scores = {key: (dict(abilities.get(key) or {}).get("score")
+                                if _avatar_display_candidate else
+                                self.field_status(f"stats.ability_scores.{key}.score").effective)
                            for key in ("str", "dex", "con", "int", "wis", "cha")
                            if self.field_status(f"stats.ability_scores.{key}.score").is_effective}
         stats["attack_reminder_state"] = _derive_attack_reminder_state_from_character_inputs(
@@ -1615,6 +1647,117 @@ class SourceAuthority:
             spellcasting = self._native_spell_projection(definition, spellcasting)
         payload["spellcasting"] = spellcasting
         return CharacterDefinition.from_dict(payload)
+
+    def avatar_scoped_display_numbers(self, candidate, *, input_definition, input_state,
+            baseline_authority, kind, allow_scoped_aggregate_downgrade=False, item_catalog=None, systems_service=None,
+            campaign_page_records=None):
+        """Return detached scoped display facts, never an alternate source authority."""
+        from flask import has_request_context
+        from .divine_avatar_forms import qualified_divine_avatar_capability, _mourning_transient_effects
+        if has_request_context() or kind not in {"active", "inactive"}:
+            raise ValueError("Avatar display facts require worker preparation")
+        context = self._numeric_context(input_definition, input_state, formula_scope="durable")
+        if not context["valid"] or context["blocked"] or not qualified_divine_avatar_capability(input_definition, self):
+            return _avatar_refusal("numeric_context_or_capability")
+        context = {**context, "scope": "current",
+                   "effects": _mourning_transient_effects() if kind == "active" else {}}
+        scores = _qualified_spell_capacity_scores_from_context(self, input_definition, context)
+        rows = self._projected_numeric_field_rows(candidate, context=context, recipe_scores=scores,
+            item_catalog=item_catalog, systems_service=systems_service,
+            campaign_page_records=campaign_page_records)
+        expected = baseline_authority.field_statuses
+        if len(rows) != len(expected):
+            return _avatar_refusal("numeric_row_count")
+        display_statuses = {}
+        for row, old in zip(rows, expected):
+            if (row.path, row.status, row.reason, row.raw, row.is_effective) != (
+                    old.path, old.status, old.reason, old.raw, old.is_effective):
+                # Notes and Resources have no direct stat normalizer: its current native
+                # aggregate recipe may decline the retained inactive candidate. This
+                # is a read-only loss of qualification, never new authority.
+                allowed = (allow_scoped_aggregate_downgrade and kind == "active"
+                    and row.path == old.path and row.path in NATIVE_BASELINE_FIELDS
+                    and row.raw == old.raw and old.status == VERIFIED
+                    and old.reason == "derived_from_qualified_native_recipe"
+                    and type(old.effective) in (int, str) and old.is_effective
+                    and row.status == UNKNOWN and row.effective is None
+                    and row.reason in {"native_aggregate_recipe_pending", "aggregate_owner_unproven"})
+                if not allowed:
+                    return _avatar_refusal("numeric_row_identity", path=row.path, old_status=old.status, new_status=row.status, old_reason=old.reason, new_reason=row.reason, old_effective_type=type(old.effective).__name__, new_effective_type=type(row.effective).__name__, raw_equal=row.raw == old.raw, allow_scoped_aggregate_downgrade=allow_scoped_aggregate_downgrade)
+                display_statuses[row.path] = {"status": "NEEDS REPAIR", "raw": deepcopy(row.raw),
+                    "effective": None, "needs_repair": True}
+        # This local computation view is never returned or used for issuance.
+        display = replace(baseline_authority, field_statuses=rows)
+        projected = display.suppress_unknown_numbers(candidate, item_catalog=item_catalog)
+        return projected, {row.path: deepcopy(row.effective) for row in rows if row.is_effective}, display_statuses
+
+    def avatar_display_numbers(self, candidate, *, item_catalog=None):
+        """Detach qualified arithmetic output without issuing alternate authority.
+
+        The caller owns real baseline qualification and the registered effect
+        calculation. Ordinary native paths keep suppress_unknown_numbers' exact
+        bound-value behavior; only the preparation worker consumes this view.
+        """
+        from flask import has_request_context
+        if has_request_context():
+            raise ValueError("Avatar display variants require worker preparation")
+        projected = self.suppress_unknown_numbers(
+            candidate, item_catalog=item_catalog, _avatar_display_candidate=True)
+        values = {}
+        for row in self.field_statuses:
+            if not row.is_effective:
+                continue
+            parts = row.path.split(".")
+            value = None
+            if parts[0] == "stats":
+                value = projected.stats
+                for part in parts[1:]:
+                    value = value.get(part) if type(value) is dict else None
+            elif parts[0] == "skills":
+                matches = [skill for skill in projected.skills
+                           if _text(skill.get("name")).casefold() == ".".join(parts[1:])]
+                if len(matches) == 1 and type(row.effective) is dict and "bonus" in row.effective:
+                    # A skill status carries its qualified identity/proficiency
+                    # record; only its derived bonus changes in this display.
+                    value = deepcopy(row.effective)
+                    value["bonus"] = matches[0].get("bonus")
+            if value is not None:
+                values[row.path] = deepcopy(value)
+        return projected, values
+
+    def avatar_spell_allowance_display(self, definition, state, candidate, *, systems_service):
+        """Change only prepared-pool arithmetic in the real qualified ledger."""
+        from flask import has_request_context
+        from .character_builder_foundation import _effective_spellcasting_profile_for_row
+        from .character_builder_derivation import _prepared_spell_count_for_level
+        if has_request_context() or numeric_value_digest(state) != self.state_digest:
+            raise ValueError("Avatar allowance display requires the actual worker state")
+        ledger = deepcopy(self.spell_choice_ledger)
+        scores = {key: dict(candidate.stats.get("ability_scores", {}).get(key) or {}).get("score")
+                  for key in ("str", "dex", "con", "int", "wis", "cha")
+                  if self.field_status(f"stats.ability_scores.{key}.score").is_effective}
+        owners = profile_class_rows(definition.profile)
+        for pool in ledger.get("pools", []):
+            if pool.get("kind") != "prepared" or pool.get("status") != "KNOWN":
+                continue
+            matches = [row for row in owners if row.get("row_id") == pool.get("class_row_id")]
+            if len(matches) != 1 or pool.get("class_row_id") not in self.verified_class_rows:
+                raise ValueError("Avatar preparation pool lost its qualified owner")
+            owner = matches[0]
+            ref = dict(owner.get("systems_ref") or {})
+            cls = _current_systems_entry(definition.campaign_slug, "systems", ref.get("entry_key", ""), systems_service)
+            if cls is None or any(ref.get(key) and ref[key] != getattr(cls, key, None)
+                    for key in ("entry_key", "slug", "source_id", "entry_type", "title", "library_slug")):
+                raise ValueError("Avatar preparation source changed")
+            subclass = _current_reconstruction_subclass(definition, owner, cls, systems_service)
+            options = dict(selected_class=cls, selected_subclass=subclass)
+            profile = _effective_spellcasting_profile_for_row(cls.title, row_level=owner["level"], **options)
+            if not profile:
+                raise ValueError("Avatar preparation profile is unavailable")
+            allowance = _prepared_spell_count_for_level(cls.title, scores, owner["level"], **options)
+            pool["allowance"] = allowance
+            pool["remaining"] = allowance - pool["occupancy"] if type(pool.get("occupancy")) is int else None
+        return ledger
 
     def _native_spell_projection(self, definition, spellcasting):
         from .character_spell_grants import native_grant_spell_ids, project_native_spellcasting
@@ -3008,6 +3151,13 @@ def class_choice_retention_ids(definition):
 def _qualified_spell_capacity_scores(authority, definition, state, *, validated_inputs=None,
                                      formula_scope="current"):
     """Bind only ability/effect adapters, without spell projection or authority recursion."""
+    context = authority._numeric_context(definition, state, formula_scope=formula_scope)
+    return _qualified_spell_capacity_scores_from_context(
+        authority, definition, context, validated_inputs=validated_inputs)
+
+
+def _qualified_spell_capacity_scores_from_context(authority, definition, context, *, validated_inputs=None):
+    """Interpret scores from the caller's validated context; no state or authority issuance."""
     from .character_ability_inputs import input_records, resolve_inputs
     from .character_adjustments import apply_recoverable_ability_score_penalties
     from .character_builder_derivation import (
@@ -3015,7 +3165,6 @@ def _qualified_spell_capacity_scores(authority, definition, state, *, validated_
         _apply_feat_ability_score_bonuses, _structured_ability_score_minimums,
         _apply_item_effect_ability_score_minimums,
     )
-    context = authority._numeric_context(definition, state, formula_scope=formula_scope)
     if not context["valid"]:
         return {}
     features = []
@@ -4097,6 +4246,7 @@ def _recognized_managed_resource_targets(definition: CharacterDefinition, featur
 def _qualified_current_managed_templates(
     authority: SourceAuthority, definition: CharacterDefinition, *,
     systems_service: Any, campaign_page_records: list[Any] | None, armor_selectors=None,
+    durable_ability_scores: dict[str, int] | None = None,
 ) -> dict[str, dict[str, Any] | None]:
     """Separate an audited historical owner from its qualified current capacity.
 
@@ -4244,7 +4394,11 @@ def _qualified_current_managed_templates(
             value = authority.field_status(f"stats.ability_scores.{key}.score")
             if not value.is_effective or type(value.effective) is not int:
                 return None
-            scores[key] = value.effective
+            score = (value.effective if durable_ability_scores is None
+                     else durable_ability_scores.get(key))
+            if type(score) is not int:
+                return None
+            scores[key] = score
         if uses_pb and (set(class_ids) != set(authority.verified_class_rows)
                        or any(type(row.get("level")) is not int or not 1 <= row["level"] <= 20
                               or exact_entry(row, {"class"}) is None for row in class_rows)
@@ -4334,6 +4488,7 @@ def _qualified_current_managed_templates(
 def _current_managed_resource_statuses(
     authority: SourceAuthority, definition: CharacterDefinition | None, *,
     systems_service: Any, campaign_page_records: list[Any] | None,
+    durable_ability_scores: dict[str, int] | None = None,
 ) -> tuple[EffectiveStatus, ...]:
     if definition is None:
         # No authenticated structural input is not an empty managed inventory:
@@ -4345,6 +4500,7 @@ def _current_managed_resource_statuses(
     templates = _qualified_current_managed_templates(
         authority, definition, systems_service=systems_service,
         campaign_page_records=campaign_page_records,
+        durable_ability_scores=durable_ability_scores,
     )
     rows: list[EffectiveStatus] = []
     for status in authority.resource_statuses:
@@ -5417,17 +5573,26 @@ def build_source_authority(
     verified_numeric_actions: tuple[Any, ...] = (),
     state_revision: int | None = None,
     prospective_spell_checkpoint: Any | None = None,
+    _canonical_phase_pages: bool = False,
 ) -> SourceAuthority:
     """Classify the exact current links in a previously reconciled definition."""
     from .character_source_reads import BuilderPhaseReader, phase_of, SourceReadConflict
     if isinstance(systems_service, BuilderPhaseReader):
         raise SourceReadConflict("A builder cache adapter cannot issue source authority.")
     phase = phase_of(systems_service)
+    from .character_state_normalization import native_normalization_phase
+    if _canonical_phase_pages and (phase is None
+            or (phase.purpose != "selected-character-read" and not native_normalization_phase(phase))
+            or phase._qualified_context is None):
+        raise SourceReadConflict("Canonical qualification requires an owned selected read.")
     if phase is not None:
         if (definition.campaign_slug, definition.character_slug) != (
                 phase.owner.campaign_slug, phase.owner.character_slug):
             raise SourceReadConflict("Source authority model differs from its phase owner.")
-        phase.bind_pages(campaign_page_records, sections={"Mechanics", "Items", "Spells"})
+        actual_pages = phase.bind_pages(campaign_page_records, sections={"Mechanics", "Items", "Spells"})
+        if _canonical_phase_pages:
+            # Complete authoritative inputs are stable across UI materialization.
+            campaign_page_records = actual_pages
     if not is_dnd_5e_system(definition.system):
         raise ValueError("SourceAuthority applies only to DND-5E projections")
     payload = definition.to_dict()

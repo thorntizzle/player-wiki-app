@@ -436,6 +436,10 @@ def get_repository() -> Repository:
 
 
 def get_campaign_access_facts(campaign_slug: str) -> CampaignAccessFacts | None:
+    from .prepared_character_runtime import campaign_facts
+    prepared, facts = campaign_facts(campaign_slug)
+    if prepared:
+        return facts
     return get_repository_store().get_campaign_access_facts(campaign_slug)
 
 

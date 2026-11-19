@@ -796,7 +796,31 @@ def _ref(entry):
             "source_id": entry.source_id}
 
 
+def _native_sha_operations():
+    import builtins
+    from types import BuiltinFunctionType
+
+    kind, text = ().__class__.__class__, "".__class__
+    if type is not kind or str is not text:
+        return None
+    for function, name in ((isinstance, "isinstance"), (len, "len"), (all, "all")):
+        if (kind(function) is not BuiltinFunctionType
+                or function.__self__ is not builtins or function.__name__ != name):
+            return None
+    return kind, text, isinstance, len, all
+
+
+_NATIVE_SHA_OPERATIONS = _native_sha_operations()
+
+
 def _sha(value):
+    operations = _NATIVE_SHA_OPERATIONS
+    if operations is not None:
+        kind, text, instance, length, every = operations
+        if (str is text and isinstance is instance and len is length and all is every
+                and kind(value) is text):
+            # A non-alphabet character survives stripping from both ends.
+            return length(value) == 64 and not text.strip(value, "0123456789abcdef")
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 

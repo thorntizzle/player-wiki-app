@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 from .repository import normalize_lookup
 from .character_page_companion import blocks_page_companion_heuristics
+from .prepared_counter_capability import independent_remaining_counter
 
 
 def managed_resource_formula_fixed(value: int) -> dict[str, Any]:
@@ -78,6 +80,7 @@ def managed_resource_tracker(
     notes: str | None = None,
     rest_behavior: str | None = None,
     notes_by_level: tuple[tuple[int, str], ...] = (),
+    counter_capability: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "id": str(tracker_id or "").strip(),
@@ -89,6 +92,8 @@ def managed_resource_tracker(
         "activation_type": str(activation_type or "passive").strip() or "passive",
         "rest_behavior": str(rest_behavior or "").strip() or None,
         "notes_by_level": tuple((int(level), str(text).strip()) for level, text in notes_by_level),
+        **({"counter_capability": deepcopy(counter_capability)}
+           if counter_capability is not None else {}),
     }
 
 
@@ -251,6 +256,7 @@ MANAGED_RESOURCE_FAMILIES: tuple[dict[str, Any], ...] = (
             tracker=managed_resource_tracker(
                 "arcane-recovery",
                 "Arcane Recovery",
+                counter_capability=independent_remaining_counter(),
                 max_formula=managed_resource_formula_fixed(1),
                 reset_on="long_rest",
                 activation_type="special",
@@ -388,6 +394,7 @@ MANAGED_RESOURCE_FAMILIES: tuple[dict[str, Any], ...] = (
             tracker=managed_resource_tracker(
                 "chronal-shift",
                 "Chronal Shift",
+                counter_capability=independent_remaining_counter(),
                 max_formula=managed_resource_formula_fixed(2),
                 reset_on="long_rest",
                 activation_type="reaction",
@@ -1365,6 +1372,7 @@ MANAGED_RESOURCE_FAMILIES: tuple[dict[str, Any], ...] = (
             tracker=managed_resource_tracker(
                 "momentary-stasis",
                 "Momentary Stasis",
+                counter_capability=independent_remaining_counter(),
                 max_formula=managed_resource_formula_ability_modifier("int", minimum=1),
                 reset_on="long_rest",
                 activation_type="action",

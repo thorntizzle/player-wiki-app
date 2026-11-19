@@ -72,7 +72,12 @@ def _roster_dependencies() -> CharacterRosterRouteDependencies:
 
 
 def campaign_session_character_view(campaign_slug: str):
-    if get_repository().get_campaign(campaign_slug) is None:
+    from .prepared_character_runtime import participating_request
+    if participating_request(campaign_slug):
+        from .auth import get_campaign_access_facts
+        if get_campaign_access_facts(campaign_slug) is None:
+            abort(404)
+    elif get_repository().get_campaign(campaign_slug) is None:
         abort(404)
     if not can_access_campaign_scope(campaign_slug, "session"):
         user = get_current_user()

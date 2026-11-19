@@ -30,9 +30,12 @@ def register_character_rest_preview_api_route(
             )
 
         try:
-            preview = dependencies.get_character_state_service().preview_rest(
-                record, rest_type
-            )
+            from .prepared_character_reader import build_rest_preview
+            preview = build_rest_preview(record, rest_type)
+            if preview is None:
+                preview = dependencies.get_character_state_service().preview_rest(
+                    record, rest_type
+                )
         except ValueError as exc:
             return dependencies.json_error(
                 str(exc), 400, code="validation_error"
