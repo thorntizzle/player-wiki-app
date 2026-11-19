@@ -945,6 +945,11 @@ def _validate_restore_boundaries(
     _validate_path_chain(campaigns.parent, require_existing=True)
     if database.exists():
         _validate_regular(database, single_link=True)
+    elif any(os.path.lexists(Path(f"{database}{suffix}"))
+             for suffix in ("-wal", "-shm", "-journal")):
+        # Opening a new database at this name can discard an orphan sidecar.
+        # Such a target is not proven empty and has no complete prebackup.
+        raise RestoreTransactionError("An absent database has orphaned SQLite sidecars.")
     if campaigns.exists():
         _validate_directory(campaigns)
         _scan_regular_tree(campaigns)

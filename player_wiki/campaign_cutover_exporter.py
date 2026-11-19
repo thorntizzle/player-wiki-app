@@ -25,10 +25,11 @@ from urllib.parse import unquote, urlsplit
 
 import yaml
 
-from .migrations import (CURRENT_SCHEMA_SQL, SCHEMA_V15_SQL, SCHEMA_V16_SQL, SCHEMA_V17_SQL,
+from .migrations import (CURRENT_SCHEMA_SQL,
                          MIGRATIONS, MigrationContext, MigrationHooks, _apply_payload)
 from .sqlite_safety import SQLiteSnapshotError, snapshot_sqlite_database
 from .snapshot_coherence import SnapshotCoherenceError, inspect_snapshot_coherence
+from .committed_schema_support import COMMITTED_SCHEMA_MIN, COMMITTED_SCHEMA_MAX
 from .legacy_page_exclusion import proved_exclusions, is_exclusion_claim
 
 
@@ -1787,23 +1788,21 @@ def _canonical_schema_columns(
 
 
 def _trusted_schema_sql(version: int) -> str:
-    try:
-        return {15: SCHEMA_V15_SQL, 16: SCHEMA_V16_SQL,
-                17: SCHEMA_V17_SQL, 18: CURRENT_SCHEMA_SQL}[version]
-    except KeyError as exc:
+    if (type(version) is not int
+            or not COMMITTED_SCHEMA_MIN <= version <= COMMITTED_SCHEMA_MAX
+            or version > len(MIGRATIONS)):
         raise CampaignCutoverExportError(
             "schema_version_mismatch", "The committed-source schema version is unsupported."
-        ) from exc
+        )
+    # CURRENT_SCHEMA_SQL moves with the registry. Historical contracts must use
+    # their frozen payload, including v18 after prepared-data migrations.
+    return MIGRATIONS[version - 1].payload.schema_sql
 
 
 def _trusted_schema_connection(version: int) -> sqlite3.Connection:
     # The frozen transforms create two historical indexes absent from the
     # consolidated CREATE SQL. Replay them only in a disposable memory DB.
-    schema_sql = _trusted_schema_sql(version)
-    if MIGRATIONS[version - 1].payload.schema_sql != schema_sql:
-        raise CampaignCutoverExportError(
-            "schema_version_mismatch", "The trusted migration inputs are inconsistent."
-        )
+    _trusted_schema_sql(version)
     trusted = sqlite3.connect(":memory:")
     try:
         trusted.row_factory = sqlite3.Row
@@ -1860,14 +1859,16 @@ def _trusted_schema_contracts(version: int) -> dict[str, dict[str, Any]]:
         trusted.executescript(_trusted_schema_sql(version))
         trusted.execute(_SCHEMA_MIGRATIONS_SQL)
         return {
-            name: _table_schema_contract(trusted, name)
+            name: _table_schema_contract(trusted, name, columns=trusted.execute(
+                f"PRAGMA table_xinfo({_quote_identifier(name)})"
+            ).fetchall())
             for kind, name in _trusted_schema_objects(version)
             if kind == "table"
         }
 
 
 def _inspect_supported_schema(connection: sqlite3.Connection, version: int) -> None:
-    """Prove a v15-v18 live schema against its exact trusted migration DDL."""
+    """Prove an admitted live schema against its exact trusted migration DDL."""
     expected = _trusted_schema_objects(version)
     actual = {
         (row["type"], row["name"]): {
@@ -1922,6 +1923,12 @@ def _inspect_supported_schema(connection: sqlite3.Connection, version: int) -> N
                 )
             _validate_missing_check_predicate(connection=connection,
                                               table_name=table, predicate=predicate)
+        # Integrity checking alone need not evaluate every stored CHECK on all
+        # SQLite builds. Evaluate only predicates from this trusted version's
+        # DDL, including prepared-table invariants, against the snapshot rows.
+        for predicate in actual_checks:
+            _validate_check_predicate_rows(connection=connection,
+                                           table_name=table, predicate=predicate)
         if table != "schema_migrations":
             observed_sql = _without_check_clauses(observed["sql"])
             trusted_sql = _without_check_clauses(trusted_object["sql"])
@@ -2146,6 +2153,14 @@ def _validate_missing_check_predicate(
             "schema_constraint_mismatch",
             "A missing CHECK constraint could not be bound to the frozen schema.",
         )
+    _validate_check_predicate_rows(connection=connection, table_name=table_name,
+                                   predicate=predicate)
+
+
+def _validate_check_predicate_rows(
+    *, connection: sqlite3.Connection, table_name: str, predicate: str
+) -> None:
+    """Called only after binding the predicate to trusted application DDL."""
     table_sql = _quote_identifier(table_name)
     try:
         violating_row = connection.execute(
@@ -2155,12 +2170,12 @@ def _validate_missing_check_predicate(
     except sqlite3.Error as exc:
         raise CampaignCutoverExportError(
             "schema_constraint_mismatch",
-            "A missing CHECK constraint could not be validated safely.",
+            "A frozen CHECK constraint could not be validated safely.",
         ) from exc
     if violating_row is not None:
         raise CampaignCutoverExportError(
             "schema_constraint_row_violation",
-            "A row violates a missing frozen CHECK constraint.",
+            "A row violates a frozen CHECK constraint.",
         )
 
 

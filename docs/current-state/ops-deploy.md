@@ -128,7 +128,10 @@ or live-data authority.
 ## Backup, Migration, And Recovery Contract
 
 - SQLite schema changes use ordered numbered migrations with recorded migration state. `manage.py init-db` applies pending migrations before the production server starts.
-- The isolated prepared-read prototype adds migration 26 for single-walk
+- The integrated prepared-read baseline reaches schema 26. Migrations 19-20
+  add prepared artifacts, heads, summaries and full/baseline invalidation epochs;
+  migrations 21-25 refine invalidation while retaining the full observation
+  path. Migration 26 adds single-walk
   duplicate-object-key detection in prepared resource metadata. It preserves
   parent/key grouping and all surrounding validity and invalidation guards;
   authorization and character-write transactions are unchanged. Historical
@@ -185,7 +188,7 @@ or live-data authority.
   explicit revision and actor evidence, restrictive Session ownership,
   cascading item ownership, and nullable actor foreign keys without creating
   or backfilling lifecycle rows. Forward-only migration `0014_systems_revision`
-  owns current integrated schema version 14 and adds the singleton durable
+  owns historical schema version 14 and adds the singleton durable
   opaque Systems token and 21 transaction-bound triggers over seven tables.
   The version-1 through version-13 migration payloads and checksums remain
   immutable. This is the
@@ -199,8 +202,20 @@ or live-data authority.
   Campaign cutover projects selected preset rows in the existing
   `session_history` family; out-of-scope rows remain sealed preservation and
   selected actor references participate in the existing account closure.
-- Backup archives use the verified v2 format and SQLite-aware online snapshots so committed WAL state is included. Restore validates archive metadata, hashes, database integrity, foreign keys, and migration state before publication.
-- `sync-from-fly` captures one verified-v2 archive on the selected Fly machine.
+- Backup uses SQLite-aware online snapshots so committed WAL state is included.
+  Pre-committed schemas use format v2; committed-source schemas 15-26 use
+  verified format v3, with reader support explicitly bounded to schema 26.
+  Historical v3 archives retain their original producer registry evidence;
+  their applied ledger version, name and checksum must match the archived
+  database and the complete trusted migration prefix. Schema proof uses each
+  frozen version's payload and trusted replay, not today's schema in place of
+  historical version 18. Exact objects, columns, constraints and triggers,
+  stored CHECK predicates, integrity, foreign keys and canonical/mirror
+  coherence are validated. Unknown future schemas/reader ranges and malformed
+  evidence fail closed. Backup support does not change cutover or activation
+  eligibility, and source support is not evidence of live deployment.
+- `sync-from-fly` captures one archive using the deployed writer's supported
+  format on the selected Fly machine.
   The capture helper rejects database or campaign paths that differ from the
   deployed app configuration. A request-scoped shared gate drains before the
   helper takes an exclusive gate across its SQLite snapshot and campaign-file
@@ -219,26 +234,37 @@ or live-data authority.
   `pull-fly-db` remains a main-file diagnostic transfer and cannot establish a
   WAL-aware restore source. This source contract does not establish that the
   repaired command has been deployed or run against live data.
-- Active Player Wiki publication/deletion rows and active character
-  publication/update/reimport/content-API/portrait/deletion rows survive backup
-  and restore. The archive format remains verified v2 while the current schema
-  registry is version 14. Supported self-consistent older producer ledgers are
-  validated and restored with current-app migration evidence and
-  `migration_required=True`; later `manage.py init-db` advances them to version
-  14 before server startup. Verified version-12 and version-13 archives restore
-  under the version-14 app with `migration_required=True`; a version-14 archive
-  is not a downgrade artifact for older code. Populated closeout aggregates and
-  item notes remain private Session-history data and survive verified-v2
-  backup/restore. Current-version active portrait rows retain their
-  private desired image bytes in SQLite and through verified-v2 backup/restore,
-  then resume forward recovery. Verified archives containing an active portrait
-  journal are therefore private recovery material.
+- The entire coherent database survives backup/restore: mutable character play
+  state and revision, auth/audit rows, Systems data/revision, committed source
+  history/current pointers, admission/publication/outbox/mirror rows, private
+  portrait bytes, Session history and reconciliation/deletion journals.
+  Prepared versions, signed sections, heads, full/baseline epochs, campaign
+  summaries and worker lease/failure metadata are preserved too. They are
+  derived data, not a replacement for durable play state; backup does not purge
+  them or require every retained artifact to be current or the signing secret
+  to be available. Ordinary currentness/signature checks decline stale
+  prepared data after restore. These archives remain private recovery material.
+  Format v1/v2 archives remain inspectable only; direct restore and rehearsal
+  require verified v3. Self-consistent historical v3 archives can restore to
+  an eligible absent target with `migration_required=True`; restore itself
+  does not apply migrations. A later separately authorized guarded
+  `manage.py init-db` advances the restored database before server startup.
   Current-version active deletion rows retain exact metadata-only recovery
   evidence and resume forward recovery; any captured file bytes remain only in
   private same-parent tombstones and are included with the campaign files.
   Tampered, future, and internally inconsistent producer migration evidence is
   rejected.
-- Every restore requires explicit destructive-action confirmation. Restoring over an existing, nonempty target creates a mandatory transaction-correlated prebackup; an empty target intentionally creates none. Restore does not expose a skip-prebackup option or a caller-selected prebackup label.
+- Every restore requires explicit destructive-action confirmation. Any existing
+  database file counts as nonempty, including a schema-only database, and
+  requires a transaction-correlated prebackup that is reinspected before
+  publication. An absent database with campaign files is inconsistent and
+  refused, as is an absent database with WAL/SHM/rollback-journal sidecars;
+  a genuinely absent target intentionally creates no prebackup.
+  Restore exposes no skip-prebackup option or caller-selected prebackup label.
+  It refuses older authority over an upgraded target, deactivation of active
+  committed authority, or a nonempty target whose logical database or campaign
+  files differ from the archive. Later edits and drafts require reviewed
+  admission/import, not overwrite through restore.
 - Schema-14 backup/restore carries `systems_revision` with the database
   snapshot. Covered Systems writes update its opaque identity within their
   transaction, rollback preserves the prior committed token, and restore
@@ -250,10 +276,18 @@ or live-data authority.
   altered, or extra triggers. Keep that custody intact in database export/sync
   planning; do not transplant a source revision token to label different merged
   data or accept arbitrary source trigger definitions. Current integrated
-  schema/init target 14 is not evidence of live migration or deployment.
+  schema/init target 26 is not evidence of live migration or deployment.
 - Restore publication is journaled and atomic. The runtime lease prevents concurrent state-changing operations, and startup refuses to proceed while an interrupted restore journal requires recovery.
 - `restore-status` reports a path-redacted recovery summary and fails closed for invalid or tampered journal state. `restore-resume` and `restore-rollback` require explicit confirmation and provide idempotent recovery for supported interrupted phases.
-- `restore-rehearsal` accepts legacy-v1 or verified-v2 source archives and reports their evidence level. It uses a disposable, nonempty synthetic target that forces a mandatory verified-v2 prebackup, then verifies integrity and foreign keys, migration application/current state, hashes and counts, committed/clean journal state, and cleanup. It never publishes into active application data, and active-data sentinels must remain unchanged.
+- `restore-rehearsal` requires a verified-v3 archive. It uses a disposable,
+  nonempty synthetic target matching that archive, forces a mandatory v3
+  prebackup, then verifies integrity/FKs, migration-required evidence, hashes,
+  counts, committed/clean journal state and cleanup. It does not apply pending
+  migrations or publish into active application data.
+- The committed authority marker remains schema 18 under database schemas
+  18-26. Activation readiness separately requires both a current ledger and
+  applied schema 18, so it cannot ready a target under the schema-26 registry.
+  Backup/restore reader support does not change that activation restriction.
 
 - The isolated prepared Session Equipment extension advances producer identity
   and requires preparation under the actual current source/build. Worker

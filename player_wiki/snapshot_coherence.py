@@ -21,6 +21,7 @@ from .committed_source_store import (
     _character_system_code,
 )
 from .system_policy import normalize_system_code
+from .committed_schema_support import COMMITTED_SCHEMA_MIN, COMMITTED_SCHEMA_MAX
 from .legacy_page_exclusion import proved_exclusions, is_exclusion_claim
 
 
@@ -75,13 +76,13 @@ def inspect_snapshot_coherence(
     """
     version_row = connection.execute("SELECT max(version) FROM schema_migrations").fetchone()
     version = int(version_row[0] or 0) if version_row else 0
-    if version < 15:
+    if version < COMMITTED_SCHEMA_MIN:
         if require_current:
             raise SnapshotCoherenceError("Committed-source schema is required.")
         return {"version": 1, "schema_version": version, "mode": "legacy",
                 "objects": [], "file_dispositions": [], "blob_bindings": [],
                 "canonical_sha256": _json_sha([])}
-    if version > 18:
+    if version > COMMITTED_SCHEMA_MAX:
         raise SnapshotCoherenceError("The snapshot schema is newer than this reader.")
     from .committed_publication import active, CommittedSourceConflict
     try:

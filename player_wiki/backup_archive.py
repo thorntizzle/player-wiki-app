@@ -18,6 +18,7 @@ from typing import Callable, Iterator
 from .migrations import MigrationError, inspect_migration_ledger
 from .sqlite_safety import SQLiteSnapshotEvidence, snapshot_sqlite_database
 from .snapshot_coherence import SnapshotCoherenceError, inspect_snapshot_coherence
+from .committed_schema_support import COMMITTED_SCHEMA_MIN, COMMITTED_SCHEMA_MAX
 from .version import read_app_version
 
 
@@ -189,8 +190,8 @@ def create_backup_archive_v2(
             manifest["format_version"] = VERIFIED_FORMAT_VERSION
             manifest["application"] = {
                 "producer_version": read_app_version(Path(__file__).resolve().parent.parent),
-                "reader_schema_min": 15,
-                "reader_schema_max": 18,
+                "reader_schema_min": COMMITTED_SCHEMA_MIN,
+                "reader_schema_max": COMMITTED_SCHEMA_MAX,
                 "requires_verified_reader": VERIFIED_FORMAT_VERSION,
             }
         manifest_bytes = canonical_json_bytes(manifest)
@@ -419,13 +420,16 @@ def _stage_v2(
         application = _strict_object(manifest["application"], "application")
         _require_keys(application, {"producer_version", "reader_schema_min", "reader_schema_max", "requires_verified_reader"})
         _strict_string(application["producer_version"], "producer_version")
+        reader_min = _strict_int(application["reader_schema_min"], "reader_schema_min", minimum=1)
+        reader_max = _strict_int(application["reader_schema_max"], "reader_schema_max", minimum=1)
+        verified_reader = _strict_int(application["requires_verified_reader"], "requires_verified_reader", minimum=1)
         if (
-            application["reader_schema_min"] != 15
-            or application["reader_schema_max"] not in (17, 18)
-            or application["requires_verified_reader"] != VERIFIED_FORMAT_VERSION
+            reader_min != COMMITTED_SCHEMA_MIN
+            or not 17 <= reader_max <= COMMITTED_SCHEMA_MAX
+            or verified_reader != VERIFIED_FORMAT_VERSION
         ):
             raise BackupArchiveError("The archive application compatibility is unsupported.")
-        if not 15 <= migration.applied_version <= migration.current_version:
+        if not reader_min <= migration.applied_version <= expected_migration.current_version <= reader_max:
             raise BackupArchiveError("The verified backup schema is incompatible.")
         from .campaign_cutover_exporter import CampaignCutoverExportError, _inspect_supported_schema
 
