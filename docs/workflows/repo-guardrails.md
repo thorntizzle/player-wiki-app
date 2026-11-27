@@ -38,8 +38,8 @@ an approved preservation/security guarantee still requires matching authority.
 
 ## Exact Toolchain Preflight
 
-Before implementation validation, prove repository/branch/worktree/base/head
-identity; `.python-version`; the configured shared environment or `local.ps1`;
+Before canonical or compact-tooling implementation edits or verification,
+prove repository/branch/worktree/base/head identity; `.python-version`; the configured shared environment or `local.ps1`;
 exact requirements lock(s); relevant configuration, migrations, source-data
 classification, and environment class. Fail fast on mismatch and
 repeat after relevant drift. Do not install or upgrade dependencies outside the
@@ -47,12 +47,24 @@ authorized scope. Do not rely on bare `python` from `PATH`.
 
 ## Documentation-Only Validation
 
+This route applies when every tracked edit is human-readable documentation and
+there are no executable or generated inputs, source, tests, fixtures, schemas,
+migrations, dependencies, lockfiles, CI, deployment, or runtime configuration
+changes.
+
 Ordinary docs: owned diff/status, `git diff --check`, formatting, links/anchors,
 and factual consistency. Canonical workflow/plan/policy/requirements/migration/
 runbook docs add one focused independent semantic review. Protected/live data
 changes are never documentation-only. Do not run unrelated executable gates.
 
 ## Diagnostic Review Ladder
+
+Routine changes use author inspection and a focused disposable diagnostic when
+needed to verify the affected path. Use `local.ps1` or the configured shared
+environment. The [README](../../README.md#dependency-locks-and-optional-diagnostics)
+owns entry points. The ladder below applies to candidates that require
+independent review. Protected integration continues to require complete release
+review under the operating model.
 
 - **L1:** author code/diff and document-consistency inspection of the owned
   change, including privacy and behavior preservation.
@@ -80,8 +92,9 @@ No automated test, browser suite, hosted CI, complete suite, or routine manual
 drill is a standing acceptance gate. A freeze may name a focused diagnostic command,
 but doing so does not restore a general gate. Current
 diagnostic-first policy supersedes older domain/current-state test guidance as
-mandatory workflow. Candidate freeze, exact fingerprint, independent review,
-bounded repairs, toolchain/input identity, and operator gates remain required.
+mandatory workflow. The canonical and compact-tooling routes retain applicable
+candidate freeze, exact fingerprint, independent review, bounded repairs, and
+toolchain/input identity. Operator gates apply to every route.
 
 Every actionable L3 finding records its location, triggering path, expected
 and actual behavior, impact/severity, evidence, root cause, and affected scope.

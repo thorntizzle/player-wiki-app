@@ -12,9 +12,10 @@ their documentation review; retain the bound revision of frozen candidates.
 
 Start with repo-root `AGENTS.md`, then the narrow workflow, current-state,
 source or explicitly named local roadmap needed. Use heading scans and
-targeted searches before broad reads. Raw logs and protected evidence stay
-behind concise pointers. Role Locks change at ownership/authority boundaries,
-not at every tool call or technical clarification.
+targeted searches before broad reads. Keep raw logs and protected evidence
+behind concise pointers. For canonical and compact-tooling work, record the
+Role Lock at program/cycle and implementation-wave boundaries and when
+ownership or authority changes.
 
 ## Current Record And Evidence Transport
 
@@ -62,13 +63,33 @@ contract. No new status service, permanent Overseer or heartbeat is introduced.
 
 ## Proportionate Delivery
 
-Choose the route by actual effects and dependencies, including later execution,
-not file size or whether a script is private. Documentation keeps its existing
-route. Changes to product behavior, application schema/migrations, runtime
-configuration, authority, protected targets/actions or security/preservation
-guarantees use the canonical product lifecycle, even inside a dormant helper or
-receipt/admission schema. Canonical documentary changes keep their documentation
-route and independent semantic review.
+Choose the route by actual effects and dependencies, including later execution.
+
+Ordinary documentation uses the checks in
+[Repo Guardrails](repo-guardrails.md#documentation-only-validation).
+Canonical documentation retains focused independent semantic review.
+
+**Routine local changes** are bounded edits within established product and
+operational contracts. A presentation label, style adjustment, or local fix
+restoring established display behavior often qualifies when permissions,
+visibility, state, and protected operations stay within existing contracts.
+One owner confirms scope and write ownership, inspects the affected
+path and final diff, resolves critical execution uncertainty with a focused
+permitted diagnostic when needed, and reports the evidence and remaining
+limits. Routine work needs no lifecycle IDs, requirements or candidate freeze,
+or mandatory reviewer. Optional review can help where expertise or parallel
+work adds value. Use the configured local environment and disposable,
+nonprivate inputs for executable checks.
+
+Changes to authority, privacy, audience and publication behavior, protected
+targets or envelopes, data custody or preservation, persistence or integrity,
+schema or migrations, compatibility, concurrency/idempotency, retries, or
+runtime configuration use the canonical product lifecycle. This includes
+changes through a dormant helper, receipt,
+or admission schema and any change whose material effects cannot be bounded
+with confidence. A release or protected integration requires complete
+independent release review even when some component changes used the routine
+route. Local author verification establishes only the work it covered.
 
 Bounded local tooling may use a compact preparation route when it changes only
 development, capture or evidence mechanics while those contracts remain fixed,
@@ -146,12 +167,11 @@ changing their mechanisms requires a separately scoped prospective disposition.
 
 ## Discovery, Requirements And Mutable Implementation
 
-Each product candidate-producing cycle has one accountable Scout, one approved
-Requirements Freeze, one mutable implementation wave, one assembled candidate
-and one independent exact-candidate review. Local tooling may use the compact
-route above; documentation-only work uses its scoped route without invented
-implementation IDs. Role separation is required for independent acceptance;
-other roles may share one agent when ownership and authority permit.
+Each canonical product cycle has one accountable Scout, one approved
+Requirements Freeze, one mutable implementation wave, one assembled candidate,
+and one independent exact-candidate review. The Orchestrator coordinates
+those roles directly. Keep separate authorship and acceptance. Other roles
+may share one owner when scope and authority permit.
 
 Discovery may iterate within its bounded read-only scope before approval.
 Reuse relevant prior diagnosis rather than restarting the entire audit.
@@ -193,6 +213,7 @@ boundary. Never bypass a tool policy or repeat a prohibited method as a fallback
 
 ## Assembled Freeze And Candidate Budgets
 
+These controls apply to canonical and compact tooling candidates.
 At assembled freeze, record the exact product/input manifest, complete changed
 path inventory, author inspection, current outcome/requirement map, baseline
 review references, affected paths and remaining authority. Inspect the finite
@@ -221,6 +242,13 @@ routine technical latitude. Unknown spending stays unknown. Respect any
 explicit ceiling; at exhaustion preserve work and return the concrete tradeoff.
 
 A failed candidate retains its verdict and complete Frozen Failure Inventory.
+A proposed workflow file does not change a candidate's bound authority.
+Apply accepted amendments prospectively. Frozen or stopped work retains its
+bound authority, verdicts, evidence, and consumption. Admission to a new route
+requires an explicit prospective owner disposition identifying the exact
+successor, replaced controls, retained guarantees, review scope, and
+unchanged consumption. A policy amendment alone grants no new candidate,
+retry, protected effect, or tool-policy workaround.
 Product repair requires the next cycle's Scout/freeze and available matching
 allowance; compact tooling successors record the corresponding brief inline.
 Classify model, producer, source/data, concurrency, environment and evidence
@@ -292,7 +320,8 @@ authority or proof of a successful native operation.
 
 ## Close-Out
 
-Report exact identity, fresh/reused/complete coverage and remaining uncertainty;
+For routine work, state scope, verification, and material limitations.
+For canonical or compact tooling work, report exact identity, fresh/reused/complete coverage and remaining uncertainty;
 actual outcomes and failure class; cumulative consumption; source versus
 operational/deployed status; maintenance obligations; remaining side-effect
 gates; and retained-lane disposition. Keep raw evidence behind pointers.

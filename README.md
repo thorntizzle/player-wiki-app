@@ -762,8 +762,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\refresh_requiremen
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\refresh_requirements_locks.ps1 -Check
 ```
 
-Candidate acceptance follows [Repo Guardrails](docs/workflows/repo-guardrails.md):
-the exact frozen candidate receives independent precommit adversarial review.
+Choose the delivery route in [AGENTS.md](AGENTS.md). Consequential changes
+and protected releases use independent review of the exact frozen candidate
+under [Repo Guardrails](docs/workflows/repo-guardrails.md).
 Focused diagnostics, including `local.ps1 -Action environment-check`,
-`runtime-check`, and `scripts/measure_live_latency.py`, remain available
-when they resolve a concrete uncertainty.
+`local.ps1 -Action runtime-check`, and `scripts/measure_live_latency.py`,
+are available when they resolve a concrete uncertainty.

@@ -8,11 +8,11 @@ Last updated: 2026-10-05
 
 ## Current Local Contract
 
-Candidate acceptance requires independent adversarial review of every changed
-path and affected entry-to-side-effect path on the exact frozen candidate.
-Focused diagnostics are optional when they resolve a concrete uncertainty;
-the retired automated suite and candidate gate are not available. Historical
-acceptance statements below describe completed releases, not current commands.
+Choose the delivery route in [AGENTS.md](../../AGENTS.md). The
+[Repo Guardrails](../workflows/repo-guardrails.md#diagnostic-review-ladder)
+define when focused diagnostics and independent review apply. The former
+automated suite and candidate gate are retired. Historical acceptance
+statements below record completed releases.
 
 A local host requested for later browser inspection must outlive its automation
 terminal. Verify the exact isolated database/campaign roots, loopback listener
@@ -637,12 +637,11 @@ republish settings, reset an outbox or deploy the change.
 
 ## Verification Contract
 
-The operational diagnostics below remain available for concrete uncertainties.
-Historical acceptance evidence remains below. Current candidate acceptance requires independent precommit
-adversarial review of every changed path and affected call path, with no
-unresolved blocking finding. A focused local drill is optional for a concrete
-uncertainty. Older domain-document test guidance is superseded as a mandatory
-gate.
+Use these operational diagnostics for a concrete uncertainty. Protected
+integration and release follow the
+[complete release review](../workflows/agent-operating-model.md#complete-release-review)
+on the exact assembled source and relevant inputs. The acceptance records
+below describe historical releases.
 
 - For dependency incidents, the development-lock, pip, WSGI import, Gunicorn, and lock-script checks are available as focused diagnostics.
 - `local.ps1 -Action runtime-check` requires an available Docker engine. It builds the current repo with a unique local tag, runs the real entrypoint using a strong disposable secret, ephemeral localhost port, and disposable `/tmp` data paths, then checks `/livez`, legacy `/healthz`, `/readyz`, Python 3.12.12, Gunicorn 23.0.0, `pip check`, production WSGI metadata, and one Gunicorn worker before cleaning the container and image.

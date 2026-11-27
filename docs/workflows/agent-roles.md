@@ -34,16 +34,12 @@ not a role capability. Existing `publisher-*`, `publisher-attached`, and
 Publisher schema identifiers are legacy tool/protocol labels only; they grant
 no role, independence, publication, deployment, rollback, or cleanup authority.
 
-Ordinary documentation-only work may collapse roles except where a focused
-independent semantic review is required. Product changes follow the canonical
-lifecycle; bounded local tooling may use the operating model's compact route.
-The Orchestrator may also perform discovery and implementation when ownership
-permits. Product/helper candidate acceptance and required documentary semantic
-review remain independent of authorship; ordinary documentation retains author
-checks. A separate agent, handoff or document for every other role is not
-required. The
-[operating model](agent-operating-model.md) owns lifecycle and review rules;
-this file owns role capabilities and independence.
+Routine work and ordinary documentation may have one owner. For canonical
+changes and compact tooling, the Orchestrator may also perform discovery and
+implementation when ownership permits. Required candidate acceptance and
+canonical documentary semantic review remain independent of authorship.
+The [operating model](agent-operating-model.md#proportionate-delivery) owns
+route selection and lifecycle. This file owns role capabilities and independence.
 
 ## Role Lock
 

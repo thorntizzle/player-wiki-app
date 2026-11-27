@@ -4,9 +4,9 @@ Status: accepted workflow reference
 
 ## Unit And Capacity
 
-Delegate concrete bounded work advancing the authorized objective: discovery
-before requirements approval, implementation within the current freeze, or a
-scoped documentation/audit task. The
+Delegate concrete bounded work advancing the authorized objective, such as
+independent review, specialized inspection, or a parallel task with separate
+ownership. The
 [operating model](agent-operating-model.md) owns cycle, review and evidence
 rules. Capacity batches inherit the same IDs and controls, not new allowances.
 
@@ -14,6 +14,8 @@ Use delegation where it adds independent acceptance, distinct expertise or
 useful parallel work. Do not create a separate worker or handoff merely to fill
 each role. The operating model's compact local-tooling route may keep discovery,
 implementation and assembly with one owner and use one independent reviewer.
+Routine work may use a short assignment with outcome, ownership, applicable
+governance, boundaries, and checks.
 
 Use one active worktree and one writer by default. Additional writer worktrees
 require explicit operator authorization for the named task and a retirement
@@ -22,16 +24,17 @@ conflicts; delegate review without manufacturing another worktree.
 
 ## Assignment Contract
 
-Default to `fork_turns="none"` and the current replace-only capsule. Name stable
+For canonical or compact-tooling work, default to `fork_turns="none"` and the
+current replace-only capsule. Name stable
 IDs, role, authority, exact owned files/modules, freeze excerpts/headings,
 repo/worktree/base/target, dependencies, relevant inputs, protected-data and
 non-goal boundaries, L1 checks, optional L2 uncertainty, evidence form,
 handoff fields, and stop conditions. Point to unchanged freeze/input artifacts
 instead of copying full history or recursively expanding pin chains. Use the
 same current capsule/ledger epoch; do not create a shadow status layer.
-Workers do not commit, push, integrate,
-publish, deploy, or write live data unless explicitly assigned matching
-authority.
+
+All workers require explicit matching authority to commit, push, integrate,
+publish, deploy, or write live data.
 
 Every assignment or resumption selects its current governance reference under
 [Instruction Delivery And Reuse](worktrees.md#instruction-delivery-and-reuse).
@@ -41,7 +44,8 @@ uncommitted instructions or that a previous task's context refreshed itself.
 
 ## Assembly And Repair
 
-The Orchestrator assembles L1-qualified results in the owned candidate lane
+For canonical or compact-tooling work, the Orchestrator assembles L1-qualified
+results in the owned candidate lane
 and freezes one exact artifact. Give the independent Verifier that identity,
 current delta/impact map and direct prior-review references. The Verifier owns
 fresh/reused coverage and the whole-release boundary under

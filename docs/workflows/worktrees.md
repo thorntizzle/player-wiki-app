@@ -22,10 +22,10 @@ volume.
 
 ## Lane Assignment
 
-Every lane records stable IDs; role; authority; branch/worktree/base/target;
-owned files/modules; freeze; relevant inputs; L1 inspection and optional L2
-uncertainty; stop conditions; and disposition. Another worktree is not itself a
-blocker; overlapping ownership or ambiguous identity is.
+Every lane confirms ownership and scope. For canonical or compact-tooling work,
+also record stable IDs, role, authority, branch/worktree/base/target, freeze,
+relevant inputs, checks, stop conditions, and disposition. Resolve overlapping
+ownership or ambiguous identity before editing.
 
 ## Instruction Delivery And Reuse
 
@@ -55,8 +55,8 @@ reuse. Do not synchronize every dormant historical checkout by default.
 
 ## Candidate Identity And Integration
 
-Assemble qualified lane results within the owned candidate lane, then freeze
-one candidate. Protected Git integration remains separately authorized after
+For canonical or compact-tooling work, assemble qualified lane results within
+the owned candidate lane, then freeze one candidate. Protected Git integration remains separately authorized after
 the required complete release review. A committed candidate records exact
 commit/tree and relevant config/toolchain/inputs. An uncommitted candidate
 records its base commit and exact intended artifact, including untracked
@@ -104,9 +104,10 @@ corrections and relevant drift. Never implement during independent review.
 
 ## Retention And Cleanup
 
-Retain useful lanes through verification and possible repair, but require the
-current cycle's new freeze and Role Lock before another edit. Rejected cycles
-and completed gates grant no cleanup authority. Before removal, recheck exact
+Retain useful lanes through verification and possible repair. Repair of a
+rejected canonical or compact-tooling candidate follows the owning route's
+successor requirements and Role Lock. Rejected cycles and completed gates
+grant no cleanup authority. Before removal, recheck exact
 paths, registration, ownership, integration/disposition, ignored outputs,
 protected data, and unique work. Never use force or broad recursive deletion
 for a worktree.

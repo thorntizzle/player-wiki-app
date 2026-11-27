@@ -10,6 +10,6 @@ Open only the narrowest document needed:
 - [Worker delegation](worker-delegation.md): waves, lanes, assignment contracts, and repair handoffs.
 - [Worktrees](worktrees.md): concurrent ownership, candidate identity, integration, retention, and cleanup.
 
-Universal rules live in repo-root `AGENTS.md`; shipped behavior belongs in
-`docs/current-state/`. Persistent Overseer/heartbeat and one-off rewrite-program
-workflows are not part of the active model.
+Choose the delivery route in repo-root `AGENTS.md`. Shipped behavior belongs in
+`docs/current-state/`. The current task owner coordinates applicable work
+without a persistent Overseer or heartbeat.
