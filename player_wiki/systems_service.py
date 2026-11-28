@@ -60,7 +60,7 @@ from .dnd5e_rules_reference import (
     build_dnd5e_rules_reference_entries,
 )
 from .repository import normalize_lookup, render_page_content, slugify
-from .repository_store import RepositoryStore
+from .repository_store import RepositoryStore, play_linked_repository_active
 from .source_health import (
     SourceHealthAccessContext,
     SourceHealthReference,
@@ -993,6 +993,9 @@ class SystemsService(FeatureSemantics):
         # Normal page loads should not rewrite the Systems catalog on every read.
         library = existing_library
         if library is None:
+            if play_linked_repository_active():
+                from .character_source_reads import SourceReadConflict
+                raise SourceReadConflict("Linked Character cannot provision a Systems library.")
             library = self.store.upsert_library(
                 library_slug,
                 title=str(catalog["title"]),
@@ -1006,6 +1009,9 @@ class SystemsService(FeatureSemantics):
             source_id = str(source["source_id"])
             if source_id in existing_source_ids:
                 continue
+            if play_linked_repository_active():
+                from .character_source_reads import SourceReadConflict
+                raise SourceReadConflict("Linked Character cannot provision a Systems source.")
             self.store.upsert_source(
                 library_slug,
                 source_id,
@@ -1020,6 +1026,10 @@ class SystemsService(FeatureSemantics):
 
     def _campaign_policy_inputs(self, campaign_slug: str):
         """Read policy and its receipt together without loading campaign pages."""
+        from .campaign_rules_settings import policy
+        prepared_policy = policy(campaign_slug)
+        if prepared_policy is not None:
+            return prepared_policy
         from .committed_publication import CommittedSourceConflict, active, config
         if source_active(self):
             try:
@@ -5146,6 +5156,9 @@ class SystemsService(FeatureSemantics):
             and existing_count == len(expected_entries)
         ):
             return
+        if play_linked_repository_active():
+            from .character_source_reads import SourceReadConflict
+            raise SourceReadConflict("Linked Character cannot replace Systems reference entries.")
         self.store.replace_entries_for_source(
             library_slug,
             DND5E_RULES_REFERENCE_SOURCE_ID,
@@ -5168,6 +5181,9 @@ class SystemsService(FeatureSemantics):
             and existing_count == len(expected_entries)
         ):
             return
+        if play_linked_repository_active():
+            from .character_source_reads import SourceReadConflict
+            raise SourceReadConflict("Linked Character cannot replace Systems reference entries.")
         self.store.replace_entries_for_source(
             library_slug,
             XIANXIA_HOMEBREW_SOURCE_ID,
@@ -6678,6 +6694,10 @@ class PhaseCharacterReadSystemsService(CharacterReadSystemsService):
 
     def _campaign_policy_inputs(self, campaign_slug):
         self._check_campaign(campaign_slug)
+        from .campaign_rules_settings import policy
+        prepared_policy = policy(campaign_slug)
+        if prepared_policy is not None:
+            return prepared_policy
         def load():
             source, settings = self.source_read_phase.fact("config")
             return (normalize_system_code(settings.get("system", "")),

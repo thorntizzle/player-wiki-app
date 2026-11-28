@@ -61,6 +61,9 @@
         {% if requested_combatant_id and (not return_to_dm or _combat_dm_view == 'status') %}
           <input type="hidden" name="combatant" value="{{ requested_combatant_id }}">
         {% endif %}
+        {% if prepared_displayed_order %}
+          <input type="hidden" name="displayed_order" value="{{ prepared_displayed_order }}">
+        {% endif %}
         <button type="submit">Advance turn</button>
       </form>
       {% if show_clear_tracker_in_summary %}

@@ -30,19 +30,6 @@
       {% endif %}
     </div>
 
-    {% if show_session_character_tab or active_session_shell_pane == "character" %}
-      <div
-        class="session-shell-pane"
-        data-session-shell-pane="character"
-        data-session-shell-pane-url="{{ session_character_fragment_href }}"
-        {% if active_session_shell_pane != "character" %}hidden{% endif %}
-      >
-        {% if session_character_panel_loaded | default(false) %}
-          {% include "_session_character_panel.html" %}
-        {% endif %}
-      </div>
-    {% endif %}
-
     {% if can_manage_session and (show_session_dm_pane | default(true)) %}
       <div
         class="session-shell-pane"

@@ -893,6 +893,9 @@ def _append(connection, campaign_slug, kind, ref, primary, *, expected, system, 
         (campaign_slug,object_kind,object_ref,revision,system_code,primary_bytes,primary_sha256,tombstone,actor_user_id,reason,committed_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (campaign_slug,kind,ref,number,system,primary,digest(primary),
         int(primary is None),actor,"deletion" if primary is None else "publication",timestamp))
+    if kind == "config" and primary is not None:
+        from .campaign_rules_settings import stamp
+        stamp(connection, campaign_slug, number, primary)
     connection.execute("""INSERT INTO committed_source_current VALUES (?,?,?,?)
         ON CONFLICT(campaign_slug,object_kind,object_ref) DO UPDATE SET revision=excluded.revision""",
         (campaign_slug,kind,ref,number))
@@ -976,6 +979,11 @@ def publish_config(campaigns_dir, campaign_slug, updates):
             raise CommittedSourceConflict("Campaign settings changed; reload before saving.")
         _append(connection,campaign_slug,"config","",payload,expected=previous["revision"],system=value["system"])
         connection.commit()
+    except sqlite3.IntegrityError as exc:
+        connection.rollback()
+        if 'prepared rules settings' in str(exc):
+            raise CommittedSourceConflict(str(exc)) from exc
+        raise
     except BaseException:
         connection.rollback(); raise
     _attempt_replay(campaigns_dir, campaign_slug=campaign_slug)

@@ -2723,6 +2723,13 @@ _PREPARED_DUPLICATE_KEY_PAYLOAD = MigrationPayload(
 _PREPARED_DUPLICATE_KEY_CHECKSUM = "909837d580d8a3799c76abd5092befa31d7067d5ecf9c1a4c8f0f5435a9bf9fb"
 CURRENT_SCHEMA_SQL = _PREPARED_DUPLICATE_KEY_PAYLOAD.schema_sql
 
+from .campaign_rules_settings import SCHEMA_SQL as CAMPAIGN_RULES_SETTINGS_SCHEMA_SQL
+_CAMPAIGN_RULES_SETTINGS_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + CAMPAIGN_RULES_SETTINGS_SCHEMA_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _CAMPAIGN_RULES_SETTINGS_PAYLOAD.schema_sql
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _BASELINE_NAME, _BASELINE_CHECKSUM, _BASELINE_PAYLOAD),
     Migration(
@@ -2820,6 +2827,7 @@ MIGRATIONS: tuple[Migration, ...] = (
               _PREPARED_TRIGGER_REPAIR_PAYLOAD),
     Migration(26, "0026_prepared_character_single_walk_duplicate_keys", _PREPARED_DUPLICATE_KEY_CHECKSUM,
               _PREPARED_DUPLICATE_KEY_PAYLOAD),
+    Migration(27, "0027_campaign_rules_settings", "3d129155bfe1e9a869e8773ce9a01d40967a1e06b7734b8600a1023ffc3439c7", _CAMPAIGN_RULES_SETTINGS_PAYLOAD),
 )
 
 

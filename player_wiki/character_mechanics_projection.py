@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .character_source_reads import source_active, phase_of, builder_source_reader
+from .character_source_reads import SourceReadConflict, source_active, phase_of, builder_source_reader
 from .db import SourceReadConnectionFatal
 
 from collections import OrderedDict
@@ -477,340 +477,350 @@ def build_effective_character_values(
     transient form pass uses the normalized base but never becomes a saved
     definition or a normalized-definition cache entry.
     """
-    from .committed_publication import active
-    activated = source_active(systems_service)
-    if (activated and systems_service is not None
-            and not is_xianxia_system(getattr(definition, "system", ""))
-            and state_revision is None):
-        raise ValueError("A durable state revision is required for DND character mechanics projection")
-    projected_definition, activation_warnings = effective_definition(definition, state)
-    if not activated:
-        projected_definition, legacy_warnings = suppress_unresolved_linked_sources(
-            projected_definition, campaign.slug, systems_service, campaign_page_records
-        )
-        activation_warnings = list(activation_warnings) + list(legacy_warnings)
-    normalization_page_records = _normalization_page_records(campaign_page_records, campaign=campaign)
-    def qualify_sources(_complete_phase_pages=False):
-        source_authority = None
-        if activated and not is_xianxia_system(projected_definition.system):
-            try:
-                from . import character_source_repair
+    from .campaign_rules_settings import bind
+    with bind(campaign.slug):
+        from .committed_publication import active, CommittedSourceConflict
+        from .repository_store import play_linked_repository_active
+        require_linked_integrity = play_linked_repository_active()
+        activated = source_active(systems_service)
+        if (activated and systems_service is not None
+                and not is_xianxia_system(getattr(definition, "system", ""))
+                and state_revision is None):
+            raise ValueError("A durable state revision is required for DND character mechanics projection")
+        projected_definition, activation_warnings = effective_definition(definition, state)
+        if not activated:
+            projected_definition, legacy_warnings = suppress_unresolved_linked_sources(
+                projected_definition, campaign.slug, systems_service, campaign_page_records
+            )
+            activation_warnings = list(activation_warnings) + list(legacy_warnings)
+        normalization_page_records = _normalization_page_records(campaign_page_records, campaign=campaign)
+        def qualify_sources(_complete_phase_pages=False):
+            source_authority = None
+            if activated and not is_xianxia_system(projected_definition.system):
+                try:
+                    from . import character_source_repair
 
-                verified_manual_actions = character_source_repair.load_verified_manual_actions(
-                    campaign.slug, projected_definition.character_slug,
-                    **({"connection": phase_of(systems_service).connection} if phase_of(systems_service) is not None else {})
-                )
-                load_numeric = getattr(character_source_repair, "load_verified_numeric_actions", None)
-                verified_numeric_actions = (
-                    load_numeric(campaign.slug, projected_definition.character_slug,
-                        **({"connection": phase_of(systems_service).connection} if phase_of(systems_service) is not None else {}))
-                    if callable(load_numeric) else ()
-                )
-            except SourceReadConnectionFatal:
-                raise
-            except (RuntimeError, TypeError, ValueError):
-                if phase_of(systems_service) is not None:
+                    verified_manual_actions = character_source_repair.load_verified_manual_actions(
+                        campaign.slug, projected_definition.character_slug,
+                        **({"connection": phase_of(systems_service).connection} if phase_of(systems_service) is not None else {})
+                    )
+                    load_numeric = getattr(character_source_repair, "load_verified_numeric_actions", None)
+                    verified_numeric_actions = (
+                        load_numeric(campaign.slug, projected_definition.character_slug,
+                            **({"connection": phase_of(systems_service).connection} if phase_of(systems_service) is not None else {}))
+                        if callable(load_numeric) else ()
+                    )
+                except SourceReadConnectionFatal:
                     raise
-                # Offline renderers have no trusted audit reader. MANUAL fails closed.
-                verified_manual_actions = ()
-                verified_numeric_actions = ()
-            source_authority = build_source_authority(
-                definition=projected_definition,
-                state=state,
-                systems_service=systems_service,
-                campaign_page_records=normalization_page_records,
-                verified_manual_actions=tuple(verified_manual_actions),
-                verified_numeric_actions=tuple(verified_numeric_actions),
-                state_revision=state_revision,
-                **({"_canonical_phase_pages": True} if _complete_phase_pages else {}),
-            )
-        return projected_definition, list(activation_warnings), source_authority
-
-    from .character_request_context import qualified_character_prefix
-    projected_definition, activation_warnings, source_authority = qualified_character_prefix(
-        systems_service,
-        (definition, projected_definition, state, state_revision, normalization_page_records),
-        qualify_sources,
-        prepare_pages=True,
-    )
-    source_warnings = ([{"code": code, "message": message}
-                        for code, message in source_authority.warnings]
-                       if source_authority is not None else [])
-    authority_input_definition = projected_definition
-    original_source_authority = source_authority
-    if _prepare_avatar:
-        from flask import has_request_context
-        if has_request_context():
-            raise ValueError("Avatar numeric preparation requires a worker context")
-    projected_state = deepcopy(state or {})
-    projection_warnings: list[dict[str, str]] = list(activation_warnings) + source_warnings
-    scoped_item_catalog: dict[str, Any] | None = None
-    scoped_spell_catalog: dict[str, Any] | None = None
-    scoped_catalogs_ready = False
-
-    needs_targeted_item_support = bool(
-        selected_derivation_components & ITEM_SUPPORT_DERIVATION_COMPONENTS
-    ) or bool(
-        selected_components & {"attacks", "attack_reminders", "defensive_rules"}
-    )
-    item_catalog_recipe = (
-        "full"
-        if "items" in selected_catalogs
-        else (
-            "targeted-all"
-            if needs_targeted_item_support and "attacks" in selected_components
-            else "targeted-active"
-            if needs_targeted_item_support
-            else "empty"
-        )
-    )
-    spell_catalog_recipe = "full" if "spells" in selected_catalogs else "empty"
-    projection_recipe = (
-        "components",
-        tuple(sorted(selected_components)),
-        "catalogs",
-        item_catalog_recipe,
-        spell_catalog_recipe,
-        "derivation",
-        tuple(sorted(selected_derivation_components)),
-    )
-    full_normalization_recipe = bool(
-        selected_components == FULL_CHARACTER_MECHANICS_COMPONENTS
-        and selected_catalogs == FULL_CHARACTER_MECHANICS_CATALOGS
-        and selected_derivation_components == FULL_DND_DERIVATION_COMPONENTS
-    )
-    normalization_revision_entry_types = (
-        BUILDER_STATIC_ENTRY_TYPES
-        if full_normalization_recipe
-        else NORMALIZATION_SYSTEMS_ENTRY_TYPES
-    )
-
-    def _ensure_scoped_catalogs() -> None:
-        nonlocal scoped_catalogs_ready, scoped_item_catalog, scoped_spell_catalog
-        if scoped_catalogs_ready:
-            return
-        if "items" in selected_catalogs:
-            from .character_read_foundation import build_read_item_catalog
-            scoped_item_catalog = build_read_item_catalog(
-                builder_source_reader(systems_service), campaign.slug, normalization_page_records)
-            if scoped_item_catalog is None:
-                scoped_item_catalog = _build_scoped_item_catalog(
-                    builder_source_reader(systems_service), campaign.slug,
-                    campaign_page_records=normalization_page_records,
-                )
-        elif needs_targeted_item_support:
-            scoped_item_catalog = _build_targeted_item_support_catalog(
-                list(getattr(projected_definition, "equipment_catalog", []) or []),
-                campaign_slug=campaign.slug,
-                systems_service=builder_source_reader(systems_service),
-                campaign_page_records=normalization_page_records,
-                include_inactive="attacks" in selected_components,
-            )
-        else:
-            scoped_item_catalog = _build_item_catalog([])
-        if "spells" in selected_catalogs:
-            from .character_read_foundation import build_read_spell_catalog
-            scoped_spell_catalog = build_read_spell_catalog(builder_source_reader(systems_service), campaign.slug, scoped=True)
-            if scoped_spell_catalog is None:
-                scoped_spell_catalog = _build_scoped_spell_catalog(builder_source_reader(systems_service), campaign.slug)
-        else:
-            scoped_spell_catalog = _build_spell_catalog([])
-        scoped_catalogs_ready = True
-
-    if systems_service is not None:
-        try:
-            cache_key = (
-                _normalized_definition_cache_key(
-                    activated=activated,
-                    campaign_slug=campaign.slug,
+                except (RuntimeError, TypeError, ValueError) as error:
+                    if phase_of(systems_service) is not None or (
+                        require_linked_integrity and isinstance(error, (CommittedSourceConflict, SourceReadConflict))
+                    ):
+                        raise
+                    # Offline renderers have no trusted audit reader. MANUAL fails closed.
+                    verified_manual_actions = ()
+                    verified_numeric_actions = ()
+                source_authority = build_source_authority(
                     definition=projected_definition,
+                    state=state,
                     systems_service=systems_service,
                     campaign_page_records=normalization_page_records,
-                    projection_recipe=projection_recipe,
-                    revision_entry_types=normalization_revision_entry_types,
-                    context_entry_types=tuple(
-                        entry_type for entry_type in normalization_revision_entry_types
-                        if (entry_type != "item" or item_catalog_recipe == "full")
-                        and (entry_type != "spell" or spell_catalog_recipe == "full")
-                    ),
-                )
-                if campaign_page_records is not None
-                else None
-            )
-
-            def _normalize_definition() -> CharacterDefinition:
-                normalization_kwargs: dict[str, Any] = {
-                    "systems_service": systems_service,
-                    "campaign_page_records": normalization_page_records,
-                    "source_authority": source_authority,
-                }
-                _ensure_scoped_catalogs()
-                normalization_kwargs.update(
-                    {
-                        "derivation_components": selected_derivation_components,
-                        "item_catalog": scoped_item_catalog,
-                        "spell_catalog": scoped_spell_catalog,
-                    }
-                )
-                from .character_read_foundation import normalize_read_facade
-                return normalize_read_facade(
-                    normalize_definition_to_native_model, projected_definition,
-                    mode="effective" if activated else "historical",
-                    **normalization_kwargs,
-                )
-
-            # Keep the exact catalogue available to the final authority binder,
-            # including when normalization itself is served from the cache.
-            _ensure_scoped_catalogs()
-            projected_definition = (
-                _normalized_definition_from_cache(
-                    cache_key=cache_key,
-                    build_definition=_normalize_definition,
-                    full_normalization_recipe=full_normalization_recipe,
-                )
-                if cache_key is not None
-                else _normalize_definition()
-            )
-            quarantine_activation = (activated and is_dnd_5e_system(definition.system) and type(state) is dict
-                and any(warning.get("code") in {"malformed_activation_boolean", "malformed_wield_mode"}
-                        or "equipment_activation" in state and warning.get("code") == "activation_migration_required"
-                        for warning in activation_warnings))
-            if quarantine_activation:
-                projected_state = project_quarantined_activation_read_state(
-                    projected_definition, projected_state,
-                    incoming_definition=definition, source_authority=source_authority,
+                    verified_manual_actions=tuple(verified_manual_actions),
+                    verified_numeric_actions=tuple(verified_numeric_actions),
                     state_revision=state_revision,
+                    **({"_canonical_phase_pages": True} if _complete_phase_pages else {}),
                 )
-            elif (activated and is_dnd_5e_system(definition.system)
-                    and type(state) is dict and "equipment_activation" not in state):
-                projected_state = project_legacy_read_state(
-                    projected_definition, projected_state,
-                    incoming_definition=definition, source_authority=source_authority,
-                    state_revision=state_revision,
-                )
-            else:
-                projected_state = merge_state_with_definition(
-                    projected_definition, projected_state,
-                    source_authority=source_authority,
-                )
-        except (CharacterBuildError, TypeError, ValueError) as error:
-            _note_original_projection_failure(_failure_diagnostics, error)
-            _note_projection_failure(_failure_diagnostics, 1)
-            projected_definition, _ = effective_definition(definition, state)
-            if source_authority is not None:
-                projected_definition = source_authority.effective_definition(projected_definition)
-            else:
-                projected_definition, _ = suppress_unresolved_linked_sources(
-                    projected_definition, campaign.slug, systems_service, campaign_page_records
-                )
-            projected_state = deepcopy(state or {})
-            projection_warnings.append(
-                {
-                    "code": "read_time_projection_failed",
-                    "message": "Some character mechanics could not be safely projected; manager review is required.",
-                }
-            )
+            return projected_definition, list(activation_warnings), source_authority
 
-    avatar_preparation_basis = None
-    from .divine_avatar_forms import qualified_divine_avatar_capability
-    if (_prepare_avatar and original_source_authority is not None
-            and qualified_divine_avatar_capability(authority_input_definition, original_source_authority)):
-        # This is a real durable binding against the unchanged actual input,
-        # captured before current-state numeric binding can consume its recipe.
-        durable_candidate = deepcopy(projected_definition)
-        durable_authority = original_source_authority.bind_projected_numbers(
-            durable_candidate, item_catalog=scoped_item_catalog,
-            systems_service=systems_service, campaign_page_records=normalization_page_records,
-            input_definition=authority_input_definition, input_state=state, formula_scope="durable")
-        avatar_preparation_basis = {
-            "definition": authority_input_definition,
-            "normalized_definition": deepcopy(projected_definition),
-            "authority": original_source_authority,
-            "durable_definition": durable_authority.suppress_unknown_numbers(
-                durable_candidate, item_catalog=scoped_item_catalog),
-            "durable_authority": durable_authority,
-            "spell_catalog": scoped_spell_catalog,
-        }
-    transient_effects: dict[str, Any] = {}
-    if "divine_avatar" in selected_components:
-        try:
-            transient_effects = active_divine_avatar_transient_effects(
-                authority_input_definition,
-                state,
-                source_authority=source_authority,
-                page_records=normalization_page_records,
-            )
-            if transient_effects:
-                _ensure_scoped_catalogs()
-                transient_kwargs: dict[str, Any] = {
-                    "systems_service": systems_service,
-                    "campaign_page_records": normalization_page_records,
-                    "source_authority": source_authority,
-                }
-                transient_kwargs.update(
-                    {
-                        "derivation_components": selected_derivation_components,
-                        "item_catalog": scoped_item_catalog,
-                        "spell_catalog": scoped_spell_catalog,
-                    }
-                )
-                projected_definition = project_definition_with_transient_effects(
-                    projected_definition,
-                    transient_effects,
-                    **transient_kwargs,
-                )
-        except (CharacterBuildError, TypeError, ValueError):
-            transient_effects = {}
-            _note_projection_failure(_failure_diagnostics, 2)
-            projection_warnings.append(
-                {
-                    "code": "transient_mechanics_projection_failed",
-                    "message": "Some transient mechanics could not be safely projected; manager review is required.",
-                }
-            )
-    if source_authority is not None:
-        projected_definition.spellcasting = source_authority.annotate_spellcasting(
-            dict(projected_definition.spellcasting or {}), definition=definition,
+        from .character_request_context import qualified_character_prefix
+        projected_definition, activation_warnings, source_authority = qualified_character_prefix(
+            systems_service,
+            (definition, projected_definition, state, state_revision, normalization_page_records),
+            qualify_sources,
+            prepare_pages=True,
         )
-        if not source_authority.field_status("stats.armor_class").is_effective:
-            _ensure_scoped_catalogs()
-        try:
-            source_authority = source_authority.bind_projected_numbers(
-                projected_definition, item_catalog=scoped_item_catalog,
+        source_warnings = ([{"code": code, "message": message}
+                            for code, message in source_authority.warnings]
+                           if source_authority is not None else [])
+        authority_input_definition = projected_definition
+        original_source_authority = source_authority
+        if _prepare_avatar:
+            from flask import has_request_context
+            if has_request_context():
+                raise ValueError("Avatar numeric preparation requires a worker context")
+        projected_state = deepcopy(state or {})
+        projection_warnings: list[dict[str, str]] = list(activation_warnings) + source_warnings
+        scoped_item_catalog: dict[str, Any] | None = None
+        scoped_spell_catalog: dict[str, Any] | None = None
+        scoped_catalogs_ready = False
+
+        needs_targeted_item_support = bool(
+            selected_derivation_components & ITEM_SUPPORT_DERIVATION_COMPONENTS
+        ) or bool(
+            selected_components & {"attacks", "attack_reminders", "defensive_rules"}
+        )
+        item_catalog_recipe = (
+            "full"
+            if "items" in selected_catalogs
+            else (
+                "targeted-all"
+                if needs_targeted_item_support and "attacks" in selected_components
+                else "targeted-active"
+                if needs_targeted_item_support
+                else "empty"
+            )
+        )
+        spell_catalog_recipe = "full" if "spells" in selected_catalogs else "empty"
+        projection_recipe = (
+            "components",
+            tuple(sorted(selected_components)),
+            "catalogs",
+            item_catalog_recipe,
+            spell_catalog_recipe,
+            "derivation",
+            tuple(sorted(selected_derivation_components)),
+        )
+        full_normalization_recipe = bool(
+            selected_components == FULL_CHARACTER_MECHANICS_COMPONENTS
+            and selected_catalogs == FULL_CHARACTER_MECHANICS_CATALOGS
+            and selected_derivation_components == FULL_DND_DERIVATION_COMPONENTS
+        )
+        normalization_revision_entry_types = (
+            BUILDER_STATIC_ENTRY_TYPES
+            if full_normalization_recipe
+            else NORMALIZATION_SYSTEMS_ENTRY_TYPES
+        )
+
+        def _ensure_scoped_catalogs() -> None:
+            nonlocal scoped_catalogs_ready, scoped_item_catalog, scoped_spell_catalog
+            if scoped_catalogs_ready:
+                return
+            if "items" in selected_catalogs:
+                from .character_read_foundation import build_read_item_catalog
+                scoped_item_catalog = build_read_item_catalog(
+                    builder_source_reader(systems_service), campaign.slug, normalization_page_records)
+                if scoped_item_catalog is None:
+                    scoped_item_catalog = _build_scoped_item_catalog(
+                        builder_source_reader(systems_service), campaign.slug,
+                        campaign_page_records=normalization_page_records,
+                    )
+            elif needs_targeted_item_support:
+                scoped_item_catalog = _build_targeted_item_support_catalog(
+                    list(getattr(projected_definition, "equipment_catalog", []) or []),
+                    campaign_slug=campaign.slug,
+                    systems_service=builder_source_reader(systems_service),
+                    campaign_page_records=normalization_page_records,
+                    include_inactive="attacks" in selected_components,
+                )
+            else:
+                scoped_item_catalog = _build_item_catalog([])
+            if "spells" in selected_catalogs:
+                from .character_read_foundation import build_read_spell_catalog
+                scoped_spell_catalog = build_read_spell_catalog(builder_source_reader(systems_service), campaign.slug, scoped=True)
+                if scoped_spell_catalog is None:
+                    scoped_spell_catalog = _build_scoped_spell_catalog(builder_source_reader(systems_service), campaign.slug)
+            else:
+                scoped_spell_catalog = _build_spell_catalog([])
+            scoped_catalogs_ready = True
+
+        if systems_service is not None:
+            try:
+                cache_key = (
+                    _normalized_definition_cache_key(
+                        activated=activated,
+                        campaign_slug=campaign.slug,
+                        definition=projected_definition,
+                        systems_service=systems_service,
+                        campaign_page_records=normalization_page_records,
+                        projection_recipe=projection_recipe,
+                        revision_entry_types=normalization_revision_entry_types,
+                        context_entry_types=tuple(
+                            entry_type for entry_type in normalization_revision_entry_types
+                            if (entry_type != "item" or item_catalog_recipe == "full")
+                            and (entry_type != "spell" or spell_catalog_recipe == "full")
+                        ),
+                    )
+                    if campaign_page_records is not None
+                    else None
+                )
+
+                def _normalize_definition() -> CharacterDefinition:
+                    normalization_kwargs: dict[str, Any] = {
+                        "systems_service": systems_service,
+                        "campaign_page_records": normalization_page_records,
+                        "source_authority": source_authority,
+                    }
+                    _ensure_scoped_catalogs()
+                    normalization_kwargs.update(
+                        {
+                            "derivation_components": selected_derivation_components,
+                            "item_catalog": scoped_item_catalog,
+                            "spell_catalog": scoped_spell_catalog,
+                        }
+                    )
+                    from .character_read_foundation import normalize_read_facade
+                    return normalize_read_facade(
+                        normalize_definition_to_native_model, projected_definition,
+                        mode="effective" if activated else "historical",
+                        **normalization_kwargs,
+                    )
+
+                # Keep the exact catalogue available to the final authority binder,
+                # including when normalization itself is served from the cache.
+                _ensure_scoped_catalogs()
+                projected_definition = (
+                    _normalized_definition_from_cache(
+                        cache_key=cache_key,
+                        build_definition=_normalize_definition,
+                        full_normalization_recipe=full_normalization_recipe,
+                    )
+                    if cache_key is not None
+                    else _normalize_definition()
+                )
+                quarantine_activation = (activated and is_dnd_5e_system(definition.system) and type(state) is dict
+                    and any(warning.get("code") in {"malformed_activation_boolean", "malformed_wield_mode"}
+                            or "equipment_activation" in state and warning.get("code") == "activation_migration_required"
+                            for warning in activation_warnings))
+                if quarantine_activation:
+                    projected_state = project_quarantined_activation_read_state(
+                        projected_definition, projected_state,
+                        incoming_definition=definition, source_authority=source_authority,
+                        state_revision=state_revision,
+                    )
+                elif (activated and is_dnd_5e_system(definition.system)
+                        and type(state) is dict and "equipment_activation" not in state):
+                    projected_state = project_legacy_read_state(
+                        projected_definition, projected_state,
+                        incoming_definition=definition, source_authority=source_authority,
+                        state_revision=state_revision,
+                    )
+                else:
+                    projected_state = merge_state_with_definition(
+                        projected_definition, projected_state,
+                        source_authority=source_authority,
+                    )
+            except (CharacterBuildError, TypeError, ValueError) as error:
+                if require_linked_integrity and isinstance(error, CommittedSourceConflict):
+                    raise
+                _note_original_projection_failure(_failure_diagnostics, error)
+                _note_projection_failure(_failure_diagnostics, 1)
+                projected_definition, _ = effective_definition(definition, state)
+                if source_authority is not None:
+                    projected_definition = source_authority.effective_definition(projected_definition)
+                else:
+                    projected_definition, _ = suppress_unresolved_linked_sources(
+                        projected_definition, campaign.slug, systems_service, campaign_page_records
+                    )
+                projected_state = deepcopy(state or {})
+                projection_warnings.append(
+                    {
+                        "code": "read_time_projection_failed",
+                        "message": "Some character mechanics could not be safely projected; manager review is required.",
+                    }
+                )
+
+        avatar_preparation_basis = None
+        from .divine_avatar_forms import qualified_divine_avatar_capability
+        if (_prepare_avatar and original_source_authority is not None
+                and qualified_divine_avatar_capability(authority_input_definition, original_source_authority)):
+            # This is a real durable binding against the unchanged actual input,
+            # captured before current-state numeric binding can consume its recipe.
+            durable_candidate = deepcopy(projected_definition)
+            durable_authority = original_source_authority.bind_projected_numbers(
+                durable_candidate, item_catalog=scoped_item_catalog,
                 systems_service=systems_service, campaign_page_records=normalization_page_records,
-                input_definition=authority_input_definition, input_state=state, formula_scope="current",
+                input_definition=authority_input_definition, input_state=state, formula_scope="durable")
+            avatar_preparation_basis = {
+                "definition": authority_input_definition,
+                "normalized_definition": deepcopy(projected_definition),
+                "authority": original_source_authority,
+                "durable_definition": durable_authority.suppress_unknown_numbers(
+                    durable_candidate, item_catalog=scoped_item_catalog),
+                "durable_authority": durable_authority,
+                "spell_catalog": scoped_spell_catalog,
+            }
+        transient_effects: dict[str, Any] = {}
+        if "divine_avatar" in selected_components:
+            try:
+                transient_effects = active_divine_avatar_transient_effects(
+                    authority_input_definition,
+                    state,
+                    source_authority=source_authority,
+                    page_records=normalization_page_records,
+                )
+                if transient_effects:
+                    _ensure_scoped_catalogs()
+                    transient_kwargs: dict[str, Any] = {
+                        "systems_service": systems_service,
+                        "campaign_page_records": normalization_page_records,
+                        "source_authority": source_authority,
+                    }
+                    transient_kwargs.update(
+                        {
+                            "derivation_components": selected_derivation_components,
+                            "item_catalog": scoped_item_catalog,
+                            "spell_catalog": scoped_spell_catalog,
+                        }
+                    )
+                    projected_definition = project_definition_with_transient_effects(
+                        projected_definition,
+                        transient_effects,
+                        **transient_kwargs,
+                    )
+            except (CharacterBuildError, TypeError, ValueError) as error:
+                if require_linked_integrity and isinstance(error, CommittedSourceConflict):
+                    raise
+                transient_effects = {}
+                _note_projection_failure(_failure_diagnostics, 2)
+                projection_warnings.append(
+                    {
+                        "code": "transient_mechanics_projection_failed",
+                        "message": "Some transient mechanics could not be safely projected; manager review is required.",
+                    }
+                )
+        if source_authority is not None:
+            projected_definition.spellcasting = source_authority.annotate_spellcasting(
+                dict(projected_definition.spellcasting or {}), definition=definition,
             )
-        except HitPointRecipeError:
-            _note_projection_failure(_failure_diagnostics, 4)
-            projection_warnings.append({
-                "code": "read_time_projection_failed",
-                "message": "Some character mechanics need manager review before they can be calculated.",
-            })
-        else:
-            # Current rules text belongs to the read projection. Saved notes and
-            # resource observations remain untouched by this display overlay.
-            resources = projected_state.get("resources")
-            for resource in resources if isinstance(resources, list) else []:
-                if not isinstance(resource, dict):
-                    continue
-                status = source_authority.resource_status("resource", str(resource.get("id") or ""))
-                if (status.is_effective and status.reason == "derived_from_current_managed_owner"
-                        and isinstance(status.effective, dict) and isinstance(status.effective.get("notes"), str)):
-                    resource["notes"] = status.effective["notes"]
-        projected_definition = source_authority.suppress_unknown_numbers(
-            projected_definition, item_catalog=scoped_item_catalog,
-        )
-    return {
-        "definition": projected_definition,
-        "state": projected_state,
-        "projection_warnings": projection_warnings,
-        "source_authority": source_authority,
-        "source_authority_definition": authority_input_definition,
-        "item_catalog": scoped_item_catalog,
-        "campaign_page_records": normalization_page_records,
-        "transient_effects": transient_effects,
-        "_avatar_preparation_basis": avatar_preparation_basis,
-    }
+            if not source_authority.field_status("stats.armor_class").is_effective:
+                _ensure_scoped_catalogs()
+            try:
+                source_authority = source_authority.bind_projected_numbers(
+                    projected_definition, item_catalog=scoped_item_catalog,
+                    systems_service=systems_service, campaign_page_records=normalization_page_records,
+                    input_definition=authority_input_definition, input_state=state, formula_scope="current",
+                )
+            except HitPointRecipeError:
+                _note_projection_failure(_failure_diagnostics, 4)
+                projection_warnings.append({
+                    "code": "read_time_projection_failed",
+                    "message": "Some character mechanics need manager review before they can be calculated.",
+                })
+            else:
+                # Current rules text belongs to the read projection. Saved notes and
+                # resource observations remain untouched by this display overlay.
+                resources = projected_state.get("resources")
+                for resource in resources if isinstance(resources, list) else []:
+                    if not isinstance(resource, dict):
+                        continue
+                    status = source_authority.resource_status("resource", str(resource.get("id") or ""))
+                    if (status.is_effective and status.reason == "derived_from_current_managed_owner"
+                            and isinstance(status.effective, dict) and isinstance(status.effective.get("notes"), str)):
+                        resource["notes"] = status.effective["notes"]
+            projected_definition = source_authority.suppress_unknown_numbers(
+                projected_definition, item_catalog=scoped_item_catalog,
+            )
+        return {
+            "definition": projected_definition,
+            "state": projected_state,
+            "projection_warnings": projection_warnings,
+            "source_authority": source_authority,
+            "source_authority_definition": authority_input_definition,
+            "item_catalog": scoped_item_catalog,
+            "campaign_page_records": normalization_page_records,
+            "transient_effects": transient_effects,
+            "_avatar_preparation_basis": avatar_preparation_basis,
+        }
 
 
 def build_character_numeric_projection(

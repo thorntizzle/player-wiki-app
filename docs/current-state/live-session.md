@@ -39,7 +39,22 @@ Last updated: 2026-10-02
   use full-document `303` redirects. Validation preserves the affected draft
   at 400, while a stale 409 shows the current saved value separately from the
   draft and requires an explicit second submission.
-- `/session`, `/session/character`, and `/session/dm` share one Session shell. Enhanced tab clicks switch panes through History API without full document navigation.
+- Play Character is owned by `/play?view=character`, including `fragment=1`
+  reads and ordinary Character section navigation. `/session/character` is a
+  temporary GET/HEAD bookmark alias to that authorized route; it performs no
+  Character loading or rendering. Native mutation URLs and authorization stay
+  unchanged, with validated in-play returns and draft errors rendered in Play.
+- `/session` and `/session/dm` retain their Session/DM shell and polling. Their
+  Character link opens Play; the old embedded Character pane and dedicated
+  Session Character full-page templates have been removed. Play Session and
+  Combat remain peer subviews; existing standalone Combat detail consumers are
+  still present pending their separate migration, so consolidation is partial.
+  For verified committed storage, the linked Play Character document and fragment
+  use the shared shell and one read-only observation of the selected PC. An open
+  neither seeds nor synchronizes the encounter. A verified never-activated
+  database retains the earlier linked flow. A failed activation proof never
+  selects that flow. The existing Character actions still validate and commit
+  through their native routes.
 - Outer Session pane loading coalesces an identical in-flight safe GET for the
   same pane URL and lifecycle. Switching to a different pane aborts the obsolete
   GET, while identity checks still prevent stale HTML from being mounted. This
@@ -131,8 +146,12 @@ Last updated: 2026-10-02
   destructive workflows remain separate. Combat selected-PC dialogs were
   adopted independently in the later Phase 5 Combat slice.
 - Session message specific-player labels use character-first display when possible: `Character Name (username)`. Players without assigned characters fall back to username, duplicate labels are disambiguated with the user id, and emails are not shown in the picker.
-- Session Character can mount inside the player Session shell and also remains available as a full-page/no-JS fallback. The Session Character picker sits below the Session/Character/DM navigation and outside the character card, with `Open full character page` in the same row; the duplicate `Session Character` header is omitted inside the embedded sheet.
-- An active assigned player may open the exact owned Session Character full page or fragment while broad Session is hidden. Its standalone full page contains only the character workspace: it has no Session chat, DM pane, or Session switch link, and `/session` remains separately gated. Session-mounted editing controls depend on an active Session; the normal full Character sheet retains ordinary editing after Session closes and Session-origin writes receive the existing closed-session feedback.
+- The shared in-play Character panel mounts only in Play, with full-document
+  and fragment/no-JS reads using the same native producer. Its picker remains
+  outside the Character card, with `Open full character page` linking durable
+  standalone Character management. Internal `session-character` form markers
+  and panel data attributes remain compatibility contracts, not extra views.
+- An active assigned player may open the exact owned Session Character full page or fragment while broad Session is hidden. Its Play full page opens the authorized Character pane without Session chat, DM controls, or a Session switch link; other independently authorized Play peers may remain available, and `/session` remains separately gated. Session-mounted editing controls depend on an active Session; the normal full Character sheet retains ordinary editing after Session closes and Session-origin writes receive the existing closed-session feedback.
 - DND-5E Session Character uses DND sheet sections and active-session controls for HP/temp HP/Hit Dice, resources, spell slots, equipment state, inventory quantities, currency, notes, and rests. Editable resource cards use the shared resource mutation and include a visible per-card `Save` action in addition to blur autosave. Rest confirmations can set final Current HP and current Hit Dice before applying the rest.
 - A Session Character save ending in `403` or `404` shows the same reason-neutral unavailable-sheet guidance. Mounted and queued local values are kept for copying, while mutations and automatic retries stay disabled until a fresh admitted sheet is mounted or the user navigates away. If queued copies cannot be displayed, guidance discloses that and retains the original fields and paused queue. The client does not infer why access is unavailable or whether a redirected save committed. Network and service ambiguity, ordinary validation/conflict recovery, and server authorization remain separate. Recovery copies use clean labels and stacked, full-width, readonly but selectable fields; local text is displayed literally.
 - The isolated prepared-rest prototype returns ordinary stale AJAX Session

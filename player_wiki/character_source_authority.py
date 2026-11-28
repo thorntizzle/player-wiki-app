@@ -1388,7 +1388,7 @@ class SourceAuthority:
             recipes = _qualified_native_aggregate_values(
                 current_inputs, definition, item_catalog=item_catalog,
                 systems_service=systems_service, campaign_page_records=campaign_page_records,
-                numeric_context=context,
+                numeric_context=context, requested_paths=eligible,
             )
             for path in eligible:
                 expected = recipes.get(path)
@@ -3784,10 +3784,10 @@ def _native_aggregate_feature_rows(authority, retained_definition, effective_fea
 
 
 def _qualified_native_aggregate_values(authority, definition, *, item_catalog, systems_service,
-                                       campaign_page_records, numeric_context=None):
+                                       campaign_page_records, numeric_context, requested_paths):
     """Recompute only closed native recipes; saved aggregate totals are removed."""
     from .character_builder_derivation import (
-        _derive_definition_stats, _derive_definition_skills, _extract_speed_label,
+        _derive_definition_armor_class, _derive_definition_stats, _derive_definition_skills, _extract_speed_label,
         _extract_size_label, _normalize_size_label, SIZE_CARRYING_CAPACITY_MULTIPLIERS,
         _effect_speed_bonus,
         _armor_class_ability_dependencies,
@@ -3908,9 +3908,33 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
         definition, item_catalog=item_catalog, systems_service=systems_service,
         campaign_page_records=campaign_page_records,
     )
+    features = list(definition.features or [])
+    gear_ok = all(authority.status_for("item", item_id) == VERIFIED for item_id in authority.requested_active_item_ids)
+    ac_dependencies = _armor_class_ability_dependencies(
+        equipment_catalog=list(definition.equipment_catalog or []), features=features,
+        class_names=[row.get("class_name", "") for row in rows],
+        subclass_names=[row.get("subclass_name", "") for row in rows], item_catalog=item_catalog,
+        allow_plain_unarmored_base=definition.source.get("source_type") == "native_character_builder",
+    )
+    ac_inputs_ready = classes_ok and features_ok and gear_ok and ac_dependencies <= scores.keys()
+    if requested_paths == {"stats.armor_class"}:
+        if (not ac_inputs_ready or "stats.armor_class" in blocked
+                or "stats.armor_class" in authority.unqualified_native_aggregate_adjustments
+                or "stats.armor_class" in _unqualified_native_aggregate_adjustments(definition.stats)):
+            return {}
+        value = _derive_definition_armor_class(
+            definition, ability_scores=scores, features=features,
+            item_catalog=item_catalog or {}, source_authority=authority,
+        )
+        if value is None:
+            return {}
+        from .character_builder_derivation import _transient_numeric_adjustment
+        if numeric_context is not None:
+            value += _transient_numeric_adjustment(
+                numeric_context["effects"].get("stat_adjustments"), "armor_class")
+        return {"stats.armor_class": value}
     species = (exact_entry(definition.profile.get("species_ref"), {"race", "subrace"})
                if not definition.profile.get("species_page_ref") else None)
-    features = list(definition.features or [])
     effects = _extract_character_effect_keys(features)
     invalid = set(authority.unqualified_native_aggregate_adjustments)
     initiative_abilities = {"dex"}
@@ -3975,14 +3999,7 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
     def qualify(path, inputs_ready):
         if inputs_ready and path not in invalid and path not in blocked:
             qualified.add(path)
-    gear_ok = all(authority.status_for("item", item_id) == VERIFIED for item_id in authority.requested_active_item_ids)
-    ac_dependencies = _armor_class_ability_dependencies(
-        equipment_catalog=list(definition.equipment_catalog or []), features=features,
-        class_names=[row.get("class_name", "") for row in rows],
-        subclass_names=[row.get("subclass_name", "") for row in rows], item_catalog=item_catalog,
-        allow_plain_unarmored_base=definition.source.get("source_type") == "native_character_builder",
-    )
-    qualify("stats.armor_class", classes_ok and features_ok and gear_ok and ac_dependencies <= scores.keys())
+    qualify("stats.armor_class", ac_inputs_ready)
     recipe = dict(definition.source.get("native_progression") or {}).get("hp_recipe")
     if isinstance(recipe, dict):
         hp_owners = [row.get("owner_id") for row in recipe.get("continuing_effects", []) if isinstance(row, dict)]
@@ -5566,6 +5583,66 @@ def _transition_matches(witness: dict[str, Any], kind: str, target_id: str,
             and proof.get("value_digest") == numeric_value_digest(raw_value)
             and proof.get("owner_digest") == owner_digest)
 
+def _current_spell_source_links(definition, systems_service, pages):
+    """Observe exact spell links before building spell presentation or grants."""
+    rows = [row for row in list(dict(definition.spellcasting or {}).get("spells") or [])
+            if isinstance(row, dict) and _text(row.get("id"))]
+    counts = Counter(_text(row.get("id")) for row in rows)
+    for raw in rows:
+        spell_id = _text(raw.get("id"))
+        if counts[spell_id] != 1:
+            yield AuthorityStatus("spell", spell_id, NEEDS_ATTENTION, "spell identity ambiguous"), "", ""
+            continue
+        source_kind, source_key = _source_identity(raw)
+        current, reason = _current_payload(
+            campaign_slug=definition.campaign_slug, kind="spell",
+            source_kind=source_kind, source_key=source_key,
+            systems_service=systems_service, pages=pages,
+            expected_slug=_text(dict(raw.get("systems_ref") or {}).get("slug")),
+        )
+        status = VERIFIED if current is not None and not reason else NEEDS_REPAIR
+        yield AuthorityStatus("spell", spell_id, status, reason or ""), source_kind, source_key
+
+
+def _current_native_input_bases(
+    definition, state, *, systems_service, statuses, verified_class_rows,
+    source_snapshot_digest, pages, composition, state_revision,
+    verified_manual_actions, verified_numeric_actions,
+    prospective_spell_checkpoint, warnings,
+):
+    """Resolve the current native input bases used by numeric witnesses."""
+    native_bases = _native_baseline_bases(
+        definition, state, systems_service=systems_service, statuses=statuses,
+        verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
+        pages=pages, feature_composition=composition,
+    )
+    current_inputs = None
+    if isinstance(definition.source.get("native_reconstruction_choices"), dict):
+        from .character_reconstruction_authority import reconstructed_input_bases
+        from .character_current_inputs import current_input_compilation
+        current_inputs = current_input_compilation(definition=definition, state=state,
+            state_revision=state_revision, statuses=statuses, manual_actions=verified_manual_actions,
+            numeric_actions=verified_numeric_actions, source_snapshot_digest=source_snapshot_digest,
+            systems_service=systems_service, prospective_checkpoint=prospective_spell_checkpoint)
+        for ability in ("str", "dex", "con", "int", "wis", "cha"):
+            native_bases.pop(f"stats.ability_scores.{ability}.score", None)
+        for key in tuple(native_bases):
+            if key.startswith(("skills.", "proficiencies.")):
+                native_bases.pop(key)
+        if current_inputs is None:
+            native_bases.update(reconstructed_input_bases(definition, systems_service=systems_service,
+                statuses=statuses, elective_witnesses=verified_numeric_actions))
+        else:
+            native_bases.update(reconstructed_input_bases(definition, systems_service=systems_service,
+                statuses=statuses, elective_witnesses=verified_numeric_actions, _current_inputs=current_inputs))
+    from .character_external_proficiencies import source_bases as external_proficiency_bases
+    try:
+        native_bases.update(external_proficiency_bases(definition, verified_numeric_actions))
+    except ValueError:
+        warnings.append(("external_proficiency_unconfirmed", "An acquired proficiency needs manager review."))
+    return native_bases, current_inputs
+
+
 def build_source_authority(
     *, definition: CharacterDefinition, state: dict[str, Any],
     systems_service: Any, campaign_page_records: list[Any] | None,
@@ -5574,8 +5651,9 @@ def build_source_authority(
     state_revision: int | None = None,
     prospective_spell_checkpoint: Any | None = None,
     _canonical_phase_pages: bool = False,
-) -> SourceAuthority:
-    """Classify the exact current links in a previously reconciled definition."""
+    _equipment_armor_id: str | None = None,
+) -> SourceAuthority | None:
+    """Classify exact current links. Equipment can request a checked armor-only input view."""
     from .character_source_reads import BuilderPhaseReader, phase_of, SourceReadConflict
     if isinstance(systems_service, BuilderPhaseReader):
         raise SourceReadConflict("A builder cache adapter cannot issue source authority.")
@@ -5832,31 +5910,47 @@ def build_source_authority(
     statuses = composed_statuses
     if composition.withheld_ids or composition.unresolved_ids:
         warnings.append(("replacement_source_needs_repair", "A retained feature replacement needs current source and owner repair."))
-    spell_counts: dict[str, int] = {}
+    if _equipment_armor_id is not None:
+        if (phase is None or phase.purpose != "selected-character-read" or definition.features
+                or history_ids or grants or warnings or prospective_spell_checkpoint is not None
+                or len(definition.equipment_catalog) != 1
+                or definition.equipment_catalog[0].get("id") != _equipment_armor_id
+                or set(current_activation_rows) != {_equipment_armor_id}
+                or exact_activation_indices != {0}):
+            return None
+        # With no grants, effect and spell-source-row collisions are impossible.
+        # Still observe every retained spell link used by the native input witness gate.
+        statuses.extend(status for status, _, _ in _current_spell_source_links(definition, systems_service, pages))
+        if any(status.status != VERIFIED for status in statuses):
+            return None
+        native_bases, _ = _current_native_input_bases(
+            definition, state, systems_service=systems_service, statuses=statuses,
+            verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
+            pages=pages, composition=composition, state_revision=state_revision,
+            verified_manual_actions=verified_manual_actions, verified_numeric_actions=verified_numeric_actions,
+            prospective_spell_checkpoint=None, warnings=warnings,
+        )
+        fields, _ = _numeric_statuses(
+            definition, state, verified_numeric_actions, native_bases, source_snapshot_digest,
+        )
+        return SourceAuthority(
+            digest, numeric_value_digest(state), state_revision, (), tuple(statuses), tuple(warnings), (),
+            verified_class_rows=frozenset(verified_class_rows),
+            field_statuses=tuple(row for row in fields if row.path == "stats.armor_class"
+                                 or row.path.startswith("stats.ability_scores.") and row.path.endswith(".score")),
+            active_item_ids=frozenset(active_item_ids), source_snapshot_digest=source_snapshot_digest,
+            requested_active_item_ids=frozenset(
+                item_id for item_id, row in current_activation_rows.items() if row.get("is_equipped") is True
+            ),
+            unqualified_native_aggregate_adjustments=_unqualified_native_aggregate_adjustments(definition.stats),
+            feature_composition=composition,
+        )
     current_spell_keys: set[tuple[str, str]] = set()
     spell_property_bases = []
     spell_key_candidates: set[tuple[str, str, str]] = set()
-    for raw in list(dict(definition.spellcasting or {}).get("spells") or []):
-        if isinstance(raw, dict) and _text(raw.get("id")):
-            spell_id = _text(raw["id"])
-            spell_counts[spell_id] = spell_counts.get(spell_id, 0) + 1
-    for raw in list(dict(definition.spellcasting or {}).get("spells") or []):
-        if not isinstance(raw, dict):
-            continue
-        spell_id = _text(raw.get("id"))
-        if not spell_id:
-            continue
-        if spell_counts[spell_id] != 1:
-            statuses.append(AuthorityStatus("spell", spell_id, NEEDS_ATTENTION, "spell identity ambiguous"))
-            continue
-        source_kind, source_key = _source_identity(raw)
-        current, reason = _current_payload(
-            campaign_slug=definition.campaign_slug, kind="spell",
-            source_kind=source_kind, source_key=source_key,
-            systems_service=systems_service, pages=pages,
-            expected_slug=_text(dict(raw.get("systems_ref") or {}).get("slug")),
-        )
-        if current is not None and not reason:
+    for status, source_kind, source_key in _current_spell_source_links(definition, systems_service, pages):
+        spell_id = status.instance_id
+        if status.status == VERIFIED:
             if source_kind.startswith("systems"):
                 entry = _current_systems_entry(definition.campaign_slug, source_kind, source_key,
                                                systems_service)
@@ -5878,8 +5972,7 @@ def build_source_authority(
                                         for name in names if _text(name) and owner)
             if owner and source_kind.startswith("systems"):
                 current_spell_keys.add((spell_id, owner))
-        statuses.append(AuthorityStatus("spell", spell_id, VERIFIED if current is not None and not reason else NEEDS_REPAIR,
-                                        reason or ""))
+        statuses.append(status)
     by_id: dict[tuple[str, str, str, str, str], AuthorityGrant] = {}
     disputed: set[tuple[str, str, str, str, str]] = set()
     for grant in grants:
@@ -5932,35 +6025,13 @@ def build_source_authority(
         source_owners.keys() - disputed_rows - (item_source_ids - verified_item_spell_rows)
     )
     witnesses = tuple(_canonical(witness) for witness in verified_manual_actions if isinstance(witness, dict))
-    native_bases = _native_baseline_bases(
+    native_bases, current_inputs = _current_native_input_bases(
         definition, state, systems_service=systems_service, statuses=statuses,
         verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
-        pages=pages, feature_composition=composition,
+        pages=pages, composition=composition, state_revision=state_revision,
+        verified_manual_actions=verified_manual_actions, verified_numeric_actions=verified_numeric_actions,
+        prospective_spell_checkpoint=prospective_spell_checkpoint, warnings=warnings,
     )
-    current_inputs = None
-    if isinstance(definition.source.get("native_reconstruction_choices"), dict):
-        from .character_reconstruction_authority import reconstructed_input_bases
-        from .character_current_inputs import current_input_compilation
-        current_inputs = current_input_compilation(definition=definition, state=state,
-            state_revision=state_revision, statuses=statuses, manual_actions=verified_manual_actions,
-            numeric_actions=verified_numeric_actions, source_snapshot_digest=source_snapshot_digest,
-            systems_service=systems_service, prospective_checkpoint=prospective_spell_checkpoint)
-        for ability in ("str", "dex", "con", "int", "wis", "cha"):
-            native_bases.pop(f"stats.ability_scores.{ability}.score", None)
-        for key in tuple(native_bases):
-            if key.startswith(("skills.", "proficiencies.")):
-                native_bases.pop(key)
-        if current_inputs is None:
-            native_bases.update(reconstructed_input_bases(definition, systems_service=systems_service,
-                statuses=statuses, elective_witnesses=verified_numeric_actions))
-        else:
-            native_bases.update(reconstructed_input_bases(definition, systems_service=systems_service,
-                statuses=statuses, elective_witnesses=verified_numeric_actions, _current_inputs=current_inputs))
-    from .character_external_proficiencies import source_bases as external_proficiency_bases
-    try:
-        native_bases.update(external_proficiency_bases(definition, verified_numeric_actions))
-    except ValueError:
-        warnings.append(("external_proficiency_unconfirmed", "An acquired proficiency needs manager review."))
     preliminary_fields, _ = _numeric_statuses(
         definition, state, verified_numeric_actions, native_bases, source_snapshot_digest,
     )

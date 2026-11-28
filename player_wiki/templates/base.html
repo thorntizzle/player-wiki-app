@@ -986,13 +986,17 @@
               <a class="{% if active_nav == 'wiki' %}is-active{% endif %}" href="{{ url_for('campaign_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'wiki' %} aria-current="page"{% endif %}>
                 Campaign Home
               </a>
+              {% if can_access_campaign_scope(campaign.slug, 'session') or can_access_campaign_scope(campaign.slug, 'combat') %}
+                <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'play' %} aria-current="page"{% endif %}>Play</a>
+              {% endif %}
               {% if can_access_campaign_scope(campaign.slug, 'session') %}
+
                 <a class="{% if active_nav == 'session' %}is-active{% endif %}" href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'session' %} aria-current="page"{% endif %}>
                   Session
                 </a>
               {% endif %}
               {% if can_access_campaign_scope(campaign.slug, 'combat') %}
-                <a class="{% if active_nav == 'combat' %}is-active{% endif %}" href="{{ url_for('campaign_combat_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'combat' %} aria-current="page"{% endif %}>
+                <a class="{% if active_nav == 'combat' %}is-active{% endif %}" href="{{ combat_navigation_href(campaign) }}"{% if active_nav == 'combat' %} aria-current="page"{% endif %}>
                   Combat
                 </a>
               {% endif %}

@@ -4,6 +4,7 @@ No source reconstruction runs here. Writers/worker own preparation. The normal
 route decorators still decide access and every write keeps its existing owner.
 """
 from __future__ import annotations
+from .play_navigation import is_play_character_request
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,7 +22,8 @@ def participating_native_roster_request(campaign, character=None):
     if (not has_request_context()
             or not current_app.config.get("PREPARED_CHARACTER_READS")
             or not getattr(g, "prepared_native_admitted", False)
-            or request.endpoint != "campaign_session_character_view"
+            or not is_play_character_request()
+            or "combatant" in request.args
             or request.method not in {"GET", "HEAD"}
             or request.args.get("page", "").strip().lower() != "inventory"
             or request.args.get("manage") == "1"
@@ -35,6 +37,8 @@ def participating_native_roster_request(campaign, character=None):
 
 
 def participating_request(campaign, character=None):
+    if (is_play_character_request() and "combatant" in request.args):
+        return False
     if not has_request_context() or not current_app.config.get("PREPARED_CHARACTER_READS"):
         return False
     if not getattr(g, "prepared_native_admitted", False):
@@ -59,7 +63,7 @@ def participating_request(campaign, character=None):
         if page not in {"quick", "features", "spellcasting", "issues", "notes", "inventory", "equipment"}:
             return False
         character = character or (request.view_args or {}).get("character_slug")
-    elif request.endpoint == "campaign_session_character_view":
+    elif is_play_character_request():
         page = request.args.get("page", "").strip().lower() or "overview"
         if (page == "equipment"
                 and campaign in getattr(g, "prepared_equipment_native_campaigns", ())):
@@ -195,7 +199,7 @@ def campaign_facts(campaign):
     if cache is None:
         cache = g.prepared_campaign_facts = {}
     optional = (not write and request.method in {"GET", "HEAD"}
-                 and ((request.endpoint == "campaign_session_character_view"
+                 and ((is_play_character_request()
                        and request.args.get("page", "").strip().lower() in {"equipment", "inventory"})
                       or (request.endpoint == "character_read_view"
                           and request.args.get("page", "").strip().lower() in {"inventory", "equipment"})))
@@ -375,7 +379,7 @@ def install(app):
         preview_route = (request.endpoint == "api.character_rest_preview"
                          and request.method in {"GET", "HEAD"}
                          and (request.view_args or {}).get("rest_type") == "long")
-        if (request.endpoint not in {"character_read_view", "campaign_session_character_view"}
+        if (request.endpoint != "character_read_view" and not is_play_character_request()
                 and not write_route and not preview_route):
             return None
         g.prepared_native_admitted = _stock_provider(app.extensions.get("systems_service"),

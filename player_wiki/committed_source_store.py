@@ -889,6 +889,9 @@ def admit_legacy_object(
                    VALUES (?, 'character', ?, 1, ?, ?, ?)""",
                 (campaign_slug, object_ref, claimed_portrait_ref, portrait_digest, portrait_bytes),
             )
+        if object_kind == "config":
+            from .campaign_rules_settings import stamp
+            stamp(connection, campaign_slug, 1, primary_bytes)
         connection.execute(
             """INSERT INTO committed_source_current
                (campaign_slug, object_kind, object_ref, revision) VALUES (?, ?, ?, 1)""",

@@ -30,7 +30,7 @@ def _producer_identity():
     # semantics are a separate input, so capability changes stale old heads.
     from .prepared_counter_capability import PRODUCER_VERSION
     return recipe_identity(RECIPE_VERSION + ":" + PRODUCER_VERSION
-        + ":live-player-notes-v1:closed-long-rest-v1:closed-session-equipment-v2:equipment-dependency-v1:closed-session-inventory-v1:closed-full-inventory-v1:full-inventory-neutral-quantity-v1:current-snapshot-inventory-quantity-write-v1:closed-full-equipment-current-v1")
+        + ":live-player-notes-v1:closed-long-rest-v1:closed-session-equipment-v2:equipment-dependency-v1:closed-session-inventory-v1:closed-full-inventory-v1:full-inventory-neutral-quantity-v1:current-snapshot-inventory-quantity-write-v1:closed-full-equipment-current-v1:combat-facts-v1")
 
 # One indexed, bounded metadata join. Canonical source bytes and page bodies are
 # absent. All selected source-input mutations advance durable epochs in the
@@ -203,6 +203,31 @@ def current_live_state(connection, campaign, character, *, strict=False) -> dict
     if type(state) is not dict:
         return None
     return {'state': state, 'revision': row[1], 'epoch': row[2]}
+
+
+def current_live_hp(connection, campaign, character) -> tuple[int, int, int] | None:
+    """Return just two canonical Character vitals and their revision."""
+    try:
+        row = connection.execute("""SELECT
+            CASE WHEN json_type(state_json,'$.vitals.current_hp')='integer'
+                 THEN json_extract(state_json,'$.vitals.current_hp') END,
+            CASE WHEN json_type(state_json,'$.vitals.temp_hp')='integer'
+                 THEN json_extract(state_json,'$.vitals.temp_hp') END,
+            revision, token FROM (
+                SELECT CASE WHEN typeof(state.state_json)='text'
+                            AND length(CAST(state.state_json AS BLOB))<=?
+                            AND json_valid(state.state_json) THEN state.state_json END AS state_json,
+                       state.revision,epoch.token
+            """ + _LIVE_FROM + ")",
+            (MAX_PAYLOAD_BYTES, campaign, character)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if _missing_schema(exc):
+            return None
+        raise
+    if (row is None or type(row[3]) is not str or len(row[3]) != 64
+            or any(type(value) is not int or value < 0 for value in row[:3])):
+        return None
+    return tuple(row[:3])
 
 
 def current_live_observation(connection, campaign, character) -> tuple[str, int] | None:

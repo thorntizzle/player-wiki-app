@@ -28,7 +28,7 @@ _source_writer_connection: ContextVar[sqlite3.Connection | None] = ContextVar(
 
 
 @contextmanager
-def source_write_transaction():
+def source_write_transaction(*, campaign_slug=None):
     """Keep activated source proof and its dependent CAS in one writer view."""
     connection = get_db()
     if connection.in_transaction:
@@ -45,15 +45,25 @@ def source_write_transaction():
             ) from exc
         raise
     token = _source_writer_connection.set(connection)
+    from .campaign_rules_settings import writer_started, writer_ended
+    from .db import rules_writer_finalization
     try:
+        writer_started(connection, campaign_slug)
         yield connection
-        connection.commit()
+        from .campaign_rules_settings import before_commit
+        before_commit(connection)
+        with rules_writer_finalization(connection):
+            connection.commit()
     except BaseException:
         if connection.in_transaction:
-            connection.rollback()
+            with rules_writer_finalization(connection, rollback=True):
+                connection.rollback()
         raise
     finally:
-        _source_writer_connection.reset(token)
+        try:
+            writer_ended(connection)
+        finally:
+            _source_writer_connection.reset(token)
 
 
 @contextmanager
@@ -64,15 +74,26 @@ def publication_source_write_transaction():
     connection = get_db()
     _reserve(connection)
     token = _source_writer_connection.set(connection)
+    from .campaign_rules_settings import writer_started, writer_ended
     try:
+        writer_started(connection)
         yield connection
+        from .campaign_rules_settings import before_commit
+        before_commit(connection)
         connection.commit()
     except BaseException:
         if connection.in_transaction:
             connection.rollback()
         raise
     finally:
-        _source_writer_connection.reset(token)
+        try:
+            writer_ended(connection)
+        finally:
+            _source_writer_connection.reset(token)
+
+
+def source_writer_owned(connection: sqlite3.Connection) -> bool:
+    return _source_writer_connection.get() is connection
 
 
 def source_writer_reserved(connection: sqlite3.Connection) -> bool:
@@ -443,6 +464,8 @@ class CharacterStateStore:
         validate_assignments(prior, validated, definition, source_authority, assignment_intent)
         connection = get_db()
         updated_at = isoformat(utcnow())
+        from .campaign_rules_settings import before_dml
+        before_dml(connection, definition.campaign_slug)
         cursor = connection.execute(
             f"""
             UPDATE character_state

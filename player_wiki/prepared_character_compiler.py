@@ -862,6 +862,8 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
             "reason": "" if constraints is not None else (
                 "legacy_inventory_defaults" if legacy_inventory_count else "unsupported_or_unqualified"),
         }
+        from .character_combat_facts import build_sections as build_combat_facts
+        sections.update(build_combat_facts(connection, record, numeric, constraints))
         resource_plan = constraints["resource_plan"] if constraints is not None else []
         supported_plan, resource_model = build_supported_live_model(
             record, resource_plan, sections, projection)

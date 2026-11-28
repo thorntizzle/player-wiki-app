@@ -6,4 +6,4 @@ The committed authority marker remains version 18 independently of this range.
 """
 
 COMMITTED_SCHEMA_MIN = 15
-COMMITTED_SCHEMA_MAX = 26
+COMMITTED_SCHEMA_MAX = 27

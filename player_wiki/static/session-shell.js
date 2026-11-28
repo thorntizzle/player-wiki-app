@@ -1,6 +1,6 @@
-﻿  (() => {
+  (() => {
     const shellRoot = document.querySelector("[data-session-shell-root]");
-    if (!shellRoot) {
+    if (!shellRoot || shellRoot.querySelector("[data-play-combat-character]")) {
       return;
     }
 
@@ -35,8 +35,8 @@
 
     const getTargetFromUrl = () => {
       const pathname = window.location.pathname || "";
-      if (pathname.includes("/session/character")) {
-        return "character";
+      if (shellRoot.hasAttribute("data-play-shell" ) && pathname.endsWith("/play")) {
+        return new URL(window.location.href).searchParams.get("view") || "session";
       }
       if (pathname.includes("/session/dm")) {
         return "dm";
@@ -95,9 +95,18 @@
         }
         const parsed = parseCharacterFragment(html);
         const identity = parsed ? describeCharacterIdentity(parsed.root) : null;
-        if (!parsed || !identity) {
-          return false;
+        if (!parsed) return false;
+        if (!identity && shellRoot.hasAttribute("data-play-shell")
+            && parsed.root.dataset.sessionCharacterCharacter === ""
+            && parsed.root.dataset.sessionCharacterProjection) {
+          clearVisitedCharacterFragments("chooser");
+          pane.replaceChildren(parsed.template.content);
+          pane.dataset.sessionShellPaneLoaded = "1";
+          delete pane.dataset.sessionShellPaneStale;
+          initPane(pane);
+          return true;
         }
+        if (!identity) return false;
         if (
           lifecycleGeneration !== null
           && lifecycleGeneration !== characterLifecycleGeneration
@@ -199,7 +208,8 @@
           const url = new URL(candidate, window.location.href);
           if (
             url.origin !== window.location.origin
-            || !url.pathname.endsWith("/session/character")
+            || !url.pathname.endsWith("/play")
+            || url.searchParams.get("view") !== "character"
           ) {
             continue;
           }
@@ -1322,6 +1332,15 @@
       if (!identity || !url) {
         return;
       }
+      if (shellRoot.hasAttribute("data-play-shell")) {
+        const canonical = new URL(url, window.location.origin);
+        const play = new URL(shellRoot.dataset.playUrl, window.location.origin);
+        play.searchParams.set("view", "character");
+        play.searchParams.set("character", identity.character);
+        play.searchParams.set("page", identity.page);
+        play.hash = canonical.hash;
+        url = `${play.pathname}${play.search}${play.hash}`;
+      }
       const nextState = {
         ...(history.state || {}),
         sessionShellView: "character",
@@ -1429,7 +1448,8 @@
         if (
           fragmentUrl.origin !== window.location.origin
           || fragmentUrl.pathname !== mountedUrl.pathname
-          || !fragmentUrl.pathname.endsWith("/session/character")
+          || !fragmentUrl.pathname.endsWith("/play")
+          || fragmentUrl.searchParams.get("view") !== "character"
           || fragmentUrl.searchParams.get("character") !== intent.character
           || (fragmentUrl.searchParams.get("page") || "overview") !== requestedPage
         ) {
@@ -1623,6 +1643,14 @@
             return false;
           }
           const html = await response.text();
+          if (target === "character" && shellRoot.hasAttribute("data-play-shell")) {
+            const expected = new URL(fragmentUrl, window.location.origin);
+            const parsed = parseCharacterFragment(html);
+            const actual = parsed?.root.dataset.sessionCharacterCharacter;
+            if (!parsed || (expected.searchParams.get("character")
+                && actual !== expected.searchParams.get("character"))
+                || (expected.searchParams.get("closed") === "1" && actual !== "")) return false;
+          }
           return current() ? updatePaneHtml(target, html, { lifecycleGeneration }) : true;
         } catch (error) {
           if (read.controller.signal.aborted) {
@@ -1709,6 +1737,7 @@
       }
       shellRoot.dataset.sessionShellActive = nextTarget;
       setActiveLivePane(nextPane);
+      if (shellRoot.hasAttribute("data-play-shell")) window.__playerWikiPlayCombat?.activate(nextTarget === "combat");
       restoreMountedPaneDrafts(nextPane, retainedDrafts);
     };
 
@@ -2047,6 +2076,15 @@
 
     const showShellView = async (target, { url = "", fromHistory = false } = {}) => {
       const nextTarget = normalizeTarget(target);
+      if (nextTarget === "character" && url && shellRoot.hasAttribute("data-play-shell")) {
+        const original = new URL(url, window.location.origin);
+        const play = new URL(shellRoot.dataset.playUrl, window.location.origin);
+        for (const key of ["character", "page", "closed"]) {
+          if (original.searchParams.has(key)) play.searchParams.set(key, original.searchParams.get(key));
+        }
+        play.searchParams.set("view", "character"); play.hash = original.hash;
+        url = `${play.pathname}${play.search}${play.hash}`;
+      }
       const characterPane = panes.get("character");
       if (
         nextTarget !== "character"
@@ -2057,6 +2095,24 @@
         scheduleQueueDrain();
         if (blockCharacterNavigationForMutations(characterPane)) {
           return false;
+        }
+      }
+      if (nextTarget === "character" && shellRoot.hasAttribute("data-play-shell")) {
+        const intentUrl = new URL(url || window.location.href, window.location.origin);
+        const identity = currentCharacterIdentity(characterPane);
+        const explicitTarget = intentUrl.searchParams.has("character") || intentUrl.searchParams.has("closed");
+        if (explicitTarget && (intentUrl.searchParams.get("character") !== identity?.character
+            || intentUrl.searchParams.get("closed") === "1"
+            || (intentUrl.searchParams.get("page") || "overview") !== identity?.page)) {
+          if (blockCharacterSectionNavigation(characterPane)) return false;
+          const native = new URL(shellRoot.dataset.playCharacterUrl, window.location.origin);
+          for (const key of ["character", "page", "closed"]) {
+            if (intentUrl.searchParams.has(key)) native.searchParams.set(key, intentUrl.searchParams.get(key));
+          }
+          native.searchParams.set("fragment", "1");
+          characterPane.dataset.sessionShellPaneUrl = `${native.pathname}${native.search}`;
+          characterPane.dataset.sessionShellPaneStale = "1";
+          characterLifecycleGeneration += 1;
         }
       }
       const viewIntentId = ++shellViewIntentId;
@@ -2102,16 +2158,37 @@
             nextState.sessionCharacterPage = identity.page;
           }
         }
-        history.pushState(nextState, "", url);
+        if (shellRoot.hasAttribute("data-play-shell") && nextTarget === "character") {
+          const identity = currentCharacterIdentity();
+          if (identity) updateCharacterHistory(identity, url);
+          else history.pushState(nextState, "", url);
+        } else history.pushState(nextState, "", url);
       }
       return true;
     };
 
     const clickHandler = async (event) => {
       const link = event.target instanceof Element ? event.target.closest("[data-session-switch='1']") : null;
-      if (!link) {
+      if (!link && shellRoot.hasAttribute("data-play-shell")) {
+        const candidate = event.target instanceof Element ? event.target.closest("a[href]") : null;
+        if (candidate instanceof HTMLAnchorElement && panes.get("character")?.contains(candidate)
+            && !candidate.hasAttribute("data-session-character-section-link")) {
+          const href = new URL(candidate.href, window.location.origin);
+          // Confirmation and explicit native-manager reads retain their full
+          // query/response contract. They are not ordinary pane navigation.
+          if (href.searchParams.has("combatant")) return;
+          if (href.searchParams.has("confirm_rest") || href.searchParams.has("manage")) return;
+          if (href.origin === window.location.origin
+              && (href.pathname === new URL(shellRoot.dataset.playUrl, window.location.origin).pathname
+                  && href.searchParams.get("view") === "character")) {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button === 1) return;
+            event.preventDefault();
+            await showShellView("character", {url: href.href});
+          }
+        }
         return;
       }
+      if (!link) return;
       if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button === 1) {
         return;
       }

@@ -23,11 +23,14 @@ from .auth import (
     can_access_campaign_systems_entry,
     can_manage_campaign_content,
     can_manage_campaign_session,
+    can_manage_campaign_combat,
     can_post_campaign_session_messages,
     campaign_scope_access_required,
     campaign_systems_search_visibilities,
     get_current_auth_source,
     get_current_user,
+    get_campaign_role,
+    get_auth_store,
 )
 from .live_presenter import (
     build_unchanged_live_payload,
@@ -42,6 +45,7 @@ from .session_source_presenter import (
     build_session_article_source_search_results,
 )
 from .session_closeout_presenter import present_session_log_closeout_action
+from .session_chat_read import read_chat_state
 from .session_presenter import present_session_messages, present_session_record, retain_session_article_draft
 
 
@@ -60,6 +64,8 @@ SESSION_DM_VIEW_KEYS = (
 @dataclass(frozen=True)
 class SessionRouteDependencies:
     build_campaign_session_shell_context: Callable[..., dict[str, object]]
+    build_play_combat_character_context: Callable[..., dict[str, object]]
+    build_committed_play_combat_character_context: Callable[..., dict[str, object]]
     build_session_live_metadata: Callable[[str, str], dict[str, object]]
     build_campaign_session_live_state: Callable[..., dict[str, object]]
     build_live_json_response: Callable[..., Any]
@@ -86,6 +92,100 @@ class SessionRouteDependencies:
 
 def _dependencies() -> SessionRouteDependencies:
     return current_app.extensions["session_route_dependencies"]
+
+
+def _play_allowed_views(campaign):
+    campaign_slug = campaign.slug
+    allowed = set()
+    session_access = can_access_campaign_scope(campaign_slug, "session")
+    if session_access:
+        allowed.update(("session", "character"))
+    elif (get_current_user() is not None and get_campaign_role(campaign_slug) == "player"
+          and can_access_campaign_scope(campaign_slug, "campaign")
+          and get_auth_store().list_character_assignments_for_user(
+              get_current_user().id, campaign_slug=campaign_slug)):
+        allowed.add("character")
+    from .system_policy import supports_combat_tracker
+    if can_access_campaign_scope(campaign_slug, "combat") and supports_combat_tracker(campaign.system):
+        allowed.add("combat")
+        if "combatant" in request.args and can_manage_campaign_combat(campaign_slug):
+            allowed.add("character")
+    return allowed
+
+
+def play_shell_context(context, *, pane, allowed=None):
+    """Decorate an already-produced pane, including native validation drafts."""
+    campaign = context["campaign"]
+    allowed = _play_allowed_views(campaign) if allowed is None else allowed
+    if pane not in allowed:
+        abort(404)
+    return dict(context, play_pane=pane, play_allowed=allowed, active_nav="play",
+                play_can_manage_session=can_manage_campaign_session(campaign.slug),
+                play_can_manage_characters=can_access_campaign_scope(campaign.slug, "characters"))
+
+
+def campaign_play_view(campaign_slug: str):
+    """Independent Play shell; only its selected surface is prepared."""
+    from flask import g
+
+    from .play_navigation import has_play_linked_character_target
+
+    if has_play_linked_character_target():
+        from .play_combat_read import play_committed_linked_character_view
+
+        with play_committed_linked_character_view(campaign_slug) as read_character:
+            if read_character is not None:
+                response = _render_campaign_play(campaign_slug, read_linked_character=read_character)
+                if response is not None:
+                    return response
+        g.pop("committed_play_linked_attempt", None)
+    return _render_campaign_play(campaign_slug)
+
+
+def _render_campaign_play(campaign_slug: str, *, read_linked_character=None):
+    campaign = _dependencies().load_campaign_context(campaign_slug)
+    allowed = _play_allowed_views(campaign)
+    if not allowed:
+        if get_current_user() is None:
+            return redirect(url_for("sign_in", next=request.full_path if request.query_string else request.path))
+        abort(404)
+    pane = request.args.get("view") or ("session" if "session" in allowed else "character" if "character" in allowed else "combat")
+    if pane not in allowed:
+        abort(404)
+    combat_character = pane == "character" and "combatant" in request.args
+    if read_linked_character is not None and not combat_character:
+        # An implicit selector may still choose the ordinary Session/Combat pane.
+        return None
+    if pane == "character" and not combat_character:
+        from .character_routes import _require_session_character_access
+        admitted = _require_session_character_access(campaign_slug)
+        if admitted is not None:
+            return admitted
+    context = {"campaign": campaign}
+    if combat_character and read_linked_character is not None:
+        character = _dependencies().build_committed_play_combat_character_context(
+            campaign_slug, read_character=read_linked_character,
+        )
+        context = _dependencies().build_campaign_session_shell_context(
+            campaign_slug, active_pane="character", character_context=character,
+            panel_scope="session_fragment",
+        )
+    elif combat_character:
+        context = _dependencies().build_play_combat_character_context(campaign_slug)
+    elif pane != "combat":
+        context = _dependencies().build_campaign_session_shell_context(
+            campaign_slug, active_pane=pane,
+            panel_scope="session_fragment",
+        )
+    else:
+        from .combat_routes import build_play_combat_reference
+        context.update(build_play_combat_reference(campaign_slug))
+    if pane == "character" and request.args.get("fragment") == "1":
+        from .character_read_diagnostics import measure_character_read_component
+        with measure_character_read_component("template"):
+            return render_template("_play_character_panel.html", **context,
+                                   session_character_fragment=True)
+    return render_template("play.html", **play_shell_context(context, pane=pane, allowed=allowed))
 
 
 @campaign_scope_access_required("session")
@@ -182,6 +282,10 @@ def campaign_session_live_state(campaign_slug: str):
         state_check_ms=state_check_ms,
         render_ms=render_ms,
     )
+
+
+def campaign_session_chat_state(campaign_slug: str):
+    return read_chat_state(campaign_slug=campaign_slug, dependencies=_dependencies())
 
 
 @campaign_scope_access_required("session")
@@ -839,6 +943,7 @@ def campaign_session_log_delete(campaign_slug: str, session_id: int):
 @session.record_once
 def _register_legacy_endpoints(state: Any) -> None:
     get_registrations = (
+        ("/campaigns/<campaign_slug>/play", "campaign_play_view", campaign_play_view),
         (
             "/campaigns/<campaign_slug>/session",
             "campaign_session_view",
@@ -853,6 +958,11 @@ def _register_legacy_endpoints(state: Any) -> None:
             "/campaigns/<campaign_slug>/session/live-state",
             "campaign_session_live_state",
             campaign_session_live_state,
+        ),
+        (
+            "/campaigns/<campaign_slug>/session/chat-state",
+            "campaign_session_chat_state",
+            campaign_session_chat_state,
         ),
         (
             "/campaigns/<campaign_slug>/session/article-sources/search",
@@ -957,6 +1067,8 @@ def register_session_routes(
     app: Any,
     *,
     build_campaign_session_shell_context: Callable[..., dict[str, object]],
+    build_play_combat_character_context: Callable[..., dict[str, object]],
+    build_committed_play_combat_character_context: Callable[..., dict[str, object]],
     build_session_live_metadata: Callable[[str, str], dict[str, object]],
     build_campaign_session_live_state: Callable[..., dict[str, object]],
     build_live_json_response: Callable[..., Any],
@@ -982,6 +1094,8 @@ def register_session_routes(
 ) -> None:
     app.extensions["session_route_dependencies"] = SessionRouteDependencies(
         build_campaign_session_shell_context=build_campaign_session_shell_context,
+        build_play_combat_character_context=build_play_combat_character_context,
+        build_committed_play_combat_character_context=build_committed_play_combat_character_context,
         build_session_live_metadata=build_session_live_metadata,
         build_campaign_session_live_state=build_campaign_session_live_state,
         build_live_json_response=build_live_json_response,

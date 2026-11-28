@@ -1,4 +1,4 @@
-﻿{% if session_character_fragment | default(false) %}
+{% if session_character_fragment | default(false) %}
   <section class="flash-stack" data-session-character-flash-stack>
     {% include "_flash_stack.html" %}
   </section>
@@ -54,6 +54,7 @@
               <div class="hero-actions">
                 {% if can_view_full_character_sheet and full_character_sheet_url %}
                   <a class="ghost-button" href="{{ full_character_sheet_url }}">Open full character page</a>
+                  <a class="ghost-button" href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='character', character=character.slug) }}">Open in Play</a>
                 {% endif %}
                 {% if session_character_can_close and session_character_close_href %}
                   <a class="ghost-button" href="{{ session_character_close_href }}">Close character</a>

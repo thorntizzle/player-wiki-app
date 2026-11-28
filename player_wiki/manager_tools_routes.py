@@ -81,6 +81,10 @@ def register_manager_tools_routes(
                 }
             )
 
+        if dependencies.can_manage_campaign_content(campaign_slug):
+            cards.append({"slug": "rules-settings", "title": "Rules settings", "state": "Campaign scoped",
+                "description": "Prepare and explicitly select stable campaign rules settings; content and access remain live.",
+                "action": "Open Rules settings", "href": url_for("campaign_rules_settings", campaign_slug=campaign_slug)})
         if can_manage_session:
             cards.append(
                 {
@@ -191,8 +195,7 @@ def register_manager_tools_routes(
             campaign_slug=campaign_slug,
             dm_view="tools",
         )
-        session_characters_href = url_for(
-            "campaign_session_character_view",
+        session_characters_href = url_for("campaign_play_view", view="character",
             campaign_slug=campaign_slug,
         )
         session_content_href = url_for(

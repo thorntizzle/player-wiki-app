@@ -402,15 +402,96 @@ class CharacterStateService:
             updated_by_user_id=updated_by_user_id)
         if prepared is not None:
             return prepared
-        self._require_resource(record, "resource", str(resource_id).strip())
+        authority = self._require_resource(record, "resource", str(resource_id).strip())
         state = deepcopy(record.state_record.state)
         self._apply_resource_update(state, resource_id, current=current, delta=delta)
-        return self._replace_state(
+        proof = self._arcane_recovery_response_basis(record, resource_id, authority, expected_revision, delta)
+        saved = self._replace_state(
             record,
             state,
             expected_revision=expected_revision,
             updated_by_user_id=updated_by_user_id,
         )
+        if proof is not None and saved.state == state:
+            from flask import g
+            g.character_resource_delta_basis = saved, proof
+        return saved
+
+    def _arcane_recovery_response_basis(self, record, resource_id, authority, expected_revision, delta):
+        """Capture one native-owned independent counter before the existing CAS."""
+        from flask import has_request_context, request
+
+        if (resource_id != "arcane-recovery" or delta is not None or not has_request_context()
+                or request.method != "POST" or request.endpoint != "character_session_resource"
+                or request.headers.get("X-Character-Save-Ack") != "resource-v2" or request.args
+                or request.form.getlist("mode") != ["read"] or request.form.getlist("page") != ["quick"]
+                or request.form.getlist("expected_revision") != [str(expected_revision)]
+                or len(request.form.getlist("current")) != 1
+                or set(request.form) - {"_csrf_token", "expected_revision", "mode", "page", "current"}):
+            return None
+
+        from .character_request_context import can_reuse_checked_resource_authority
+        from .managed_resource_registry import managed_resource_feature_identity, resolve_managed_resource_family_and_member
+        from .prepared_character_resources import _dependent_resource_ids
+        from .prepared_counter_capability import is_independent_remaining_counter
+
+        connection = self.state_store_connection()
+        if (not source_writer_reserved(connection) or record.committed_revision is None
+                or not can_reuse_checked_resource_authority(self, authority)):
+            return None
+        features = record.definition.features
+        rows = record.state_record.state.get("resources")
+        profile = record.definition.profile
+        classes = profile.get("classes")
+        if (profile.get("subclass_ref") or profile.get("subclass_name")
+                or type(features) is not list or type(rows) is not list or type(classes) is not list or len(classes) != 1
+                or any(type(value) is not dict for value in [*features, *rows, *classes])):
+            return None
+        sources = [feature.get("systems_ref") for feature in features]
+        class_source = classes[0].get("systems_ref")
+        recovery_key = "dnd-5e|classfeature|phb|arcanerecovery-wizard-phb-1"
+        casting_key = "dnd-5e|classfeature|phb|spellcasting-wizard-phb-1"
+        if (type(class_source) is not dict or class_source.get("entry_key") != "dnd-5e|class|phb|wizard"
+                or classes[0].get("subclass_ref") or classes[0].get("subclass_name")
+                or len(sources) != 2 or any(type(ref) is not dict for ref in sources)
+                or {ref.get("entry_key") for ref in sources if type(ref.get("entry_key")) is str}
+                    != {recovery_key, casting_key}
+                or any(feature.get("page_ref") or feature.get("mechanics_suppressed")
+                       or authority.status_for("feature", feature.get("id")) != "VERIFIED" for feature in features)):
+            return None
+        matching = [feature for feature in features if feature.get("tracker_ref") == resource_id]
+        matching_rows = [row for row in rows if row.get("id") == resource_id]
+        if len(matching) != 1 or len(matching_rows) != 1:
+            return None
+        feature, row = matching[0], matching_rows[0]
+        if feature["systems_ref"].get("entry_key") != recovery_key or authority.grants:
+            return None
+        # This is native display of a committed count for the closed stock Wizard
+        # model. Neither retained feature supplies mechanics grants. Wizard
+        # recovery guidance uses class level only, and slot dependencies below
+        # must leave this counter unreferenced. This proof issues no prepared plan.
+        identity = managed_resource_feature_identity(feature)
+        _, member = resolve_managed_resource_family_and_member(feature)
+        tracker = member.get("tracker") if member else None
+        status = authority.resource_status("resource", resource_id)
+        dependencies = _dependent_resource_ids(authority)
+        if (not identity or identity[1] not in authority.verified_class_rows
+                or not tracker or not is_independent_remaining_counter(tracker.get("counter_capability"))
+                or dependencies is None or resource_id in dependencies
+                or not status.is_effective or status.reason != "derived_from_current_managed_owner"
+                or type(status.effective) is not dict or status.effective.get("id") != resource_id
+                or status.effective.get("class_row_id") != identity[1]
+                or type(row.get("max")) is not int or row["max"] != 1 or status.effective.get("max") != row["max"]
+                or row.get("reset_on") != status.effective.get("reset_on")
+                or row.get("reset_to") != status.effective.get("reset_to")
+                or any(link["tracker_id"] == resource_id for link in authority.tracker_associations)):
+            return None
+        if connection.execute(
+            "SELECT 1 FROM campaign_rules_selections WHERE campaign_slug=? AND enabled=1",
+            (record.definition.campaign_slug,),
+        ).fetchone() is not None:
+            return None
+        return connection, connection.execute("PRAGMA main.data_version").fetchone()[0], record.committed_revision
 
     def update_spell_slots(
         self,
@@ -2482,7 +2563,7 @@ def _committed_state_action(method):
         native_inventory_receipt_invocation = False
         native_inventory_item_id = None
         native_inventory_quantity = None
-        with source_write_transaction():
+        with source_write_transaction(campaign_slug=record.definition.campaign_slug):
             current = load_for_write(
                 SimpleNamespace(state_store=self.state_store),
                 record.definition.campaign_slug, record.definition.character_slug,

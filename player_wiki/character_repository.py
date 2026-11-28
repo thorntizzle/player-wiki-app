@@ -1582,6 +1582,36 @@ class CharacterRepository:
             return None
         return record
 
+    def get_committed_play_combat_seed_character(
+        self,
+        campaign_slug: str,
+        character_slug: str,
+    ) -> CharacterRecord | None:
+        """Preserve absence and visibility masking while proving any existing pointer."""
+        from .committed_publication import CommittedSourceConflict, active
+        from .db import get_db
+
+        connection = get_db()
+        if not connection.in_transaction or not active(connection):
+            raise CommittedSourceConflict("Committed Character proof needs repair.")
+        record = self.get_combat_seed_character(campaign_slug, character_slug)
+        if record is not None:
+            return record
+        try:
+            validate_character_slug(character_slug)
+        except CharacterPathSafetyError:
+            return None
+        # The normal seed lookup cannot distinguish a missing pointer from a
+        # pointer dropped by the generation or admission join.
+        pointer = connection.execute(
+            "SELECT revision FROM main.committed_source_current "
+            "WHERE campaign_slug=? AND object_kind='character' AND object_ref=?",
+            (campaign_slug, character_slug),
+        ).fetchone()
+        if pointer is not None:
+            self._committed_source(campaign_slug, character_slug, pointer["revision"], connection)
+        return None
+
     def load_character_for_reconciliation(
         self,
         campaign_slug: str,

@@ -710,8 +710,9 @@
             </article>
             <article class="detail-card">
               <h3>Equipped items</h3>
-              <p><strong>{{ equipment_state_manager.equipped_count }}</strong></p>
+              <p><strong data-character-equipment-count>{{ equipment_state_manager.equipped_count }}</strong></p>
               <p class="meta">Armor and magic items use equipped state; weapons also track an applicable wielding mode.</p>
+              <p data-character-equipment-armor hidden></p>
             </article>
           </div>
           {% if character.arcane_armor_state and character.arcane_armor_state.available %}
@@ -755,7 +756,7 @@
                     <span class="meta">{{ item.source_label }}</span>
                   </div>
                   <p class="meta">
-                    {{ item.equipped_label }}
+                    <span data-character-equipment-label>{{ item.equipped_label }}</span>
                     {% if item.requires_attunement %}
                       {% if item.is_attuned %} | Attuned{% else %} | Not attuned{% endif %}
                     {% endif %}
@@ -770,6 +771,7 @@
                     <form
                       class="stack-form"
                       data-character-sheet-edit-form="equipment-state"
+                      {% if not item.supports_weapon_wield_mode and not item.requires_attunement %}data-character-equipment-save-id="{{ item.id }}"{% endif %}
                       data-character-autosubmit
                       method="post"
                       action="{{ url_for('character_equipment_state_update', campaign_slug=campaign.slug, character_slug=character.slug, item_id=item.id) }}"

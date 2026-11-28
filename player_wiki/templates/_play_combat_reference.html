@@ -1,0 +1,12 @@
+<article class="card" data-play-combat-reference data-live-revision="{{ play_combat_metadata.live_revision }}" data-live-view-token="{{ play_combat_metadata.live_view_token }}">
+  <h2>Initiative · Round {{ play_combat_round }}</h2>
+  <p class="meta">Current Combat references. Use Character for resources and abilities, or standalone Combat for DM turn and encounter controls.</p>
+  <ul>
+    {% for row in play_combat_rows %}
+      <li{% if row.character_href %} id="combatant-{{ row.id }}"{% endif %}>{% if row.current %}<strong>Current turn · </strong>{% endif %}{% if row.character_href %}<a href="{{ row.character_href }}">{{ row.name }}</a>{% else %}<strong>{{ row.name }}</strong>{% endif %} · Initiative {{ row.turn_value }}
+        {% if row.hp is not none %} · HP {{ row.hp }}/{{ row.max_hp }}{% if row.temp_hp %} (+{{ row.temp_hp }} temporary){% endif %}{% endif %}
+        {% if row.conditions %} · {{ row.conditions | join(', ') }}{% endif %}
+      </li>
+    {% else %}<li>No combatants. Prepare an encounter in standalone Combat.</li>{% endfor %}
+  </ul>
+</article>

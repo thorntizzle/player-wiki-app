@@ -359,3 +359,105 @@ def build_equipment_state_update_result(
     ]
     state["attunement"] = attunement
     return state
+
+def project_ordinary_armor_save(record, item_id, *, phase):
+    """Project the affected fields of a checked, committed ordinary armor toggle."""
+    from .campaign_rules_settings import bind
+    from .character_builder_catalogs import _build_targeted_item_support_catalog
+    from .character_builder_derivation import _derive_ability_input_frame, _derive_definition_armor_class
+    from .character_builder_equipment import _armor_profile_from_entry, _resolve_item_entry
+    from .character_source_authority import (
+        _qualified_spell_capacity_scores_from_context, build_source_authority,
+    )
+    from .character_source_repair import load_verified_manual_actions, load_verified_numeric_actions
+
+    definition = record.definition
+    state = record.state_record.state
+    inventory = state.get("inventory")
+    if (definition.features or definition.attacks or len(definition.equipment_catalog) != 1
+            or not isinstance(inventory, list) or len(inventory) != 1
+            or definition.stats.get("manual_adjustments") or definition.stats.get("recoverable_penalties")
+            or any(state.get(key) for key in ("artificer_assignments", "item_spell_storage", "item_prepared_ammunition"))):
+        return None
+    row = inventory[0]
+    item = definition.equipment_catalog[0]
+    if (not isinstance(row, dict) or not isinstance(item, dict)
+            or row.get("id") != item_id or build_character_inventory_item_ref(row) != item_id
+            or item.get("id") != item_id or type(row.get("quantity")) is not int or row["quantity"] != 1
+            or type(row.get("is_equipped")) is not bool or row.get("is_attuned")
+            or row.get("weapon_wield_mode") or row.get("active_infusions") or item.get("active_infusions")
+            or row.get("charges_current") is not None or row.get("charges_max") is not None):
+        return None
+
+    campaign_slug = definition.campaign_slug
+    systems = phase.systems_view()
+    pages = phase.character_pages()
+    with bind(campaign_slug):
+        definition, warnings = effective_definition(definition, state)
+        if warnings:
+            return None
+        catalog = _build_targeted_item_support_catalog(
+            definition.equipment_catalog, campaign_slug=campaign_slug, systems_service=systems,
+            campaign_page_records=pages, include_inactive=True,
+        )
+        item = definition.equipment_catalog[0]
+        if item.get("active_infusions"):
+            return None
+        entry = _resolve_item_entry(item, catalog)
+        if (entry is None or entry.entry_type != "item"
+                or entry.entry_key != (item.get("systems_ref") or {}).get("entry_key")
+                or entry.source_id != "PHB"):
+            return None
+        # Allow only the ordinary item fields currently understood here. New
+        # source mechanics, even on an unequipped item, use the native return.
+        metadata = entry.metadata or {}
+        if (metadata.keys() - {"ac", "armor", "attunement", "base_item", "bonus_ac", "damage", "damage_type",
+                               "dmg1", "properties", "range", "rarity", "stealth_disadvantage", "strength",
+                               "type", "versatile_damage", "weapon_category", "weight"}
+                or metadata.get("armor") is not True or metadata.get("type") != "LA"
+                or metadata.get("rarity") != "none"
+                or any(metadata.get(key) for key in ("attunement", "base_item", "bonus_ac", "damage",
+                       "damage_type", "dmg1", "properties", "range", "stealth_disadvantage", "strength",
+                       "versatile_damage", "weapon_category"))):
+            return None
+        profile = _armor_profile_from_entry(entry)
+        support = describe_equipment_state_support(item, item_catalog=catalog)
+        if (not profile or profile.get("armor_category") != "light" or profile.get("is_shield")
+                or not support.get("supports_equipped_state") or support.get("supports_weapon_wield_mode")
+                or support.get("requires_attunement")):
+            return None
+
+        witness_args = (campaign_slug, definition.character_slug)
+        authority = build_source_authority(
+            definition=definition, state=state, systems_service=systems, campaign_page_records=pages,
+            verified_manual_actions=tuple(load_verified_manual_actions(*witness_args, connection=phase.connection)),
+            verified_numeric_actions=tuple(load_verified_numeric_actions(*witness_args, connection=phase.connection)),
+            state_revision=record.state_record.revision, _canonical_phase_pages=True,
+            _equipment_armor_id=item_id,
+        )
+        if authority is None:
+            return None
+        context = authority._numeric_context(definition, state)
+        if not context["valid"] or context["blocked"] or context["effects"]:
+            return None
+        candidate = authority.effective_definition(definition)
+        candidate.equipment_catalog = _normalize_equipment_payloads(candidate.equipment_catalog, item_catalog=catalog)
+        scores, _, _, ability_authority = _derive_ability_input_frame(
+            definition, candidate, item_effect_entries=[], complete_ability_layers=True,
+            source_authority=authority, transient_payload={},
+        )
+        armor_class = _derive_definition_armor_class(
+            candidate, ability_scores=scores, features=[], item_catalog=catalog, source_authority=ability_authority,
+        )
+        if type(armor_class) is not int:
+            return None
+        candidate.stats["armor_class"] = armor_class
+        fields = authority._projected_numeric_field_rows(
+            candidate, context=context,
+            recipe_scores=_qualified_spell_capacity_scores_from_context(authority, definition, context),
+            item_catalog=catalog, systems_service=systems, campaign_page_records=pages,
+        )
+        armor = next(row for row in fields if row.path == "stats.armor_class")
+        if armor.reason != "derived_from_qualified_native_recipe" or armor.effective != armor_class:
+            return None
+        return {"item_id": item_id, "equipped": row["is_equipped"], "armor_class": armor_class}

@@ -26,12 +26,6 @@ from .system_policy import CHARACTER_ROUTE_LANE_XIANXIA
 
 
 @dataclass(frozen=True)
-class CharacterRouteDependencies:
-    build_campaign_session_character_page_context: Callable[..., dict[str, object]]
-    build_campaign_session_shell_context: Callable[..., dict[str, object]]
-
-
-@dataclass(frozen=True)
 class CharacterReadRouteDependencies:
     render_character_page: Callable[..., object]
     admission: CharacterReadAdmission
@@ -55,10 +49,6 @@ class CharacterRosterRouteDependencies:
     can_manage_campaign_session: Callable[..., bool]
 
 
-def _dependencies() -> CharacterRouteDependencies:
-    return current_app.extensions["character_route_dependencies"]
-
-
 def _read_dependencies() -> CharacterReadRouteDependencies:
     return current_app.extensions["character_read_route_dependencies"]
 
@@ -71,7 +61,7 @@ def _roster_dependencies() -> CharacterRosterRouteDependencies:
     return current_app.extensions["character_roster_route_dependencies"]
 
 
-def campaign_session_character_view(campaign_slug: str):
+def _require_session_character_access(campaign_slug: str):
     from .prepared_character_runtime import participating_request
     if participating_request(campaign_slug):
         from .auth import get_campaign_access_facts
@@ -94,25 +84,15 @@ def campaign_session_character_view(campaign_slug: str):
         ):
             abort(404)
     mark_character_read_access_complete()
-    dependencies = _dependencies()
-    if request.args.get("fragment") == "1":
-        context = dependencies.build_campaign_session_character_page_context(campaign_slug)
-        with measure_character_read_component("template"):
-            return render_template(
-                "_session_character_panel.html",
-                **context,
-                session_character_fragment=True,
-            )
-    context = dependencies.build_campaign_session_shell_context(
-        campaign_slug,
-        active_pane="character",
-    )
-    with measure_character_read_component("template"):
-        return render_template(
-            "session_character.html" if can_access_campaign_scope(campaign_slug, "session")
-            else "session_character_private.html",
-            **context,
-        )
+
+
+def campaign_session_character_view(campaign_slug: str):
+    """Compatibility GET alias; canonical Play performs all admission/rendering."""
+    values = {key: request.args[key] for key in
+              ("character", "page", "closed", "confirm_rest", "fragment", "manage")
+              if key in request.args}
+    return redirect(url_for("campaign_play_view", campaign_slug=campaign_slug,
+                            view="character", **values))
 
 
 @campaign_scope_access_required("characters", own_character=True)
@@ -231,18 +211,7 @@ def character_roster_view(campaign_slug: str):
     return response
 
 
-def register_character_routes(
-    app: Any,
-    *,
-    build_campaign_session_character_page_context: Callable[..., dict[str, object]],
-    build_campaign_session_shell_context: Callable[..., dict[str, object]],
-) -> None:
-    app.extensions["character_route_dependencies"] = CharacterRouteDependencies(
-        build_campaign_session_character_page_context=(
-            build_campaign_session_character_page_context
-        ),
-        build_campaign_session_shell_context=build_campaign_session_shell_context,
-    )
+def register_character_routes(app: Any) -> None:
     app.add_url_rule(
         "/campaigns/<campaign_slug>/session/character",
         endpoint="campaign_session_character_view",

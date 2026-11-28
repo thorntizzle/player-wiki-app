@@ -61,6 +61,7 @@ def present_combat_tracker(
     character_records_by_slug: dict[str, CharacterRecord],
     owned_character_slugs: set[str],
     can_manage_combat: bool,
+    linked_character_observation: tuple[object | None, bool] | None = None,
 ) -> dict[str, object]:
     resource_counters_by_combatant = resource_counters_by_combatant or {}
     resource_notes_by_combatant = resource_notes_by_combatant or {}
@@ -87,7 +88,12 @@ def present_combat_tracker(
         movement_safe = not historical_snapshot
         hp_safe = not historical_snapshot
         authority = None
-        if (combatant.is_player_character and character_record is not None
+        if linked_character_observation is not None:
+            # One already checked selected-PC seed. Never reissue authority or
+            # enable vitals editing over a historical row with failed bounds.
+            authority, historical_snapshot = linked_character_observation
+            movement_safe = hp_safe = not historical_snapshot
+        elif (combatant.is_player_character and character_record is not None
                 and is_dnd_5e_system(character_record.definition.system)):
             historical_snapshot = True
             movement_safe = False

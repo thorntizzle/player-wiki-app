@@ -703,6 +703,8 @@
       }
       const params = new URLSearchParams();
       for (const [name, value] of new FormData(form).entries()) {
+        if (name === "expected_revision" && (form.hasAttribute("data-character-equipment-save-id")
+          || form.dataset.characterSheetEditForm === "resource")) continue;
         params.append(name, typeof value === "string" ? value : "");
       }
       return params.toString();
@@ -1790,6 +1792,72 @@
         }
       }
     };
+    const equipmentAckItem = (intent) => {
+      const itemId = intent.form.dataset.characterEquipmentSaveId;
+      if (!itemId || intent.payload.get("mode") !== "read" || intent.payload.get("page") !== "equipment") return "";
+      const expected = window.location.origin + characterPath + "/equipment/" + encodeURIComponent(itemId) + "/state";
+      return intent.action === expected ? itemId : "";
+    };
+    const isMountedSaveTarget = (section, intent) => (
+      !mountedSectionTransition && intent.navigationIntent === navigationIntent
+      && intent.href === getHistoryKey(window.location.href) && section?.contains(intent.form)
+    );
+    const advanceMountedSaveRevision = (intent, revision, rebaseAutosubmit) => {
+      rememberDrafts(intent);
+      mutationEpoch += 1;
+      sectionMountedStateCache.clear();
+      knownRevision = String(revision);
+      for (const field of getPanel().querySelectorAll("input[name='expected_revision']")) {
+        field.value = knownRevision;
+        rebaseAutosubmit?.(field, knownRevision);
+      }
+      getPanel().querySelector(".character-header[data-character-state-revision]")
+        ?.setAttribute("data-character-state-revision", knownRevision);
+    };
+    const settleEquipmentReceipt = async (response, intent, itemId) => {
+      if (response.status !== 200 || response.redirected || response.url !== intent.action
+        || String(response.headers.get("Content-Type") || "").split(";")[0].trim().toLowerCase() !== "application/json") {
+        throw new Error("Invalid Equipment response");
+      }
+      const receipt = await response.json();
+      const fields = ["kind", "campaign_slug", "character_slug", "item_id", "previous_revision", "revision",
+        "equipped", "armor_class"];
+      const previous = Number(intent.payload.get("expected_revision"));
+      if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)
+        || Object.keys(receipt).length !== fields.length || fields.some((field) => !Object.hasOwn(receipt, field))
+        || receipt.kind !== "character-equipment-save-v1" || receipt.item_id !== itemId
+        || typeof receipt.campaign_slug !== "string" || typeof receipt.character_slug !== "string"
+        || characterPath !== "/campaigns/" + encodeURIComponent(receipt.campaign_slug)
+          + "/characters/" + encodeURIComponent(receipt.character_slug)
+        || !Number.isSafeInteger(previous) || previous < 1 || receipt.previous_revision !== previous
+        || !Number.isSafeInteger(receipt.revision) || receipt.revision !== previous + 1
+        || typeof receipt.equipped !== "boolean" || receipt.equipped !== intent.payload.has("is_equipped")
+        || !Number.isSafeInteger(receipt.armor_class)) {
+        throw new Error("Mismatched Equipment receipt");
+      }
+
+      intent.committedRevision = receipt.revision;
+      intent.committedSaveLabel = "Equipment updated";
+      if (accessBlocked) return;
+      const section = getSectionContent();
+      const control = intent.form.querySelector("input[type='checkbox'][name='is_equipped']");
+      const label = intent.form.closest("article")?.querySelector("[data-character-equipment-label]");
+      const count = section?.querySelector("[data-character-equipment-count]");
+      const armor = section?.querySelector("[data-character-equipment-armor]");
+      if (!isMountedSaveTarget(section, intent) || !control || !label || !count || !armor) {
+        throw new Error("Equipment view changed during save");
+      }
+      const draftChecked = control.checked;
+      control.defaultChecked = receipt.equipped;
+      control.checked = draftChecked;
+      advanceMountedSaveRevision(intent, receipt.revision);
+      label.textContent = receipt.equipped ? "Equipped" : "Not equipped";
+      count.textContent = receipt.equipped ? "1" : "0";
+      armor.textContent = "Armor Class: " + receipt.armor_class;
+      armor.hidden = false;
+      pausedMutation = null;
+      showRecovery("Equipment updated.");
+    };
     const readSaveReceipt = async (response, intent, protocol) => {
       if (response.headers.get("X-Character-Save-Ack") !== protocol.header) return null;
       const action = new URL(intent.action);
@@ -1802,7 +1870,8 @@
       }
       const receipt = await response.json();
       const fields = ["kind", "campaign_slug", "character_slug", "previous_revision", "revision", "refresh_url",
-        ...(protocol.resourceId ? ["resource_id"] : []), ...(protocol.itemId ? ["item_id"] : [])];
+        ...(protocol.resourceId ? ["resource_id"] : []), ...(protocol.itemId ? ["item_id"] : []),
+        ...(protocol.resourceDelta ? ["current", "maximum"] : [])];
       if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)
         || Object.keys(receipt).length !== fields.length || fields.some((name) => !Object.hasOwn(receipt, name))
         || typeof receipt.campaign_slug !== "string" || typeof receipt.character_slug !== "string"
@@ -1823,10 +1892,41 @@
         || refresh.searchParams.get("page") !== protocol.page
         || ![null, "read"].includes(refresh.searchParams.get("mode"))
         || Array.from(refresh.searchParams.keys()).some((key) => !["mode", "page"].includes(key))
+        || (protocol.resourceDelta && (!Number.isSafeInteger(receipt.current)
+          || !Number.isSafeInteger(receipt.maximum) || receipt.maximum < 1
+          || receipt.current < 0 || receipt.current > receipt.maximum
+          || receipt.current !== Number(intent.payload.get("current"))))
         || (protocol.itemId && refresh.href !== new URL(`${characterPath}?page=inventory#session-inventory`, window.location.origin).href)) {
         throw new Error("Mismatched Character save receipt");
       }
       return receipt;
+    };
+    const settleResourceReceipt = (receipt, intent) => {
+      intent.committedRevision = receipt.revision;
+      intent.committedSaveLabel = "Resource saved";
+      if (accessBlocked) return;
+      const section = getSectionContent();
+      const control = intent.form.querySelector("input[type='number'][name='current']");
+      const value = intent.form.querySelector(".resource-card__value");
+      if (!isMountedSaveTarget(section, intent) || !control || control.max !== String(receipt.maximum) || !value) {
+        throw new Error("Resource view changed during save");
+      }
+      const draft = control.value;
+      control.defaultValue = String(receipt.current);
+      control.value = draft;
+      advanceMountedSaveRevision(intent, receipt.revision, (field, revision) => {
+        const remembered = field.form?.dataset.characterAutosubmitState;
+        if (remembered) {
+          const next = new URLSearchParams(remembered);
+          if (next.has("expected_revision")) {
+            next.set("expected_revision", revision);
+            field.form.dataset.characterAutosubmitState = next.toString();
+          }
+        }
+      });
+      value.textContent = receipt.current + " / " + receipt.maximum;
+      pausedMutation = null;
+      showRecovery("Resource saved.");
     };
     const finishCommittedSaveRefresh = (receipt, revision) => {
       // Admission/revision are captured before mounting transfers the parsed
@@ -1880,7 +1980,7 @@
             resourceAction = `resources/${encodeURIComponent(intent.resourceId)}`;
           }
         } catch (_error) { /* Unsupported row encoding keeps the legacy response path. */ }
-        const protocol = readMode && actionPath === `${characterPath}/session/notes`
+        let protocol = readMode && actionPath === `${characterPath}/session/notes`
           && intent.payload.get("page") === "notes"
           ? { action: "notes", page: "notes", header: "notes-v1", kind: "character-notes-save-v1",
             savedLabel: "Note saved", submittedLabel: "Submitted note saved" }
@@ -1889,19 +1989,34 @@
               savedLabel: "Vitals saved", submittedLabel: "Submitted vitals saved" }
             : readMode && intent.payload.get("page") === "quick" && resourceAction
               && actionPath === `${characterPath}/session/${resourceAction}`
-              ? { action: resourceAction, page: "quick", header: "resource-v1", kind: "character-resource-save-v1",
-                resourceId: intent.resourceId, savedLabel: "Resource saved", submittedLabel: "Submitted resource saved" }
+              ? { action: resourceAction, page: "quick", header: intent.resourceId === "arcane-recovery" ? "resource-v2" : "resource-v1",
+                kind: intent.resourceId === "arcane-recovery" ? "character-resource-save-v2" : "character-resource-save-v1",
+                resourceDelta: intent.resourceId === "arcane-recovery", resourceId: intent.resourceId,
+                savedLabel: "Resource saved", submittedLabel: "Submitted resource saved" }
               : readMode && intent.payload.get("page") === "inventory" && inventoryAction
                 && actionPath === `${characterPath}/session/${inventoryAction}`
                 ? { action: inventoryAction, page: "inventory", header: "inventory-v1", kind: "character-inventory-save-v1",
                   itemId: intent.inventoryId, savedLabel: `Submitted ${inventoryQuantityLabel(intent.inventoryQuantity)} saved`,
                   submittedLabel: `Submitted ${inventoryQuantityLabel(intent.inventoryQuantity)} saved` } : null;
+        const equipmentItem = equipmentAckItem(intent);
         let response = await fetch(intent.action, {
           method: "POST", headers: { "X-Requested-With": "XMLHttpRequest", "Accept": "text/html",
-            ...(protocol ? { "X-Character-Save-Ack": protocol.header } : {}) },
+            ...(protocol ? { "X-Character-Save-Ack": protocol.header } : {}),
+            ...(equipmentItem ? { "X-Character-Save-Ack": "equipment-v1" } : {}) },
           body: intent.payload, cache: "no-store", credentials: "same-origin",
         });
+        if (equipmentItem && response.headers.get("X-Character-Save-Ack") === "equipment-v1") {
+          await settleEquipmentReceipt(response, intent, equipmentItem);
+          return;
+        }
+        if (protocol?.resourceDelta && response.headers.get("X-Character-Save-Ack") === "resource-v1") {
+          protocol = { ...protocol, header: "resource-v1", kind: "character-resource-save-v1", resourceDelta: false };
+        }
         const receipt = protocol && await readSaveReceipt(response, intent, protocol);
+        if (receipt && protocol.resourceDelta) {
+          settleResourceReceipt(receipt, intent);
+          return;
+        }
         if (receipt) {
           intent.committedSaveLabel = protocol.savedLabel;
           intent.committedSubmittedLabel = protocol.submittedLabel;

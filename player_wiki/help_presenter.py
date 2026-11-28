@@ -4,6 +4,8 @@ from typing import Any
 
 from flask import url_for
 
+from .play_navigation import combat_navigation_href
+
 from .auth import (
     can_access_campaign_scope,
     can_manage_campaign_combat,
@@ -432,7 +434,7 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
                 (
                     "DMs split encounter work between Encounter status for selected-combatant state and Encounter controls for setup, seeding, structural edits, and cleanup."
                     if can_manage_combat
-                    else "Players with a tracked combatant get a character-first workspace on the main Combat surface instead of only a tracker readout."
+                    else "Use Play Combat for initiative and compact HP/status, and Play Character for character actions."
                 ),
                 combat_source_seed_capability,
             ],
@@ -445,7 +447,7 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
                 [
                     {
                         "label": "Open Combat",
-                        "href": url_for("campaign_combat_view", campaign_slug=campaign.slug),
+                        "href": combat_navigation_href(campaign),
                     }
                 ]
                 + (

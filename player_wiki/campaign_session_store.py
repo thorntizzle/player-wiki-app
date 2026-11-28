@@ -938,6 +938,17 @@ class CampaignSessionStore:
             raise RuntimeError("Session article image disappeared after update.")
         return image
 
+    @staticmethod
+    def _message_visibility(viewer_user_id, include_private_messages):
+        if include_private_messages:
+            return "", ()
+        viewer = int(viewer_user_id or 0)
+        return """AND (
+            COALESCE(m.recipient_scope, 'global') = 'global'
+            OR (m.recipient_scope = 'player' AND m.recipient_user_id = ?)
+            OR m.author_user_id = ?
+        )""", (viewer, viewer)
+
     def list_messages(
         self,
         session_id: int,
@@ -945,33 +956,30 @@ class CampaignSessionStore:
         viewer_user_id: int | None = None,
         include_private_messages: bool = False,
     ) -> list[SessionMessageRecord]:
-        if include_private_messages:
-            rows = get_db().execute(
-                """
-                SELECT *
-                FROM campaign_session_messages
-                WHERE session_id = ?
-                ORDER BY created_at ASC, id ASC
-                """,
-                (session_id,),
-            ).fetchall()
-        else:
-            viewer_id = int(viewer_user_id or 0)
-            rows = get_db().execute(
-                """
-                SELECT *
-                FROM campaign_session_messages
-                WHERE session_id = ?
-                  AND (
-                    COALESCE(recipient_scope, 'global') = 'global'
-                    OR (recipient_scope = 'player' AND recipient_user_id = ?)
-                    OR author_user_id = ?
-                  )
-                ORDER BY created_at ASC, id ASC
-                """,
-                (session_id, viewer_id, viewer_id),
-            ).fetchall()
+        predicate, actors = self._message_visibility(viewer_user_id, include_private_messages)
+        rows = get_db().execute(
+            f"""SELECT m.* FROM campaign_session_messages m
+                WHERE m.session_id = ? {predicate}
+                ORDER BY m.created_at ASC, m.id ASC""",
+            (session_id, *actors),
+        ).fetchall()
         return [self._map_message(row) for row in rows]
+
+    def read_chat_poll_rows(self, session_id, *, viewer_user_id, include_private_messages, limit):
+        predicate, actors = self._message_visibility(viewer_user_id, include_private_messages)
+        return get_db().execute(
+            f"""SELECT m.*, u.display_name AS recipient_display_name
+                FROM campaign_session_messages m
+                LEFT JOIN users u ON m.recipient_scope = 'player' AND u.id = m.recipient_user_id
+                WHERE m.session_id = ? {predicate}
+                ORDER BY m.created_at ASC, m.id ASC LIMIT ?""",
+            (session_id, *actors, limit),
+        ).fetchall()
+
+    def chat_poll_presentation(self, rows):
+        names = {row["recipient_user_id"]: row["recipient_display_name"] for row in rows
+                 if row["recipient_scope"] == "player" and row["recipient_user_id"] is not None}
+        return [self._map_message(row) for row in rows], names
 
     def count_messages(
         self,

@@ -37,6 +37,7 @@
       data-combat-live-root
       data-combat-subpage="dm"
       data-combat-dm-view="{{ combat_dm_view }}"
+      {% if campaign.slug in config.PREPARED_DM_STATUS_CAMPAIGNS %}data-combat-prepared-status="1"{% endif %}
       data-combat-detail-state-token="{% if combat_dm_view == 'status' %}{{ combat_status_state_token }}{% else %}{% endif %}"
       data-selected-combatant-id="{{ selected_combatant_id or '' }}"
       data-loading="0"

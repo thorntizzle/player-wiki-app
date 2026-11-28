@@ -1,20 +1,37 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import stat
 import time
+import sqlite3
+from contextlib import contextmanager
+from contextvars import ContextVar
+from secrets import token_hex
 from dataclasses import replace
 from pathlib import Path
 from dataclasses import dataclass
 from threading import Lock
 
+from flask import has_request_context, request
+
 from .campaign_page_refresh import (
     CampaignRefreshTransactionError, StaleCampaignRefreshPlan, ancestor_witnesses, discover_source_snapshot,
     observe_path, validate_witnesses,
 )
-from .db import get_db
+from . import campaign_page_store
+from .campaign_page_store import CampaignPageStore
+from .db import get_db, get_db_query_metrics
 from .repository import (Repository, load_campaign, load_campaign_config, resolve_campaign_links,
-                         build_page_redirect_index)
+                         build_page_redirect_index, hydrate_campaign)
 from .models import Campaign
+
+# Only the linked Play route admits this request-local, single-campaign graph.
+_play_linked_repository = ContextVar("play_linked_repository", default=None)
+
+
+def play_linked_repository_active() -> bool:
+    return _play_linked_repository.get() is not None
 
 
 class _DatabaseAuthoritativePageStore:
@@ -37,6 +54,106 @@ class CampaignAccessFacts:
 
     slug: str
     system: str
+
+
+_campaign_facts_reader = ContextVar("campaign_facts_reader", default=None)
+_native_page_list = CampaignPageStore.list_pages
+_native_page_mapping = campaign_page_store._native_page_mapping
+_native_access_config = load_campaign_config
+_native_access_redirects = build_page_redirect_index
+
+
+def _campaign_read_transaction_ends():
+    metrics = get_db_query_metrics()
+    return metrics["commit_count"], metrics["rollback_count"]
+
+
+@dataclass(slots=True)
+class _CampaignFactsReader:
+    campaign_slug: str
+    request_object: object
+    store: RepositoryStore
+    page_store: CampaignPageStore
+    campaigns_dir: Path
+    connection: object
+    owner: object
+    transaction_ends: tuple[int, int]
+    marker: str | None = None
+    facts: CampaignAccessFacts | None = None
+
+    def current(self, store, campaign_slug):
+        from .committed_publication import _read_snapshot_owner, _snapshot_owner_current
+
+        return (
+            self.store is store and self.campaign_slug == campaign_slug
+            and has_request_context() and request._get_current_object() is self.request_object
+            and store.page_store is self.page_store and store.campaigns_dir == self.campaigns_dir
+            and type(self.page_store) is CampaignPageStore
+            and _native_campaign_access_mapper(self.page_store)
+            and load_campaign_config is _native_access_config
+            and build_page_redirect_index is _native_access_redirects
+            and get_db() is self.connection and _read_snapshot_owner.get() is self.owner
+            and _snapshot_owner_current(self.owner, self.connection)
+            and _campaign_read_transaction_ends() == self.transaction_ends
+        )
+
+    def can_reuse(self, store, campaign_slug):
+        from .committed_publication import _page_batch_supported
+
+        return (self.marker is not None and self.current(store, campaign_slug)
+                and _page_batch_supported(campaign_slug, self.connection))
+
+    def fence_committed_read(self, store, campaign_slug):
+        if self.marker is not None or not self.current(store, campaign_slug):
+            return
+        # A nested savepoint disappears on SQL-level end/restart even
+        # if the connection, counters and lexical owner appear unchanged.
+        marker = "session_facts_" + token_hex(12)
+        self.connection.execute("SAVEPOINT " + marker)
+        self.marker = marker
+
+
+def _native_campaign_access_mapper(page_store):
+    return (
+        type(page_store) is CampaignPageStore
+        and getattr(page_store.list_pages, "__func__", None) is _native_page_list
+        and campaign_page_store._native_page_mapping is _native_page_mapping
+        and _native_page_mapping(page_store)
+    )
+
+
+@contextmanager
+def reuse_committed_campaign_facts(store, campaign_slug):
+    """Share positive native facts under a checked owner and transaction."""
+    from .committed_publication import CommittedSourceConflict, _read_snapshot_owner, _snapshot_owner_current
+
+    owner = _read_snapshot_owner.get()
+    if (owner is None or type(store) is not RepositoryStore or not has_request_context()
+            or request.endpoint != "campaign_session_chat_state" or request.method not in {"GET", "HEAD"}
+            or not _native_campaign_access_mapper(store.page_store)):
+        yield
+        return
+    connection = get_db()
+    if not _snapshot_owner_current(owner, connection):
+        yield
+        return
+
+    reader = _CampaignFactsReader(
+        campaign_slug, request._get_current_object(), store, store.page_store,
+        store.campaigns_dir, connection, owner, _campaign_read_transaction_ends(),
+    )
+    state = _campaign_facts_reader.set(reader)
+    try:
+        yield
+    finally:
+        _campaign_facts_reader.reset(state)
+        if reader.marker is not None:
+            if get_db() is not connection or not _snapshot_owner_current(owner, connection):
+                raise CommittedSourceConflict("Session source proof no longer owns the read transaction.")
+            try:
+                connection.execute("RELEASE " + reader.marker)
+            except sqlite3.Error as exc:
+                raise CommittedSourceConflict("Session source read transaction changed.") from exc
 
 
 @dataclass(slots=True)
@@ -72,6 +189,9 @@ class RepositoryStore:
             raise CampaignRefreshTransactionError("Campaign refresh requires a connection without an active transaction.")
 
     def get(self) -> Repository:
+        linked = _play_linked_repository.get()
+        if linked is not None and linked[0] is self:
+            return linked[1]
         from .committed_publication import active
         if active():
             return self.refresh_from_database()
@@ -124,6 +244,42 @@ class RepositoryStore:
                         raise
             return self._repository
 
+    @contextmanager
+    def play_committed_character_read(self, campaign_slug: str):
+        """Bind one committed graph without changing the process repository."""
+        from .character_source_reads import SourceReadConflict
+        from .committed_publication import active
+
+        if (not get_db().in_transaction or _play_linked_repository.get() is not None
+                or not active()):
+            raise SourceReadConflict("Linked Character requires committed snapshot ownership.")
+        campaigns = {}
+        exists = get_db().execute(
+            "SELECT 1 FROM main.committed_source_current "
+            "WHERE campaign_slug=? AND object_kind='config' AND object_ref=''",
+            (campaign_slug,),
+        ).fetchone()
+        if exists is not None:
+            try:
+                spec = load_campaign_config(self.campaigns_dir / campaign_slug / "campaign.yaml")
+                if spec.slug != campaign_slug:
+                    raise ValueError("Campaign identity differs.")
+                pages = self.page_store.list_pages(campaign_slug)
+                campaign = hydrate_campaign(spec.config_path, spec, pages)
+            except ValueError:
+                # The ordinary committed repository treats an invalid config or
+                # page projection as absent when campaign access is unproved.
+                campaign = None
+            if campaign is not None:
+                resolve_campaign_links(campaign)
+                campaigns[campaign_slug] = campaign
+        selected = Repository(campaigns, self.page_store)
+        token = _play_linked_repository.set((self, selected))
+        try:
+            yield
+        finally:
+            _play_linked_repository.reset(token)
+
     def status(self) -> dict[str, object]:
         result = dict(reload_enabled=self.reload_enabled, scan_interval_seconds=self.scan_interval_seconds,
                       last_loaded_unix=self._last_loaded_unix, campaigns_dir=str(self.campaigns_dir))
@@ -151,6 +307,10 @@ class RepositoryStore:
 
         if not isinstance(campaign_slug, str):
             return None
+        linked = _play_linked_repository.get()
+        if linked is not None and linked[0] is self:
+            campaign = linked[1].get_campaign(campaign_slug)
+            return CampaignAccessFacts(campaign.slug, campaign.system) if campaign is not None else None
 
         def legacy_facts():
             campaign = self.get().get_campaign(campaign_slug)
@@ -161,10 +321,16 @@ class RepositoryStore:
         if current_input_scope() is not None:
             return legacy_facts()
 
+        reader = _campaign_facts_reader.get()
+        if reader is not None and reader.facts is not None and reader.can_reuse(self, campaign_slug):
+            return reader.facts
+
         @read_snapshot
         def observe():
             if not active():
                 return False, None
+            if reader is not None:
+                reader.fence_committed_read(self, campaign_slug)
             exists = get_db().execute(
                 "SELECT 1 FROM committed_source_current "
                 "WHERE campaign_slug=? AND object_kind='config' LIMIT 1",
@@ -192,6 +358,8 @@ class RepositoryStore:
             return True, facts
 
         activated, facts = observe()
+        if activated and facts is not None and reader is not None and reader.can_reuse(self, campaign_slug):
+            reader.facts = facts
         return facts if activated else legacy_facts()
 
     def refresh_from_database(self) -> Repository:

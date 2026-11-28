@@ -385,6 +385,10 @@ def restore_backup_archive_atomic(
                     )
                 else:
                     _quiesce_database(database)
+                from .campaign_rules_settings import reset_restored_selections
+                reset_restored_selections(stage_db)
+                _quiesce_database(stage_db)
+                staged_database = _database_evidence(stage_db)
                 original_db_bundle = _db_bundle_records(database)
                 original_campaigns = (
                     _campaign_records(target_campaign_files) if campaigns.exists() else []

@@ -6,6 +6,7 @@
     "dm" if combat_return_view == "dm" else "combat" if combat_subpage == "combat" else "character" if combat_subpage == "character" else "status"
   ) %}
   {% macro combat_workspace_return_fields() %}
+    {% if play_combat_character %}<input type="hidden" name="return_view" value="play-character-combat">{% endif %}
     {% if combat_workspace_return_view == "dm" %}
       <input type="hidden" name="combat_view" value="dm">
       <input type="hidden" name="view" value="status">
@@ -249,7 +250,7 @@
       divine_avatar_forms_expected_revision = selected_combat_character.state_revision,
       divine_avatar_forms_mode = '',
       divine_avatar_forms_page = '',
-      divine_avatar_forms_return_view = '',
+      divine_avatar_forms_return_view = 'play-character-combat' if play_combat_character else '',
       divine_avatar_forms_combat_view = combat_workspace_return_view,
       divine_avatar_forms_combatant_id = selected_combatant_id,
       divine_avatar_forms_async = combat_workspace_return_view != 'character',
@@ -602,7 +603,7 @@
           {% set divine_avatar_forms_expected_revision = selected_combat_character.state_revision %}
           {% set divine_avatar_forms_mode = '' %}
           {% set divine_avatar_forms_page = '' %}
-          {% set divine_avatar_forms_return_view = '' %}
+          {% set divine_avatar_forms_return_view = 'play-character-combat' if play_combat_character else '' %}
           {% set divine_avatar_forms_combat_view = combat_workspace_return_view %}
           {% set divine_avatar_forms_combatant_id = selected_combatant_id %}
           {% set divine_avatar_forms_async = combat_workspace_return_view != "character" %}
@@ -692,7 +693,7 @@
             {% set arcane_armor_state_expected_revision = selected_combat_character.state_revision %}
             {% set arcane_armor_state_mode = '' %}
             {% set arcane_armor_state_page = '' %}
-            {% set arcane_armor_state_return_view = '' %}
+            {% set arcane_armor_state_return_view = 'play-character-combat' if play_combat_character else '' %}
             {% set arcane_armor_state_combat_view = combat_workspace_return_view %}
             {% set arcane_armor_state_combatant_id = selected_combatant_id %}
             {% set arcane_armor_state_async = combat_workspace_return_view != "character" %}
@@ -705,6 +706,7 @@
             {% set item_use_action_surface = "combat" %}
             {% set item_use_action_combatant_id = selected_combatant_id %}
             {% set item_use_action_expected_revision = selected_combat_character.state_revision %}
+            {% set item_use_action_return_view = 'play-character-combat' if play_combat_character else '' %}
             {% include "_character_item_use_actions.html" %}
           {% endif %}
           {% if equipment_state.rows %}

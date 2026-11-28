@@ -126,12 +126,13 @@ def present_session_articles(
 
 
 def present_session_messages(
-    campaign: Campaign,
+    campaign: Campaign | None,
     messages: list[SessionMessageRecord],
     articles: list[SessionArticleRecord],
     article_images: dict[int, SessionArticleImageRecord],
     *,
     image_url_builder,
+    recipient_names: dict[int, str | None] | None = None,
 ) -> list[dict[str, object]]:
     article_lookup = {article.id: article for article in articles}
     presented_messages: list[dict[str, object]] = []
@@ -139,12 +140,13 @@ def present_session_messages(
     for message in messages:
         article = article_lookup.get(message.article_id or -1)
         article_image = article_images.get(article.id) if article is not None else None
-        recipient_user = (
-            get_auth_store().get_user_by_id(message.recipient_user_id)
-            if message.recipient_scope == "player" and message.recipient_user_id
-            else None
-        )
-        recipient_label = str(recipient_user.display_name or "") if recipient_user is not None else ""
+        recipient_label = ""
+        if message.recipient_scope == "player" and message.recipient_user_id:
+            if recipient_names is None:
+                recipient_user = get_auth_store().get_user_by_id(message.recipient_user_id)
+                recipient_label = str(recipient_user.display_name or "") if recipient_user is not None else ""
+            else:
+                recipient_label = str(recipient_names.get(message.recipient_user_id) or "")
         if not recipient_label and message.recipient_user_id:
             recipient_label = f"User {message.recipient_user_id}"
         if not recipient_label and message.recipient_scope == "player":

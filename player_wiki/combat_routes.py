@@ -12,6 +12,7 @@ from flask import Blueprint, abort, current_app, flash, redirect, render_templat
 
 from .auth import (
     can_manage_campaign_combat,
+    can_access_own_character,
     campaign_scope_access_required,
     get_current_user,
 )
@@ -97,6 +98,7 @@ class _PresetReviewError(ValueError):
 @dataclass(frozen=True)
 class CombatRouteDependencies:
     build_campaign_combat_page_context: Callable[..., dict[str, object]]
+    player_combat_handoff_url: Callable[..., str | None]
     redirect_to_campaign_combat_dm: Callable[..., Any]
     parse_requested_combatant_id: Callable[..., int | None]
     build_combat_live_metadata: Callable[..., dict[str, object]]
@@ -694,11 +696,44 @@ def campaign_combat_view(campaign_slug: str):
             campaign_slug,
             combatant_id=dependencies.parse_requested_combatant_id(),
         )
+    destination = dependencies.player_combat_handoff_url(
+        campaign_slug, combatant_id=dependencies.parse_requested_combatant_id())
+    if destination is not None:
+        return redirect(destination)
     context = dependencies.build_campaign_combat_page_context(
         campaign_slug,
         combat_subpage="combat",
     )
     return render_template("combat.html", **context)
+
+
+def build_play_combat_reference(campaign_slug: str) -> dict[str, object]:
+    from .play_combat_read import build_play_combat_read
+    return build_play_combat_read(campaign_slug)
+
+@campaign_scope_access_required("combat")
+def campaign_play_combat_reference(campaign_slug: str):
+    if _dependencies().require_supported_combat_system(campaign_slug) is None:
+        abort(404)
+    context = build_play_combat_reference(campaign_slug)
+    metadata = context["play_combat_metadata"]
+    is_poll = request.args.get("poll") == "1"
+    changed = not (is_poll and should_short_circuit_live_response(
+        request.headers, live_revision=int(metadata["live_revision"] or 0),
+        live_view_token=str(metadata["live_view_token"] or ""),
+    ))
+    html = None
+    if changed:
+        html = render_template("_play_combat_reference.html", **context)
+    if is_poll:
+        from flask import jsonify
+        response = jsonify(changed=changed, live_revision=metadata["live_revision"],
+            live_view_token=metadata["live_view_token"], html=html)
+    else:
+        from flask import make_response
+        response = make_response(html)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @campaign_scope_access_required("combat")
@@ -708,6 +743,17 @@ def campaign_combat_live_state(campaign_slug: str):
     live_metadata = dependencies.build_combat_live_metadata(campaign_slug, "combat")
     snapshot_sync_metrics = live_metadata.get("snapshot_sync_metrics")
     state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
+    if request.headers.get("X-Play-Combat-Handoff") == "1":
+        destination = dependencies.player_combat_handoff_url(
+            campaign_slug, combatant_id=dependencies.parse_requested_combatant_id())
+        if destination is not None:
+            # Explicit protocol handoff; cached unnegotiated clients keep the old schema.
+            return dependencies.build_live_json_response(
+                {"changed": True, "live_revision": live_metadata["live_revision"],
+                 "live_view_token": live_metadata["live_view_token"], "navigation_url": destination},
+                view_name="combat", changed=True,
+                live_revision=int(live_metadata["live_revision"] or 0),
+                snapshot_sync_metrics=snapshot_sync_metrics, state_check_ms=state_check_ms, render_ms=0.0)
     if should_short_circuit_live_response(
         request.headers,
         live_revision=int(live_metadata["live_revision"] or 0),
@@ -1264,6 +1310,20 @@ def campaign_combat_dm_live_state(campaign_slug: str):
     selected_combatant_id = dependencies.parse_requested_combatant_id()
     combat_dm_view = dependencies.normalize_combat_dm_view(request.values.get("view", ""))
     requested_detail_state_token = dependencies.parse_live_detail_state_token_header()
+    compatibility_reason = None
+    if request.method == "GET" and combat_dm_view == "status":
+        from .prepared_dm_status import poll as prepared_poll, requested as prepared_requested
+        if prepared_requested(campaign_slug):
+            response, compatibility_reason = prepared_poll(
+                campaign_slug, dependencies, selected_combatant_id, requested_detail_state_token,
+            )
+            if response is not None:
+                return response
+    def compatible(response):
+        if compatibility_reason is not None:
+            response.headers["X-Combat-Prepared-Status"] = "fallback-" + compatibility_reason
+        return response
+
     state_check_started_at = time.perf_counter()
     live_metadata = dependencies.build_combat_live_metadata(
         campaign_slug,
@@ -1278,7 +1338,7 @@ def campaign_combat_dm_live_state(campaign_slug: str):
         live_revision=int(live_metadata["live_revision"] or 0),
         live_view_token=str(live_metadata["live_view_token"] or ""),
     ):
-        return dependencies.build_live_json_response(
+        return compatible(dependencies.build_live_json_response(
             build_unchanged_live_payload(
                 live_revision=int(live_metadata["live_revision"] or 0),
                 live_view_token=str(live_metadata["live_view_token"] or ""),
@@ -1289,7 +1349,7 @@ def campaign_combat_dm_live_state(campaign_slug: str):
             snapshot_sync_metrics=snapshot_sync_metrics,
             state_check_ms=state_check_ms,
             render_ms=0.0,
-        )
+        ))
 
     render_started_at = time.perf_counter()
     include_selected_detail = True
@@ -1315,7 +1375,7 @@ def campaign_combat_dm_live_state(campaign_slug: str):
         context=dm_status_context,
     )
     render_ms = (time.perf_counter() - render_started_at) * 1000
-    return dependencies.build_live_json_response(
+    return compatible(dependencies.build_live_json_response(
         payload,
         view_name="combat-dm",
         changed=True,
@@ -1323,7 +1383,7 @@ def campaign_combat_dm_live_state(campaign_slug: str):
         snapshot_sync_metrics=snapshot_sync_metrics,
         state_check_ms=state_check_ms,
         render_ms=render_ms,
-    )
+    ))
 
 
 @campaign_scope_access_required("combat")
@@ -1507,12 +1567,20 @@ def campaign_combat_advance_turn(campaign_slug: str):
     if user is None:
         abort(403)
 
+    from .prepared_dm_status import DisplayedOrderConflict, ORDER_FIELD
     mutation_succeeded = False
     try:
-        dependencies.get_campaign_combat_service().advance_turn(
-            campaign_slug,
-            updated_by_user_id=user.id,
-        )
+        arguments = {"updated_by_user_id": user.id}
+        if ORDER_FIELD in request.form:
+            arguments["displayed_order"] = request.form[ORDER_FIELD]
+        dependencies.get_campaign_combat_service().advance_turn(campaign_slug, **arguments)
+    except DisplayedOrderConflict as exc:
+        from flask import jsonify
+        response = jsonify(ok=False, error=str(exc))
+        response.status_code = 409
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Live-Mutation-Outcome"] = "combatant-revision-conflict"
+        return response
     except CampaignCombatValidationError as exc:
         flash(str(exc), "error")
     else:
@@ -1911,6 +1979,7 @@ def _register_legacy_endpoints(state: Any) -> None:
             "campaign_combat_view",
             campaign_combat_view,
         ),
+        ("/campaigns/<campaign_slug>/play/combat-reference", "campaign_play_combat_reference", campaign_play_combat_reference),
         (
             "/campaigns/<campaign_slug>/combat/live-state",
             "campaign_combat_live_state",
@@ -2096,6 +2165,7 @@ def register_combat_routes(
     app: Any,
     *,
     build_campaign_combat_page_context: Callable[..., dict[str, object]],
+    player_combat_handoff_url: Callable[..., str | None],
     redirect_to_campaign_combat_dm: Callable[..., Any],
     parse_requested_combatant_id: Callable[..., int | None],
     build_combat_live_metadata: Callable[..., dict[str, object]],
@@ -2116,6 +2186,7 @@ def register_combat_routes(
 ) -> None:
     app.extensions["combat_route_dependencies"] = CombatRouteDependencies(
         build_campaign_combat_page_context=build_campaign_combat_page_context,
+        player_combat_handoff_url=player_combat_handoff_url,
         redirect_to_campaign_combat_dm=redirect_to_campaign_combat_dm,
         parse_requested_combatant_id=parse_requested_combatant_id,
         build_combat_live_metadata=build_combat_live_metadata,

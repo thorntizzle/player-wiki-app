@@ -1,0 +1,22 @@
+{# One canonical Play Character renderer; capabilities are native-issued. #}
+{% if play_combat_character %}
+  {% if session_character_fragment | default(false) %}
+    <section class="flash-stack" data-session-character-flash-stack>{% include '_flash_stack.html' %}</section>
+  {% endif %}
+  <div data-session-character-fragment-root data-play-combat-character
+       data-session-character-character="{{ play_combat_character.character_slug }}"
+       data-session-character-page="overview"
+       data-session-character-revision="{{ selected_combat_character.state_revision }}"
+       data-session-character-active-session="0"
+       data-session-character-projection="{{ combat_character_state_token }}"
+       data-session-character-access="{{ combat_live_view_token }}">
+    <a href="{{ play_character_canonical_url }}" aria-current="page">Character</a>
+    <p class="meta">Character actions use current Combat access. Session-only sections stay in their own authorized view.</p>
+    {% include '_combat_character_snapshot.html' %}
+    {% with combat_workspace_title="Character sections", combat_workspace_meta="Current tracked Character" %}
+      {% include '_combat_player_workspace_sections.html' %}
+    {% endwith %}
+  </div>
+{% else %}
+  {% include '_session_character_panel.html' %}
+{% endif %}

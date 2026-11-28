@@ -106,9 +106,9 @@ class CampaignCombatValidationError(ValueError):
 
 
 @contextmanager
-def _combat_source_write_transaction():
+def _combat_source_write_transaction(campaign_slug):
     try:
-        with source_write_transaction():
+        with source_write_transaction(campaign_slug=campaign_slug):
             yield
     except CharacterStateConflictError as exc:
         raise CampaignCombatValidationError(str(exc)) from exc
@@ -457,7 +457,7 @@ class CampaignCombatService:
             if turn_value is not None and str(turn_value).strip():
                 self._parse_int(turn_value, label="Turn value", default=None, minimum=None)
             self._parse_initiative_priority(initiative_priority, default=1)
-            with _combat_source_write_transaction():
+            with _combat_source_write_transaction(campaign_slug):
                 return self.add_player_character(
                     campaign_slug, character_slug=character_slug, turn_value=turn_value,
                     initiative_priority=initiative_priority, created_by_user_id=created_by_user_id,
@@ -600,7 +600,7 @@ class CampaignCombatService:
                         campaign_slug, normalized_source_kind, normalized_source_ref,
                         require_reservation=False,
                     )
-                    with _combat_source_write_transaction():
+                    with _combat_source_write_transaction(campaign_slug):
                         locked = self.source_resolver.resolve_source_for_action(
                             campaign_slug, normalized_source_kind, normalized_source_ref,
                         )
@@ -802,7 +802,7 @@ class CampaignCombatService:
     ) -> CampaignCombatantRecord:
         from .committed_publication import active
         if active() and not source_writer_reserved(get_db()):
-            with _combat_source_write_transaction():
+            with _combat_source_write_transaction(campaign_slug):
                 return self.update_player_character_vitals(
                     campaign_slug, combatant_id, expected_revision=expected_revision,
                     current_hp=current_hp, temp_hp=temp_hp,
@@ -903,7 +903,7 @@ class CampaignCombatService:
     ) -> CampaignCombatantRecord:
         from .committed_publication import active
         if active() and not source_writer_reserved(get_db()):
-            with _combat_source_write_transaction():
+            with _combat_source_write_transaction(campaign_slug):
                 return self.update_resources(
                     campaign_slug, combatant_id, expected_revision=expected_revision,
                     has_action=has_action, has_bonus_action=has_bonus_action,
@@ -1237,7 +1237,7 @@ class CampaignCombatService:
     ) -> CampaignCombatTrackerRecord:
         from .committed_publication import active
         if active() and not source_writer_reserved(get_db()):
-            with _combat_source_write_transaction():
+            with _combat_source_write_transaction(campaign_slug):
                 return self.set_current_turn(
                     campaign_slug, combatant_id, updated_by_user_id=updated_by_user_id,
                 )
@@ -1279,19 +1279,30 @@ class CampaignCombatService:
         campaign_slug: str,
         *,
         updated_by_user_id: int | None = None,
+        displayed_order: str | None = None,
     ) -> CampaignCombatTrackerRecord:
         from .committed_publication import active
         if active() and not source_writer_reserved(get_db()):
-            with _combat_source_write_transaction():
+            with _combat_source_write_transaction(campaign_slug):
+                if displayed_order is not None:
+                    return self.advance_turn(
+                        campaign_slug, updated_by_user_id=updated_by_user_id, displayed_order=displayed_order,
+                    )
                 return self.advance_turn(campaign_slug, updated_by_user_id=updated_by_user_id)
         try:
             with get_db() as connection:
-                tracker = self.store.ensure_tracker(
-                    campaign_slug,
-                    updated_by_user_id=updated_by_user_id,
-                    commit=False,
-                )
-                combatants = self.store.list_combatants(campaign_slug)
+                if displayed_order is None:
+                    tracker = self.store.ensure_tracker(
+                        campaign_slug,
+                        updated_by_user_id=updated_by_user_id,
+                        commit=False,
+                    )
+                    combatants = self.store.list_combatants(campaign_slug)
+                else:
+                    from .prepared_dm_status import verify_advance
+                    tracker = self.store.get_tracker(campaign_slug)
+                    combatants = self.store.list_combatants(campaign_slug)
+                    verify_advance(connection, campaign_slug, self, tracker, combatants, displayed_order)
                 if not combatants:
                     raise CampaignCombatValidationError("Add combatants before advancing turn order.")
 
@@ -1512,7 +1523,7 @@ class CampaignCombatService:
             changed = False
             deferred = False
             pending: list[tuple[CampaignCombatantRecord, object, dict[str, int], int]] = []
-            with source_write_transaction():
+            with source_write_transaction(campaign_slug=campaign_slug):
                 for combatant in self.store.list_combatants(campaign_slug):
                     if not combatant.is_player_character or not combatant.character_slug:
                         continue

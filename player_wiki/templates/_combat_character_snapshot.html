@@ -8,9 +8,14 @@
   {% if expected_combatant_revision is not none %}
     <input type="hidden" name="expected_combatant_revision" value="{{ expected_combatant_revision }}">
   {% endif %}
+  {% if play_combat_character %}
+    <input type="hidden" name="return_view" value="play-character-combat">
+    <input type="hidden" name="combat_view" value="character">
+  {% endif %}
 {%- endmacro %}
 {% if selected_combatant %}
   {% set show_inline_editing = combat_subpage == 'combat' and can_edit_combat_character_state %}
+  {% set show_vitals_editing = show_inline_editing or (play_combat_character and can_edit_combat_character_state) %}
   <article class="card combat-character-snapshot" id="combat-character-snapshot">
     <div class="section-heading">
       <div>
@@ -39,13 +44,13 @@
     </div>
 
     <div class="combat-summary-grid combat-summary-grid--snapshot">
-      {% if show_inline_editing and selected_combatant.can_edit_vitals %}
+      {% if show_vitals_editing and selected_combatant.can_edit_vitals %}
         <form
           method="post"
           action="{{ url_for('campaign_combat_update_vitals', campaign_slug=campaign.slug, combatant_id=selected_combatant.id) }}"
           class="combat-stat combat-stat--editable"
-          data-combat-async
-          data-combat-inline-autosubmit
+          {% if not play_combat_character %}data-combat-async
+          data-combat-inline-autosubmit{% endif %}
         >
           {{ csrf_input() }}
           {{ combat_workspace_fields(selected_combatant_id, selected_combatant.state_revision, selected_combatant.combatant_revision) }}
@@ -62,13 +67,14 @@
             <span class="combat-inline-divider">/</span>
             <strong>{{ selected_combatant.max_hp }}</strong>
           </div>
+          {% if play_combat_character %}<button type="submit">Save HP</button>{% endif %}
         </form>
         <form
           method="post"
           action="{{ url_for('campaign_combat_update_vitals', campaign_slug=campaign.slug, combatant_id=selected_combatant.id) }}"
           class="combat-stat combat-stat--editable"
-          data-combat-async
-          data-combat-inline-autosubmit
+          {% if not play_combat_character %}data-combat-async
+          data-combat-inline-autosubmit{% endif %}
         >
           {{ csrf_input() }}
           {{ combat_workspace_fields(selected_combatant_id, selected_combatant.state_revision, selected_combatant.combatant_revision) }}
@@ -81,6 +87,7 @@
             value="{{ selected_combatant.temp_hp }}"
             aria-label="Temp HP for {{ selected_combatant.name }}"
           >
+          {% if play_combat_character %}<button type="submit">Save temp HP</button>{% endif %}
         </form>
       {% else %}
         <div class="combat-stat">
@@ -94,13 +101,13 @@
       {% endif %}
 
       {% if selected_combatant.hit_dice and selected_combatant.hit_dice.pools %}
-        {% if show_inline_editing and selected_combatant.can_edit_hit_dice %}
+        {% if show_vitals_editing and selected_combatant.can_edit_hit_dice %}
           <form
             method="post"
             action="{{ url_for('campaign_combat_update_vitals', campaign_slug=campaign.slug, combatant_id=selected_combatant.id) }}"
             class="combat-stat combat-stat--editable combat-stat--hit-dice"
-            data-combat-async
-            data-combat-inline-autosubmit
+            {% if not play_combat_character %}data-combat-async
+            data-combat-inline-autosubmit{% endif %}
           >
             {{ csrf_input() }}
             {{ combat_workspace_fields(selected_combatant_id, selected_combatant.state_revision, selected_combatant.combatant_revision) }}
@@ -126,6 +133,7 @@
                 {% endif %}
               {% endfor %}
             </div>
+            {% if play_combat_character %}<button type="submit">Save Hit Dice</button>{% endif %}
           </form>
         {% else %}
           <div class="combat-stat combat-stat--hit-dice">

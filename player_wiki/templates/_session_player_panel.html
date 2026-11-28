@@ -4,6 +4,9 @@
   data-session-live-view="session"
   data-loading="0"
   data-session-live-url="{{ url_for('campaign_session_live_state', campaign_slug=campaign.slug, view='session') }}"
+  {% if not can_manage_session and campaign.slug in config.get('SESSION_CHAT_POLL_CAMPAIGNS', ()) %}
+  data-session-chat-url="{{ url_for('campaign_session_chat_state', campaign_slug=campaign.slug) }}"
+  {% endif %}
   data-active-session-id="{{ active_session_id or '' }}"
   data-session-manager-state-token="{{ session_manager_state_token }}"
   data-live-revision="{{ session_live_revision }}"

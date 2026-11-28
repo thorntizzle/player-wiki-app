@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from contextlib import contextmanager
 import time
 from typing import Callable, Sequence
 
@@ -55,6 +56,9 @@ class _InstrumentedCursor:
             if (_stock_connection(owner)
                     and (actual := _cursor_connection_owner(value)) is not _UNKNOWN_CURSOR_OWNER
                     and vars(owner).get("_connection") is actual):
+                guard = _rules_guard(owner)
+                if guard is not None:
+                    guard.reject('Prepared writer cannot expose a raw cursor')
                 owner._source_read_callbacks = True
         return value
 
@@ -66,6 +70,9 @@ class _InstrumentedCursor:
                     and vars(owner).get("_connection") is actual):
                 # A public raw-handle escape can configure otherwise opaque
                 # SQLite hooks. Retain delegation, but decline native reuse.
+                guard = _rules_guard(owner)
+                if guard is not None:
+                    guard.reject('Prepared writer cannot expose a raw cursor')
                 owner._source_read_callbacks = True
         return getattr(_cursor_handle(self), name)
 
@@ -74,6 +81,11 @@ class _InstrumentedCursor:
         try:
             _cursor_handle(self).execute(sql, parameters)
             return self
+        except sqlite3.DatabaseError:
+            guard = _rules_guard()
+            if guard is not None and guard.failed:
+                guard.reject('Prepared writer rejected nested transaction control')
+            raise
         finally:
             _record_db_query(
                 (time.perf_counter() - started_at) * 1000,
@@ -85,6 +97,11 @@ class _InstrumentedCursor:
         try:
             _cursor_handle(self).executemany(sql, seq_of_parameters)
             return self
+        except sqlite3.DatabaseError:
+            guard = _rules_guard()
+            if guard is not None and guard.failed:
+                guard.reject('Prepared writer rejected nested transaction control')
+            raise
         finally:
             _record_db_query(
                 (time.perf_counter() - started_at) * 1000,
@@ -94,6 +111,9 @@ class _InstrumentedCursor:
     def executescript(self, sql_script: str):
         started_at = time.perf_counter()
         try:
+            guard = _rules_guard()
+            if guard is not None:
+                guard.reject('Prepared writer cannot execute a transaction script')
             _cursor_handle(self).executescript(sql_script)
             return self
         finally:
@@ -109,6 +129,9 @@ class _InstrumentedConnection:
 
     def __getattribute__(self, name: str):
         if name == "_connection" and _stock_connection(self):
+            guard = _rules_guard(self)
+            if guard is not None:
+                guard.reject('Prepared writer cannot expose its raw connection')
             object.__setattr__(self, "_source_read_callbacks", True)
         return object.__getattribute__(self, name)
 
@@ -121,6 +144,9 @@ class _InstrumentedConnection:
             # No wrapper/replay of the caller's callback. Existing native
             # connection recipes require only _connection in this facade, so
             # this conservative lifetime mark restores their original paths.
+            guard = _rules_guard(self)
+            if guard is not None:
+                guard.reject('Prepared writer cannot replace SQLite hooks')
             object.__setattr__(self, "_source_read_callbacks", True)
         return getattr(_connection_handle(self), name)
 
@@ -129,6 +155,14 @@ class _InstrumentedConnection:
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        guard = _rules_guard(self)
+        if guard is not None:
+            # Existing nested `with get_db()` blocks borrow the outer owner.
+            # Never publish or roll it back independently; a swallowed exception
+            # still prevents final publication by that owner.
+            if exc_type is not None:
+                guard.failed = True
+            return False
         if exc_type is None:
             try:
                 self.commit()
@@ -143,6 +177,9 @@ class _InstrumentedConnection:
 
     def cursor(self, *args, **kwargs) -> _InstrumentedCursor:
         if (args or kwargs) and _stock_connection(self):
+            guard = _rules_guard(self)
+            if guard is not None:
+                guard.reject('Prepared writer cannot use a custom cursor factory')
             # An explicit factory may expose an opaque raw handle. Mark before
             # invoking it, without probing arguments, getters or metaclasses.
             object.__setattr__(self, "_source_read_callbacks", True)
@@ -158,11 +195,17 @@ class _InstrumentedConnection:
         return self.cursor().executescript(sql_script)
 
     def close(self) -> None:
+        guard = _rules_guard(self)
+        if guard is not None:
+            guard.reject('Only the prepared writer owner may release its connection')
         _connection_handle(self).close()
 
     def commit(self) -> None:
         started_at = time.perf_counter()
         try:
+            guard = _rules_guard(self)
+            if guard is not None:
+                guard.check_finalization('COMMIT')
             _connection_handle(self).commit()
         finally:
             _record_db_commit((time.perf_counter() - started_at) * 1000)
@@ -170,9 +213,100 @@ class _InstrumentedConnection:
     def rollback(self) -> None:
         started_at = time.perf_counter()
         try:
+            guard = _rules_guard(self)
+            if guard is not None:
+                guard.check_finalization('ROLLBACK')
             _connection_handle(self).rollback()
         finally:
             _record_db_rollback((time.perf_counter() - started_at) * 1000)
+
+
+def _rules_guard(connection=None):
+    if not has_app_context():
+        return None
+    guard = g.get('_rules_writer_guard')
+    if guard is not None and (connection is None or guard.connection is connection):
+        return guard
+    return None
+
+
+class _RulesWriterGuard:
+    """One prepared campaign's existing outer writer owns transaction control.
+
+    SQLite parses transaction actions, including cached/alternate SQL spellings.
+    Installing/removing its authorizer invalidates SQLite's statement cache.
+    Existing custom callback/opaque connections are declined before installation.
+    """
+    def __init__(self, connection):
+        self.connection = connection
+        self.failed = False
+        self.permitted = None
+        _connection_handle(connection).set_authorizer(self.authorize)
+
+    def reject(self, message):
+        self.failed = True
+        from .character_store import CharacterStateConflictError
+        raise CharacterStateConflictError(message)
+
+    def authorize(self, action, operation, detail, database, trigger):
+        if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):
+            if action == sqlite3.SQLITE_TRANSACTION and operation == self.permitted:
+                return sqlite3.SQLITE_OK
+            self.failed = True
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    def check_finalization(self, operation):
+        if self.permitted != operation:
+            self.reject('Only the original prepared writer owner may finalize')
+        if operation == 'COMMIT' and self.failed:
+            self.reject('Prepared writer encountered rejected nested work')
+
+    def close(self):
+        _connection_handle(self.connection).set_authorizer(None)
+
+
+def install_rules_writer_guard(connection):
+    if _rules_guard() is not None:
+        raise RuntimeError('A prepared writer guard is already active')
+    if (not _stock_connection(connection) or type(_connection_handle(connection)) is not sqlite3.Connection
+            or vars(connection).get('_source_read_callbacks', False)):
+        return False
+    guard = _RulesWriterGuard(connection)
+    g._rules_writer_guard = guard
+    return True
+
+
+def remove_rules_writer_guard(connection):
+    guard = _rules_guard(connection)
+    if guard is not None:
+        try:
+            guard.close()
+        except BaseException as exc:
+            guard.failed = True
+            g._source_read_fatal_connection = connection
+            raise SourceReadConnectionFatal('Prepared writer hook cleanup failed; connection quarantined') from exc
+        finally:
+            g.pop('_rules_writer_guard', None)
+
+
+@contextmanager
+def rules_writer_finalization(connection, *, rollback=False):
+    """Private lexical permit used only by the original outer writer owner."""
+    guard = _rules_guard(connection)
+    if guard is None:
+        yield
+        return
+    operation = 'ROLLBACK' if rollback else 'COMMIT'
+    if guard.permitted is not None:
+        guard.reject('Prepared writer finalization cannot nest')
+    if not rollback and guard.failed:
+        guard.reject('Prepared writer encountered rejected nested work')
+    guard.permitted = operation
+    try:
+        yield
+    finally:
+        guard.permitted = None
 
 
 _STOCK_CONNECTION = _InstrumentedConnection

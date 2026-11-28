@@ -46,6 +46,7 @@
     let monsterSearchAbortController = null;
     let monsterSearchTimerId = 0;
     let pollTimerId = 0;
+    let handoffInProgress = false;
     let pollInFlight = false;
     let requestInFlight = false;
     let postMutationFocusKey = "";
@@ -306,7 +307,7 @@
     };
 
     const isLiveRootHidden = () => liveRoot.hidden || Boolean(liveRoot.closest("[hidden]"));
-    const isSafeReadPaused = () => document.hidden || isLiveRootHidden() || !navigator.onLine || !pollUrl;
+    const isSafeReadPaused = () => handoffInProgress || document.hidden || isLiveRootHidden() || !navigator.onLine || !pollUrl;
 
     const clearPollTimer = () => {
       window.clearTimeout(pollTimerId);
@@ -369,7 +370,11 @@
     const buildLiveHeaders = ({ allowShortCircuit = true } = {}) => {
       const headers = {
         "X-Requested-With": "XMLHttpRequest",
+        "X-Play-Combat-Handoff": "1",
       };
+      if (liveRoot.dataset.combatPreparedStatus === "1" && liveRoot.dataset.combatDmView === "status") {
+        headers["X-Combat-Prepared-Status"] = "1";
+      }
       if (allowShortCircuit) {
         headers["X-Live-Revision"] = String(liveRevision);
         if (liveViewToken) {
@@ -1144,7 +1149,51 @@
       canFlush: () => !isSafeReadPaused() && !requestInFlight && !pollInFlight,
     });
 
+    const navigateToPlay = (payload, acceptedForm = null) => {
+      if (typeof payload.navigation_url !== "string") return false;
+      const destination = new URL(payload.navigation_url, window.location.href);
+      const nativePoll = new URL(pollUrl, window.location.href);
+      const expectedPath = nativePoll.pathname.replace(/\/combat\/live-state$/, "/play");
+      const keys = Array.from(destination.searchParams.keys());
+      const target = destination.searchParams.get("combatant");
+      if (isDmStatusLiveRoot || destination.origin !== window.location.origin
+          || destination.username || destination.password || expectedPath === nativePoll.pathname
+          || destination.pathname !== expectedPath || destination.searchParams.getAll("view").length !== 1
+          || destination.searchParams.get("view") !== "combat"
+          || keys.some((key) => key !== "view" && key !== "combatant")
+          || destination.searchParams.getAll("combatant").length > 1
+          || (target !== null && !/^-?\d+$/.test(target))
+          || destination.hash !== (target === null ? "" : `#combatant-${target}`)) {
+        throw new Error("Invalid Play handoff");
+      }
+      const protectedDraft = !fragmentGuard || fragmentGuard.isProtected(liveRoot, {
+        ignoreForms: acceptedForm ? [acceptedForm] : [], protectOpenDialogs: true,
+      });
+      if (protectedDraft) {
+        let notice = liveRoot.querySelector("[data-play-combat-handoff]");
+        if (!notice) {
+          notice = document.createElement("p");
+          notice.dataset.playCombatHandoff = "1";
+          notice.setAttribute("role", "status");
+          liveRoot.prepend(notice);
+        }
+        notice.textContent = payload.ok === true ? "Saved. Other local drafts are retained. " : "Your local draft is retained. ";
+        const link = document.createElement("a");
+        link.href = destination.href;
+        link.textContent = "Open Play Combat when ready";
+        notice.append(link);
+        return true;
+      }
+      if (!handoffInProgress) {
+        handoffInProgress = true;
+        clearPollTimer();
+        window.location.assign(destination.href);
+      }
+      return true;
+    };
+
     const renderPayload = (payload, { force = false, forceFlash = false, acceptedForm = null } = {}) => {
+      if (navigateToPlay(payload, acceptedForm)) return createDeferredReplacementResult([]);
       const replacedRegions = [];
       const nextToken = payload.combat_state_token ? String(payload.combat_state_token) : "";
       const nextDetailStateToken = payload.combatant_detail_state_token
@@ -1432,7 +1481,7 @@
 
       event.preventDefault();
       const submitter = resolveCombatSubmitter(form, event.submitter);
-      if (requestInFlight) {
+      if (requestInFlight || handoffInProgress) {
         submitterByForm.delete(form);
         return;
       }
@@ -1462,6 +1511,7 @@
           method: (form.method || "POST").toUpperCase(),
           headers: {
             "X-Requested-With": "XMLHttpRequest",
+            "X-Play-Combat-Handoff": "1",
             "Accept": "application/json",
           },
           body: requestBody,
@@ -1518,6 +1568,7 @@
         logLiveDiagnostics("combat-mutation", response, payload);
         postMutationFocusKey = postSubmitFocusKey;
         renderPayload(payload, { force: true, forceFlash: true, acceptedForm: payload.ok ? form : null });
+        if (handoffInProgress) return;
         if (
           payload.ok
           && form.closest("[data-combat-clear-confirmation-root]")
@@ -1783,6 +1834,7 @@
           pollUrl = nextPollUrl;
           liveRoot.dataset.combatLiveUrl = pollUrl;
           const replacement = renderPayload(payload, { force: true });
+          if (handoffInProgress) return;
           if (asyncPolicy) {
             asyncPolicy.settleRead(readTicket, "updated", replacement);
           }

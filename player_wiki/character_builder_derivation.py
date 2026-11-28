@@ -1268,15 +1268,9 @@ def _derive_definition_stats(
         alias_key = str(ABILITY_LABELS.get(ability_key, "")).lower()
         if alias_key in existing_ability_scores:
             stats["ability_scores"][alias_key] = dict(payload)
-    derived_armor_class = _derive_armor_class_from_character_inputs(
-        ability_scores=ability_scores,
-        equipment_catalog=list(definition.equipment_catalog or []),
-        features=features,
-        class_names=_character_profile_class_names(definition),
-        subclass_names=_character_profile_subclass_names(definition),
-        item_catalog=item_catalog,
-        allow_plain_unarmored_base=_definition_source_type(definition) == "native_character_builder",
-        source_authority=source_authority,
+    derived_armor_class = _derive_definition_armor_class(
+        definition, ability_scores=ability_scores, features=features,
+        item_catalog=item_catalog, source_authority=source_authority,
     ) if aggregate_allowed("armor_class") else None
     if derived_armor_class is not None:
         stats["armor_class"] = derived_armor_class
@@ -1768,6 +1762,66 @@ def _apply_transient_spellcasting_adjustments(
     return projected
 
 
+def _derive_ability_input_frame(
+    definition, sanitized_definition, *, item_effect_entries,
+    complete_ability_layers, source_authority, transient_payload,
+):
+    """Prepare the current ability inputs used by native formulas."""
+    recoverable_penalties = normalize_recoverable_penalties((sanitized_definition.stats or {}).get("recoverable_penalties"))
+    campaign_feat_selections = _campaign_option_feat_selections_from_features(
+        list(sanitized_definition.features or [])
+    )
+    feat_selected_choices = _campaign_option_feat_selected_choices_from_features(
+        list(sanitized_definition.features or [])
+    )
+    modeled_bonuses = _apply_feat_ability_score_bonuses(
+        {key: 0 for key in ABILITY_KEYS},
+        feat_selections=campaign_feat_selections,
+        selected_choices=feat_selected_choices,
+        strict=False,
+    )
+    minimums = _structured_ability_score_minimums(list(sanitized_definition.features or []))
+    if complete_ability_layers:
+        minimums = _apply_item_effect_ability_score_minimums(
+            {key: int(minimums.get(key, 0)) for key in ABILITY_KEYS},
+            item_effect_entries=item_effect_entries,
+        )
+    # Resolve against the unstripped durable definition, not a lossy inverse
+    # of the previous response. The output never becomes the next input.
+    ability_inputs = {}
+    if complete_ability_layers:
+        pre_penalty_scores, ability_inputs = resolve_inputs(
+            dict(definition.stats or {}), bonuses=modeled_bonuses, minimums=minimums,
+        )
+        ability_scores = apply_recoverable_ability_score_penalties(pre_penalty_scores, recoverable_penalties)
+        for key, row in ability_inputs.items():
+            if row["stage"] == "unresolved":
+                # A placeholder may be needed inside the legacy formula pass;
+                # SourceAuthority suppresses every dependent public value.
+                ability_scores[key] = effective_scores(dict(definition.stats or {}))[key]
+    else:
+        # Profile-only scopes omit item mechanics. Keep the recorded values
+        # and provenance until a complete normalization knows every layer.
+        ability_scores = effective_scores(dict(definition.stats or {}))
+    durable_ability_scores = dict(ability_scores)
+    if source_authority is not None and complete_ability_layers:
+        source_authority = source_authority._with_resolved_ability_inputs(
+            definition, durable_ability_scores, ability_inputs)
+    final_ability_owners = set()
+    if source_authority is not None:
+        for key in ABILITY_KEYS:
+            status = source_authority.field_status(f"stats.ability_scores.{key}.score")
+            if status.is_effective and status.reason != "baseline_authorized" and type(status.effective) is int:
+                durable_ability_scores[key] = status.effective
+                ability_scores[key] = status.effective
+                final_ability_owners.add(key)
+    ability_scores.update(
+        {key: value for key, value in _transient_ability_score_overrides(
+            transient_payload.get("ability_score_overrides")).items() if key not in final_ability_owners}
+    )
+    return ability_scores, durable_ability_scores, ability_inputs, source_authority
+
+
 def _derive_definition_core_sheet_payloads(
     definition: CharacterDefinition,
     *,
@@ -1908,58 +1962,12 @@ def _derive_definition_core_sheet_payloads(
         if "item_spell_grants" in selected_derivation_components
         else set()
     )
-    recoverable_penalties = normalize_recoverable_penalties((sanitized_definition.stats or {}).get("recoverable_penalties"))
-    campaign_feat_selections = _campaign_option_feat_selections_from_features(
-        list(sanitized_definition.features or [])
-    )
-    feat_selected_choices = _campaign_option_feat_selected_choices_from_features(
-        list(sanitized_definition.features or [])
-    )
-    modeled_bonuses = _apply_feat_ability_score_bonuses(
-        {key: 0 for key in ABILITY_KEYS},
-        feat_selections=campaign_feat_selections,
-        selected_choices=feat_selected_choices,
-        strict=False,
-    )
-    minimums = _structured_ability_score_minimums(list(sanitized_definition.features or []))
-    if "item_ability_minimums" in selected_derivation_components:
-        minimums = _apply_item_effect_ability_score_minimums(
-            {key: int(minimums.get(key, 0)) for key in ABILITY_KEYS},
-            item_effect_entries=item_effect_entries,
-        )
-    # Resolve against the unstripped durable definition, not a lossy inverse
-    # of the previous response. The output never becomes the next input.
     complete_ability_layers = "item_ability_minimums" in selected_derivation_components
-    if complete_ability_layers:
-        pre_penalty_scores, ability_inputs = resolve_inputs(
-            dict(definition.stats or {}), bonuses=modeled_bonuses, minimums=minimums,
-        )
-        ability_scores = apply_recoverable_ability_score_penalties(pre_penalty_scores, recoverable_penalties)
-        for key, row in ability_inputs.items():
-            if row["stage"] == "unresolved":
-                # A placeholder may be needed inside the legacy formula pass;
-                # SourceAuthority suppresses every dependent public value.
-                ability_scores[key] = effective_scores(dict(definition.stats or {}))[key]
-    else:
-        # Profile-only scopes omit item mechanics. Keep the recorded values
-        # and provenance until a complete normalization knows every layer.
-        ability_scores = effective_scores(dict(definition.stats or {}))
-    durable_ability_scores = dict(ability_scores)
-    if source_authority is not None and complete_ability_layers:
-        source_authority = source_authority._with_resolved_ability_inputs(
-            definition, durable_ability_scores, ability_inputs)
-    final_ability_owners = set()
-    if source_authority is not None:
-        for key in ABILITY_KEYS:
-            status = source_authority.field_status(f"stats.ability_scores.{key}.score")
-            if status.is_effective and status.reason != "baseline_authorized" and type(status.effective) is int:
-                durable_ability_scores[key] = status.effective
-                ability_scores[key] = status.effective
-                final_ability_owners.add(key)
     transient_payload = dict(transient_effects or {}) if isinstance(transient_effects, dict) else {}
-    ability_scores.update(
-        {key: value for key, value in _transient_ability_score_overrides(
-            transient_payload.get("ability_score_overrides")).items() if key not in final_ability_owners}
+    ability_scores, durable_ability_scores, ability_inputs, source_authority = _derive_ability_input_frame(
+        definition, sanitized_definition, item_effect_entries=item_effect_entries,
+        complete_ability_layers=complete_ability_layers, source_authority=source_authority,
+        transient_payload=transient_payload,
     )
     current_level = _resolve_native_character_level(sanitized_definition)
     proficiency_bonus = (
@@ -2599,6 +2607,26 @@ def _armor_class_ability_dependencies(
     if normalize_lookup("Monk") in classes and not shield:
         dependencies.add("wis")
     return frozenset(dependencies)
+
+
+def _derive_definition_armor_class(
+    definition: CharacterDefinition,
+    *,
+    ability_scores: dict[str, int],
+    features: list[dict[str, Any]],
+    item_catalog: dict[str, Any],
+    source_authority: Any | None = None,
+) -> int | None:
+    return _derive_armor_class_from_character_inputs(
+        ability_scores=ability_scores,
+        equipment_catalog=list(definition.equipment_catalog or []),
+        features=features,
+        class_names=_character_profile_class_names(definition),
+        subclass_names=_character_profile_subclass_names(definition),
+        item_catalog=item_catalog,
+        allow_plain_unarmored_base=_definition_source_type(definition) == "native_character_builder",
+        source_authority=source_authority,
+    )
 
 
 def _derive_armor_class_from_character_inputs(

@@ -1,84 +1,9 @@
 {% extends "base.html" %}
-
 {% block title %}Combat | {{ campaign.title }}{% endblock %}
-
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Combat tracker</p>
-    <h1>Combat</h1>
-    <p class="lede">
-      {% if show_player_combat_workspace %}
-        Keep your tracked character open as your in-combat workspace.
-      {% else %}
-        Live encounter tracker.
-      {% endif %}
-    </p>
+    <p class="eyebrow">Combat tracker</p><h1>Combat</h1>
+    <p class="lede">Live encounter tracker.</p>
   </section>
-
-  {% if not combat_system_supported %}
-    {% include "_unsupported_combat_system_card.html" %}
-  {% else %}
-    <datalist id="combat-condition-options">
-      {% for option in combat_condition_options %}
-        <option value="{{ option }}"></option>
-      {% endfor %}
-    </datalist>
-
-    <div
-      class="page-layout combat-layout{% if show_player_combat_workspace %} combat-layout--workspace{% endif %}"
-      data-combat-live-root
-      data-loading="0"
-      data-combat-live-url="{{ url_for('campaign_combat_live_state', campaign_slug=campaign.slug, combatant=selected_combatant_id) }}"
-      data-combat-state-token="{{ combat_live_state_token }}"
-      data-combat-detail-state-token="{{ combat_character_state_token }}"
-      data-live-revision="{{ combat_live_revision }}"
-      data-live-view-token="{{ combat_live_view_token }}"
-      data-live-active-interval-ms="{{ combat_poll_active_interval_ms }}"
-      data-live-idle-interval-ms="{{ combat_poll_idle_interval_ms }}"
-      data-live-idle-threshold-ms="{{ combat_poll_idle_threshold_ms }}"
-      data-live-diagnostics-enabled="{{ '1' if live_diagnostics_enabled else '0' }}"
-    >
-      <section class="section-list combat-workspace-stack">
-        <div data-combat-summary-root>
-          {% if show_player_combat_workspace %}
-            {% set combat_summary_compact = true %}
-            {% include "_combat_summary_card.html" %}
-            {% set combatant_navigation_mode = "carousel" %}
-            {% include "_combat_combatant_navigation.html" %}
-            {% include "_combat_character_snapshot.html" %}
-            {% include "_combat_session_relationship_card.html" %}
-          {% else %}
-            {% include "_combat_summary_card.html" %}
-          {% endif %}
-        </div>
-
-        <div data-combat-tracker-root>
-          {% if show_player_combat_workspace %}
-            {% include "_combat_player_workspace_sections.html" %}
-          {% else %}
-            {% include "_combat_tracker_section.html" %}
-          {% endif %}
-        </div>
-      </section>
-
-      {% if show_player_combat_workspace %}
-        <div data-combat-context-root hidden></div>
-      {% else %}
-        <aside class="sidebar combat-sidebar-stack">
-          <div data-combat-context-root>
-            {% include "_combat_context_panel.html" %}
-          </div>
-          {% include "_combat_main_sidebar.html" %}
-        </aside>
-      {% endif %}
-      {% include "_live_read_status.html" %}
-    </div>
-  {% endif %}
-{% endblock %}
-
-{% block scripts %}
-  {% include "_live_diagnostics_helper.html" %}
-  {% include "_live_ui_helper.html" %}
-  {% include "_combat_workspace_scripts.html" %}
-  {% include "_combat_live_scripts.html" %}
+  {% include "_unsupported_combat_system_card.html" %}
 {% endblock %}

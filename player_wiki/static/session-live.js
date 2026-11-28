@@ -20,6 +20,11 @@
       let articleStoreRoot = liveRoot.querySelector("[data-session-article-store-root]");
       let logsRoot = liveRoot.querySelector("[data-session-logs-root]");
       const pollUrl = liveRoot.dataset.sessionLiveUrl;
+      const chatUrl = liveRoot.dataset.sessionChatUrl;
+      let chatCursor = "";
+      let cursorChatHtml = "";
+      let leanReads = 0;
+      let nativeOnlySession = "";
       const liveViewName = liveRoot.dataset.sessionLiveView || "session";
       const metricName = liveViewName === "dm" ? "session-dm" : "session";
       let activeSessionId = liveRoot.dataset.activeSessionId || "";
@@ -278,6 +283,12 @@
       };
 
       const syncLiveMetadata = (payload = {}, response = null) => {
+        // Native refreshes and mutation responses can replace the feed while
+        // the last lean cursor still describes an earlier visible snapshot.
+        if (typeof payload.chat_html === "string" && payload.chat_html !== cursorChatHtml) {
+          chatCursor = "";
+          cursorChatHtml = "";
+        }
         const payloadRevision = Number.parseInt(
           typeof payload.live_revision === "number" || typeof payload.live_revision === "string"
             ? String(payload.live_revision)
@@ -869,12 +880,58 @@
             }, readTicket.timeoutMs);
           }
           const requestStartedAt = performance.now();
-          const response = await fetch(pollUrl, {
-            headers: allowShortCircuit ? buildLiveHeaders() : { "X-Requested-With": "XMLHttpRequest" },
+          const readIsCurrent = () => !asyncPolicy || asyncPolicy.snapshot().currentReadId === readTicket?.id;
+          const options = {
             cache: "no-store",
             credentials: "same-origin",
-            signal: readTicket ? readTicket.signal : undefined,
+            signal: readTicket?.signal,
+          };
+          const readNative = (conditional) => fetch(pollUrl, {
+            ...options,
+            headers: conditional ? buildLiveHeaders() : { "X-Requested-With": "XMLHttpRequest" },
           });
+          let chatRead = Boolean(chatUrl && activeSessionId && activeSessionId !== nativeOnlySession
+            && readTicket && allowShortCircuit && !bypassGuards && !forceManager && !forceComposer
+            && reschedule && leanReads < 2);
+          let response;
+          let payload;
+          if (chatRead) {
+            response = await fetch(chatUrl, {
+              ...options,
+              headers: {
+                "X-Requested-With": "XMLHttpRequest",
+                "X-Session-Chat-Session": activeSessionId,
+                "X-Session-Chat-View": "ordinary",
+                "X-Session-Chat-Can-Post": composerRoot?.querySelector("[data-session-composer-form]") ? "1" : "0",
+                "X-Session-Chat-Cursor": chatCursor,
+              },
+            });
+            if (!readIsCurrent()) return asyncPolicy.settleRead(readTicket, "superseded-response");
+            if (response.redirected || [401, 403, 404].includes(response.status)) {
+              fragmentGuard?.denyAuthority();
+              chatCard?.replaceChildren();
+              chatCursor = "";
+              cursorChatHtml = "";
+              return asyncPolicy.settleRead(readTicket, "poll-error", {
+                message: "This Session view is no longer available. Refresh and compare before continuing.",
+              });
+            }
+            if (response.ok) {
+              payload = await response.json();
+              if (!readIsCurrent()) return asyncPolicy.settleRead(readTicket, "superseded-response");
+              if (payload?.kind === "session-chat-v1" && payload.reconcile === true) {
+                nativeOnlySession = activeSessionId;
+                leanReads = 0;
+                chatRead = false;
+                payload = null;
+                forceComposer = true;
+                response = await readNative(false);
+              }
+            }
+          } else {
+            leanReads = 0;
+            response = await readNative(allowShortCircuit);
+          }
           if (asyncPolicy && asyncPolicy.snapshot().currentReadId !== readTicket.id) {
             return asyncPolicy.settleRead(readTicket, "superseded-response");
           }
@@ -890,8 +947,8 @@
             return;
           }
 
-          const payload = await response.json();
-          if (asyncPolicy && asyncPolicy.snapshot().currentReadId !== readTicket.id) {
+          payload ??= await response.json();
+          if (!readIsCurrent()) {
             return asyncPolicy.settleRead(readTicket, "superseded-response");
           }
           if (!payload || typeof payload !== "object" || typeof payload.changed !== "boolean") {
@@ -900,7 +957,18 @@
             }
             return;
           }
-          syncLiveMetadata(payload, response);
+          if (chatRead) {
+            if (payload.kind !== "session-chat-v1" || typeof payload.cursor !== "string"
+              || !/^[0-9a-f]{64}$/.test(payload.cursor)
+              || (payload.changed && (typeof payload.chat_html !== "string" || typeof payload.status_html !== "string"))) {
+              return asyncPolicy.settleRead(readTicket, "poll-error");
+            }
+            chatCursor = payload.cursor;
+            if (payload.changed) cursorChatHtml = payload.chat_html;
+            leanReads += 1;
+          } else {
+            syncLiveMetadata(payload, response);
+          }
           logLiveDiagnostics(`session-${liveViewName}`, response, payload);
           const requestMs = performance.now() - requestStartedAt;
           if (payload && payload.changed === false) {
@@ -910,7 +978,10 @@
             return buildLiveMetric(response, payload, { mode, requestMs, applyMs: 0 });
           }
           const applyStartedAt = performance.now();
-          const replacement = renderPayload(payload, { forceManager, forceComposer });
+          const replacement = renderPayload(
+            chatRead ? { ...payload, active_session_id: activeSessionId, manager_state_token: managerStateToken } : payload,
+            { forceManager, forceComposer },
+          );
           if (asyncPolicy) {
             asyncPolicy.settleRead(readTicket, "updated", replacement);
           }

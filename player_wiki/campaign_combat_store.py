@@ -172,6 +172,8 @@ class CampaignCombatStore:
             commit=commit,
         )
         connection = get_db()
+        from .campaign_rules_settings import before_dml
+        before_dml(get_db(), campaign_slug)
         cursor = connection.execute(
             """
             UPDATE campaign_combat_trackers
@@ -474,6 +476,8 @@ class CampaignCombatStore:
             parameters.append(expected_revision)
 
         connection = get_db()
+        from .campaign_rules_settings import before_dml
+        before_dml(get_db(), campaign_slug)
         cursor = connection.execute(
             f"""
             UPDATE campaign_combatants

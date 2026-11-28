@@ -6,6 +6,7 @@ repository, mechanics producer, source proof or preparation worker. Permission
 and active Session observations belong to this request, never to the artifact.
 """
 from __future__ import annotations
+from .play_navigation import is_play_character_request
 
 import hashlib
 import json
@@ -210,7 +211,7 @@ def build_native_session_roster_cards(campaign, records, *, enabled,
             requested_confirm_rest=requested_confirm_rest, notes_draft=notes_draft,
             physical_description_draft=physical_description_draft,
             background_draft=background_draft)
-            or request.endpoint != "campaign_session_character_view"
+            or not is_play_character_request()
             or not current_app.config.get("PREPARED_CHARACTER_READS")
             or not getattr(g, "prepared_native_admitted", False)
             or campaign.slug not in current_app.config.get("PREPARED_CHARACTER_CAMPAIGNS", ())
@@ -494,7 +495,9 @@ def _links(labels, endpoint, campaign, character, page, *, session=False, mode=N
     for slug, label in labels.items():
         kwargs = {"campaign_slug": campaign, "page": slug}
         kwargs["character" if session else "character_slug"] = character
-        if not session:
+        if session:
+            kwargs["view"] = "character"
+        else:
             kwargs["mode"] = mode
         links.append({"slug": slug, "label": label,
                       "count": int((counts or {}).get(slug, 0)),
@@ -565,7 +568,7 @@ def _management(campaign, character, page, *, session=False):
     return {
         "prepared_character_view": True,
         "prepared_character_manager_href": (
-            url_for("campaign_session_character_view", campaign_slug=campaign,
+            url_for("campaign_play_view", view="character", campaign_slug=campaign,
                     character=character, page=page, manage="1") if session else
             url_for("character_read_view", campaign_slug=campaign,
                     character_slug=character, page=page, manage="1")
@@ -773,7 +776,7 @@ def build_session_context(campaign_slug, *, enabled, session_service,
     cards = [{**identities[slug], **(dict(item.get("roster") or {}) if item else {}),
               "slug": slug, "name": identities[slug]["name"],
               "details_pending": item is None, "is_selected": slug == selected,
-              "href": url_for("campaign_session_character_view", campaign_slug=campaign_slug, character=slug)}
+              "href": url_for("campaign_play_view", view="character", campaign_slug=campaign_slug, character=slug)}
              for slug, (item, _token) in roster.items()]
     links = []
     if selected:
@@ -784,10 +787,10 @@ def build_session_context(campaign_slug, *, enabled, session_service,
         labels = {key: value for key, value in _SESSION_LABELS.items()
                   if key != "spells" or include_spells}
         labels["issues"] = "Issues"
-        links = _links(labels, "campaign_session_character_view", campaign_slug,
+        links = _links(labels, "campaign_play_view", campaign_slug,
                        selected, page, session=True, counts=counts)
     def surface_url(**extra):
-        return url_for("campaign_session_character_view", campaign_slug=campaign_slug,
+        return url_for("campaign_play_view", view="character", campaign_slug=campaign_slug,
                        character=selected or None, page=page if selected else None, **extra)
     access = (int(getattr(getattr(g, "authenticated_user", None), "id", 0) or 0),
               int(getattr(user, "id", 0) or 0), str(getattr(g, "current_auth_source", "") or ""),
@@ -813,7 +816,7 @@ def build_session_context(campaign_slug, *, enabled, session_service,
         "session_character_switch_href": surface_url() if roster else "",
         "session_character_fragment_href": surface_url(fragment="1") if roster else "",
         "session_character_cards": cards, "session_character_can_close": bool(can_manage and selected),
-        "session_character_close_href": url_for("campaign_session_character_view",
+        "session_character_close_href": url_for("campaign_play_view", view="character",
             campaign_slug=campaign_slug, closed="1") if can_manage and selected else "",
         "session_character_empty_state_title": "No character is open" if roster else "No assigned character",
         "session_character_empty_state_message": "Choose a character to open its sheet." if roster else

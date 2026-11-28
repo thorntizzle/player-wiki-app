@@ -66,13 +66,14 @@ def classify_character_read_route(
     endpoint: str | None,
     *,
     fragment: str | None = None,
+    view: str | None = None,
     requested_with: str | None = None,
 ) -> str | None:
     if endpoint == "character_read_view":
         if str(requested_with or "").strip().lower() == "xmlhttprequest":
             return "character-fetch"
         return "character-document"
-    if endpoint != "campaign_session_character_view":
+    if endpoint != "campaign_play_view" or view != "character":
         return None
     if fragment == "1":
         return "session-character-fragment"
@@ -151,6 +152,7 @@ def initialize_character_read_diagnostics(
     route_class = classify_character_read_route(
         request.endpoint,
         fragment=request.args.get("fragment"),
+        view=request.args.get("view"),
         requested_with=request.headers.get("X-Requested-With"),
     )
     if route_class is None:

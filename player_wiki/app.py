@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .play_navigation import is_play_character_request, combat_navigation_href
+
 from .character_ability_inputs import require_resolved_ability_inputs
 from .character_session_admission import (
     CharacterSessionAdmission, CharacterSessionAdmissionError,
@@ -453,6 +455,7 @@ from .character_read_diagnostics import (
     measure_character_read_component,
 )
 from .character_state_service import CharacterStateService
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 # Bind the opt-in write contract to native declarations before app extensions.
 from . import prepared_character_writes as _prepared_character_writes
 from .character_store import CharacterStateConflictError, CharacterStateStore, CharacterStateUnavailableError
@@ -515,7 +518,7 @@ from .session_article_publisher import (
 )
 from .repository import Repository, normalize_lookup, slugify
 from .rich_text import cleanup_request_rich_text_resources, safe_rich_html
-from .repository_store import RepositoryStore
+from .repository_store import RepositoryStore, play_linked_repository_active
 
 # The hybrid chooser is compiled from these native presentation recipes. A
 # replacement keeps the ordinary native call, including custom labels/output.
@@ -821,6 +824,15 @@ _NATIVE_CHECKED_HP_PROVIDER_METHODS = tuple(
     for name in names for declaration in (vars(kind)[name],)
     for function in (declaration.__func__ if type(declaration) is staticmethod else declaration,)
 )
+_NATIVE_PLAY_LINKED_SEED_RECIPE = _capture_function_recipe(
+    CharacterRepository.get_committed_play_combat_seed_character,
+)
+_NATIVE_PLAY_STATE_READ_RECIPES = tuple(
+    (name, _capture_function_recipe(vars(CharacterStateStore)[name]))
+    for name in ("get_state", "_map_state")
+)
+
+
 from .session_models import (
     SESSION_ARTICLE_SOURCE_KIND_PAGE,
     SESSION_ARTICLE_SOURCE_KIND_SYSTEMS,
@@ -3450,6 +3462,58 @@ def create_app() -> Flask:
             current.state_record.revision, state_action_record=current,
         )
 
+    def load_play_combat_character_pair(connection, campaign_slug, character_slug, *, linked):
+        """Load one Character and its numeric authority inside the Play read."""
+        from .character_request_context import _checked_hp_bindings
+        from .character_source_reads import SourceReadConflict
+        from .committed_publication import _snapshot_connection_supported, active
+        from .db import get_db
+
+        if (get_db() is not connection or not connection.in_transaction
+                or connection.execute("PRAGMA query_only").fetchone()[0] != 1):
+            raise SourceReadConflict("Play Character requires its owned query-only view.")
+        # The linked route's admission distinguishes hidden/missing targets
+        # from an existing pointer with a broken generation or admission.
+        repository = (get_character_repository() if linked else
+                      app.extensions["character_repository"])
+        service = (get_character_state_service() if linked else
+                   app.extensions["character_state_service"])
+        load = (repository.get_committed_play_combat_seed_character if linked
+                else repository.get_combat_seed_character)
+        record = load(campaign_slug, character_slug)
+        if record is None:
+            return None, None
+
+        # Use the stock binding check only to recognize the existing read
+        # producer. Its write-side capability and transactions are never used.
+        if (repository is not character_repository
+                or repository.state_store is not character_state_store
+                or type(character_state_store) is not CharacterStateStore
+                or any(name in vars(character_state_store)
+                       or not _function_recipe_matches(recipe, vars(CharacterStateStore).get(name))
+                       for name, recipe in _NATIVE_PLAY_STATE_READ_RECIPES)
+                or not _snapshot_connection_supported(connection)
+                or not _checked_hp_bindings(service, checked_hp_recipe)
+                or (linked and ("get_committed_play_combat_seed_character" in vars(repository)
+                    or not _function_recipe_matches(_NATIVE_PLAY_LINKED_SEED_RECIPE,
+                        vars(CharacterRepository).get("get_committed_play_combat_seed_character"))))
+                or not is_dnd_5e_system(record.definition.system)):
+            return record, service.current_authority(record)
+        if not active(connection):
+            raise SourceReadConflict("Play Character lost committed source authority.")
+        campaign = repository_store.get().get_campaign(campaign_slug)
+        if campaign is None:
+            raise ValueError("Character numeric authority is unavailable.")
+        authority = prospective_character_numeric_authority(
+            campaign, record.definition, record.state_record.state,
+            record.state_record.revision, state_action_record=record,
+        )
+        # The ordinary current_authority consumer requires the same result.
+        if (authority is None or authority.state_revision != record.state_record.revision
+                or not getattr(authority, "identity", "")):
+            raise ValueError("Character numeric authority changed. Refresh before saving.")
+        return record, authority
+
     def present_assignment_read(record, *, campaign=None):
         """Finish a current read phase before exposing assignment display data."""
         from copy import deepcopy
@@ -3483,7 +3547,7 @@ def create_app() -> Flask:
     character_state_service.authority_provider = current_character_numeric_authority
     app.extensions["_native_character_state_authority_provider"] = current_character_numeric_authority
     from .character_request_context import _capture_checked_hp_provider
-    app.extensions["_native_checked_hp_authority_recipe"] = _capture_checked_hp_provider(
+    checked_hp_recipe = _capture_checked_hp_provider(
         (current_character_numeric_authority, prospective_character_numeric_authority,
          get_systems_service, get_campaign_page_store, list_visible_character_page_records),
         ((character_repository, CharacterRepository,
@@ -3492,6 +3556,8 @@ def create_app() -> Flask:
         systems_service=systems_service, page_store=campaign_page_store,
         native_provider_methods=_NATIVE_CHECKED_HP_PROVIDER_METHODS,
     )
+    app.extensions["_native_checked_hp_authority_recipe"] = checked_hp_recipe
+    app.extensions["_play_combat_character_read_pair"] = load_play_combat_character_pair
     character_publication_coordinator.numeric_authority_provider = (
         lambda prior_record, candidate_definition, prospective_state=None: prospective_character_numeric_authority(
             repository_store.get().get_campaign(candidate_definition.campaign_slug),
@@ -4454,7 +4520,7 @@ def create_app() -> Flask:
             route_values["confirm_rest"] = normalized_confirm_rest
         if is_async_request() and request.values.get("fragment") == "1":
             route_values["fragment"] = "1"
-        return redirect(url_for("campaign_session_character_view", **route_values))
+        return redirect(url_for("campaign_play_view", view="character", **route_values))
 
     def redirect_to_campaign_combat(
         campaign_slug: str,
@@ -5016,6 +5082,16 @@ def create_app() -> Flask:
             route_values["character"] = selected_character_slug
         return route_values
 
+    def player_combat_handoff_url(campaign_slug: str, *, combatant_id: int | None = None):
+        # Navigation only. Native scope/target/mutation checks remain the caller's
+        # responsibility; the destination independently authorizes every read.
+        campaign = load_campaign_context(campaign_slug)
+        if not supports_combat_tracker(campaign.system) or can_manage_campaign_combat(campaign_slug):
+            return None
+        return url_for("campaign_play_view", campaign_slug=campaign_slug, view="combat",
+                       combatant=combatant_id,
+                       _anchor=f"combatant-{combatant_id}" if combatant_id is not None else None)
+
     def build_combat_surface_urls(
         campaign_slug: str,
         *,
@@ -5361,7 +5437,7 @@ def create_app() -> Flask:
         mode = "session" if request.form.get("mode") == "session" else "read"
         if refresh_href is None:
             if session_surface:
-                refresh_href = url_for("campaign_session_character_view", campaign_slug=campaign_slug, character=character_slug, page=page)
+                refresh_href = url_for("campaign_play_view", view="character", campaign_slug=campaign_slug, character=character_slug, page=page)
             else:
                 refresh_href = url_for("character_read_view", campaign_slug=campaign_slug, character_slug=character_slug, page=page, mode=mode)
         response = make_response(render_template(
@@ -5968,8 +6044,7 @@ def create_app() -> Flask:
                         "overview",
                     )
                 )
-                character_session_surface_href = url_for(
-                    "campaign_session_character_view",
+                character_session_surface_href = url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=character_slug,
                     page=session_character_page,
@@ -5993,9 +6068,10 @@ def create_app() -> Flask:
                     elif character_slug in get_owned_character_slugs(campaign_slug):
                         character_combat_surface_action_label = "Open Combat"
                         character_combat_surface_href = url_for(
-                            "campaign_combat_view",
+                            "campaign_play_view", view="combat",
                             campaign_slug=campaign.slug,
                             combatant=tracked_combatant.id,
+                            _anchor=f"combatant-{tracked_combatant.id}",
                         )
 
             with measure_character_read_component("template"):
@@ -6035,6 +6111,142 @@ def create_app() -> Flask:
                     spell_manager=spell_manager,
                 )
             return rendered_character_page, status_code
+
+    def current_browser_character_owner(campaign_slug, character_slug, user):
+        from .auth import AUTH_SESSION_KEY, get_current_session_record
+        from flask import session
+
+        session_record = get_current_session_record()
+        raw_token = session.get(AUTH_SESSION_KEY)
+        if (get_current_auth_source() != "browser_session" or user is None or user.is_admin
+                or session_record is None or not isinstance(raw_token, str) or not raw_token):
+            return False
+        store = get_auth_store()
+        current_session = store.get_active_session(raw_token)
+        current_user = store.get_user_by_id(user.id)
+        membership = store.get_membership(user.id, campaign_slug, statuses=("active",))
+        if (current_session is None or current_session.id != session_record.id or current_session.user_id != user.id
+                or current_user is None or not current_user.is_active or current_user.is_admin
+                or membership is None or membership.role != "player"):
+            return False
+        clear_campaign_visibility_cache(campaign_slug)
+        return can_access_own_character(campaign_slug, character_slug)
+
+    def ordinary_resource_save_response(saved, receipt, basis, user):
+        from .committed_publication import current, read_snapshot
+        from .db import get_db
+
+        connection, data_version, committed_revision = basis
+        campaign_slug, character_slug = saved.campaign_slug, saved.character_slug
+        if connection is not get_db() or connection.in_transaction:
+            return None
+
+        @read_snapshot
+        def still_current():
+            # Only this connection's owned commit is admitted. A foreign data
+            # change invalidates the write-time source proof conservatively.
+            row = connection.execute(
+                "SELECT revision FROM character_state WHERE campaign_slug=? AND character_slug=?",
+                (campaign_slug, character_slug),
+            ).fetchone()
+            if (row is None or row["revision"] != saved.revision
+                    or connection.execute("PRAGMA main.data_version").fetchone()[0] != data_version
+                    or not current_browser_character_owner(campaign_slug, character_slug, user)):
+                return False
+            generation = current(campaign_slug, "character", character_slug, connection=connection)
+            return generation is not None and generation["revision"] == committed_revision
+
+        try:
+            if not still_current():
+                return None
+        except CommittedSourceConflict:
+            return None
+        row = next(item for item in saved.state["resources"] if item["id"] == receipt[1])
+        response = jsonify(kind="character-resource-save-v2", campaign_slug=campaign_slug,
+            character_slug=character_slug, previous_revision=receipt[0], revision=saved.revision,
+            refresh_url=url_for("character_read_view", campaign_slug=campaign_slug,
+                character_slug=character_slug, page="quick", _anchor="session-resources"),
+            resource_id=receipt[1], current=row["current"], maximum=row["max"])
+        response.headers["X-Character-Save-Ack"] = "resource-v2"
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    def ordinary_armor_save_response(campaign, original, saved, user, item_id, previous_revision):
+        from dataclasses import replace
+        from .auth import get_current_session_record
+        from .character_equipment_state import project_ordinary_armor_save
+        from .character_source_reads import SourceReadConflict, phase_of
+        from .committed_publication import current, read_snapshot
+        from .db import get_db
+
+        path = original.definition
+        session_record = get_current_session_record()
+        if (request.headers.get("X-Character-Save-Ack") != "equipment-v1"
+                or get_current_auth_source() != "browser_session" or session_record is None
+                or user.is_admin or get_campaign_role(path.campaign_slug) != "player"
+                or request.args or original.committed_revision is None or saved.revision != previous_revision + 1
+                or saved.updated_by_user_id != user.id
+                or not is_dnd_5e_system(path.system)
+                or request.form.getlist("page") != ["equipment"] or request.form.getlist("mode") != ["read"]
+                or request.form.getlist("expected_revision") != [str(previous_revision)]
+                or request.form.getlist("is_equipped") not in ([], ["1"])
+                or set(request.form) - {"_csrf_token", "expected_revision", "mode", "page", "is_equipped"}):
+            return None
+
+        def still_owner():
+            return current_browser_character_owner(path.campaign_slug, path.character_slug, user)
+
+        def rules_selection(connection):
+            row = connection.execute(
+                "SELECT serial, enabled FROM campaign_rules_selections WHERE campaign_slug=?",
+                (path.campaign_slug,),
+            ).fetchone()
+            return tuple(row) if row is not None else None
+
+        @read_snapshot
+        def still_current(selection):
+            connection = get_db()
+            revision = connection.execute(
+                "SELECT revision FROM character_state WHERE campaign_slug=? AND character_slug=?",
+                (path.campaign_slug, path.character_slug),
+            ).fetchone()
+            if (revision is None or revision["revision"] != saved.revision
+                    or rules_selection(connection) != selection or not still_owner()):
+                return False
+            generation = current(path.campaign_slug, "character", path.character_slug, connection=connection)
+            return generation is not None and generation["revision"] == original.committed_revision
+
+        record = replace(original, state_record=saved)
+        try:
+            with selected_character_read_context(
+                    record, campaign=campaign, systems_service=get_systems_service(),
+                    page_store=get_campaign_page_store(), enabled=True,
+            ) as (systems, _):
+                phase = phase_of(systems)
+                if phase is None or not still_owner():
+                    return None
+                selection = rules_selection(phase.connection)
+                # The native GET owns enabled preparation, including its
+                # refusal and healing behavior. This response uses native rules.
+                if selection is not None and selection[1] != 0:
+                    return None
+                delta = project_ordinary_armor_save(record, item_id, phase=phase)
+            if (delta is None or delta["equipped"] != bool(request.form.get("is_equipped"))
+                    or not still_current(selection)):
+                return None
+        except (SourceReadConflict, CommittedSourceConflict, CharacterBuildError, TypeError, ValueError):
+            # The write has completed. A declined projection follows the existing
+            # return and must never trigger another activation.
+            return None
+
+        response = jsonify({
+            "kind": "character-equipment-save-v1", "campaign_slug": path.campaign_slug,
+            "character_slug": path.character_slug, "previous_revision": previous_revision,
+            "revision": saved.revision, **delta,
+        })
+        response.headers["X-Character-Save-Ack"] = "equipment-v1"
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     def run_character_definition_mutation(
         campaign_slug: str,
@@ -6077,7 +6289,7 @@ def create_app() -> Flask:
                     "Confirm deletion of the selected inventory row and its quantity, charges, notes, infusions, and attunement."
                 )
             if anchor == "character-equipment-state":
-                character_publication_coordinator.update_equipment_activation(
+                saved = character_publication_coordinator.update_equipment_activation(
                     record,
                     action,
                     expected_revision=expected_revision,
@@ -6085,6 +6297,11 @@ def create_app() -> Flask:
                     item_id=equipment_item_id,
                     values=equipment_values,
                 )
+                response = ordinary_armor_save_response(
+                    campaign, record, saved, user, equipment_item_id, expected_revision,
+                )
+                if response is not None:
+                    return response
                 flash(success_message, "success")
                 return redirect_to_character_mode(campaign_slug, character_slug, anchor=anchor)
             finalize_character_definition_for_write(campaign_slug, record.definition)
@@ -6410,8 +6627,7 @@ def create_app() -> Flask:
                 character_slug=character_slug,
             )
         if has_session_mode_access(campaign_slug, character_slug):
-            return url_for(
-                "campaign_session_character_view",
+            return url_for("campaign_play_view", view="character",
                 campaign_slug=campaign_slug,
                 character=character_slug,
             )
@@ -6589,6 +6805,7 @@ def create_app() -> Flask:
 
         g.pop("character_vitals_committed_result", None)
         g.pop("character_resource_committed_result", None)
+        g.pop("character_resource_delta_basis", None)
         g.pop("character_inventory_committed_result", None)
         try:
             outcome = execute_character_session_mutation(
@@ -6662,9 +6879,15 @@ def create_app() -> Flask:
                 response.headers["Cache-Control"] = "private, no-store"
                 return response
             resource_commit = g.pop("character_resource_committed_result", None)
+            resource_basis = g.pop("character_resource_delta_basis", None)
+            if (outcome.kind == "success" and resource_commit is not None and resource_basis is not None
+                    and not invalidate_live_views and resource_commit[2] is saved is resource_basis[0]):
+                delta_response = ordinary_resource_save_response(saved, resource_commit, resource_basis[1], user)
+                if delta_response is not None:
+                    return delta_response
             if (outcome.kind == "success" and request.endpoint == "character_session_resource"
                     and invalidate_live_views is False
-                    and request.headers.get("X-Character-Save-Ack") == "resource-v1"
+                    and request.headers.get("X-Character-Save-Ack") in {"resource-v1", "resource-v2"}
                     and request.form.get("mode") == "read" and request.form.get("page") == "quick"
                     and request.values.get("mode", "").strip().lower() == "read"
                     and request.values.get("page", "").strip().lower() == "quick"
@@ -6825,6 +7048,17 @@ def create_app() -> Flask:
         if user is None:
             abort(403)
 
+        def conflict_refresh_href():
+            # Navigation intent only, after native actor/target authorization.
+            # The route owns combatant_id; a submitted target never selects it.
+            if (request.method == "POST"
+                    and request.endpoint == "campaign_combat_character_equipment_state"
+                    and request.form.get("return_view") == "play-character-combat"):
+                return url_for("campaign_play_view", campaign_slug=campaign_slug,
+                               view="character", combatant=combatant_id)
+            return url_for("campaign_combat_character_view", campaign_slug=campaign_slug,
+                           combatant=combatant_id)
+
         mutation_succeeded = False
         mutation_outcome = None
         try:
@@ -6889,11 +7123,7 @@ def create_app() -> Flask:
                 campaign_slug, combatant.character_slug,
                 protected_conflict=True,
                 recovery_draft_names=("is_equipped", "is_attuned", "weapon_wield_mode"),
-                refresh_href=url_for(
-                    "campaign_combat_character_view",
-                    campaign_slug=campaign_slug,
-                    combatant=combatant_id,
-                ),
+                refresh_href=conflict_refresh_href(),
                 recovery_message=message,
                 status_code=409,
                 mutation_outcome="publication-conflict",
@@ -6906,10 +7136,7 @@ def create_app() -> Flask:
                     campaign_slug, combatant.character_slug,
                     show_unprotected=True,
                     recovery_draft_names=("is_equipped", "is_attuned", "weapon_wield_mode"),
-                    refresh_href=url_for(
-                        "campaign_combat_character_view",
-                        campaign_slug=campaign_slug, combatant=combatant_id,
-                    ),
+                    refresh_href=conflict_refresh_href(),
                     status_code=409,
                 )
         except (CharacterEditValidationError, CharacterStateValidationError, ValueError) as exc:
@@ -6931,6 +7158,7 @@ def create_app() -> Flask:
         session_subpage: str = "session",
         session_dm_view: str | None = None,
         panel_scope: str = "full_document",
+        include_character_navigation: bool = True,
     ) -> dict[str, object]:
         campaign = load_campaign_context(campaign_slug)
         session_service = get_campaign_session_service()
@@ -6999,16 +7227,18 @@ def create_app() -> Flask:
         session_dm_live_view_token = _session_live_view_token("dm")
         accessible_session_character_records = (
             list_session_accessible_character_records(campaign_slug)
-            if (
-                build_full_document
-                or (can_manage_session and scoped_dm_view == "tools")
-            )
+            if include_character_navigation
+            and (build_full_document or (can_manage_session and scoped_dm_view == "tools"))
             else []
         )
         show_session_character_tab = bool(accessible_session_character_records)
-        default_session_character_slug = get_default_session_character_slug(
-            campaign_slug,
-            accessible_records=accessible_session_character_records,
+        default_session_character_slug = (
+            get_default_session_character_slug(
+                campaign_slug,
+                accessible_records=accessible_session_character_records,
+            )
+            if include_character_navigation
+            else None
         )
         show_session_dm_passive_scores = bool(
             can_manage_session
@@ -7071,8 +7301,7 @@ def create_app() -> Flask:
             "session_character_panel_loaded": False,
             "show_session_character_tab": show_session_character_tab,
             "session_character_switch_href": (
-                url_for(
-                    "campaign_session_character_view",
+                url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=default_session_character_slug,
                 )
@@ -7080,8 +7309,7 @@ def create_app() -> Flask:
                 else ""
             ),
             "session_character_fragment_href": (
-                url_for(
-                    "campaign_session_character_view",
+                url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=default_session_character_slug,
                     fragment="1",
@@ -7512,8 +7740,7 @@ def create_app() -> Flask:
                     {
                         **card,
                         "is_selected": card_slug == selected_character_slug,
-                        "href": url_for(
-                            "campaign_session_character_view",
+                        "href": url_for("campaign_play_view", view="character",
                             campaign_slug=campaign.slug,
                             character=card_slug,
                         ),
@@ -7613,7 +7840,7 @@ def create_app() -> Flask:
                     def build_session_character_shell_projection() -> dict[str, object]:
                         combined_subpage = ""
                         combined = bool(
-                            request.endpoint == "campaign_session_character_view"
+                            is_play_character_request()
                             and request.method in {"GET", "HEAD"}
                             and request.args.get("manage") != "1"
                             and notes_draft is None and physical_description_draft is None
@@ -7772,8 +7999,7 @@ def create_app() -> Flask:
                             "slug": str(section.get("slug") or ""),
                             "label": str(section.get("label") or ""),
                             "count": int(section.get("count") or 0),
-                            "href": url_for(
-                                "campaign_session_character_view",
+                            "href": url_for("campaign_play_view", view="character",
                                 campaign_slug=campaign.slug,
                                 character=selected_character_slug,
                                 page=section.get("slug"),
@@ -7868,8 +8094,7 @@ def create_app() -> Flask:
                                 "slug": str(section.get("slug") or ""),
                                 "label": str(section.get("label") or ""),
                                 "count": int(section.get("count") or 0),
-                                "href": url_for(
-                                    "campaign_session_character_view",
+                                "href": url_for("campaign_play_view", view="character",
                                     campaign_slug=campaign.slug,
                                     character=selected_character_slug,
                                     page=section.get("slug"),
@@ -7933,21 +8158,18 @@ def create_app() -> Flask:
                     if can_view_full_character_sheet
                     else ""
                 )
-                session_surface_return_url = url_for(
-                    "campaign_session_character_view",
+                session_surface_return_url = url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=selected_character_slug,
                     page=character_subpage,
                 )
-                session_surface_short_rest_url = url_for(
-                    "campaign_session_character_view",
+                session_surface_short_rest_url = url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=selected_character_slug,
                     page=character_subpage,
                     confirm_rest="short",
                 )
-                session_surface_long_rest_url = url_for(
-                    "campaign_session_character_view",
+                session_surface_long_rest_url = url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=selected_character_slug,
                     page=character_subpage,
@@ -8029,8 +8251,7 @@ def create_app() -> Flask:
             "session_subpage": "character",
             "show_session_character_tab": bool(accessible_records),
             "session_character_switch_href": (
-                url_for(
-                    "campaign_session_character_view",
+                url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=selected_character_slug or None,
                     page=character_subpage if selected_character_slug else None,
@@ -8039,8 +8260,7 @@ def create_app() -> Flask:
                 else ""
             ),
             "session_character_fragment_href": (
-                url_for(
-                    "campaign_session_character_view",
+                url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     character=selected_character_slug or None,
                     page=character_subpage if selected_character_slug else None,
@@ -8052,8 +8272,7 @@ def create_app() -> Flask:
             "session_character_cards": session_character_cards,
             "session_character_can_close": bool(can_manage_session and selected_character_slug),
             "session_character_close_href": (
-                url_for(
-                    "campaign_session_character_view",
+                url_for("campaign_play_view", view="character",
                     campaign_slug=campaign.slug,
                     closed="1",
                 )
@@ -8121,14 +8340,14 @@ def create_app() -> Flask:
             physical_description_draft=physical_description_draft,
             background_draft=background_draft,
         )
-        if not can_access_campaign_scope(campaign_slug, "session"):
-            return render_template("session_character_private.html", **context), status_code
+        # The native producer above already preserved drafts, status and current
+        # selection. Decorate it; never issue a second Character read on failure.
         shell_context = build_campaign_session_shell_context(
-            campaign_slug,
-            active_pane="character",
-            character_context=context,
+            campaign_slug, active_pane="character", character_context=context,
         )
-        return render_template("session_character.html", **shell_context), status_code
+        from .session_routes import play_shell_context
+        return render_template("play.html", **play_shell_context(
+            shell_context, pane="character")), status_code
 
     def resolve_combat_character_target(
         tracker_view: dict[str, object],
@@ -8525,8 +8744,7 @@ def create_app() -> Flask:
             and can_access_session_character_surface(campaign_slug, selected_character_slug)
         ):
             combat_session_relationship_available = True
-            combat_session_character_url = url_for(
-                "campaign_session_character_view",
+            combat_session_character_url = url_for("campaign_play_view", view="character",
                 campaign_slug=campaign.slug,
                 character=selected_character_slug,
             )
@@ -8764,7 +8982,7 @@ def create_app() -> Flask:
                         "name": row["combatant"]["name"],
                         "subtitle": row["combatant"]["subtitle"],
                         "href": url_for(
-                            "campaign_combat_view",
+                            "campaign_play_view", view="character",
                             campaign_slug=campaign.slug,
                             combatant=row["combatant_record"].id,
                         ),
@@ -8996,8 +9214,9 @@ def create_app() -> Flask:
                     "name": combatant["name"],
                     "subtitle": combatant["subtitle"],
                     "href": url_for(
-                        "campaign_combat_character_view",
+                        "campaign_play_view",
                         campaign_slug=campaign.slug,
+                        view="character",
                         combatant=row["combatant_record"].id,
                     ),
                     "is_active": selected_combatant_id == row["combatant_record"].id,
@@ -9026,6 +9245,154 @@ def create_app() -> Flask:
             }
         )
         context.update(character_detail_context)
+        return context
+
+    def build_play_combat_character_context(campaign_slug: str):
+        # No origin/surface flag grants rights. Reuse the exact native Combat
+        # target selector, owner/manager and visible-record checks once.
+        if get_current_user() is None or not can_access_campaign_scope(campaign_slug, "combat"):
+            abort(403)
+        if (request.args.get("page", "") not in {"", "overview"}
+                or request.args.get("confirm_rest") or request.args.get("manage")):
+            abort(403)
+        raw_id = request.args.get("combatant", "").strip()
+        try:
+            combatant_id = int(raw_id)
+        except ValueError:
+            abort(403)
+        if combatant_id <= 0:
+            abort(403)
+        if can_manage_campaign_combat(campaign_slug):
+            context = build_campaign_combat_status_context(
+                campaign_slug, selected_combatant_id=combatant_id,
+                strict_selected_combatant=True,
+            )
+            context["combat_character_state_token"] = context["combat_status_state_token"]
+        else:
+            context = build_campaign_combat_character_context(campaign_slug)
+        selected = context.get("selected_combatant") or {}
+        character = context.get("selected_combat_character") or {}
+        native_target = context.get("_selected_combatant_record")
+        slug = str(selected.get("character_slug") or "")
+        if (context.get("selected_combatant_id") != combatant_id or not slug
+                or native_target is None or native_target.id != combatant_id
+                or not native_target.is_player_character or native_target.character_slug != slug
+                or not character or not context.get("can_edit_combat_character_state")
+                or (request.args.get("character", "").strip()
+                    and request.args["character"].strip() != slug)):
+            abort(403)
+        from .play_navigation import PlayCombatCharacterCapability
+        capability = PlayCombatCharacterCapability(slug, combatant_id, get_current_user().id)
+        context.update(
+            play_combat_character=capability,
+            combat_subpage="character", combat_return_view="character",
+            play_character_fragment_url=url_for("campaign_play_view", campaign_slug=campaign_slug,
+                view="character", character=slug, combatant=combatant_id, fragment="1"),
+            # This capability exposes only the existing Combat projection. It
+            # does not borrow Session chooser, Notes, drafts, chat or tools.
+            play_character_canonical_url=url_for("campaign_play_view", campaign_slug=campaign_slug,
+                view="character", character=slug, combatant=combatant_id),
+        )
+        return context
+
+    def build_committed_play_combat_character_context(campaign_slug: str, *, read_character):
+        from dataclasses import replace
+
+        from .auth import get_current_memberships
+        from .campaign_combat_service import build_character_combat_snapshot
+        from .character_source_reads import SourceReadConflict
+        from .play_navigation import PlayCombatCharacterCapability
+
+        if not play_linked_repository_active():
+            raise SourceReadConflict("Linked Character requires the Play campaign observation.")
+        if (request.args.get("page", "") not in {"", "overview"}
+                or request.args.get("confirm_rest") or request.args.get("manage")):
+            abort(403)
+        try:
+            combatant_id = int(request.args.get("combatant", "").strip())
+        except ValueError:
+            abort(403)
+        if combatant_id <= 0:
+            abort(403)
+        requested_slug = request.args.get("character", "").strip()
+        actor = get_current_user()
+        authenticated = get_authenticated_user()
+        auth_store = get_auth_store()
+        if (actor is None or authenticated is None
+                or auth_store.get_user_by_id(authenticated.id) != authenticated
+                or (actor != authenticated and auth_store.get_user_by_id(actor.id) != actor)
+                or auth_store.list_memberships_for_user(actor.id) != get_current_memberships()
+                or not can_access_campaign_scope(campaign_slug, "combat")):
+            abort(403)
+        campaign = load_campaign_context(campaign_slug)
+        manager = can_manage_campaign_combat(campaign_slug)
+        if not supports_combat_tracker(campaign.system):
+            abort(404 if manager else 403)
+        owned_slugs = set() if manager else get_owned_character_slugs(campaign_slug)
+        service = get_campaign_combat_service()
+        # Native lookup treats any positive unmatched ID as absent. SQLite
+        # cannot bind values larger than a signed integer.
+        combatant = (service.get_combatant(campaign_slug, combatant_id)
+                     if combatant_id <= 2**63 - 1 else None)
+        if combatant is None:
+            abort(404 if manager else 403)
+        slug = combatant.character_slug if combatant.is_player_character else ""
+        if (not slug or (requested_slug and requested_slug != slug)
+                or (not manager and slug not in owned_slugs)
+                or (manager and combatant.source_kind not in {"", COMBAT_SOURCE_KIND_CHARACTER})):
+            abort(403)
+        tracker = service.store.get_tracker(campaign_slug)
+        if tracker is None:
+            raise SourceReadConflict("The linked encounter tracker is unavailable.")
+
+        # Broken source/state proof is a conflict, not a historic HP fallback.
+        record, authority = read_character(campaign_slug, slug, linked=True)
+        if record is None:
+            abort(403)
+        historical = False
+        try:
+            seed = build_character_combat_snapshot(record, source_authority=authority)
+        except CampaignCombatValidationError:
+            historical = True
+        else:
+            combatant = replace(
+                combatant, display_name=record.definition.name,
+                initiative_bonus=seed["initiative_bonus"], dexterity_modifier=seed["dexterity_modifier"],
+                current_hp=seed["current_hp"], max_hp=seed["max_hp"], temp_hp=seed["temp_hp"],
+                movement_total=seed["movement_total"],
+                movement_remaining=min(combatant.movement_remaining, seed["movement_total"]),
+            )
+
+        tracker_view = present_combat_tracker(
+            tracker, [combatant],
+            service.list_conditions_by_combatant(campaign_slug, combatant_ids=[combatant_id]),
+            character_records_by_slug={slug: record}, owned_character_slugs=owned_slugs,
+            can_manage_combat=manager, linked_character_observation=(authority, historical),
+        )
+        if tracker.current_combatant_id not in {None, combatant_id}:
+            current_turn = service.get_combatant(campaign_slug, tracker.current_combatant_id)
+            if current_turn is not None:
+                tracker_view.update(current_turn_label=current_turn.display_name, has_current_turn=True)
+        selected = tracker_view["combatants"][0]
+        context = build_combat_character_detail_context(campaign_slug, campaign, record)
+        route_values = dict(campaign_slug=campaign_slug, view="character",
+                            character=slug, combatant=combatant_id)
+        context.update(
+            campaign=campaign,
+            play_combat_character=PlayCombatCharacterCapability(slug, combatant_id, actor.id),
+            combat_subpage="character", combat_return_view="character",
+            combat_tracker=tracker_view, selected_combatant=selected,
+            selected_combatant_id=combatant_id,
+            can_edit_combat_character_state=True, can_edit_combat_equipment_state=True,
+            combat_character_state_token=build_selected_combatant_state_token(tracker_view, selected),
+            combat_live_view_token=build_shared_combat_live_view_token(
+                campaign_slug, "status" if manager else "character",
+                selected_combatant_id=combatant_id, can_manage_combat=manager,
+                owned_character_slugs=owned_slugs, normalize_combat_dm_view=normalize_combat_dm_view,
+            ),
+            play_character_fragment_url=url_for("campaign_play_view", **route_values, fragment="1"),
+            play_character_canonical_url=url_for("campaign_play_view", **route_values),
+        )
         return context
 
     def require_explicit_combat_character_target_access(campaign_slug: str) -> None:
@@ -9116,6 +9483,10 @@ def create_app() -> Flask:
                     campaign,
                     record,
                 )
+            )
+            source_context["combat_status_character_url"] = url_for(
+                "campaign_play_view", campaign_slug=campaign_slug, view="character",
+                character=record.definition.character_slug, combatant=combatant_record.id,
             )
             return source_context
 
@@ -10521,6 +10892,7 @@ def create_app() -> Flask:
             campaign_slug,
             session_subpage=normalized_session_subpage,
             panel_scope=("dm_live" if normalized_session_subpage == "dm" else "full_document"),
+            include_character_navigation=False,
         )
         if live_revision is None:
             live_revision = int(context["session_live_revision"] or 0)
@@ -10855,11 +11227,30 @@ def create_app() -> Flask:
         anchor: str | None = None,
         ignore_requested_combatant_for_dm: bool = False,
         fallback_combatant_id: int | None = None,
+        player_vitals_return: bool = False,
     ):
         def with_mutation_outcome(response):
             if mutation_outcome in {"combatant-revision-conflict", "character-revision-conflict"}:
                 response.headers["X-Live-Mutation-Outcome"] = mutation_outcome
             return response
+
+        # Return intent is considered only AFTER the native mutation path has
+        # performed its own authorization, validation and commit/refusal.
+        if (request.method == "POST"
+                and request.endpoint in {
+                    "campaign_combat_update_vitals",
+                    "campaign_combat_character_resource", "campaign_combat_character_spell_slots",
+                    "campaign_combat_character_flexible_casting", "campaign_combat_character_item_action_use",
+                    "campaign_combat_character_equipment_state", "campaign_combat_character_feature_state",
+                    "campaign_combat_character_divine_avatar_form"}
+                and request.form.get("return_view") == "play-character-combat"):
+            target_id = (request.view_args or {}).get("combatant_id")
+            if type(target_id) is not int:
+                abort(403)
+            return with_mutation_outcome(redirect(url_for("campaign_play_view",
+                campaign_slug=campaign_slug, view="character", combatant=target_id,
+                fragment="1" if is_async_request() and request.form.get("fragment") == "1" else None,
+                _anchor=anchor)))
 
         combat_return_view = normalize_combat_return_view(request.values.get("combat_view", ""))
         combat_dm_view = normalize_combat_dm_view(request.values.get("view", ""))
@@ -10868,6 +11259,31 @@ def create_app() -> Flask:
             if ignore_requested_combatant_for_dm and combat_return_view == "dm"
             else get_requested_combatant_id_from_values() or fallback_combatant_id
         )
+        # Only this native PC branch opts ordinary HTML fallback into Play.
+        # Legacy XHR still needs its original full-workspace payload contract.
+        if (player_vitals_return and request.method == "POST"
+                and request.endpoint == "campaign_combat_update_vitals"
+                and not is_async_request()
+                and "return_view" not in request.values
+                and combat_return_view == "combat"
+                and not can_manage_campaign_combat(campaign_slug)):
+            target_id = (request.view_args or {}).get("combatant_id")
+            if type(target_id) is not int:
+                abort(403)
+            return redirect(url_for("campaign_play_view", campaign_slug=campaign_slug,
+                view="combat", combatant=target_id, _anchor=f"combatant-{target_id}"))
+        if (player_vitals_return and mutation_succeeded and is_async_request()
+                and request.headers.get("X-Play-Combat-Handoff") == "1"
+                and "return_view" not in request.values
+                and combat_return_view == "combat"):
+            target_id = (request.view_args or {}).get("combatant_id")
+            if type(target_id) is not int:
+                abort(403)
+            destination = player_combat_handoff_url(campaign_slug, combatant_id=target_id)
+            if destination is not None:
+                # Keep native flashes queued for the authorized destination GET.
+                # This is a response after the original save/refusal, never a write redirect.
+                return with_mutation_outcome(jsonify(ok=mutation_succeeded, navigation_url=destination))
         if is_async_request():
             if combat_return_view == "dm":
                 return with_mutation_outcome(jsonify(
@@ -11002,8 +11418,11 @@ def create_app() -> Flask:
                 return []
             if request.endpoint in mechanics_impact_browser_endpoints:
                 return []
+            if g.get("committed_play_linked_attempt") and not play_linked_repository_active():
+                # An error document must not start a second campaign observation.
+                return []
             if (
-                request.endpoint == "campaign_session_character_view"
+                is_play_character_request()
                 and request.args.get("fragment") == "1"
             ):
                 return []
@@ -11015,6 +11434,7 @@ def create_app() -> Flask:
         loading_image_url = loading_media_urls[0] if loading_media_urls else None
         return {
             "slugify": slugify,
+            "combat_navigation_href": combat_navigation_href,
             "app_metadata": build_app_metadata(app.config),
             "stylesheet_url": _build_stylesheet_url,
             "static_asset_url": _build_static_asset_url,
@@ -11226,6 +11646,8 @@ def create_app() -> Flask:
     register_session_routes(
         app,
         build_campaign_session_shell_context=build_campaign_session_shell_context,
+        build_play_combat_character_context=build_play_combat_character_context,
+        build_committed_play_combat_character_context=build_committed_play_combat_character_context,
         build_session_live_metadata=build_session_live_metadata,
         build_campaign_session_live_state=build_campaign_session_live_state,
         build_live_json_response=build_live_json_response,
@@ -11510,9 +11932,12 @@ def create_app() -> Flask:
             anchor="dm-content-staged-articles-queue",
         )
 
+    from .prepared_dm_status import bind_renderers as bind_prepared_dm_renderers
+    bind_prepared_dm_renderers(app, build_campaign_combat_dm_live_state, build_live_json_response)
     register_combat_routes(
         app,
         build_campaign_combat_page_context=build_campaign_combat_page_context,
+        player_combat_handoff_url=player_combat_handoff_url,
         redirect_to_campaign_combat_dm=redirect_to_campaign_combat_dm,
         parse_requested_combatant_id=parse_requested_combatant_id,
         build_combat_live_metadata=build_combat_live_metadata,
@@ -12065,6 +12490,7 @@ def create_app() -> Flask:
                 mutation_succeeded=mutation_succeeded,
                 mutation_outcome=mutation_outcome,
                 anchor=f"combatant-{combatant_id}",
+                player_vitals_return=True,
             )
 
         if not can_manage_campaign_combat(campaign_slug):
@@ -12166,13 +12592,7 @@ def create_app() -> Flask:
 
     register_combat_delete_combatant_route(app)
 
-    register_character_routes(
-        app,
-        build_campaign_session_character_page_context=(
-            build_campaign_session_character_page_context
-        ),
-        build_campaign_session_shell_context=build_campaign_session_shell_context,
-    )
+    register_character_routes(app)
 
     register_character_roster_route(
         app,
@@ -13107,4 +13527,6 @@ def create_app() -> Flask:
 
     from .prepared_character_runtime import install as install_prepared_character_runtime
     install_prepared_character_runtime(app)
+    from .campaign_rules_settings import register_routes
+    register_routes(app)
     return app
