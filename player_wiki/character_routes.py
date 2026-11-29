@@ -25,6 +25,21 @@ from .character_read_diagnostics import (
 from .system_policy import CHARACTER_ROUTE_LANE_XIANXIA
 
 
+QUICK_FRAGMENT_HEADER = "X-Character-Read-Fragment"
+QUICK_FRAGMENT_VERSION = "quick-v1"
+
+
+def canonical_quick_read():
+    return (request.endpoint == "character_read_view"
+            and tuple(request.args.items(multi=True)) == (("page", "quick"),))
+
+
+def wants_quick_fragment():
+    return (request.method == "GET" and canonical_quick_read()
+            and request.headers.get("X-Requested-With") == "XMLHttpRequest"
+            and request.headers.get(QUICK_FRAGMENT_HEADER) == QUICK_FRAGMENT_VERSION)
+
+
 @dataclass(frozen=True)
 class CharacterReadRouteDependencies:
     render_character_page: Callable[..., object]
@@ -115,7 +130,13 @@ def character_read_view(campaign_slug: str, character_slug: str):
         response.headers["Cache-Control"] = "no-store"
         return response
     try:
-        return dependencies.render_character_page(campaign_slug, character_slug)
+        rendered = dependencies.render_character_page(campaign_slug, character_slug)
+        if request.method not in {"GET", "HEAD"} or not canonical_quick_read():
+            return rendered
+        response = make_response(rendered)
+        response.vary.add(QUICK_FRAGMENT_HEADER)
+        response.vary.add("X-Requested-With")
+        return response
     finally:
         dependencies.admission.release()
 

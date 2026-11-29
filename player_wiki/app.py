@@ -444,6 +444,9 @@ from .character_xianxia_manual_import_routes import (
     register_character_xianxia_manual_import_route,
 )
 from .character_routes import (
+    QUICK_FRAGMENT_HEADER,
+    QUICK_FRAGMENT_VERSION,
+    wants_quick_fragment,
     register_character_portrait_asset_route,
     register_character_read_route,
     register_character_roster_route,
@@ -6074,9 +6077,17 @@ def create_app() -> Flask:
                             _anchor=f"combatant-{tracked_combatant.id}",
                         )
 
-            with measure_character_read_component("template"):
+            from .systems_service import PhaseCharacterReadSystemsService
+
+            quick_fragment = (
+                wants_quick_fragment() and character_subpage == "quick"
+                and status_code == 200 and can_use_session_mode
+                and type(read_systems_service) is PhaseCharacterReadSystemsService
+            )
+            with measure_character_read_component("template"), quick_fragment_render(quick_fragment):
                 rendered_character_page = render_template(
                     "character_read.html",
+                    character_read_layout="_character_quick_fragment_base.html" if quick_fragment else "base.html",
                     campaign=campaign,
                     character=character,
                     character_subpage=character_subpage,
@@ -6110,7 +6121,23 @@ def create_app() -> Flask:
                     equipment_state_manager=equipment_state_manager,
                     spell_manager=spell_manager,
                 )
+            if quick_fragment:
+                return rendered_character_page, status_code, {
+                    QUICK_FRAGMENT_HEADER: QUICK_FRAGMENT_VERSION,
+                    "Cache-Control": "private, no-store",
+                }
             return rendered_character_page, status_code
+
+    @contextmanager
+    def quick_fragment_render(enabled):
+        if not enabled:
+            yield
+            return
+        g.character_quick_fragment_render = True
+        try:
+            yield
+        finally:
+            g.pop("character_quick_fragment_render", None)
 
     def current_browser_character_owner(campaign_slug, character_slug, user):
         from .auth import AUTH_SESSION_KEY, get_current_session_record
@@ -11410,6 +11437,8 @@ def create_app() -> Flask:
         def _build_loading_media_urls() -> list[str]:
             # Prepared pages do not reconstruct a campaign graph to choose a
             # transient loading-cover image. The current page remains usable.
+            if getattr(g, "character_quick_fragment_render", False):
+                return []
             if getattr(g, "prepared_character_reads", None):
                 return []
             if getattr(g, "prepared_mutation_campaign", None) is not None:

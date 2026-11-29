@@ -2026,7 +2026,8 @@
           queuePaused = true;
           // The receipt proves a past commit, not current read/access authority.
           knownRevision = "";
-          committedSaveRefresh = { intent, revision: receipt.revision };
+          committedSaveRefresh = { intent, revision: receipt.revision,
+            quickFragment: protocol.header === "vitals-v1" };
           // The Inventory write is complete; its separate read remains busy.
           if (intent.inventoryId) form.removeAttribute("aria-busy");
           setInventoryFeedback(intent, "pending");
@@ -2164,12 +2165,16 @@
       const controller = new AbortController();
       let showUnavailableAfterRequest = false;
       let admittedMount = false;
+      const quickFragment = committedSaveRefresh?.quickFragment
+        && targetState.mode === "read" && targetState.page === "quick"
+        && targetState.path === characterPath;
       setSubpageBusy(controller, targetState);
       try {
         const response = await fetch(targetState.href, {
           headers: {
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "text/html",
+            ...(quickFragment ? { "X-Character-Read-Fragment": "quick-v1" } : {}),
           },
           cache: "no-store",
           credentials: "same-origin",
