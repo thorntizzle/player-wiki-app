@@ -14,14 +14,18 @@ from uuid import uuid4
 
 import yaml
 
+from . import committed_source_store as _pair_source_store, pure_observations as _pair_observations
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth_store import serialize_audit_metadata
 from .character_importer import render_character_yaml
 from .character_models import CharacterDefinition, CharacterImportMetadata, CharacterRecord
 from .character_path_safety import validate_character_slug
 from .character_store import CharacterStateConflictError, CharacterStateUnavailableError
-from .committed_publication import CommittedSourceConflict, _reserve, config, current, read_snapshot
+from .committed_publication import (
+    CommittedSourceConflict, _phase_page_function_state, _reserve, config, current, read_snapshot,
+)
 from .committed_source_store import _now, _record_status, _character_system_code
-from .db import get_db
+from .db import _InstrumentedConnection, get_db
 from .system_policy import normalize_system_code
 
 
@@ -960,20 +964,26 @@ def _native_create_grant_source_frame(definition, actor_id):
 def exact_character(campaign_slug: str, character_slug: str, *, connection=None,
                     allow_tombstone: bool = False):
     """Return a digest-checked pair, never a file/cache or half a generation."""
+    source, _, _ = _verified_character_pair(
+        connection or get_db(), campaign_slug, character_slug, allow_tombstone=allow_tombstone,
+    )
+    return source
+
+
+def _verified_character_pair(connection, campaign_slug, character_slug, *, allow_tombstone=False):
     from .committed_source_store import _load_committed_yaml
 
-    connection = connection or get_db()
     _reject_journals(connection, campaign_slug, character_slug)
     row = current(campaign_slug, "character", character_slug,
                   connection=connection, allow_tombstone=allow_tombstone)
     if row is None:
-        return None
+        return None, None, None
     if row["tombstone"]:
         if any(row[key] is not None for key in (
             "primary_bytes", "secondary_bytes", "primary_sha256", "secondary_sha256"
         )):
             raise CommittedSourceConflict("Character tombstone proof is invalid.")
-        return row
+        return row, None, None
     secondary = row["secondary_bytes"]
     if (not isinstance(secondary, bytes) or not secondary or len(secondary) > MAX_PAIR_BYTES
             or _sha(secondary) != row["secondary_sha256"]):
@@ -996,7 +1006,7 @@ def exact_character(campaign_slug: str, character_slug: str, *, connection=None,
             or not isinstance(imported.get("warnings"), list)
             or not all(isinstance(value, str) for value in imported["warnings"])):
         raise CommittedSourceConflict("Committed Character identity failed; manager repair required.")
-    return row
+    return row, definition, imported
 
 
 def portrait_bytes(campaign_slug: str, character_slug: str, *, connection=None):
@@ -1018,6 +1028,10 @@ def _portrait_bytes_in_snapshot(campaign_slug: str, character_slug: str, connect
     if source is None:
         return None
     definition = _load_committed_yaml(source["primary_bytes"])
+    return _verify_character_portrait(connection, campaign_slug, character_slug, source, definition)
+
+
+def _verify_character_portrait(connection, campaign_slug, character_slug, source, definition):
     profile = definition.get("profile") or {}
     if not isinstance(profile, dict):
         raise CommittedSourceConflict("Character portrait metadata is malformed.")
@@ -1047,6 +1061,48 @@ def _portrait_bytes_in_snapshot(campaign_slug: str, character_slug: str, connect
     return ref, bytes(proof["image_bytes"])
 
 
+_PAIR_PARSER_RECIPES = tuple(
+    (module, name, _capture_function_recipe(vars(module)[name]))
+    for module, names in (
+        (_pair_source_store, ("_load_committed_yaml", "_parse_yaml_bytes_uncached",
+                              "_compact_yaml_mapping", "_restore_compact_yaml", "_yaml_atom", "_yaml_codec_current")),
+        (_pair_observations, ("stock_yaml_parser_unchanged",)),
+    )
+    for name in names
+)
+
+_PAIR_LOAD_YAML_TEXT = _pair_observations.load_yaml_text
+_PAIR_LOAD_YAML_TEXT_STATE = _phase_page_function_state(_PAIR_LOAD_YAML_TEXT)
+
+
+def _stock_pair_load_yaml_text():
+    if _pair_observations.load_yaml_text is not _PAIR_LOAD_YAML_TEXT:
+        return False
+    actual = _phase_page_function_state(_PAIR_LOAD_YAML_TEXT)
+    original = _PAIR_LOAD_YAML_TEXT_STATE
+    return (actual is not None and original is not None
+            and actual[0] is original[0] and actual[1] is original[1]
+            and len(actual[2]) == len(original[2]) and len(actual[3]) == len(original[3])
+            and all(key is old_key and value is old_value
+                    for (key, value), (old_key, old_value) in zip(actual[2], original[2]))
+            and all(value is old_value for value, old_value in zip(actual[3], original[3])))
+
+
+def _can_reuse_verified_pair(connection):
+    from flask import has_request_context
+    from .committed_publication import _snapshot_connection_supported
+
+    # Keep the ordinary sequence for custom connections and parsers. Changing
+    # or replacing a YAML callback can make a repeated parse observable.
+    return (has_request_context() and type(connection) is _InstrumentedConnection
+            and _snapshot_connection_supported(connection)
+            and all(_function_recipe_matches(recipe, vars(module).get(name))
+                    for module, name, recipe in _PAIR_PARSER_RECIPES)
+            and _stock_pair_load_yaml_text()
+            and _pair_observations.stock_yaml_parser_unchanged(yaml.safe_load)
+            and _pair_source_store._yaml_codec_current())
+
+
 def load_for_write(repository, campaign_slug: str, character_slug: str) -> CharacterRecord | None:
     from .committed_source_store import _load_committed_yaml
 
@@ -1056,16 +1112,25 @@ def load_for_write(repository, campaign_slug: str, character_slug: str) -> Chara
     if owned:
         connection.execute("BEGIN")
     try:
-        source = exact_character(campaign_slug, character_slug, connection=connection)
+        reuse_pair = _can_reuse_verified_pair(connection)
+        if reuse_pair:
+            source, definition_payload, imported = _verified_character_pair(connection, campaign_slug, character_slug)
+        else:
+            source = exact_character(campaign_slug, character_slug, connection=connection)
         if source is None:
             return None
-        # Verify the current portrait even when the caller changes another field.
-        portrait_bytes(campaign_slug, character_slug, connection=connection)
+        # The lexical read shares only the admitted pair, never the portrait proof.
+        if reuse_pair:
+            _verify_character_portrait(connection, campaign_slug, character_slug, source, definition_payload)
+        else:
+            portrait_bytes(campaign_slug, character_slug, connection=connection)
         _, settings = config(campaign_slug, connection=connection)
-        definition_payload = _load_committed_yaml(source["primary_bytes"])
+        if not reuse_pair:
+            definition_payload = _load_committed_yaml(source["primary_bytes"])
         if _character_system_code(definition_payload) != normalize_system_code(settings.get("system")):
             raise CommittedSourceConflict("Character system and committed campaign settings differ.")
-        imported = _load_committed_yaml(source["secondary_bytes"])
+        if not reuse_pair:
+            imported = _load_committed_yaml(source["secondary_bytes"])
         state = repository.state_store.get_state(campaign_slug, character_slug)
         if state is None:
             raise CharacterStateUnavailableError("Committed Character has no mutable state; manager repair required.")
