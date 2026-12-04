@@ -2805,7 +2805,9 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             proof = combat_read_proof(connection, snapshot, reserved=True)
         with proof:
             if snapshot is not None and active():
-                return reuse_combat_character_projection(current, build_authority)
+                return reuse_combat_character_projection(
+                    current, build_authority, source_is_native=play_combat_poll_sources_native,
+                )
             return build_authority()
 
 
@@ -2881,8 +2883,23 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 raise ValueError("Character numeric authority changed. Refresh before saving.")
             return value
 
-        authority = build_authority() if linked else reuse_combat_character_projection(record, build_authority)
+        authority = build_authority() if linked else reuse_combat_character_projection(
+            record, build_authority, source_is_native=play_combat_poll_sources_native,
+        )
         return record, authority
+
+    play_combat_pair_body = load_play_combat_character_pair.__code__
+
+    def play_combat_poll_sources_native(connection):
+        from .committed_character_publication import _can_reuse_verified_pair
+
+        return (app.extensions.get("_play_combat_poll_sources_native") is play_combat_poll_sources_native
+                and app.extensions.get("_play_combat_character_read_pair") is load_play_combat_character_pair
+                and load_play_combat_character_pair.__code__ is play_combat_pair_body
+                and native_play_combat_character_inputs(
+                    connection, app.extensions["character_repository"], app.extensions["character_state_service"])
+                and native_play_combat_campaign_repository()
+                and _can_reuse_verified_pair(connection))
 
     def present_assignment_read(record, *, campaign=None):
         """Finish a current read phase before exposing assignment display data."""
@@ -2929,18 +2946,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     )
     app.extensions["_native_checked_hp_authority_recipe"] = checked_hp_recipe
     app.extensions["_play_combat_character_read_pair"] = load_play_combat_character_pair
-    play_combat_pair_body = load_play_combat_character_pair.__code__
-
-    def play_combat_poll_sources_native(connection):
-        from .committed_character_publication import _can_reuse_verified_pair
-
-        return (app.extensions.get("_play_combat_character_read_pair") is load_play_combat_character_pair
-                and load_play_combat_character_pair.__code__ is play_combat_pair_body
-                and native_play_combat_character_inputs(
-                    connection, app.extensions["character_repository"], app.extensions["character_state_service"])
-                and native_play_combat_campaign_repository()
-                and _can_reuse_verified_pair(connection))
-
     app.extensions["_play_combat_poll_sources_native"] = play_combat_poll_sources_native
     character_publication_coordinator.numeric_authority_provider = (
         lambda prior_record, candidate_definition, prospective_state=None: prospective_character_numeric_authority(

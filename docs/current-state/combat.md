@@ -175,6 +175,10 @@ Last updated: 2026-11-29
   epochs, the Character baseline epoch, and the
   activation marker all match. This path verifies the installed
   invalidation schema. Otherwise reuse requires the same database version.
+  A stock poll that cannot confirm the database version while pinning its
+  read can still use a completed native Character projection when its
+  scoped inputs match. The board receipt and newly calculated projections require
+  database-version proof before they can enter the cache.
   The committed Advance response and its player polls share this cache.
   For Play Advance, the reserved writer can reuse a completed projection
   after proving the same current inputs. A cache miss recomputes the

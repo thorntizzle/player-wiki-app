@@ -153,9 +153,11 @@ _PLAY_POLL_CACHE_RECIPES = tuple(
 
 def native_play_poll_cache(cache):
     """Require the stock observer, numeric producers, and receipt storage."""
+    cache_class = vars(CombatObservationCache)
     return (type(cache) is CombatObservationCache
+            and not {"__getattribute__", "__getattr__", "path"} & cache_class.keys()
             and all(name not in vars(cache)
-                    and _function_recipe_matches(recipe, vars(CombatObservationCache).get(name))
+                    and _function_recipe_matches(recipe, cache_class.get(name))
                     for name, recipe in _PLAY_POLL_CACHE_RECIPES))
 
 

@@ -92,14 +92,16 @@ class _ReconstructionSourceSnapshot(_ReadSnapshotOwner):
 
 class _CombatReadProof(_ReadSnapshotOwner):
     __slots__ = (
-        "verified", "settings", "systems_revisions", "systems_entries", "snapshot", "page_basis", "reserved",
+        "verified", "settings", "systems_revisions", "systems_entries", "observation", "snapshot",
+        "page_basis", "reserved",
     )
 
     def __init__(self, connection, snapshot, *, reserved):
         super().__init__(connection)
         self.verified = False
         self.reserved = reserved
-        self.snapshot = snapshot
+        self.observation = snapshot
+        self.snapshot = None
         self.settings = {}
         self.systems_revisions = {}
         self.systems_entries = {}
@@ -182,10 +184,10 @@ def reconstruction_snapshot_systems_identities(campaign_slug):
     return owner.systems_identities
 
 
-def reuse_combat_character_projection(record, build):
+def reuse_combat_character_projection(record, build, *, source_is_native):
     """Use a detached projection for proved current sources in this transaction."""
     proof = _combat_read_proof.get()
-    if (proof is None or not proof.verified or proof.snapshot is None
+    if (proof is None or not proof.verified or proof.observation is None
             or not proof.current(get_db())):
         return build()
     if request.method not in {"GET", "HEAD"}:
@@ -193,7 +195,10 @@ def reuse_combat_character_projection(record, build):
 
         if request.endpoint != "campaign_combat_advance_turn" or not is_play_combat_board_action():
             return build()
-    cache, before = proof.snapshot
+    cache, before = proof.observation
+    if proof.snapshot is None and (proof.reserved or request.endpoint != "campaign_play_combat_reference"
+            or request.args.get("poll") != "1"):
+        return build()
     campaign_slug = record.definition.campaign_slug
     character_slug = record.definition.character_slug
     key = (campaign_slug, character_slug, record.committed_revision, record.state_record.revision)
@@ -202,17 +207,18 @@ def reuse_combat_character_projection(record, build):
         "campaign_play_view", "campaign_play_combat_reference", "campaign_combat_advance_turn",
     }:
         from .character_combat_facts import has_native_rules_basis
-        from .combat_observation_cache import combat_character_input_version
+        from .combat_observation_cache import combat_character_input_version, native_play_poll_cache
 
-        # Rules overrides can change independently of the Character source
-        # epochs. Only native calculations can use those epochs across writes.
-        if has_native_rules_basis(proof.connection, campaign_slug):
+        # Scoped projections require the stock cache and producer under native
+        # Rules. Configured producers can still use the database-version cache.
+        if (native_play_poll_cache(cache) and source_is_native(proof.connection)
+                and has_native_rules_basis(proof.connection, campaign_slug)):
             input_version = combat_character_input_version(proof.connection, campaign_slug, character_slug)
 
-    if proof.reserved:
-        # A reserved writer can only consume an already completed read result
-        # when its full source proof matches. It never publishes a calculation
-        # from uncommitted inputs or falls back to a database-version hit.
+    if proof.reserved or proof.snapshot is None:
+        # A reserved writer or a poll without a matching database version can
+        # only consume a completed projection with matching scoped inputs.
+        # Neither case can publish a projection or reuse a database-version hit.
         saved = cache.find(before, key, input_version) if input_version is not None else None
         return saved if saved is not None else build()
 
@@ -495,12 +501,12 @@ def active(connection=None) -> bool:
                 raise CommittedSourceConflict("Committed source activation proof is inconsistent; repair required.")
             if proof is not None and proof.current(connection):
                 proof.verified = True
-                if proof.snapshot is not None:
+                if proof.observation is not None:
                     # Check once, immediately after the first positive database read.
                     # Later commits cannot change this invocation's pinned snapshot.
-                    cache, before = proof.snapshot
-                    if cache.observe() is not before:
-                        proof.snapshot = None
+                    cache, before = proof.observation
+                    if cache.observe() is before:
+                        proof.snapshot = proof.observation
             return True
         finally:
             if owned:
