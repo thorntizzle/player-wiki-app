@@ -13,16 +13,21 @@ def _avatar_refusal(stage, **details):
 
 
 from .character_catalog_operations import native_catalog, catalog_index, catalog_rows, catalog_field
+from .character_adjustments import effective_recoverable_max_hp
 from .character_read_foundation import build_read_spell_catalog, read_enabled_spell_entries
 
 
 from copy import deepcopy
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from typing import Any
 from uuid import uuid4
+
+from flask import has_request_context, request
 
 from .campaign_item_mechanics import (
     campaign_item_mechanics_is_approved,
@@ -72,7 +77,7 @@ _ITEM_EFFECT_FIELDS = frozenset({
 })
 _FEATURE_EFFECT_FIELDS = frozenset({
     "campaign_option", "spell_manager", "spell_source_authorization",
-    "additional_spells", "spell_support", "mechanic_effects", "modeled_effects",
+    "additional_spells", "spell_support", "mechanic_effects", "modeled_effects", "feat_stat_effects",
 })
 from .character_numeric_presentation import NATIVE_BASELINE_FIELDS
 
@@ -188,8 +193,57 @@ def native_advancement_input_target(kind: str, path: str, metric: str) -> bool:
     }) or (kind, path, metric) == ("field", "stats.proficiency_bonus", "final")
 
 
+def _ordinary_native_baseline_context(definition, profile, context, systems_service):
+    """Bind the actual attained source rows used by ordinary native inputs."""
+    owners = {}
+    refs = [row.get(name) for row in profile_class_rows(profile) for name in ("systems_ref", "subclass_ref")]
+    refs.extend(row.get("systems_ref") for row in definition.features if isinstance(row, dict))
+    for ref in refs:
+        if not isinstance(ref, dict) or not ref:
+            continue
+        kind, key = _source_identity({"systems_ref": ref})
+        if not key:
+            return None
+        owner_key = (kind, key)
+        if owner_key not in owners:
+            row = _current_systems_entry(definition.campaign_slug, kind, key, systems_service)
+            if row is None or type(row.metadata) is not dict:
+                return None
+            owners[owner_key] = row
+        row = owners[owner_key]
+        if any(_text(ref.get(field)) and _text(ref[field]) != _text(getattr(row, field, ""))
+               for field in ("entry_key", "slug", "source_id", "entry_type", "title", "library_slug")):
+            return None
+    return {key: value for key, value in context.items() if key != "systems_revision"} | {
+        "basis_version": "ordinary-native-inputs-v2",
+        "campaign": definition.campaign_slug,
+        "ruleset": definition.system,
+        "linked_current_owners": [
+            {"kind": kind, "key": key, "entry_key": row.entry_key, "source_id": row.source_id,
+             "entry_type": row.entry_type, "library": row.library_slug, "title": row.title,
+             "metadata": row.metadata, "body": row.body}
+            for (kind, key), row in sorted(owners.items())
+        ],
+    }
+
+
+def _descriptive_editor_feature_ids(features):
+    """Identify unique, unlinked Advanced Editor descriptions with no numeric inputs."""
+    counts = Counter(_text(row.get("id")) for row in features if isinstance(row, dict))
+    descriptive_fields = {
+        "id", "name", "category", "source", "description_markdown", "activation_type",
+        "mechanics_suppressed", "authority_status",
+    }
+    return {_text(row["id"]) for row in features if (
+        isinstance(row, dict) and row.get("category") == "custom_feature"
+        and row.get("source") == "Campaign" and row.get("activation_type") == "passive"
+        and _text(row.get("id")) and counts[_text(row["id"])] == 1
+        and set(row) <= descriptive_fields
+    )}
+
+
 def _native_baseline_bases(definition, state, *, systems_service, statuses,
-                           verified_class_rows, source_snapshot_digest, pages, feature_composition=None):
+                           verified_class_rows, source_snapshot_digest, pages, feature_composition=None, verified_actions=()):
     """Bind native producer attestations to current owners and target inputs.
 
     These digests grant nothing without an independently confirmed create or
@@ -198,34 +252,41 @@ def _native_baseline_bases(definition, state, *, systems_service, statuses,
     active_items = {row.get("id") for row in definition.equipment_catalog
                     if isinstance(row, dict) and row.get("is_equipped")}
     reconstructed = isinstance(dict(definition.source or {}).get("native_reconstruction_choices"), dict)
+    descriptive_ids = set() if reconstructed else _descriptive_editor_feature_ids(definition.features)
+    features = [row for row in definition.features
+                if not (isinstance(row, dict) and _text(row.get("id")) in descriptive_ids)]
     if (dict(definition.source or {}).get("source_type") != "native_character_builder"
             or not source_snapshot_digest
             or any(row.status != VERIFIED for row in statuses if row.kind != "item"
-                   and not (row.kind == "feature" and (reconstructed or row.status == REPLACED
-                       and feature_composition is not None and feature_composition.matches_definition(definition)
-                       and row.instance_id in feature_composition.replaced_ids)))
+                   and not (row.kind == "feature" and (
+                       reconstructed
+                       or (row.instance_id in descriptive_ids and row.reason == "exact source link missing")
+                       or (row.status == REPLACED and feature_composition is not None
+                           and feature_composition.matches_definition(definition)
+                           and row.instance_id in feature_composition.replaced_ids)
+                   )))
             or {row.get("row_id") for row in profile_class_rows(definition.profile)}
                != set(verified_class_rows)):
-        return {}
+        return {}, {}
     profile = dict(definition.profile or {})
     sources = []
     for subject, types in (("species", {"race", "subrace"}), ("background", {"background"})):
         ref = profile.get(f"{subject}_ref")
         if not isinstance(ref, dict) or not ref or profile.get(f"{subject}_page_ref"):
-            return {}
+            return {}, {}
         kind, key = _source_identity({"systems_ref": ref})
         entry = _current_systems_entry(definition.campaign_slug, kind, key, systems_service)
         if (entry is None or entry.entry_type not in types
                 or any(ref.get(field) and ref[field] != getattr(entry, field, None)
                        for field in ("entry_key", "slug", "source_id", "entry_type", "title", "library_slug"))):
-            return {}
+            return {}, {}
         sources.append({"ref": ref, "metadata": entry.metadata, "body": entry.body})
     # Builder/read facades carry different cache-subset decorations. Their
     # durable Systems revision is the same semantic source identity.
     revision_loader = getattr(systems_service, "get_durable_revision", None)
     revision = revision_loader() if callable(revision_loader) else None
     if not isinstance(revision, str) or not revision:
-        return {}
+        return {}, {}
     linked_pages = {_source_identity(row)[1] for row in definition.features
                     if isinstance(row, dict) and _source_identity(row)[0] == "page"}
     page_inputs = [{
@@ -239,7 +300,7 @@ def _native_baseline_bases(definition, state, *, systems_service, statuses,
     } for ref in sorted(linked_pages) for record in pages.get(ref, [])]
     context = {"systems_revision": revision, "sources": sources,
                "classes": profile.get("classes"),
-               "features": definition.features, "pages": page_inputs,
+               "features": features, "pages": page_inputs,
                "ability_inputs": dict(definition.stats or {}).get("ability_inputs")}
     if definition.source.get("native_feature_proficiency_choices"):
         context["feature_proficiency_acquisitions"] = deepcopy(definition.source["native_feature_proficiency_choices"])
@@ -267,6 +328,18 @@ def _native_baseline_bases(definition, state, *, systems_service, statuses,
             owners[ref["entry_key"]] = ({"metadata": entry.metadata, "body": entry.body}
                                         if entry is not None else None)
         context["linked_current_owners"] = owners
+    scoped = None if reconstructed else _ordinary_native_baseline_context(
+        definition, profile, context, systems_service)
+    prior_bases = {}
+    for witness in verified_actions if scoped is not None else ():
+        if not isinstance(witness, dict):
+            continue
+        marker = witness.get("authorization")
+        digest = witness.get("source_basis_digest")
+        if (isinstance(marker, dict) and marker.get("provenance") in {"native_creation", "native_level_up"}
+                and type(marker.get("target_id")) is str and type(digest) is str):
+            prior_bases.setdefault(marker["target_id"], set()).add(digest)
+
     item_inputs = []
     for row in definition.equipment_catalog:
         if not isinstance(row, dict):
@@ -287,7 +360,7 @@ def _native_baseline_bases(definition, state, *, systems_service, statuses,
         "stats.passive_investigation": {"int"},
         "stats.carrying_capacity": {"str"}, "stats.push_drag_lift": {"str"},
     }
-    result = {}
+    result, legacy = {}, {}
     for (kind, path, metric), value in numeric_target_values(definition, state).items():
         if parent_language_invalid and kind == "proficiency" and path.startswith("proficiencies.languages."):
             continue
@@ -314,9 +387,23 @@ def _native_baseline_bases(definition, state, *, systems_service, statuses,
                 selected = {row.get("id") for row in inputs["equipment"]}
                 inputs["equipment_sources"] = {row.get("id"): current for row, current in item_inputs
                                                if row.get("id") in selected}
-        result[path] = numeric_value_digest({"inputs": inputs, "kind": kind,
-                                            "path": path, "value": value})
-    return result
+        target = {"kind": kind, "path": path, "value": value}
+        if scoped is None:
+            result[path] = numeric_value_digest({"inputs": inputs, **target})
+            continue
+        current_inputs = dict(scoped)
+        if kind == "field":
+            current_inputs["equipment"] = inputs["equipment"]
+            selected = {row.get("id") for row in inputs["equipment"]}
+            current_inputs["equipment_sources"] = {row.get("id"): current for row, current in item_inputs
+                                                   if row.get("id") in selected}
+        current_basis = numeric_value_digest({"inputs": current_inputs, **target})
+        result[path] = current_basis
+        if prior_bases.get(path, set()) - {current_basis}:
+            old_basis = numeric_value_digest({"inputs": inputs, **target})
+            if old_basis in prior_bases[path]:
+                legacy[path] = old_basis
+    return result, legacy
 
 
 def _field(value: Any, key: str) -> Any:
@@ -338,7 +425,7 @@ def _canonical(value: Any) -> str:
 
 
 def _numeric_witness_identity(witness: dict[str, Any]) -> str:
-    from .character_source_repair import NativeAggregateWitness, NativeSpellChoiceDecision
+    from .character_source_repair import NativeAggregateWitness, NativeSpellChoiceDecision, NativeFormulaOrigin
     from .character_spell_reconstruction import NativeSpellReconstructionFact
     from .character_language_electives import NativeElectiveDecision, PendingElectiveOutcome
     from .character_external_proficiencies import ExternalProficiencyCustody, PendingExternalProficiency
@@ -351,6 +438,8 @@ def _numeric_witness_identity(witness: dict[str, Any]) -> str:
             "elective_decision_origin": witness.origin})
     if type(witness) is NativeSpellChoiceDecision:
         return _canonical({"witness": dict(witness), "spell_choice_origin": witness.origin})
+    if type(witness) is NativeFormulaOrigin:
+        return _canonical({"witness": dict(witness), "spell_formula_origin": witness.origin})
     if type(witness) is NativeSpellReconstructionFact:
         return _canonical({"witness": dict(witness), "spell_reconstruction_origin": witness.origin})
     return _canonical({"witness": dict(witness), "native_aggregate_origin": witness.origin}
@@ -468,6 +557,13 @@ def _current_payload(
             # never arbitrary mechanics copied from its parent metadata.
             return {}, ""
         metadata = deepcopy(dict(getattr(entry, "metadata", {}) or {}))
+        if kind == "feature":
+            from .character_feat_mechanics import FEAT_STAT_EFFECTS, feat_stat_effects, matches_feat_source
+            metadata.pop(FEAT_STAT_EFFECTS, None)
+            if expected_feature is not None and entry_type == "feat":
+                effects = feat_stat_effects(entry)
+                if effects and matches_feat_source(expected_feature, entry):
+                    metadata[FEAT_STAT_EFFECTS] = effects
         if is_campaign_item_mechanics_metadata(metadata) and not campaign_item_mechanics_is_approved(metadata):
             return None, "source needs review"
         return metadata, ""
@@ -656,12 +752,12 @@ def _plain_numeric_witness_data(witnesses):
     """Check exact envelopes and bound data before any recursive comparison."""
     if type(witnesses) is not tuple or len(witnesses) > 32768:
         return False
-    from .character_source_repair import NativeAggregateWitness, NativeSpellChoiceDecision
+    from .character_source_repair import NativeAggregateWitness, NativeSpellChoiceDecision, NativeFormulaOrigin
     from .character_spell_grants import NativeGrantCustody
     from .character_spell_reconstruction import NativeSpellReconstructionFact
     from .character_language_electives import NativeElectiveDecision, PendingElectiveOutcome
     from .character_external_proficiencies import ExternalProficiencyCustody, PendingExternalProficiency
-    supported = (NativeAggregateWitness, NativeSpellChoiceDecision, NativeGrantCustody,
+    supported = (NativeAggregateWitness, NativeSpellChoiceDecision, NativeFormulaOrigin, NativeGrantCustody,
                  NativeSpellReconstructionFact, NativeElectiveDecision, PendingElectiveOutcome,
                  ExternalProficiencyCustody, PendingExternalProficiency)
     data = []
@@ -893,10 +989,21 @@ class EffectiveStatus:
     raw: Any
     effective: Any | None
     reason: str
+    unpenalized_max_hp: int | None = None
 
     @property
     def is_effective(self) -> bool:
         return self.status in {VERIFIED, MANUAL} and self.effective is not None
+
+
+def _with_recoverable_hp_penalty(status: EffectiveStatus, stats: dict[str, Any]) -> EffectiveStatus:
+    maximum = status.effective
+    if not status.is_effective or type(maximum) is not int:
+        return status
+    adjusted = effective_recoverable_max_hp(stats, maximum)
+    if adjusted == maximum:
+        return status
+    return replace(status, effective=adjusted, unpenalized_max_hp=maximum)
 
 
 def _require_modifier_retention_rows(definition, history):
@@ -968,6 +1075,62 @@ class _ModifierHistoryRetention:
     _issuer: object = field(repr=False, compare=False)
 
 
+def _build_authority_row_index(rows, row_type):
+    numeric = row_type is EffectiveStatus
+    grants = row_type is AuthorityGrant
+    preferred = CONFLICT if numeric else NEEDS_ATTENTION
+    index = {}
+    for row in rows:
+        if type(row) is not row_type:
+            return None
+        if numeric:
+            if type(row.path) is not str:
+                return None
+            key = row.path
+        else:
+            if type(row.kind) is not str or type(row.instance_id) is not str:
+                return None
+            key = (row.kind, row.instance_id)
+        if grants:
+            index.setdefault(key, []).append(row)
+            continue
+        if type(row.status) is not str:
+            return None
+        original = index.get(key)
+        if original is None or (row.status == preferred and original.status != preferred):
+            index[key] = row
+    return index
+
+
+_PREPARATION_ROW_INDEXES = ContextVar("cpw.preparation_authority_row_indexes", default=None)
+
+
+@contextmanager
+def preparation_authority_row_indexes():
+    """Hold derived numeric row selections for one compiler source snapshot."""
+    token = _PREPARATION_ROW_INDEXES.set({})
+    try:
+        yield
+    finally:
+        _PREPARATION_ROW_INDEXES.reset(token)
+
+
+def _authority_rows_index(rows, row_type):
+    if type(rows) is not tuple or len(rows) < 2:
+        return None
+    if has_request_context():
+        cache = request.environ.setdefault("cpw.character_authority_row_indexes", {})
+    else:
+        cache = _PREPARATION_ROW_INDEXES.get() if row_type is EffectiveStatus else None
+        if cache is None:
+            return None
+    # Keep the actual tuple alive so its identity cannot be recycled in this scope.
+    key = (row_type, id(rows))
+    if key not in cache:
+        cache[key] = (rows, _build_authority_row_index(rows, row_type))
+    return cache[key][1]
+
+
 @dataclass(frozen=True, slots=True)
 class SourceAuthority:
     definition_digest: str
@@ -1015,6 +1178,7 @@ class SourceAuthority:
     passive_member_frames: tuple[str, ...] = ()
     tracker_associations: tuple[dict[str, Any], ...] = ()
     modifier_history_retention: _ModifierHistoryRetention | None = None
+    retained_page_feature_bases: tuple[tuple[str, str], ...] = ()
 
     def _numeric_context(self, input_definition, input_state, *, formula_scope="current"):
         """Ephemeral raw-input ownership and per-output temporary dependencies."""
@@ -1155,14 +1319,20 @@ class SourceAuthority:
 
     @property
     def identity(self) -> str:
-        return hashlib.sha256(_canonical({
+        return self._identity_with_snapshot(self.source_snapshot_digest)
+
+    def _identity_with_snapshot(self, source_snapshot_digest: str) -> str:
+        return hashlib.sha256(_canonical(self._identity_payload(source_snapshot_digest)).encode("utf-8")).hexdigest()
+
+    def _identity_payload(self, source_snapshot_digest: str) -> dict[str, Any]:
+        return {
             "definition": self.definition_digest,
             **({"original_definition": self.original_definition_digest}
                 if self.original_definition_digest and self.original_definition_digest != self.definition_digest
                     and self.native_choice_ledger_json else {}),
             "state": self.state_digest,
             "state_revision": self.state_revision,
-            "source_snapshot": self.source_snapshot_digest,
+            "source_snapshot": source_snapshot_digest,
             "grants": [(grant.grant_id, grant.payload_json) for grant in self.grants],
             "statuses": [(row.kind, row.instance_id, row.status) for row in self.statuses],
             "manual_actions": self.verified_manual_actions,
@@ -1200,7 +1370,55 @@ class SourceAuthority:
                 "edges": self.native_grant_view.migration_edges},
                 "native_grant_owners": self.native_grant_owners}
                if self.native_grant_view is not None else {}),
-        }).encode("utf-8")).hexdigest()
+        }
+
+    def guided_review_identity(self, pending_page_markers=()) -> str:
+        """Compare qualified facts for a proposal whose exact models are signed separately."""
+        data = self._identity_payload("")
+        for field in ("definition", "original_definition", "source_snapshot"):
+            data.pop(field, None)
+        # Bind the resource and HP hashes that already use exact source
+        # inputs. The legacy aggregate, proficiency, spell and page hashes
+        # can carry a global revision. Their current qualifications are
+        # bound here, and the exact page inputs are bound by the route.
+        data["resource_bases"] = tuple(
+            (target, basis) for target, basis in self.resource_basis_digests
+            if target == "stats.max_hp" or (
+                target.startswith(("resource:", "spell_slot:", "hit_die:"))
+                and not target.startswith("resource:campaign-option-tracker:")
+            )
+        )
+        if pending_page_markers:
+            pending = {
+                _numeric_witness_identity({"authorization": marker, "source_basis_digest": marker["source_basis_digest"]})
+                for marker in pending_page_markers
+            }
+            data["numeric_actions"] = tuple(row for row in self.verified_numeric_actions if row not in pending)
+        data.update(self._current_review_inputs())
+        return numeric_value_digest(data)
+
+    def reconstruction_review_identity(self) -> str:
+        """Compare the current qualified model across Reconstruction requests."""
+        return numeric_value_digest({
+            "qualified_authority": self._identity_with_snapshot(""),
+            **self._current_review_inputs(),
+        })
+
+    def _current_review_inputs(self):
+        return {
+            "status_reasons": [(row.kind, row.instance_id, row.reason) for row in self.statuses],
+            "warnings": self.warnings,
+            "class_rows": sorted(self.verified_class_rows),
+            "source_rows": sorted(self.verified_source_rows),
+            "disputed_source_rows": sorted(self.disputed_source_rows),
+            "inert_page_companions": sorted(self.inert_page_companions),
+            "wizard_rules": self.wizard_rule_context_json,
+            "current_ritual_spells": sorted({
+                owner for _, owner in self.current_spell_keys
+                if owner.startswith("systems:") and owner.removeprefix("systems:") in self.native_ritual_spell_keys
+            }),
+            "native_grant_custody": self.native_grant_custody_confirmed,
+        }
 
     def resource_basis_digest(self, target_id: str) -> str | None:
         return dict(self.resource_basis_digests).get(target_id)
@@ -1284,6 +1502,10 @@ class SourceAuthority:
         return frozenset(grant.grant_id for grant in self.grants)
 
     def field_status(self, path: str) -> EffectiveStatus:
+        index = _authority_rows_index(self.field_statuses, EffectiveStatus) if type(path) is str else None
+        if index is not None:
+            row = index.get(path)
+            return row if row is not None else EffectiveStatus(path, UNKNOWN, None, None, "field_owner_unproven")
         matching = [row for row in self.field_statuses if row.path == path]
         return next((row for row in matching if row.status == CONFLICT),
                     matching[0] if matching else
@@ -1291,6 +1513,10 @@ class SourceAuthority:
 
     def resource_status(self, kind: str, stable_id: str) -> EffectiveStatus:
         path = f"{kind}:{stable_id}"
+        index = _authority_rows_index(self.resource_statuses, EffectiveStatus) if type(path) is str else None
+        if index is not None:
+            row = index.get(path)
+            return row if row is not None else EffectiveStatus(path, UNKNOWN, None, None, "resource_owner_unproven")
         matching = [row for row in self.resource_statuses if row.path == path]
         return next((row for row in matching if row.status == CONFLICT),
                     matching[0] if matching else
@@ -1393,8 +1619,9 @@ class SourceAuthority:
             for path in eligible:
                 expected = recipes.get(path)
                 if expected is not None and stats.get(path.removeprefix("stats.")) == expected:
-                    field_rows[path] = EffectiveStatus(path, VERIFIED, field_rows[path].raw,
+                    status = EffectiveStatus(path, VERIFIED, field_rows[path].raw,
                         expected, "derived_from_qualified_native_recipe")
+                    field_rows[path] = _with_recoverable_hp_penalty(status, stats) if path == "stats.max_hp" else status
         return tuple(field_rows.values())
 
     def bind_projected_numbers(self, definition: CharacterDefinition, *,
@@ -1463,14 +1690,22 @@ class SourceAuthority:
         from .character_read_foundation import read_item_catalog_for_definition, normalize_read_facade
         current, _ = effective_definition(definition, state)
         context = self._numeric_context(definition, state, formula_scope=formula_scope)
+        catalogs = {}
+        from .committed_publication import reconstruction_snapshot_systems_identities
+        if item_catalog is None and reconstruction_snapshot_systems_identities(definition.campaign_slug) is not None:
+            from .character_read_foundation import reconstruction_derivation_catalogs
+            catalogs = reconstruction_derivation_catalogs(
+                current, systems_service, campaign_page_records, read_item_catalog_for_definition,
+                normalizer=normalize_definition_to_native_model, read_facade=normalize_read_facade,
+            )
         catalog = read_item_catalog_for_definition(
-            current, item_catalog=item_catalog, systems_service=systems_service,
+            current, item_catalog=catalogs.pop("item_catalog", item_catalog), systems_service=systems_service,
             campaign_page_records=campaign_page_records,
         )
         projected = normalize_read_facade(
             normalize_definition_to_native_model, current, mode="effective", source_authority=self, item_catalog=catalog,
             systems_service=systems_service, campaign_page_records=campaign_page_records,
-            transient_effects=context["effects"],
+            transient_effects=context["effects"], **catalogs,
         )
         return self.bind_projected_numbers(
             projected, item_catalog=catalog, systems_service=systems_service,
@@ -1496,157 +1731,11 @@ class SourceAuthority:
     def suppress_unknown_numbers(self, definition: CharacterDefinition, *,
                                  item_catalog: dict[str, Any] | None = None,
                                  _avatar_display_candidate: bool = False) -> CharacterDefinition:
-        """Return a read-only effective sheet with disputed arithmetic withheld.
+        """Project a read-only sheet from the qualified numeric facts."""
+        from .character_authority_projection import suppress_unknown_numbers
 
-        This runs after the legacy normalizer has built its internal formula
-        candidate. Its candidate numbers are never exposed as effective when
-        an input owner is unknown. Historical values remain on the raw record
-        and in this snapshot's status.raw for manager/table reference.
-        """
-        payload = deepcopy(definition.to_dict())
-        stats = dict(payload.get("stats") or {})
-        abilities = dict(stats.get("ability_scores") or {})
-        for key, label in (("str", "strength"), ("dex", "dexterity"),
-                           ("con", "constitution"), ("int", "intelligence"),
-                           ("wis", "wisdom"), ("cha", "charisma")):
-            for alias in (key, label):
-                if alias not in abilities:
-                    continue
-                row = dict(abilities.get(alias) or {})
-                for metric in ("score", "modifier", "save_bonus"):
-                    status = self.field_status(f"stats.ability_scores.{key}.{metric}")
-                    if (_avatar_display_candidate and status.is_effective
-                            and status.reason in {"baseline_authorized", "derived_from_authorized_score",
-                                                  "derived_from_authorized_inputs"}):
-                        # Explicit arithmetic candidate for a qualified Avatar
-                        # display, never a replacement numeric authority.
-                        continue
-                    if status.reason == "baseline_authorized" and status.is_effective:
-                        row[metric] = deepcopy(status.effective)
-                        continue
-                    if not status.is_effective:
-                        row[metric] = None
-                    elif status.reason != "baseline_authorized":
-                        row[metric] = deepcopy(status.effective)
-                abilities[alias] = row
-        stats["ability_scores"] = abilities
-        for key in ("proficiency_bonus", "max_hp", "armor_class", "initiative_bonus",
-                    "speed", "passive_perception", "passive_insight",
-                    "passive_investigation", "carrying_capacity", "push_drag_lift"):
-            status = self.field_status(f"stats.{key}")
-            if not status.is_effective:
-                stats[key] = None
-            elif (status.reason != "baseline_authorized" and not (
-                    _avatar_display_candidate
-                    and status.reason == "derived_from_qualified_native_recipe")):
-                stats[key] = deepcopy(status.effective)
-        # Rebuild formatted reminder strings after input qualification; the
-        # historical strings may already contain an unqualified numeric DC.
-        from .character_builder_equipment import _derive_attack_reminder_state_from_character_inputs
-        reminder_definition = self.effective_definition(definition)
-        reminder_scores = {key: (dict(abilities.get(key) or {}).get("score")
-                                if _avatar_display_candidate else
-                                self.field_status(f"stats.ability_scores.{key}.score").effective)
-                           for key in ("str", "dex", "con", "int", "wis", "cha")
-                           if self.field_status(f"stats.ability_scores.{key}.score").is_effective}
-        stats["attack_reminder_state"] = _derive_attack_reminder_state_from_character_inputs(
-            features=reminder_definition.features,
-            equipment_catalog=reminder_definition.equipment_catalog, item_catalog=item_catalog,
-            ability_scores=reminder_scores,
-            proficiency_bonus=self.field_status("stats.proficiency_bonus").effective,
-            source_authority=self,
-        )
-        payload["stats"] = stats
-        for row in list(payload.get("skills") or []):
-            if not isinstance(row, dict):
-                continue
-            name = _text(row.get("name")).casefold()
-            ability = {
-                "athletics": "str", "acrobatics": "dex", "sleight of hand": "dex",
-                "stealth": "dex", "arcana": "int", "history": "int",
-                "investigation": "int", "nature": "int", "religion": "int",
-                "animal handling": "wis", "insight": "wis", "medicine": "wis",
-                "perception": "wis", "survival": "wis", "deception": "cha",
-                "intimidation": "cha", "performance": "cha", "persuasion": "cha",
-            }.get(name)
-            if ability and not self.field_status(f"stats.ability_scores.{ability}.score").is_effective:
-                row["bonus"] = None
-            if self.field_status(f"skills.{name}").status in {UNKNOWN, CONFLICT}:
-                row["authority_status"] = NEEDS_REPAIR
-                row["bonus"] = None
-        proficiencies = dict(payload.get("proficiencies") or {})
-        for kind, entries in proficiencies.items():
-            proficiencies[kind] = [entry for entry in list(entries or [])
-                                   if self.field_status(
-                                       f"proficiencies.{kind}.{_text(entry).casefold()}"
-                                   ).is_effective]
-        automatic_tools = [row.effective for row in self.field_statuses
-                           if row.reason == "automatic_tool_expertise" and row.is_effective]
-        if automatic_tools:
-            proficiencies["tool_expertise"] = list(dict.fromkeys(
-                list(proficiencies.get("tool_expertise") or []) + automatic_tools))
-        payload["proficiencies"] = proficiencies
-        for attack in list(payload.get("attacks") or []):
-            if isinstance(attack, dict) and not self.attack_inputs_effective(attack, definition):
-                attack["authority_status"] = NEEDS_REPAIR
-                attack["mechanics_suppressed"] = True
-                for key in ("attack_bonus", "attack_roll_bonus", "to_hit_bonus",
-                            "damage_bonus", "save_dc", "damage_formula", "damage"):
-                    if key in attack:
-                        attack[key] = None
-        spellcasting = dict(payload.get("spellcasting") or {})
-        manual_records = list(spellcasting.get("manual_authorizations") or [])
-        class_rows = list(spellcasting.get("class_rows") or [])
-        # A summary has no independent row identity. Qualify owned rows first,
-        # then derive the single-class summary from that exact qualified row.
-        for row in [*([] if class_rows else [spellcasting]), *class_rows,
-                    *list(spellcasting.get("source_rows") or [])]:
-            if not isinstance(row, dict):
-                continue
-            for metric in ("spell_attack_bonus", "spell_save_dc"):
-                if metric in row:
-                    row_id = _text(row.get("source_row_id") or row.get("class_row_id"))
-                    independently_manual = bool(row_id and any(
-                        self.manual_authorization(
-                            record, character_slug=definition.character_slug,
-                            target_kind="source_row", target_id=row_id, metric=metric,
-                            definition=definition,
-                        ) for record in manual_records
-                    ))
-                    ability_name = _text(row.get("spellcasting_ability")).casefold()
-                    ability_key = {"strength": "str", "dexterity": "dex",
-                                   "constitution": "con", "intelligence": "int",
-                                   "wisdom": "wis", "charisma": "cha"}.get(ability_name)
-                    raw_provenance = row.get("spell_metric_provenance")
-                    metric_record = raw_provenance.get(metric) if isinstance(raw_provenance, dict) else None
-                    is_formula = isinstance(metric_record, dict) and metric_record.get("kind") == "formula"
-                    family = "source" if row.get("source_row_id") else "class"
-                    formula_safe = bool(
-                        self.formula_metric_verified(family, row_id, metric) and ability_key
-                        and is_formula
-                        and self.field_status("stats.proficiency_bonus").is_effective
-                        and self.field_status(f"stats.ability_scores.{ability_key}.score").is_effective
-                    )
-                    if is_formula and not independently_manual and not formula_safe:
-                        row[metric] = None
-        if class_rows:
-            for metric in ("spell_attack_bonus", "spell_save_dc"):
-                spellcasting[metric] = class_rows[0].get(metric) if len(class_rows) == 1 else None
-        for template in list(payload.get("resource_templates") or []):
-            if not isinstance(template, dict):
-                continue
-            status = self.resource_status("resource", _text(template.get("id")))
-            if not status.is_effective:
-                template["authority_status"] = NEEDS_REPAIR
-                for key in ("max", "initial_current", "reset_on", "reset_to"):
-                    template[key] = None
-            elif (status.reason == "derived_from_current_managed_owner"
-                  and isinstance(status.effective, dict)):
-                template["initial_current"] = status.effective["initial_current"]
-        if self.native_grant_view is not None:
-            spellcasting = self._native_spell_projection(definition, spellcasting)
-        payload["spellcasting"] = spellcasting
-        return CharacterDefinition.from_dict(payload)
+        return suppress_unknown_numbers(self, definition, item_catalog=item_catalog,
+            _avatar_display_candidate=_avatar_display_candidate)
 
     def avatar_scoped_display_numbers(self, candidate, *, input_definition, input_state,
             baseline_authority, kind, allow_scoped_aggregate_downgrade=False, item_catalog=None, systems_service=None,
@@ -1805,6 +1894,11 @@ class SourceAuthority:
         return projected
 
     def status_for(self, kind: str, instance_id: str) -> str:
+        if type(kind) is str and type(instance_id) is str:
+            index = _authority_rows_index(self.statuses, AuthorityStatus)
+            if index is not None:
+                row = index.get((kind, instance_id))
+                return row.status if row is not None else NEEDS_REPAIR
         matching = [row.status for row in self.statuses if row.kind == kind and row.instance_id == instance_id]
         if NEEDS_ATTENTION in matching:
             return NEEDS_ATTENTION
@@ -1822,8 +1916,11 @@ class SourceAuthority:
         result: dict[str, Any] = {}
         if self.status_for(kind, instance_id) != VERIFIED:
             return result
-        for grant in self.grants:
-            if grant.kind != kind or grant.instance_id != instance_id:
+        index = (_authority_rows_index(self.grants, AuthorityGrant)
+                 if type(kind) is str and type(instance_id) is str else None)
+        selected_grants = self.grants if index is None else index.get((kind, instance_id), ())
+        for grant in selected_grants:
+            if index is None and (grant.kind != kind or grant.instance_id != instance_id):
                 continue
             field, value = next(iter(json.loads(grant.payload_json).items()))
             if field in result:
@@ -1987,7 +2084,8 @@ class SourceAuthority:
                 for effect_field in effect_fields:
                     row.pop(effect_field, None)
                 instance_id = _text(row.get("id"))
-                if self.status_for(kind, instance_id) != VERIFIED or kind == "feature" and instance_id in history_ids:
+                status = self.status_for(kind, instance_id)
+                if status != VERIFIED or kind == "feature" and instance_id in history_ids:
                     if kind == "item":
                         row["mechanics_suppressed"] = True
                         row["is_equipped"] = False
@@ -1995,17 +2093,18 @@ class SourceAuthority:
                         row.pop("weapon_wield_mode", None)
                     else:
                         row["mechanics_suppressed"] = True
-                    row["authority_status"] = self.status_for(kind, instance_id)
+                    row["authority_status"] = status
                     approved_rows.append(row)
                     continue
                 if kind == "item":
+                    current_payload = self.approved_payload(kind, instance_id)
                     row["is_equipped"] = instance_id in self.active_item_ids
                     if not row["is_equipped"]:
                         row["is_attuned"] = False
                         row.pop("weapon_wield_mode", None)
                     else:
-                        row.update(self.approved_payload(kind, instance_id))
-                    if "item_capabilities" in self.approved_payload(kind, instance_id):
+                        row.update(current_payload)
+                    if "item_capabilities" in current_payload:
                         from .character_item_capabilities import active_clause
                         owned = [entry for entry in self.item_capability_entries(definition)
                                  if entry["catalog_id"] == instance_id]
@@ -2017,7 +2116,7 @@ class SourceAuthority:
                             row["is_attuned"] = entry["physical"].get("is_attuned") is True
                             casting = entry["capability"].get("casting")
                             if casting is not None and active_clause(entry, casting["activation"]):
-                                row["spell_support"] = deepcopy(self.approved_payload(kind, instance_id).get("spell_support", []))
+                                row["spell_support"] = deepcopy(current_payload.get("spell_support", []))
                         else:
                             row.pop("item_capabilities", None)
                             row.pop("spell_support", None)
@@ -3482,7 +3581,8 @@ def _native_spell_choice_ledger(authority, definition, systems_service, *, state
                 grant.get("class_row_id") == row_id for grant in grants):
             continue
         maximum = None
-        if profile and isinstance(profile.get("slot_progression"), list) and len(profile["slot_progression"]) >= level:
+        slot_table = profile.get("slot_progression")
+        if isinstance(slot_table, list) and (not slot_table or len(slot_table) >= level):
             slots = _spell_slot_progression_for_class_level(cls.title, level, **options)
             if all(type(slot.get("level")) is int and type(slot.get("max_slots")) is int for slot in slots):
                 maximum = max((slot["level"] for slot in slots if slot["max_slots"] > 0), default=0)
@@ -3545,7 +3645,10 @@ def _native_spell_choice_ledger(authority, definition, systems_service, *, state
             # A positive independent feature origin does not establish that a
             # retained raw observation has no ordinary historical obligation.
             ordinary = historical == "active"
-            supported = bool(current and maximum is not None and spell_level <= maximum
+            cantrip_allowed = spell_level == 0 and allowances["cantrip"] is not None
+            leveled_spell_allowed = (type(spell_level) is int and maximum is not None
+                                      and 0 < spell_level <= maximum)
+            supported = bool(current and (cantrip_allowed or leveled_spell_allowed)
                 and authority.numeric_basis_digest(f"spell_choice:{spell_id}") is not None)
             pool = "cantrip" if current and spell_level == 0 else "known" if mode == "known" and current else "spellbook" if mode == "wizard" and current else "prepared" if mode == "prepared" and current else None
             facts = {"known": False, "prepared": False}
@@ -3756,7 +3859,13 @@ def _native_aggregate_feature_rows(authority, retained_definition, effective_fea
     missing/duplicate identity or unresolved linked source cannot acquire effects.
     """
     if not isinstance(retained_definition.source.get("native_reconstruction_choices"), dict):
-        return list(effective_features)
+        descriptive_ids = _descriptive_editor_feature_ids(retained_definition.features)
+        return [row for row in effective_features if not (
+            isinstance(row, dict) and _text(row.get("id")) in descriptive_ids
+            and row.get("mechanics_suppressed") is True
+            and authority.status_for("feature", _text(row.get("id"))) == NEEDS_REPAIR
+            and _source_identity(row) == ("", "")
+        )]
     historical = {status.instance_id for status in authority.statuses if status.kind == "feature"
                   and status.status == VERIFIED and status.reason == "authenticated_history_only"}
     originals = {}
@@ -4002,9 +4111,9 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
     qualify("stats.armor_class", ac_inputs_ready)
     recipe = dict(definition.source.get("native_progression") or {}).get("hp_recipe")
     if isinstance(recipe, dict):
-        hp_owners = [row.get("owner_id") for row in recipe.get("continuing_effects", []) if isinstance(row, dict)]
-        qualify("stats.max_hp", classes_ok and "con" in scores and all(
-            authority.status_for("feature", identity) == VERIFIED for identity in hp_owners))
+        from .character_feat_mechanics import FEAT_STAT_EFFECTS, continuing_feat_hp_matches
+        qualify("stats.max_hp", classes_ok and "con" in scores and continuing_feat_hp_matches(
+            recipe, lambda owner: authority.approved_payload("feature", owner).get(FEAT_STAT_EFFECTS, {})))
     qualify("stats.initiative_bonus", features_ok and initiative_abilities <= scores.keys() and (not initiative_pb or pb_ok))
     speed = _extract_speed_label(species) if species is not None else ""
     import re
@@ -4939,7 +5048,10 @@ def _source_derived_hp_basis(
     recipe_value = dict(source.get("native_progression") or {}).get("hp_recipe")
     hp_owners = {row.get("owner_id") for row in recipe_value.get("continuing_effects", [])
                  if isinstance(row, dict)} if isinstance(recipe_value, dict) else None
+    descriptive_ids = _descriptive_editor_feature_ids(definition.features) if hp_owners is None else set()
     for feature in definition.features:
+        if isinstance(feature, dict) and _text(feature.get("id")) in descriptive_ids:
+            continue
         if hp_owners is not None and isinstance(feature, dict) and feature.get("id") not in hp_owners:
             continue
         if not isinstance(feature, dict) or statuses.get(_text(feature.get("id"))) != VERIFIED:
@@ -4962,12 +5074,18 @@ def _source_derived_hp_basis(
             or type(con_score) is not int):
         return None
     progression = dict(source.get("native_progression") or {})
+    from .character_feat_mechanics import FEAT_STAT_EFFECTS, continuing_feat_hp_matches
+    feat_hp_per_level = sum(row["source"].get(FEAT_STAT_EFFECTS, {}).get("max_hp_per_level", 0)
+                            for row in source_features)
     if progression.get("hp_recipe") is not None:
         from .character_hp_recipe import canonical_recipe, evaluate_recipe
         try:
             if len(class_rows) != 1:
                 return None
             recipe = canonical_recipe(progression["hp_recipe"], faces=_hit_die_faces_for_class_row(class_rows[0]))
+            effects_by_owner = {row["id"]: row["source"].get(FEAT_STAT_EFFECTS, {}) for row in source_features}
+            if not continuing_feat_hp_matches(recipe, lambda owner: effects_by_owner.get(owner, {})):
+                return None
             current_con = dict(dict(definition.stats.get("ability_scores") or {}).get("con") or {}).get("score")
             expected = evaluate_recipe(recipe, progression.get("history", []),
                 level=class_rows[0]["level"], constitution=current_con,
@@ -5002,7 +5120,11 @@ def _source_derived_hp_basis(
         if len(class_rows) != 1:
             return None
         faces = _hit_die_faces_for_class_row(class_rows[0])
-        if baseline_hp != max(1, faces + (con_score - 10) // 2) or current_hp != baseline_hp:
+        fixed_bonus = con.get("fixed_bonus", 0)
+        if type(fixed_bonus) is not int:
+            return None
+        birth_con = max(0, min(con_score + fixed_bonus, 20)) if feat_hp_per_level and fixed_bonus else con_score
+        if baseline_hp != max(1, faces + (birth_con - 10) // 2) + feat_hp_per_level or current_hp != baseline_hp:
             return None
     else:
         calculated = baseline_hp
@@ -5012,8 +5134,10 @@ def _source_derived_hp_basis(
                     or event.get("to_level") != index + 1
                     or event.get("target_level") != index + 1
                     or type(event.get("hp_gain")) is not int or event["hp_gain"] < 1
-                    or type(event.get("max_hp_delta")) is not int
-                    or event["max_hp_delta"] < event["hp_gain"]):
+                    or type(event.get("max_hp_delta")) is not int):
+                return None
+            max_delta = event["hp_gain"] + feat_hp_per_level * (index + 1)
+            if not event["hp_gain"] <= event["max_hp_delta"] <= max_delta:
                 return None
             row_id = _text(event.get("class_row_id"))
             matching = [row for row in class_rows if _text(row.get("row_id")) == row_id]
@@ -5029,11 +5153,11 @@ def _source_derived_hp_basis(
     })
 
 
-def _source_derived_formula_bases(
+def _source_derived_formula_frames(
     definition: CharacterDefinition, *, systems_service: Any,
     verified_class_rows: frozenset[str], verified_source_rows: frozenset[str],
     grants: tuple[AuthorityGrant, ...], source_snapshot_digest: str,
-) -> dict[str, str]:
+) -> dict[str, dict[str, Any]]:
     """Offer a basis for native issuance only when current class math is exact."""
     from .character_builder_derivation import _spellcasting_ability_name_for_class
 
@@ -5052,7 +5176,7 @@ def _source_derived_formula_bases(
         return {}
     labels = {"Strength": "str", "Dexterity": "dex", "Constitution": "con",
               "Intelligence": "int", "Wisdom": "wis", "Charisma": "cha"}
-    bases: dict[str, str] = {}
+    frames: dict[str, dict[str, Any]] = {}
     for spell_row in spell_rows:
         row_id = _text(spell_row.get("class_row_id"))
         profile = profile_by_id.get(row_id)
@@ -5098,7 +5222,12 @@ def _source_derived_formula_bases(
                 basis.pop("source_snapshot")
                 if subclass is not None:
                     basis["subclass_source"] = {"entry_key": subclass.entry_key, "metadata": subclass.metadata, "body": subclass.body}
-            bases[target_id] = numeric_value_digest(basis)
+            frames[target_id] = basis
+    source_rows = list(dict(definition.spellcasting or {}).get("source_rows") or [])
+    source_ids = [_text(row.get("source_row_id")) for row in source_rows if isinstance(row, dict)]
+    if (len(source_rows) != len(source_ids) or len(source_ids) != len(set(source_ids))
+            or not any(row_id in verified_source_rows for row_id in source_ids)):
+        return frames
     from .item_spell_support import parse_item_spell_support
     from .character_builder_spells import _resolve_item_spell_selector
 
@@ -5154,10 +5283,6 @@ def _source_derived_formula_bases(
                         item_proofs.setdefault(record.source_row_id, []).append((record, grant))
         else:
             visit(payload, grant)
-    source_rows = list(dict(definition.spellcasting or {}).get("source_rows") or [])
-    source_ids = [_text(row.get("source_row_id")) for row in source_rows if isinstance(row, dict)]
-    if len(source_rows) != len(source_ids) or len(source_ids) != len(set(source_ids)):
-        return bases
     for spell_row in source_rows:
         row_id = _text(spell_row.get("source_row_id"))
         proofs = list({(ability, grant.grant_id): (ability, grant)
@@ -5246,22 +5371,70 @@ def _source_derived_formula_bases(
             )
             if isinstance(definition.source.get("native_reconstruction_choices"), dict):
                 basis_payload.pop("source_snapshot")
-            bases[target_id] = numeric_value_digest(basis_payload)
-    return bases
+            frames[target_id] = basis_payload
+    return frames
 
 
-def _page_feature_resource_bases(
-    definition: CharacterDefinition, *, pages: dict[str, list[Any]],
-    feature_statuses: tuple[AuthorityStatus, ...], source_snapshot_digest: str,
+def _source_derived_formula_bases(
+    definition: CharacterDefinition, *, systems_service: Any,
+    verified_class_rows: frozenset[str], verified_source_rows: frozenset[str],
+    grants: tuple[AuthorityGrant, ...], source_snapshot_digest: str,
 ) -> dict[str, str]:
+    """Keep the original digest API for reconstructed formula preparation."""
+    return {target: numeric_value_digest(frame) for target, frame in
+            _source_derived_formula_frames(definition, systems_service=systems_service,
+                verified_class_rows=verified_class_rows, verified_source_rows=verified_source_rows,
+                grants=grants, source_snapshot_digest=source_snapshot_digest).items()}
+
+
+def _current_formula_basis(frame):
+    if "source_snapshot" not in frame:
+        return numeric_value_digest(frame)
+    local = {key: value for key, value in frame.items() if key != "source_snapshot"}
+    return numeric_value_digest({"version": "ordinary-spell-formula-v2", **local})
+
+
+def _retained_formula_source_matches(definition, marker, frame, witnesses):
+    from .character_source_repair import NativeFormulaOrigin, _sha256_hex
+    if frame is None or "source_snapshot" not in frame:
+        return False
+    matching = [w for w in witnesses if type(w) is NativeFormulaOrigin
+                and w.get("formula_authorization") == marker]
+    inputs = set()
+    for witness in matching:
+        origin = getattr(witness, "origin", None)
+        basis, snapshot = witness.get("formula_basis"), witness.get("source_snapshot_digest")
+        if (type(origin) is not tuple or len(origin) != 6
+                or origin[:2] != (definition.campaign_slug, definition.character_slug)
+                or any(type(value) is not int or value < 1 for value in origin[2:4])
+                or not _sha256_hex(origin[4]) or not _sha256_hex(basis) or not _sha256_hex(snapshot)
+                or type(origin[5]) is not tuple or not 1 <= len(origin[5]) <= 512
+                or any(type(alias) is not tuple or len(alias) != 2
+                       or type(alias[0]) is not int or alias[0] < 1 or not _sha256_hex(alias[1])
+                       for alias in origin[5])):
+            return False
+        inputs.add((basis, snapshot))
+    if len(inputs) != 1:
+        return False
+    basis, snapshot = next(iter(inputs))
+    return (any(type(w) is dict and w.get("authorization") == marker
+                and w.get("source_basis_digest") == basis and w.get("transition_proof") is None
+                for w in witnesses)
+            and numeric_value_digest({**frame, "source_snapshot": snapshot}) == basis)
+
+
+
+def _page_feature_resource_inputs(
+    definition: CharacterDefinition, *, pages: dict[str, list[Any]],
+    feature_statuses: tuple[AuthorityStatus, ...],
+) -> dict[str, dict[str, Any]]:
     """Recompute an exact tracker from one currently visible committed page."""
     from .character_builder_features import _build_campaign_option_tracker_template
     from .character_builder_static_bundle import _campaign_page_option_allowed_for_linked_field
+    from .character_campaign_options import campaign_page_option_with_historical_spell_flags
     from .character_update_adapters import _campaign_option_is_choice_bearing, _definition_total_level
 
-    result: dict[str, str] = {}
-    if not source_snapshot_digest:
-        return result
+    result = {}
     features = [row for row in definition.features if isinstance(row, dict)]
     templates = [row for row in definition.resource_templates if isinstance(row, dict)]
     for template in templates:
@@ -5292,28 +5465,89 @@ def _page_feature_resource_bases(
         if (not isinstance(option, dict) or _campaign_option_is_choice_bearing(option)
                 or not _campaign_page_option_allowed_for_linked_field(
                     record, field_kind="campaign_page_feature", campaign_option=option,
-                ) or _canonical(feature.get("campaign_option")) != _canonical(option)):
+                ) or (_text(feature.get("activation_type")) or "passive") != option["activation_type"]):
             continue
+        saved_option = _canonical(feature.get("campaign_option"))
+        if saved_option != _canonical(option):
+            option = campaign_page_option_with_historical_spell_flags(record, option)
+            if saved_option != _canonical(option):
+                continue
         expected = _build_campaign_option_tracker_template(
             feature, display_order=int(template.get("display_order") or 0),
             current_level=_definition_total_level(definition.to_dict()),
         )
-        if (not isinstance(expected, dict) or expected.get("id") != tracker_id
-                or any(template.get(key) != value for key, value in expected.items())):
+        if not isinstance(expected, dict) or expected.get("id") != tracker_id:
+            continue
+        # The builder stores activation on the feature, not its tracker.
+        if "activation_type" not in template:
+            expected.pop("activation_type", None)
+        if any(template.get(key) != value for key, value in expected.items()):
             continue
         if sum(1 for row in feature_statuses if row.kind == "feature"
                and row.instance_id == feature_id and row.status == VERIFIED) != 1:
             continue
-        basis = {
-            "source_snapshot": source_snapshot_digest,
+        result[f"resource:{tracker_id}"] = {
             "page_ref": page_ref, "page_revision": revision,
             "feature_id": feature_id, "feature": feature,
             "template": template, "approved_option": option,
         }
-        if isinstance(definition.source.get("native_reconstruction_choices"), dict):
-            basis.pop("source_snapshot")
-        result[f"resource:{tracker_id}"] = numeric_value_digest(basis)
     return result
+
+
+def _page_feature_input_digests(definition, inputs, source_snapshot_digest):
+    if isinstance(definition.source.get("native_reconstruction_choices"), dict):
+        return {target: numeric_value_digest(payload) for target, payload in inputs.items()}
+    return {
+        target: numeric_value_digest({**payload, "source_snapshot": source_snapshot_digest})
+        for target, payload in inputs.items()
+    }
+
+
+def _page_feature_resource_bases(definition, *, pages, feature_statuses, source_snapshot_digest):
+    if not source_snapshot_digest:
+        return {}
+    inputs = _page_feature_resource_inputs(definition, pages=pages, feature_statuses=feature_statuses)
+    return _page_feature_input_digests(definition, inputs, source_snapshot_digest)
+
+
+def _retained_page_feature_bases(definition, inputs, actions, source_snapshot_digest, phase):
+    """Recompute each confirmed legacy basis using its original Systems epoch."""
+    if not inputs or isinstance(definition.source.get("native_reconstruction_choices"), dict):
+        return {}
+    from .character_source_repair import _sha256_hex
+
+    exact = {}
+    for marker in definition.source.get("source_authorizations") or ():
+        if not isinstance(marker, dict) or marker.get("provenance") != "page_feature_update":
+            continue
+        target = marker.get("target_id")
+        snapshot = marker.get("source_snapshot_digest")
+        if (type(target) is not str or target not in inputs
+                or not _sha256_hex(snapshot) or snapshot == source_snapshot_digest
+                or type(marker.get("config_revision")) is not int):
+            continue
+        payload = inputs[target]
+        if (marker.get("feature_id") != payload["feature_id"]
+                or marker.get("page_ref") != payload["page_ref"]
+                or marker.get("page_revision") != payload["page_revision"]):
+            continue
+        basis = numeric_value_digest({**payload, "source_snapshot": snapshot})
+        if marker.get("source_basis_digest") == basis and any(
+            isinstance(witness, dict) and witness.get("transition_proof") is None
+            and witness.get("source_basis_digest") == basis and witness.get("authorization") == marker
+            for witness in actions
+        ):
+            exact[target] = (basis, marker["config_revision"])
+    if not exact:
+        return {}
+    if phase is not None:
+        revision = phase.fact_value("config", 0, "revision")
+    else:
+        from flask import has_app_context
+        from .committed_publication import current
+        source = current(definition.campaign_slug, "config") if has_app_context() else None
+        revision = source["revision"] if source is not None else None
+    return {target: basis for target, (basis, prior_config) in exact.items() if prior_config == revision}
 
 
 def with_pending_page_feature_witnesses(
@@ -5350,8 +5584,10 @@ def with_pending_page_feature_witnesses(
     from .character_source_repair import load_verified_numeric_actions
     trusted = (*load_verified_numeric_actions(definition.campaign_slug,
                                               definition.character_slug), *actions)
-    fields, resources = _numeric_statuses(definition, state, trusted, bases,
-                                          authority.source_snapshot_digest)
+    fields, resources = _numeric_statuses(
+        definition, state, trusted, bases, authority.source_snapshot_digest,
+        retained_page_feature_bases=dict(authority.retained_page_feature_bases),
+    )
     return replace(authority, field_statuses=fields, resource_statuses=resources,
                    verified_numeric_actions=tuple(_numeric_witness_identity(row) for row in trusted))
 
@@ -5361,6 +5597,9 @@ def _numeric_statuses(
     verified_actions: tuple[Any, ...],
     resource_basis_digests: dict[str, str] | None = None,
     source_snapshot_digest: str = "",
+    *,
+    retained_page_feature_bases: dict[str, str] | None = None,
+    legacy_native_bases: dict[str, str] | None = None,
 ) -> tuple[tuple[EffectiveStatus, ...], tuple[EffectiveStatus, ...]]:
     """Classify legacy numeric owners before any normalizer uses saved totals.
 
@@ -5434,17 +5673,28 @@ def _numeric_statuses(
                                       and native_advancement_input_target(kind, path, metric)))
                 and matches[0].get("provenance") in {"native_level_up", "native_creation", "page_feature_update", "native_reconstruction", "native_requalification", "native_elective_decision", "native_external_proficiency"}):
             basis = resource_bases.get(path)
+            marker = matches[0]
+            retained_basis = (retained_page_feature_bases or {}).get(path)
+            legacy_basis = (legacy_native_bases or {}).get(path)
             trusted_witnesses = tuple(
                 witness.get("authorization") for witness in verified_actions
-                if isinstance(witness, dict) and witness.get("source_basis_digest") == basis
-                and basis is not None
+                if isinstance(witness, dict) and (
+                    (basis is not None and witness.get("source_basis_digest") == basis
+                     and (marker.get("provenance") != "page_feature_update"
+                          or marker.get("source_basis_digest") == basis
+                          or witness.get("transition_proof") is not None))
+                    or (legacy_basis is not None and marker.get("provenance") in {"native_creation", "native_level_up"}
+                        and witness.get("source_basis_digest") == legacy_basis
+                        and witness.get("authorization") == marker)
+                    or (retained_basis is not None and marker.get("provenance") == "page_feature_update"
+                        and marker.get("source_basis_digest") == retained_basis
+                        and witness.get("source_basis_digest") == retained_basis
+                        and witness.get("transition_proof") is None and witness.get("authorization") == marker)
+                )
                 and _transition_matches(witness, kind, path, metric,
                                         target_values.get((kind, path, metric)),
                                         owner_digest(kind, path, metric),
                                         source_snapshot_digest)
-                and (matches[0].get("provenance") != "page_feature_update"
-                     or matches[0].get("source_basis_digest") == basis
-                     or witness.get("transition_proof") is not None)
             )
             if matches[0].get("provenance") == "page_feature_update":
                 owners = [row for row in definition.features if isinstance(row, dict)
@@ -5485,8 +5735,8 @@ def _numeric_statuses(
                 "speed", "passive_perception", "passive_insight",
                 "passive_investigation", "carrying_capacity", "push_drag_lift"):
         path = f"stats.{key}"
-        fields.append(decide(path, "field", "final", stats.get(key),
-                             "aggregate_owner_unproven"))
+        status = decide(path, "field", "final", stats.get(key), "aggregate_owner_unproven")
+        fields.append(_with_recoverable_hp_penalty(status, stats) if key == "max_hp" else status)
     skill_counts: dict[str, int] = {}
     for row in list(definition.skills or []):
         if isinstance(row, dict) and _text(row.get("name")):
@@ -5611,10 +5861,10 @@ def _current_native_input_bases(
     prospective_spell_checkpoint, warnings,
 ):
     """Resolve the current native input bases used by numeric witnesses."""
-    native_bases = _native_baseline_bases(
+    native_bases, legacy_native_bases = _native_baseline_bases(
         definition, state, systems_service=systems_service, statuses=statuses,
         verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
-        pages=pages, feature_composition=composition,
+        pages=pages, feature_composition=composition, verified_actions=verified_numeric_actions,
     )
     current_inputs = None
     if isinstance(definition.source.get("native_reconstruction_choices"), dict):
@@ -5637,10 +5887,50 @@ def _current_native_input_bases(
                 statuses=statuses, elective_witnesses=verified_numeric_actions, _current_inputs=current_inputs))
     from .character_external_proficiencies import source_bases as external_proficiency_bases
     try:
-        native_bases.update(external_proficiency_bases(definition, verified_numeric_actions))
+        external_bases = external_proficiency_bases(definition, verified_numeric_actions)
+        native_bases.update(external_bases)
+        for path in external_bases:
+            legacy_native_bases.pop(path, None)
     except ValueError:
         warnings.append(("external_proficiency_unconfirmed", "An acquired proficiency needs manager review."))
-    return native_bases, current_inputs
+    return native_bases, current_inputs, legacy_native_bases
+
+
+def source_authority_snapshot_digest(
+    campaign_slug: str, systems_service: Any, campaign_page_records: list[Any] | None,
+) -> str:
+    """Read the source epoch used by authority qualification."""
+    return _source_snapshot_digest(campaign_slug, systems_service, _eligible_page_records(campaign_page_records))
+
+
+def _source_snapshot_digest(campaign_slug: str, systems_service: Any, pages: dict[str, list[Any]]) -> str:
+    revision_loader = getattr(systems_service, "get_builder_static_revision_for_character_read", None)
+    if not callable(revision_loader):
+        revision_loader = getattr(systems_service, "get_builder_static_revision", None)
+    systems_revision = (
+        revision_loader(campaign_slug, entry_types=(
+            "class", "classfeature", "feat", "feature", "item", "optionalfeature",
+            "spell", "subclassfeature",
+        )) if callable(revision_loader) else None
+    )
+    page_snapshot = [
+        {
+            "ref": ref,
+            "section": _field(_field(record, "page"), "section"),
+            "published": _field(_field(record, "page"), "published"),
+            "reveal_after_session": _field(_field(record, "page"), "reveal_after_session"),
+            "updated_at": _text(_field(record, "updated_at")),
+            "committed_revision": _field(_field(record, "page"), "committed_revision"),
+            "metadata": _field(record, "metadata"),
+        }
+        for ref, records in pages.items() for record in records
+    ]
+    if any(not row["updated_at"] for row in page_snapshot):
+        raise ValueError("Campaign page source revision is unavailable")
+    return hashlib.sha256(_canonical({
+        "systems_revision": systems_revision,
+        "pages": sorted(page_snapshot, key=lambda row: (row["ref"], _canonical(row))),
+    }).encode("utf-8")).hexdigest()
 
 
 def build_source_authority(
@@ -5648,6 +5938,7 @@ def build_source_authority(
     systems_service: Any, campaign_page_records: list[Any] | None,
     verified_manual_actions: tuple[Any, ...] = (),
     verified_numeric_actions: tuple[Any, ...] = (),
+    pending_page_feature_actions: tuple[dict[str, Any], ...] = (),
     state_revision: int | None = None,
     prospective_spell_checkpoint: Any | None = None,
     _canonical_phase_pages: bool = False,
@@ -5673,36 +5964,13 @@ def build_source_authority(
             campaign_page_records = actual_pages
     if not is_dnd_5e_system(definition.system):
         raise ValueError("SourceAuthority applies only to DND-5E projections")
+    confirmed_numeric_actions = verified_numeric_actions
+    if pending_page_feature_actions:
+        verified_numeric_actions = (*confirmed_numeric_actions, *pending_page_feature_actions)
     payload = definition.to_dict()
     digest = hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
     pages = _eligible_page_records(campaign_page_records)
-    revision_loader = getattr(systems_service, "get_builder_static_revision_for_character_read", None)
-    if not callable(revision_loader):
-        revision_loader = getattr(systems_service, "get_builder_static_revision", None)
-    systems_revision = (
-        revision_loader(definition.campaign_slug, entry_types=(
-            "class", "classfeature", "feat", "feature", "item", "optionalfeature",
-            "spell", "subclassfeature",
-        )) if callable(revision_loader) else None
-    )
-    page_snapshot = [
-        {
-            "ref": ref,
-            "section": _field(_field(record, "page"), "section"),
-            "published": _field(_field(record, "page"), "published"),
-            "reveal_after_session": _field(_field(record, "page"), "reveal_after_session"),
-            "updated_at": _text(_field(record, "updated_at")),
-            "committed_revision": _field(_field(record, "page"), "committed_revision"),
-            "metadata": _field(record, "metadata"),
-        }
-        for ref, records in pages.items() for record in records
-    ]
-    if any(not row["updated_at"] for row in page_snapshot):
-        raise ValueError("Campaign page source revision is unavailable")
-    source_snapshot_digest = hashlib.sha256(_canonical({
-        "systems_revision": systems_revision,
-        "pages": sorted(page_snapshot, key=lambda row: (row["ref"], _canonical(row))),
-    }).encode("utf-8")).hexdigest()
+    source_snapshot_digest = _source_snapshot_digest(definition.campaign_slug, systems_service, pages)
     grants: list[AuthorityGrant] = []
     statuses: list[AuthorityStatus] = []
     warnings: list[tuple[str, str]] = []
@@ -5731,12 +5999,16 @@ def build_source_authority(
             if isinstance(ref, dict) and ref.get("entry_type") in {"background", "race", "subrace"}:
                 key = (ref.get("entry_key"), feature.get("name"))
                 companion_claims[key] = companion_claims.get(key, 0) + 1
-    from .character_equipment_activation import analyze_activation
+    from .character_equipment_activation import analyze_activation, inventory_row_has_item
     activation_analysis = analyze_activation(definition, state)
     exact_activation_indices = {row["index"] for row in activation_analysis["rows"]
         if row["source"] == "sqlite" and row["status"] == "exact"}
     current_activation_rows = {row["id"]: row["state"] for row in activation_analysis["rows"]
         if row["source"] == "sqlite" and row["status"] == "exact"}
+    requested_active_item_ids = frozenset(
+        item_id for item_id, row in current_activation_rows.items()
+        if inventory_row_has_item(row) and row.get("is_equipped") is True
+    )
     for index, class_row in enumerate(profile_class_rows(definition.profile), start=1):
         row_id = _text(class_row.get("row_id")) or f"class-row-{index}"
         source_kind, source_key = _source_identity(class_row)
@@ -5814,7 +6086,7 @@ def build_source_authority(
                         exact_spell = _current_systems_entry(definition.campaign_slug, "systems", casting["spell_entry_key"], systems_service)
                         from .item_spell_support import parse_item_spell_support
                         from .character_builder_spells import _resolve_item_spell_selector
-                        records = parse_item_spell_support(current.get("spell_support", []), strict=True).records
+                        records = parse_item_spell_support(current.get("spell_support", [])).records
                         enabled = getattr(systems_service, "list_enabled_entries_for_campaign", None)
                         resolved = _resolve_item_spell_selector(records[0].spell_selector, {"entries":
                             enabled(definition.campaign_slug, entry_type="spell") if callable(enabled) else []})
@@ -5839,8 +6111,11 @@ def build_source_authority(
                     current, reason = None, "historical association requires current owner and custody"
                 current_feature_payloads[instance_id] = deepcopy(current) if current is not None and not reason else None
             physical_activation = current_activation_rows.get(instance_id, {}) if kind == "item" else {}
-            active = kind != "item" or (physical_activation.get("is_equipped") is True
-                                       and not raw.get("mechanics_suppressed"))
+            active = kind != "item" or (
+                inventory_row_has_item(physical_activation)
+                and physical_activation.get("is_equipped") is True
+                and not raw.get("mechanics_suppressed")
+            )
             if current is not None and kind == "item":
                 from .character_builder_equipment import _metadata_requires_attunement
                 if (_metadata_requires_attunement(current.get("attunement"))
@@ -5923,7 +6198,7 @@ def build_source_authority(
         statuses.extend(status for status, _, _ in _current_spell_source_links(definition, systems_service, pages))
         if any(status.status != VERIFIED for status in statuses):
             return None
-        native_bases, _ = _current_native_input_bases(
+        native_bases, _, legacy_native_bases = _current_native_input_bases(
             definition, state, systems_service=systems_service, statuses=statuses,
             verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
             pages=pages, composition=composition, state_revision=state_revision,
@@ -5932,6 +6207,7 @@ def build_source_authority(
         )
         fields, _ = _numeric_statuses(
             definition, state, verified_numeric_actions, native_bases, source_snapshot_digest,
+            legacy_native_bases=legacy_native_bases,
         )
         return SourceAuthority(
             digest, numeric_value_digest(state), state_revision, (), tuple(statuses), tuple(warnings), (),
@@ -5939,9 +6215,7 @@ def build_source_authority(
             field_statuses=tuple(row for row in fields if row.path == "stats.armor_class"
                                  or row.path.startswith("stats.ability_scores.") and row.path.endswith(".score")),
             active_item_ids=frozenset(active_item_ids), source_snapshot_digest=source_snapshot_digest,
-            requested_active_item_ids=frozenset(
-                item_id for item_id, row in current_activation_rows.items() if row.get("is_equipped") is True
-            ),
+            requested_active_item_ids=requested_active_item_ids,
             unqualified_native_aggregate_adjustments=_unqualified_native_aggregate_adjustments(definition.stats),
             feature_composition=composition,
         )
@@ -6025,7 +6299,7 @@ def build_source_authority(
         source_owners.keys() - disputed_rows - (item_source_ids - verified_item_spell_rows)
     )
     witnesses = tuple(_canonical(witness) for witness in verified_manual_actions if isinstance(witness, dict))
-    native_bases, current_inputs = _current_native_input_bases(
+    native_bases, current_inputs, legacy_native_bases = _current_native_input_bases(
         definition, state, systems_service=systems_service, statuses=statuses,
         verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
         pages=pages, composition=composition, state_revision=state_revision,
@@ -6034,6 +6308,7 @@ def build_source_authority(
     )
     preliminary_fields, _ = _numeric_statuses(
         definition, state, verified_numeric_actions, native_bases, source_snapshot_digest,
+        legacy_native_bases=legacy_native_bases,
     )
     resource_bases = _source_derived_resource_bases(
         definition, systems_service=systems_service, pages=pages,
@@ -6041,10 +6316,11 @@ def build_source_authority(
         feature_statuses=tuple(statuses), field_statuses=preliminary_fields,
         feature_composition=composition, armor_selectors=armor_branches, tracker_bindings=tracker_bindings,
     )
-    resource_bases.update(_page_feature_resource_bases(
-        definition, pages=pages, feature_statuses=tuple(statuses),
-        source_snapshot_digest=source_snapshot_digest,
-    ))
+    page_inputs = _page_feature_resource_inputs(definition, pages=pages, feature_statuses=tuple(statuses))
+    resource_bases.update(_page_feature_input_digests(definition, page_inputs, source_snapshot_digest))
+    retained_page_bases = _retained_page_feature_bases(
+        definition, page_inputs, confirmed_numeric_actions, source_snapshot_digest, phase,
+    )
     hp_args = dict(systems_service=systems_service, pages=pages,
         verified_class_rows=frozenset(verified_class_rows), feature_statuses=tuple(statuses))
     if current_inputs is not None and current_inputs.reuse_hp:
@@ -6052,12 +6328,13 @@ def build_source_authority(
     hp_basis = _source_derived_hp_basis(definition, **hp_args)
     if hp_basis is not None:
         resource_bases["stats.max_hp"] = hp_basis
-    resource_bases.update(_source_derived_formula_bases(
+    formula_frames = _source_derived_formula_frames(
         definition, systems_service=systems_service,
         verified_class_rows=frozenset(verified_class_rows),
         verified_source_rows=verified_source_rows, grants=clean_grants,
         source_snapshot_digest=source_snapshot_digest,
-    ))
+    )
+    resource_bases.update({target: _current_formula_basis(frame) for target, frame in formula_frames.items()})
     reconstruction_roles = _spell_reconstruction_roles(definition, verified_numeric_actions, prospective_spell_checkpoint)
     choice_frames = _source_derived_spell_choice_frames(
         definition, systems_service=systems_service, pages=pages,
@@ -6070,70 +6347,13 @@ def build_source_authority(
     resource_bases.update(native_bases)
     field_statuses, resource_statuses = _numeric_statuses(
         definition, state, verified_numeric_actions, resource_bases,
-        source_snapshot_digest,
+        source_snapshot_digest, retained_page_feature_bases=retained_page_bases,
+        legacy_native_bases=legacy_native_bases,
     )
-    class_rows = profile_class_rows(definition.profile)
-    class_ids = [_text(row.get("row_id")) for row in class_rows]
-    pb_derivation_valid = (class_ids and all(class_ids) and len(class_ids) == len(set(class_ids))
-            and set(class_ids) == verified_class_rows
-            and all(type(row.get("level")) is int and row["level"] > 0 for row in class_rows))
-    if pb_derivation_valid:
-        total_level = sum(row["level"] for row in class_rows)
-        expected_pb = 2 + (total_level - 1) // 4
-        if dict(definition.stats or {}).get("proficiency_bonus") == expected_pb:
-            field_statuses = tuple(
-                EffectiveStatus(row.path, VERIFIED, row.raw, expected_pb,
-                                "derived_from_current_class_level")
-                if row.path == "stats.proficiency_bonus" and row.status != CONFLICT else row
-                for row in field_statuses
-            )
-        else:
-            pb_derivation_valid = False
-    if not pb_derivation_valid:
-        field_statuses = tuple(
-            EffectiveStatus(row.path, UNKNOWN, row.raw, None,
-                            "proficiency_formula_owner_unproven")
-            if row.path == "stats.proficiency_bonus" and row.status not in {MANUAL, CONFLICT} else row
-            for row in field_statuses
-        )
-    from .character_builder import (_extract_class_weapon_proficiencies,
-                                    _extract_multiclass_gained_weapon_proficiencies)
-    native_weapon_grants: set[str] = set()
-    for index, class_row in enumerate(class_rows):
-        row_id = _text(class_row.get("row_id"))
-        if row_id not in verified_class_rows:
-            continue
-        source_kind, source_key = _source_identity(class_row)
-        entry = _current_systems_entry(definition.campaign_slug, source_kind, source_key, systems_service)
-        if entry is None or _text(getattr(entry, "entry_type", "")) != "class":
-            continue
-        values = (_extract_class_weapon_proficiencies(entry) if index == 0
-                  else _extract_multiclass_gained_weapon_proficiencies(entry))
-        native_weapon_grants.update(_text(value).casefold() for value in values if _text(value))
-    if native_weapon_grants:
-        field_statuses = tuple(
-            EffectiveStatus(row.path, VERIFIED, row.raw, row.raw,
-                            "derived_from_current_class_weapon_grant")
-            if (row.path.startswith("proficiencies.weapons.")
-                and row.path.removeprefix("proficiencies.weapons.") in native_weapon_grants
-                and row.status == UNKNOWN) else row
-            for row in field_statuses
-        )
-    from .character_builder import validated_background_instrument_names
-    instrument_grants = {
-        _text(name).casefold() for name in validated_background_instrument_names(
-            definition, systems_service, strict=False,
-        )
-    } if systems_service is not None else set()
-    if instrument_grants:
-        field_statuses = tuple(
-            EffectiveStatus(row.path, VERIFIED, row.raw, row.raw,
-                            "derived_from_current_background_instrument_choice")
-            if (row.path.startswith("proficiencies.tools.")
-                and row.path.removeprefix("proficiencies.tools.") in instrument_grants
-                and row.status == UNKNOWN) else row
-            for row in field_statuses
-        )
+    from .character_current_proficiencies import qualify_class_and_background
+    field_statuses = qualify_class_and_background(
+        definition, systems_service, field_statuses, verified_class_rows,
+    )
     formula_targets: set[str] = set()
     spell_choice_targets: set[str] = set()
     retired_choice_targets: set[str] = set()
@@ -6188,9 +6408,13 @@ def build_source_authority(
             continue
         if target_id not in resource_bases:
             continue
-        basis = resource_bases[target_id]
+        bases = {resource_bases[target_id]}
+        formula_frame = formula_frames.get(target_id)
+        if formula_frame is not None and "source_snapshot" in formula_frame:
+            # The original binding remains valid whenever its complete epoch agrees.
+            bases.add(numeric_value_digest(formula_frame))
         trusted = tuple(witness.get("authorization") for witness in verified_numeric_actions
-                        if isinstance(witness, dict) and witness.get("source_basis_digest") == basis
+                        if isinstance(witness, dict) and witness.get("source_basis_digest") in bases
                         and _transition_matches(witness, kind, target_id, metric,
                             raw_value, numeric_target_owner_digest(
                                 definition, state, kind, target_id, metric),
@@ -6200,6 +6424,11 @@ def build_source_authority(
             target_kind=kind, target_id=target_id, metric=metric,
             raw_value=raw_value, verified_actions=trusted,
         )
+        if (not current_binding and kind == "spell_metric"
+                and _retained_formula_source_matches(definition, matches[0], formula_frame, verified_numeric_actions)):
+            current_binding = valid_numeric_authorization(matches[0],
+                character_slug=definition.character_slug, target_kind=kind, target_id=target_id,
+                metric=metric, raw_value=raw_value, verified_actions=(matches[0],))
         if (not current_binding and kind == "spell_choice" and decision_state == "active"
                 and _historical_choice_source_matches(definition, raw_value, matches[0],
                     decisions, verified_numeric_actions, choice_frames.get(target_id))):
@@ -6239,36 +6468,52 @@ def build_source_authority(
                and witness.get("native_grant_model_digest") == grant_model_digest(definition)
                for witness in verified_numeric_actions):
             native_owners = tuple(deepcopy(definition.source.get("native_acquisitions", {}).get("owners", [])))
-    authority = SourceAuthority(digest, hashlib.sha256(_canonical(state).encode("utf-8")).hexdigest(),
-                           state_revision, clean_grants, tuple(statuses), tuple(warnings), witnesses,
-                           frozenset(verified_class_rows), verified_source_rows, disputed_rows,
-                           field_statuses, resource_statuses,
-                           tuple(_numeric_witness_identity(witness) for witness in verified_numeric_actions
-                                 if isinstance(witness, dict)), frozenset(active_item_ids),
-                           source_snapshot_digest, tuple(sorted(resource_bases.items())),
-                           frozenset(formula_targets), verified_spell_grants,
-                           frozenset(spell_choice_targets), frozenset(current_spell_keys),
-                           frozenset(inert_page_companions), frozenset(
-                               _text(row.get("id")) for row in definition.equipment_catalog
-                               if isinstance(row, dict) and current_activation_rows.get(
-                                   _text(row.get("id")), {}).get("is_equipped") is True),
-                           _unqualified_native_aggregate_adjustments(dict(definition.stats or {})),
-                           tuple(_canonical({**{key: row.get(key) for key in (
-                               "id", "catalog_ref", "quantity", "is_equipped", "is_attuned", "weapon_wield_mode", "charges_current", "charges_max")},
-                               "activation_current": index in exact_activation_indices})
-                               if isinstance(row, dict) else _canonical(row)
-                               for index, row in enumerate(list(state.get("inventory") or []))),
-                           tuple(_canonical(managed_pools[key]) for key in sorted(managed_pools)),
-                           native_view, native_owners, bool(native_view is not None and any(
-                               isinstance(witness, NativeGrantCustody)
-                               and witness.get("native_grant_model_digest") == grant_model_digest(definition)
-                               and witness.origin and witness.origin[0] != "pending_acquisition"
-                               for witness in verified_numeric_actions)),
-                           frozenset(catalog_field(_spell_entries_catalog(entries), entry, "entry_key")
-                               for entry in catalog_rows(_spell_entries_catalog(entries), raw=True)
-                               if catalog_field(_spell_entries_catalog(entries), entry, "entry_type") == "spell"
-                               and catalog_field(_spell_entries_catalog(entries), entry, "metadata").get("ritual") is True),
-                           frozenset(retired_choice_targets), frozenset(historical_active_targets))
+    authority = SourceAuthority(
+        definition_digest=digest,
+        state_digest=hashlib.sha256(_canonical(state).encode("utf-8")).hexdigest(),
+        state_revision=state_revision,
+        grants=clean_grants,
+        statuses=tuple(statuses),
+        warnings=tuple(warnings),
+        verified_manual_actions=witnesses,
+        verified_class_rows=frozenset(verified_class_rows),
+        verified_source_rows=verified_source_rows,
+        disputed_source_rows=disputed_rows,
+        field_statuses=field_statuses,
+        resource_statuses=resource_statuses,
+        verified_numeric_actions=tuple(_numeric_witness_identity(witness) for witness in verified_numeric_actions
+            if isinstance(witness, dict)),
+        active_item_ids=frozenset(active_item_ids),
+        source_snapshot_digest=source_snapshot_digest,
+        resource_basis_digests=tuple(sorted(resource_bases.items())),
+        verified_formula_rows=frozenset(formula_targets),
+        verified_spell_grants=verified_spell_grants,
+        verified_spell_choices=frozenset(spell_choice_targets),
+        current_spell_keys=frozenset(current_spell_keys),
+        inert_page_companions=frozenset(inert_page_companions),
+        requested_active_item_ids=requested_active_item_ids,
+        unqualified_native_aggregate_adjustments=_unqualified_native_aggregate_adjustments(dict(definition.stats or {})),
+        equipment_hand_rows=tuple(_canonical({**{key: row.get(key) for key in (
+            "id", "catalog_ref", "quantity", "is_equipped", "is_attuned", "weapon_wield_mode", "charges_current", "charges_max")},
+            "activation_current": index in exact_activation_indices})
+            if isinstance(row, dict) else _canonical(row)
+            for index, row in enumerate(list(state.get("inventory") or []))),
+        managed_pool_owners=tuple(_canonical(managed_pools[key]) for key in sorted(managed_pools)),
+        native_grant_view=native_view,
+        native_grant_owners=native_owners,
+        retained_page_feature_bases=tuple(sorted(retained_page_bases.items())),
+        native_grant_custody_confirmed=bool(native_view is not None and any(
+            isinstance(witness, NativeGrantCustody)
+            and witness.get("native_grant_model_digest") == grant_model_digest(definition)
+            and witness.origin and witness.origin[0] != "pending_acquisition"
+            for witness in verified_numeric_actions)),
+        native_ritual_spell_keys=frozenset(catalog_field(_spell_entries_catalog(entries), entry, "entry_key")
+            for entry in catalog_rows(_spell_entries_catalog(entries), raw=True)
+            if catalog_field(_spell_entries_catalog(entries), entry, "entry_type") == "spell"
+            and catalog_field(_spell_entries_catalog(entries), entry, "metadata").get("ritual") is True),
+        confirmed_retired_spell_choices=frozenset(retired_choice_targets),
+        confirmed_active_spell_choices=frozenset(historical_active_targets),
+    )
     authority = replace(authority, reconstructed_spell_roles=reconstruction_roles,
                         feature_composition=composition,
                         passive_member_frames=_passive_member_frames(definition,
@@ -6277,8 +6522,10 @@ def build_source_authority(
                         tracker_associations=tracker_bindings,
                         spell_property_bases=tuple(spell_property_bases),
                         spell_property_clear_owners=frozenset(spell_property_clear_owners))
-    from .character_feature_proficiency_grants import project_automatic_expertise
-    authority = project_automatic_expertise(authority, definition, systems_service,
+    from .character_current_proficiencies import qualify_automatic_expertise, qualify_replacement_tools
+    authority = qualify_replacement_tools(authority, definition, systems_service, verified_numeric_actions,
+        attained_feature_owners if attained_reconstruction_keys is not None else None)
+    authority = qualify_automatic_expertise(authority, definition, systems_service,
         verified_numeric_actions, attained_feature_owners)
     # Current capacity/reset comes from the exact item source, not imported
     # charge totals or historical numeric witnesses. Availability stays unknown
@@ -6317,12 +6564,15 @@ def build_reconciled_source_authority(
     campaign_page_records: list[Any] | None,
     verified_manual_actions: tuple[Any, ...] = (),
     verified_numeric_actions: tuple[Any, ...] = (),
+    pending_page_feature_actions: tuple[dict[str, Any], ...] = (),
     prospective_spell_checkpoint: Any | None = None,
 ) -> SourceAuthority:
     """Pure writer/read entry point after revisioned SQLite activation wins."""
     from .character_equipment_activation import effective_definition
 
     reconciled, _warnings = effective_definition(definition, state)
+    pending_options = ({"pending_page_feature_actions": pending_page_feature_actions}
+                       if pending_page_feature_actions else {})
     authority = build_source_authority(
         definition=reconciled, state=state, state_revision=state_revision,
         systems_service=systems_service,
@@ -6330,6 +6580,7 @@ def build_reconciled_source_authority(
         verified_manual_actions=verified_manual_actions,
         verified_numeric_actions=verified_numeric_actions,
         prospective_spell_checkpoint=prospective_spell_checkpoint,
+        **pending_options,
     )
     return replace(authority, original_definition_digest=numeric_value_digest(definition.to_dict()))
 
@@ -6989,12 +7240,16 @@ def prepare_native_level_up_resource_authorizations(
             raw_value=raw_value, action_id=action_id, provenance="native_level_up",
         ))
         bases[target_id] = basis
+    from .character_current_proficiencies import NATIVE_REPLACEMENT_TOOL_REASON
     for (kind, target_id, metric), raw_value in values.items():
         if not native_baseline_target(kind, target_id, metric):
             continue
         basis = baseline.numeric_basis_digest(target_id)
         prior_status = prior_authority.field_status(target_id)
-        if basis is None or raw_value is None or not prior_status.is_effective:
+        # A current replacement depends on its retained acquisition and effective
+        # prerequisite. Renewing it as a generic marker would lose that dependency.
+        if (basis is None or raw_value is None or not prior_status.is_effective
+                or prior_status.reason == NATIVE_REPLACEMENT_TOOL_REASON):
             continue
         if (prior_values.get((kind, target_id, metric)) == raw_value
                 and prior_authority.numeric_basis_digest(target_id) == basis):
@@ -7036,7 +7291,9 @@ def prepare_native_level_up_resource_authorizations(
         bases[target_id] = basis
     hp_target = "stats.max_hp"
     hp_basis = baseline.numeric_basis_digest(hp_target)
-    prior_hp = (prior_authority.field_status("stats.max_hp").effective
+    prior_hp_status = prior_authority.field_status(hp_target)
+    prior_hp = ((prior_hp_status.unpenalized_max_hp
+                 if prior_hp_status.unpenalized_max_hp is not None else prior_hp_status.effective)
                 if isinstance(dict(prior_definition.source.get("native_progression") or {}).get("hp_recipe"), dict)
                 else dict(prior_definition.stats or {}).get("max_hp"))
     candidate_hp = dict(candidate_definition.stats or {}).get("max_hp")
@@ -7077,4 +7334,7 @@ _CURRENT_INPUT_RECIPE = tuple((name, globals()[name]) for name in (
     'numeric_value_digest',
     'numeric_target_values',
     '_source_derived_hp_basis',
+    '_descriptive_editor_feature_ids',
+    '_with_recoverable_hp_penalty',
+    'effective_recoverable_max_hp',
 ))

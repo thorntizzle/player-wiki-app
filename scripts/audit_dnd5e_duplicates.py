@@ -5,7 +5,8 @@ import hashlib
 import json
 import sqlite3
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from player_wiki.systems_importer import CLASS_DATASET_KEYS, DATASETS, Dnd5eSystemsImporter
+from flask import Flask, g
+
+from player_wiki.auth import systems_browse_visibilities_for_role
+from player_wiki.auth_store import AuthStore
+from player_wiki.campaign_visibility import VISIBILITY_ORDER
+from player_wiki.committed_publication import CommittedSourceConflict, active, config
+from player_wiki.system_policy import DND_5E_SYSTEM_CODE, normalize_system_code
+from player_wiki.systems_access import select_source_browse_entry_ids
+from player_wiki.systems_importer import (
+    CLASS_DATASET_KEYS,
+    DATASETS,
+    SUPPORTED_ENTRY_TYPES,
+    Dnd5eSystemsImporter,
+)
+from player_wiki.systems_service import SystemsService
+from player_wiki.systems_store import SystemsStore
 
 DEFAULT_DND5E_EXPORT_ROOT = Path.home() / "Documents" / "dnd5e-source-export"
 DEFAULT_LOCAL_DB_PATH = REPO_ROOT / ".local" / "player_wiki.sqlite3"
@@ -67,7 +83,7 @@ class AuditRow:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Audit DND 5E source materials and the local Systems DB for duplicate-looking entries."
+        description="Compare upstream rows, import preview, stored Systems rows, and optional campaign browse eligibility."
     )
     parser.add_argument("source_ids", nargs="+", help="One or more source IDs, such as TCE or XGE.")
     parser.add_argument(
@@ -80,7 +96,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_LOCAL_DB_PATH),
         help="Path to the local Campaign Player Wiki SQLite database.",
     )
-    parser.add_argument("--output", help="Optional path to write the markdown report.")
+    parser.add_argument("--campaign", help="Optional campaign slug from the committed SQLite snapshot.")
+    parser.add_argument(
+        "--audience", choices=("public", "observer", "player", "dm", "admin"),
+        help="Hypothetical browse role to project for the selected campaign.",
+    )
+    parser.add_argument("--output", help="Optional path to write the local Markdown report.")
     return parser
 
 
@@ -116,10 +137,6 @@ def raw_row_has_content(raw_entry: dict[str, Any]) -> bool:
     return any(value_has_content(value) for value in content_fields)
 
 
-def db_row_has_content(body: dict[str, Any]) -> bool:
-    return value_has_content(body)
-
-
 def build_raw_row(
     importer: Dnd5eSystemsImporter,
     source_id: str,
@@ -144,97 +161,350 @@ def build_raw_row(
     )
 
 
-def load_raw_rows(importer: Dnd5eSystemsImporter, source_id: str) -> list[AuditRow]:
+class SourceInputs:
+    """Record the exact bytes consumed and reject a change between passes."""
+
+    def __init__(self, root: Path):
+        self.root = root.resolve()
+        self.observed: dict[str, tuple[str, str | None]] = {}
+        self.changed = False
+
+    def read(self, path: Path) -> Any:
+        relative = path.relative_to(self.root).as_posix()
+        try:
+            if not path.resolve().is_relative_to(self.root):
+                self.record(relative, "outside supplied root", None)
+                raise ValueError("A source input resolves outside the supplied root.")
+            payload = path.read_bytes()
+        except FileNotFoundError:
+            self.record(relative, "missing", None)
+            raise
+        except OSError:
+            self.record(relative, "unreadable", None)
+            raise
+
+        digest = hashlib.sha256(payload).hexdigest()
+        try:
+            data = json.loads(payload.decode("utf-8"))
+        except (ValueError, RecursionError):
+            self.record(relative, "invalid JSON or UTF-8", digest)
+            raise
+        self.record(relative, "read", digest)
+        return data
+
+    def record(self, relative: str, status: str, digest: str | None) -> None:
+        observation = (status, digest)
+        if relative in self.observed and self.observed[relative] != observation:
+            self.changed = True
+            self.observed[relative] = ("changed during audit", None)
+            raise ValueError("An input changed between observations.")
+        self.observed[relative] = observation
+
+
+class ObservedImporter(Dnd5eSystemsImporter):
+    def __init__(self, inputs: SourceInputs, library_slug: str):
+        super().__init__(store=None, systems_service=None, data_root=inputs.root, library_slug=library_slug)
+        self.inputs = inputs
+        self.read_paths: set[str] = set()
+        self.evaluated_arrays: set[str] = set()
+
+    def _source_json_exists(self, path: Path) -> bool:
+        relative = path.relative_to(self.data_root).as_posix()
+        if not path.resolve().is_relative_to(self.data_root):
+            self.inputs.record(relative, "outside supplied root", None)
+            raise ValueError("A source input resolves outside the supplied root.")
+        exists = super()._source_json_exists(path)
+        if not exists:
+            self.inputs.record(relative, "missing", None)
+        return exists
+
+    def _read_source_json(self, path: Path) -> Any:
+        self.read_paths.add(path.relative_to(self.data_root).as_posix())
+        return self.inputs.read(path)
+
+    def _source_candidate_array(self, payload: dict[str, Any], key: str) -> Any:
+        rows = super()._source_candidate_array(payload, key)
+        if key in payload and isinstance(rows, list):
+            self.evaluated_arrays.add(key)
+        return rows
+
+
+@dataclass
+class Evidence:
+    status: str
+    rows: list[AuditRow] | None = None
+    basis: tuple[str, ...] = ()
+
+
+def load_raw_rows(importer: ObservedImporter, source_id: str) -> Evidence:
+    inputs = importer.inputs
+    if not inputs.root.is_dir():
+        return Evidence("Source root unavailable")
+
     rows: list[AuditRow] = []
-    normalized_source_id = source_id.upper()
+    coverage: list[str] = []
+    evaluated = 0
+
+    def entries(path: Path, families: dict[str, str]) -> None:
+        nonlocal evaluated
+        relative = path.relative_to(inputs.root).as_posix()
+        labels = ", ".join(f"{kind}/{key}" for kind, key in families.items())
+        try:
+            payload = inputs.read(path)
+        except (ValueError, OSError, RecursionError):
+            status = inputs.observed.get(relative, ("unavailable", None))[0]
+            coverage.append(f"`{relative}` {status} ({labels})")
+            return
+        for kind, key in families.items():
+            data = payload.get(key) if isinstance(payload, dict) else None
+            if not isinstance(data, list):
+                coverage.append(f"`{relative}` has no array for `{kind}/{key}`")
+                continue
+            matched = [
+                row for row in data
+                if isinstance(row, dict) and normalize_text(row.get("source")).upper() == source_id
+            ]
+            rows.extend(build_raw_row(importer, source_id, kind, row, relative) for row in matched)
+            evaluated += 1
+            coverage.append(f"`{relative}` evaluated `{kind}/{key}` ({len(matched)} matching rows)")
 
     for dataset in DATASETS:
-        path = dataset.resolve_path(importer.data_root, normalized_source_id)
-        if not path.exists():
-            continue
-        with path.open(encoding="utf-8") as handle:
-            payload = json.load(handle)
-        raw_entries = importer._load_dataset_raw_entries(payload, dataset=dataset, source_id=normalized_source_id)
-        if not isinstance(raw_entries, list):
-            continue
-        relative_path = str(path.relative_to(importer.data_root)).replace("\\", "/")
-        for raw_entry in raw_entries:
-            if not isinstance(raw_entry, dict):
-                continue
-            if normalize_text(raw_entry.get("source")).upper() != normalized_source_id:
-                continue
-            rows.append(build_raw_row(importer, normalized_source_id, dataset.entry_type, raw_entry, relative_path))
-
-    class_dir = importer.data_root / "data/class"
-    index_path = class_dir / "index.json"
-    if index_path.exists():
-        with index_path.open(encoding="utf-8") as handle:
-            index_payload = json.load(handle)
-        if isinstance(index_payload, dict):
-            for relative_name in sorted(index_payload.values()):
-                path = class_dir / str(relative_name)
-                if not path.exists():
-                    continue
-                with path.open(encoding="utf-8") as handle:
-                    payload = json.load(handle)
-                if not isinstance(payload, dict):
-                    continue
-                relative_path = str(path.relative_to(importer.data_root)).replace("\\", "/")
-                for entry_type, json_key in CLASS_DATASET_KEYS.items():
-                    raw_entries = payload.get(json_key, [])
-                    if not isinstance(raw_entries, list):
-                        continue
-                    for raw_entry in raw_entries:
-                        if not isinstance(raw_entry, dict):
-                            continue
-                        if normalize_text(raw_entry.get("source")).upper() != normalized_source_id:
-                            continue
-                        rows.append(build_raw_row(importer, normalized_source_id, entry_type, raw_entry, relative_path))
-
-    return rows
-
-
-def load_db_rows(db_path: Path, source_id: str) -> list[AuditRow]:
-    if not db_path.exists():
-        return []
-
-    connection = sqlite3.connect(db_path)
-    connection.row_factory = sqlite3.Row
+        entries(dataset.resolve_path(inputs.root, source_id), {dataset.entry_type: dataset.json_key})
+    index_path = inputs.root / "data/class/index.json"
     try:
-        fetched_rows = connection.execute(
-            """
-            SELECT entry_type, title, source_path, source_page, metadata_json, body_json
-            FROM systems_entries
-            WHERE library_slug = 'DND-5E' AND source_id = ?
-            ORDER BY entry_type, title, id
-            """,
-            (source_id.upper(),),
-        ).fetchall()
-    finally:
-        connection.close()
+        index = inputs.read(index_path)
+    except (ValueError, OSError, RecursionError):
+        status = inputs.observed.get("data/class/index.json", ("unavailable", None))[0]
+        coverage.append(f"`data/class/index.json` {status}. Class-family discovery unavailable.")
+    else:
+        if isinstance(index, dict) and all(isinstance(name, str) for name in index.values()):
+            coverage.append(f"`data/class/index.json` referenced {len(set(index.values()))} files.")
+            for name in sorted(set(index.values())):
+                candidate = index_path.parent / name
+                if not candidate.resolve().is_relative_to(index_path.parent.resolve()):
+                    coverage.append("A class index file points outside the class directory.")
+                    continue
+                entries(candidate, CLASS_DATASET_KEYS)
+        else:
+            coverage.append("`data/class/index.json` has no valid class-file index.")
 
-    rows: list[AuditRow] = []
-    for fetched in fetched_rows:
-        metadata = json.loads(fetched["metadata_json"] or "{}")
-        body = json.loads(fetched["body_json"] or "{}")
-        rows.append(
-            AuditRow(
-                source_id=source_id.upper(),
-                entry_type=normalize_text(fetched["entry_type"]),
-                title=normalize_text(fetched["title"]),
-                source_path=normalize_text(fetched["source_path"]),
-                page=normalize_text(fetched["source_page"]),
-                class_name=normalize_text(metadata.get("class_name")),
-                class_source=normalize_text(metadata.get("class_source")).upper(),
-                subclass_name=normalize_text(metadata.get("subclass_name")),
-                subclass_source=normalize_text(metadata.get("subclass_source")).upper(),
-                level=normalize_text(metadata.get("level")),
-                payload_hash=stable_hash({"metadata": metadata, "body": body}),
-                identity_seed="",
-                has_content=db_row_has_content(body),
-            )
+    return Evidence(
+        "Evaluated the listed arrays" if evaluated else "No declared arrays evaluated",
+        rows if evaluated else None, tuple(coverage),
+    )
+
+
+def normalized_row(
+    source_id: str, entry_type: str, title: str, source_path: str, page: str,
+    metadata: dict[str, Any], body: dict[str, Any], identity_seed: str = "",
+) -> AuditRow:
+    return AuditRow(
+        source_id, entry_type, title, source_path, page,
+        normalize_text(metadata.get("class_name")), normalize_text(metadata.get("class_source")).upper(),
+        normalize_text(metadata.get("subclass_name")), normalize_text(metadata.get("subclass_source")).upper(),
+        normalize_text(metadata.get("level")), stable_hash({"metadata": metadata, "body": body}),
+        identity_seed, value_has_content(body),
+    )
+
+
+def preview_import(importer: ObservedImporter, source_id: str) -> Evidence:
+    if not importer.data_root.is_dir():
+        return Evidence("Source root unavailable")
+    files: list[str] = []
+    attempted = [f"Importer families examined by the enumerator `{', '.join(SUPPORTED_ENTRY_TYPES)}`."]
+    try:
+        entries = importer.enumerate_source_entries(
+            source_id, entry_types=list(SUPPORTED_ENTRY_TYPES), source_files=files, imported_by_type=Counter(),
         )
-    return rows
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+        return Evidence("Enumeration failed. No candidate totals are available.", basis=tuple(attempted))
+    if importer.read_paths:
+        attempted.append("Enumerator inputs " + ", ".join(f"`{path}`" for path in sorted(importer.read_paths)) + ".")
+    if not importer.evaluated_arrays and not entries:
+        return Evidence("No usable candidate arrays evaluated by the enumerator", basis=tuple(attempted))
+    if importer.evaluated_arrays:
+        arrays = ", ".join(sorted(importer.evaluated_arrays))
+        attempted.append(f"Evaluated candidate arrays `{arrays}`.")
+    if files:
+        attempted.append("Importer contribution paths " + ", ".join(f"`{path}`" for path in files) + ".")
+    rows = [
+        normalized_row(
+            source_id, row["entry_type"], row["title"], row["source_path"], row["source_page"],
+            row["metadata"], row["body"], row["_import_identity"][0],
+        )
+        for row in entries
+    ]
+    return Evidence("Enumerated replacement candidates", rows, tuple(attempted))
+
+
+def load_storage(connection, store, library_slug: str, source_id: str):
+    rows = connection.execute(
+        """
+        SELECT id, entry_key, slug, entry_type, title, source_path, source_page, metadata_json, body_json
+        FROM systems_entries
+        WHERE library_slug = ? AND source_id = ?
+        ORDER BY id
+        """, (library_slug, source_id),
+    ).fetchall()
+    snapshot: dict[int, AuditRow] = {}
+    invalid = set()
+    for row in rows:
+        try:
+            metadata = json.loads(row["metadata_json"] if row["metadata_json"] is not None else "{}")
+            body = json.loads(row["body_json"] if row["body_json"] is not None else "{}")
+            if not isinstance(metadata, dict) or not isinstance(body, dict):
+                raise ValueError("Stored content has an unsupported shape.")
+        except (ValueError, TypeError, RecursionError):
+            invalid.add(row["id"])
+            continue
+        snapshot[row["id"]] = normalized_row(
+            source_id, normalize_text(row["entry_type"]), normalize_text(row["title"]),
+            normalize_text(row["source_path"]), normalize_text(row["source_page"]), metadata, body,
+        )
+
+    provenance = [[{"sqlite_blob_hex": value.hex()} if isinstance(value, bytes) else value
+                   for value in row] for row in rows]
+    basis = [
+        f"Library `{library_slug}`.",
+        f"Selected physical rows `{len(rows)}`.",
+        f"Row manifest SHA-256 `{stable_hash(provenance)}`.",
+    ]
+    if invalid:
+        basis.append(f"Excluded `{len(invalid)}` rows with invalid stored JSON.")
+    try:
+        revision = store.get_durable_revision(connection=connection)
+    except (sqlite3.Error, TypeError):
+        basis.append("Durable Systems revision unavailable in this database.")
+    else:
+        basis.append(f"Durable Systems revision `{revision}`.")
+    try:
+        runs = store.list_import_runs(library_slug=library_slug, source_id=source_id, limit=None)
+    except (sqlite3.Error, KeyError, IndexError, ValueError, TypeError, OverflowError):
+        basis.append("Import-run history unavailable in this database.")
+    else:
+        completed = max(
+            (run for run in runs if run.status == "completed" and run.completed_at is not None),
+            key=lambda run: (run.completed_at, run.id),
+            default=None,
+        )
+        if completed is None:
+            basis.append("No import-run receipt with a recorded completion time for this library and source.")
+        else:
+            families = completed.summary.get("replaced_entry_types") or []
+            family_label = ", ".join(str(kind) for kind in families) if isinstance(families, list) else ""
+            family_label = family_label or "unrecorded"
+            basis.append(
+                f"Latest completed import receipt `{completed.id}`, version `{completed.import_version}`, "
+                f"completed `{completed.completed_at}`, with replaced families `{family_label}`."
+            )
+    status = "Evaluated readable stored rows"
+    if invalid and not snapshot:
+        status = "All selected stored rows had invalid JSON"
+    audited_rows = list(snapshot.values()) if snapshot or not invalid else None
+    return Evidence(status, audited_rows, tuple(basis)), snapshot, invalid
+
+
+def campaign_browse(
+    *, service: SystemsService, campaign_slug: str, system_code: str, source_id: str,
+    audience: str, snapshot: dict[int, AuditRow], invalid: set[int],
+) -> Evidence:
+    states = {
+        state.source.source_id: state
+        for state in service.list_existing_campaign_source_states(campaign_slug)
+    }
+    state = states.get(source_id)
+    if state is None:
+        return Evidence("Source absent from the campaign-bound catalog")
+    basis = (f"Source enablement `{'enabled' if state.is_enabled else 'disabled'}`.",
+             f"Effective source audience `{state.default_visibility}`.")
+    if not state.is_enabled:
+        return Evidence("Source disabled", [], basis)
+    if audience == "admin":
+        visible_to = tuple(VISIBILITY_ORDER)
+    else:
+        visible_to = systems_browse_visibilities_for_role(
+            campaign_slug, system_code, None if audience == "public" else audience, store=AuthStore(),
+        )
+    if state.default_visibility not in visible_to:
+        return Evidence("Source outside the selected browse audience", [], basis)
+    ids_by_kind, enabled_counts = select_source_browse_entry_ids(
+        campaign_slug, state, states, service, visible_to, entry_type=None,
+    )
+    basis += (f"Enabled stored rows after entry overrides `{sum(enabled_counts.values())}`.",)
+    selected = {entry_id for ids in ids_by_kind.values() for entry_id in ids}
+    basis += (f"Browse-eligible identities `{len(selected)}`.",)
+    unavailable = selected & invalid
+    rows = [row for entry_id, row in snapshot.items() if entry_id in selected]
+    if unavailable:
+        basis += (f"Excluded `{len(unavailable)}` eligible rows with invalid stored JSON.",)
+    return Evidence("Evaluated source-category browse eligibility", rows if rows or not unavailable else None, basis)
+
+
+def load_database(db_path: Path, source_ids: list[str], campaign_slug: str | None, audience: str | None):
+    storage: dict[str, Evidence] = {}
+    campaign: dict[str, Evidence] = {}
+    library_slug = DND_5E_SYSTEM_CODE
+    if not db_path.is_file():
+        return storage, campaign, library_slug, "SQLite input unavailable"
+
+    app = Flask(__name__)
+    store = SystemsStore()
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db, app.app_context():
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            g.db_connection = db
+            service = None
+            system_code = ""
+            config_basis = ()
+            campaign_status = "Campaign and audience omitted"
+            if campaign_slug is not None:
+                candidate_service = SystemsService(store, repository_store=None)
+                try:
+                    if active(db):
+                        receipt, settings = config(campaign_slug, connection=db)
+                        system_code = normalize_system_code(settings.get("system"))
+                        configured_slug = candidate_service.get_campaign_library_slug(campaign_slug)
+                        if system_code != DND_5E_SYSTEM_CODE:
+                            campaign_status = "Campaign ruleset outside the DND-5E audit scope"
+                        elif configured_slug and store.get_library(configured_slug) is not None:
+                            service = candidate_service
+                            library_slug = configured_slug
+                            config_basis = (
+                                f"Campaign `{campaign_slug}`, hypothetical role `{audience}`.",
+                                f"Committed config revision `{receipt['revision']}` and "
+                                f"SHA-256 `{receipt['primary_sha256']}`.",
+                            )
+                        else:
+                            campaign_status = "Campaign-bound DND-5E library unavailable"
+                    else:
+                        campaign_status = "Committed campaign snapshot is inactive"
+                except (CommittedSourceConflict, sqlite3.Error):
+                    campaign_status = "Committed campaign configuration unavailable"
+
+            for source_id in source_ids:
+                try:
+                    stored, by_id, invalid = load_storage(db, store, library_slug, source_id)
+                except sqlite3.Error:
+                    storage[source_id] = Evidence("SQLite storage schema or read unavailable")
+                    campaign[source_id] = Evidence("Stored entry evidence unavailable")
+                    continue
+                storage[source_id] = stored
+                if service is None:
+                    campaign[source_id] = Evidence(campaign_status)
+                    continue
+                try:
+                    result = campaign_browse(
+                        service=service, campaign_slug=campaign_slug, system_code=system_code, source_id=source_id,
+                        audience=audience, snapshot=by_id, invalid=invalid,
+                    )
+                except (CommittedSourceConflict, sqlite3.Error):
+                    result = Evidence("Campaign policy evidence unavailable")
+                result.basis = (*config_basis, *result.basis)
+                campaign[source_id] = result
+    except sqlite3.Error:
+        return {}, {}, library_slug, "SQLite input unreadable"
+    return storage, campaign, library_slug, "One SQLite read transaction for all requested sources"
 
 
 def group_rows(rows: list[AuditRow], key_fn) -> list[tuple[Any, list[AuditRow]]]:
@@ -301,88 +571,117 @@ def render_exact_group_block(groups: list[tuple[Any, list[AuditRow]]], *, limit:
     return lines
 
 
+def render_evidence(heading: str, evidence: Evidence, *, include_identity: bool = False) -> list[str]:
+    lines = [f"## {heading}", "", f"- {evidence.status}.", *[f"- {item}" for item in evidence.basis]]
+    if evidence.rows is None:
+        return [*lines, "- Counts unavailable.", ""]
+    summary = summarize_rows(evidence.rows)
+    counts = Counter(row.entry_type for row in evidence.rows)
+    families = ", ".join(f"{kind}={count}" for kind, count in sorted(counts.items())) or "none"
+    lines.extend((
+        f"- Rows compared `{summary['row_count']}`.",
+        f"- Observed entry families `{families}`.",
+        f"- Equal payload hash groups `{len(summary['exact_groups'])}`.",
+        f"- Same-type same-title groups `{len(summary['same_title_groups'])}`.",
+        f"- Stub mixed groups `{len(summary['stub_mixed_groups'])}`.",
+    ))
+    if include_identity:
+        lines.append(f"- Importer identity seed groups `{len(summary['identity_groups'])}`.")
+    return [
+        *lines,
+        "",
+        "### Equal payload hash groups",
+        *render_exact_group_block(summary["exact_groups"]),
+        "",
+        "### Stub mixed groups",
+        *render_group_block(summary["stub_mixed_groups"]),
+        "",
+    ]
+
+
 def render_report(
-    *,
-    source_id: str,
-    data_root: Path,
-    db_path: Path,
-    raw_summary: dict[str, Any],
-    db_summary: dict[str, Any],
+    *, source_id: str, inputs: SourceInputs, db_path: Path, snapshot_status: str,
+    upstream: Evidence, preview: Evidence, storage: Evidence, campaign: Evidence,
 ) -> str:
-    lines = [
+    return "\n".join((
         f"# DND 5E Duplicate Audit - {source_id}",
         "",
         "## Scope",
-        f"- Source ID: `{source_id}`",
-        f"- Data root: `{data_root}`",
-        f"- DB path: `{db_path}`",
         "",
-        "## Method",
-        "- Raw-source scan groups rows by exact payload hash, importer identity seed, and same-type same-title buckets.",
-        "- The `stub mixed group` flag is the most useful signal for user-facing duplicates.",
-        "- A stub mixed group means the same source/type/title appears both as a blank-or-near-blank row and as a populated row with a different context.",
-        "- DB results use the current local `systems_entries` table to show what is actually visible in the app right now.",
+        f"- Requested source `{source_id}`.",
+        f"- Source export root `{inputs.root}`.",
+        f"- Resolved SQLite input `{db_path}`.",
+        f"- SQLite basis. {snapshot_status}.",
+        "- Upstream evidence covers direct rows in the listed arrays with a matching top-level source. "
+        "Book chapters, wrapper sections, subrace synthesis, inherited template sources, and transformations "
+        "belong to importer enumeration.",
+        "- The importer preview uses the same replacement-candidate enumerator as import. "
+        "Storage admission, preservation of retained identities, and commit require an actual import.",
+        "- Stored counts cover the supplied database and include rows held back by campaign policy. "
+        "Import receipts record prior replacements and can precede later changes.",
+        "- Campaign counts project source-category browse for a hypothetical role using committed settings, "
+        "source enablement and entry overrides. Account admission, search, and Character automation are outside that projection.",
+        "- Equal payload hashes compare canonical JSON within one entry type. Same titles and mixed stubs "
+        "are leads for inspection and need context before any cleanup.",
         "",
-        "## Raw Source Summary",
-        f"- Rows scanned: `{raw_summary['row_count']}`",
-        f"- Exact duplicate payload groups: `{len(raw_summary['exact_groups'])}`",
-        f"- Importer identity-collision groups: `{len(raw_summary['identity_groups'])}`",
-        f"- Same-type same-title groups: `{len(raw_summary['same_title_groups'])}`",
-        f"- Stub mixed groups: `{len(raw_summary['stub_mixed_groups'])}`",
+        *render_evidence("Upstream Rows", upstream, include_identity=True),
+        *render_evidence("Importer Preview", preview, include_identity=True),
+        *render_evidence("Stored SQLite Rows", storage),
+        *render_evidence("Campaign Browse Projection", campaign),
+        "## Consumed Source Files",
         "",
-        "## DB Summary",
-        f"- Rows scanned: `{db_summary['row_count']}`",
-        f"- Exact duplicate payload groups: `{len(db_summary['exact_groups'])}`",
-        f"- Same-type same-title groups: `{len(db_summary['same_title_groups'])}`",
-        f"- Stub mixed groups: `{len(db_summary['stub_mixed_groups'])}`",
+        *[f"- `{path}` {status}" + (f" with SHA-256 `{digest}`." if digest else ".")
+          for path, (status, digest) in sorted(inputs.observed.items())],
+        *([] if inputs.observed else ["- No source inputs opened."]),
         "",
-        "## DB Exact Duplicate Payload Groups",
-        *render_exact_group_block(db_summary["exact_groups"]),
-        "",
-        "## Raw Stub Mixed Groups",
-        *render_group_block(raw_summary["stub_mixed_groups"]),
-        "",
-        "## DB Stub Mixed Groups",
-        *render_group_block(db_summary["stub_mixed_groups"]),
-        "",
-        "## Notes",
-        "- Exact duplicate payload groups of `0` means there are no byte-for-byte duplicate rows within this source and entry type.",
-        "- Identity-collision groups of `0` means the importer's current uniqueness seed does not collide inside this source.",
-        "- Same-title groups can be legitimate, especially class features or subclass features reused across levels or parent classes.",
-        "- Stub mixed groups are the strongest indicator that the source export contains compatibility aliases or legacy rows that can look like duplicates in the app.",
-        "",
-    ]
-    return "\n".join(lines)
+    ))
 
 
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
+    if bool(args.campaign) != bool(args.audience):
+        parser.error("--campaign and --audience must be supplied together.")
+    source_ids = [source_id.strip().upper() for source_id in args.source_ids]
+    if not all(source_ids):
+        parser.error("Choose a nonempty source ID.")
 
     data_root = Path(args.data_root)
     db_path = Path(args.db_path)
-    importer = Dnd5eSystemsImporter(store=None, systems_service=None, data_root=data_root)
-
+    resolved_database = db_path.resolve()
+    storage, campaign, library_slug, snapshot_status = load_database(
+        resolved_database, source_ids, args.campaign, args.audience,
+    )
+    protected = {
+        Path(str(path) + suffix)
+        for path in (db_path, resolved_database)
+        for suffix in ("", "-wal", "-shm", "-journal")
+    }
     reports: list[str] = []
-    for source_id in args.source_ids:
-        normalized_source_id = source_id.strip().upper()
-        raw_rows = load_raw_rows(importer, normalized_source_id)
-        db_rows = load_db_rows(db_path, normalized_source_id)
-        raw_summary = summarize_rows(raw_rows)
-        db_summary = summarize_rows(db_rows)
-        reports.append(
-            render_report(
-                source_id=normalized_source_id,
-                data_root=data_root,
-                db_path=db_path,
-                raw_summary=raw_summary,
-                db_summary=db_summary,
-            )
-        )
+    for source_id in source_ids:
+        inputs = SourceInputs(data_root)
+        importer = ObservedImporter(inputs, library_slug)
+        upstream = load_raw_rows(importer, source_id)
+        preview = preview_import(importer, source_id)
+        if inputs.changed:
+            upstream = Evidence("Source input changed between observations", basis=upstream.basis)
+            preview = Evidence("Source input changed between observations", basis=preview.basis)
+        protected.update(inputs.root / path for path in inputs.observed)
+        reports.append(render_report(
+            source_id=source_id, inputs=inputs, db_path=resolved_database, snapshot_status=snapshot_status,
+            upstream=upstream, preview=preview,
+            storage=storage.get(source_id, Evidence(snapshot_status)),
+            campaign=campaign.get(source_id, Evidence("SQLite or campaign scope unavailable"
+                                                       if args.campaign else "Campaign and audience omitted")),
+        ))
 
     report_text = "\n\n".join(reports)
     if args.output:
         output_path = Path(args.output)
+        for input_path in protected:
+            if (output_path.resolve() == input_path.resolve()
+                    or output_path.is_file() and input_path.is_file() and output_path.samefile(input_path)):
+                parser.error("The output path must differ from the audit inputs.")
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(report_text, encoding="utf-8")
     else:

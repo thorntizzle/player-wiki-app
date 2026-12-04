@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -19,6 +19,13 @@ from flask import g, has_request_context
 from markdown import Markdown
 from markdown.htmlparser import HTMLExtractor
 from markupsafe import Markup
+
+from .rich_text_bleach import (
+    dispose_reusable_cleaner,
+    enable_reusable_cleaner,
+    qualified_cleaner_method,
+    release_cleaner_parse,
+)
 
 
 # Rich-text fields may contain Markdown plus this deliberately small HTML vocabulary.
@@ -90,6 +97,7 @@ _RICH_HTML_SHARED_CACHE_MAX_VALUE_CHARS = 128 * 1024
 _RICH_HTML_SHARED_CACHE = OrderedDict()
 _RICH_HTML_SHARED_CACHE_BYTES = 0
 _RICH_HTML_SHARED_CACHE_LOCK = Lock()
+type _CleanMethod = Callable[[bleach.sanitizer.Cleaner, str], str]
 _RICH_HTML_PREPARATION_CACHE = ContextVar("rich_html_preparation_cache", default=False)
 
 
@@ -109,124 +117,16 @@ def preparation_rich_html_cache() -> Iterator[None]:
         _RICH_HTML_PREPARATION_CACHE.reset(token)
 
 
-def _build_rich_html_cleaner() -> bleach.sanitizer.Cleaner:
-    cleaner = bleach.sanitizer.Cleaner(
+def _build_rich_html_cleaner(
+    cleaner_type: type[bleach.sanitizer.Cleaner],
+) -> bleach.sanitizer.Cleaner:
+    return cleaner_type(
         tags=ALLOWED_RICH_TEXT_TAGS,
         attributes=_allow_rich_text_attribute,
         protocols=ALLOWED_LINK_PROTOCOLS,
         strip=True,
         strip_comments=True,
     )
-    tree = cleaner.parser.tree
-    get_fragment = tree.getFragment
-
-    def retain_fragment_owner():
-        parsed_nodes = tuple(tree.openElements[0].childNodes)
-        dom = get_fragment()
-        if parsed_nodes:
-            cleaner._rich_html_fragment_owner = parsed_nodes[0].parent
-        return dom
-
-    tree.getFragment = retain_fragment_owner
-    return cleaner
-
-
-def _dispose_rich_html_fragment_owner(
-    cleaner: bleach.sanitizer.Cleaner,
-) -> None:
-    fragment = cleaner.__dict__.pop("_rich_html_fragment_owner", None)
-    if fragment is None:
-        return
-    pending_nodes = [fragment]
-    parsed_nodes: list[object] = []
-    seen_nodes: set[int] = set()
-    while pending_nodes:
-        node = pending_nodes.pop()
-        if id(node) in seen_nodes:
-            continue
-        seen_nodes.add(id(node))
-        parsed_nodes.append(node)
-        pending_nodes.extend(tuple(getattr(node, "_childNodes", ())))
-    for node in reversed(parsed_nodes):
-        if hasattr(node, "parent"):
-            node.parent = None
-        node.__dict__.clear()
-
-
-def _dispose_rich_html_cleaner(cleaner: bleach.sanitizer.Cleaner) -> None:
-    """Sever Bleach 6.4/html5lib request-owned parser cycles."""
-
-    parser = getattr(cleaner, "parser", None)
-    if parser is not None:
-        _cleanup_rich_html_cleaner_transients(cleaner)
-        phases = tuple(getattr(parser, "phases", {}).values())
-        for phase in phases:
-            phase.parser = None
-            phase.tree = None
-            phase_slots = {
-                slot
-                for phase_type in type(phase).__mro__
-                for slot in (
-                    (getattr(phase_type, "__slots__", ()),)
-                    if isinstance(getattr(phase_type, "__slots__", ()), str)
-                    else getattr(phase_type, "__slots__", ())
-                )
-            }
-            if "processSpaceCharacters" in phase_slots:
-                phase.processSpaceCharacters = None
-            if "originalPhase" in phase_slots:
-                phase.originalPhase = None
-            if "characterTokens" in phase_slots:
-                phase.characterTokens.clear()
-            phase._Phase__startTagCache.clear()
-            phase._Phase__endTagCache.clear()
-
-        tree = getattr(parser, "tree", None)
-        if tree is not None:
-            tree.__dict__.clear()
-        parser.__dict__.clear()
-
-    serializer = getattr(cleaner, "serializer", None)
-    if serializer is not None:
-        serializer.__dict__.clear()
-    cleaner.__dict__.clear()
-
-
-def _cleanup_rich_html_cleaner_transients(
-    cleaner: bleach.sanitizer.Cleaner,
-) -> None:
-    """Release one completed html5lib parse while retaining its request Cleaner."""
-
-    parser = getattr(cleaner, "parser", None)
-    if parser is None:
-        return
-    _dispose_rich_html_fragment_owner(cleaner)
-    tokenizer = getattr(parser, "tokenizer", None)
-    if tokenizer is not None:
-        stream = getattr(tokenizer, "stream", None)
-        if stream is not None:
-            inner_stream = getattr(stream, "_inner_stream", None)
-            if inner_stream is not None:
-                inner_stream.__dict__.clear()
-            stream.__dict__.clear()
-        tokenizer.__dict__.clear()
-        parser.tokenizer = None
-
-    tree = getattr(parser, "tree", None)
-    if tree is None:
-        return
-    pending_nodes = [getattr(tree, "document", None)]
-    seen_nodes: set[int] = set()
-    while pending_nodes:
-        node = pending_nodes.pop()
-        if node is None or id(node) in seen_nodes:
-            continue
-        seen_nodes.add(id(node))
-        pending_nodes.extend(tuple(getattr(node, "_childNodes", ())))
-        node.__dict__.clear()
-    tree.document = None
-    tree.openElements.clear()
-    tree.activeFormattingElements.clear()
 
 
 def cleanup_request_rich_text_resources() -> None:
@@ -237,9 +137,13 @@ def cleanup_request_rich_text_resources() -> None:
     request_cache = g.pop("_rich_html_sanitizer_cache", None)
     if isinstance(request_cache, dict):
         request_cache.clear()
+    _dispose_request_cleaner()
+
+
+def _dispose_request_cleaner() -> None:
     cleaner = g.pop("_rich_html_cleaner", None)
     if cleaner is not None:
-        _dispose_rich_html_cleaner(cleaner)
+        dispose_reusable_cleaner(cleaner)
 
 
 def _normalize_markdown_for_block_classification(source: str, *, tab_length: int = 4) -> tuple[str, list[int]]:
@@ -408,23 +312,23 @@ def _allow_rich_text_attribute(tag: str, name: str, value: str) -> bool:
     return False
 
 
-def _rich_html_shared_key(source: str):
+def _rich_html_shared_key(source: str, clean: _CleanMethod):
     # Policy changes cannot reuse text sanitized under different allowlists.
     return (frozenset(ALLOWED_RICH_TEXT_TAGS), frozenset(ALLOWED_LINK_PROTOCOLS),
             frozenset(ALLOWED_IMAGE_PROTOCOLS), _allow_rich_text_attribute,
-            _build_rich_html_cleaner, bleach.sanitizer.Cleaner.clean,
+            _build_rich_html_cleaner, clean,
             _is_allowed_url, _decode_url_for_policy,
             (_CLASS_VALUE_PATTERN.pattern, _CLASS_VALUE_PATTERN.flags),
             (_ID_VALUE_PATTERN.pattern, _ID_VALUE_PATTERN.flags),
             (_ASCII_CONTROL_OR_SPACE_PATTERN.pattern, _ASCII_CONTROL_OR_SPACE_PATTERN.flags), source)
 
 
-def _rich_html_shared_get(source: str) -> str | None:
+def _rich_html_shared_get(source: str, clean: _CleanMethod) -> str | None:
     if ((not has_request_context() and not _RICH_HTML_PREPARATION_CACHE.get())
             or len(source) > _RICH_HTML_SHARED_CACHE_MAX_VALUE_CHARS
             or _RICH_HTML_SHARED_CACHE_MAX_ENTRIES <= 0 or _RICH_HTML_SHARED_CACHE_MAX_BYTES <= 0):
         return None
-    key = _rich_html_shared_key(source)
+    key = _rich_html_shared_key(source, clean)
     with _RICH_HTML_SHARED_CACHE_LOCK:
         cached = _RICH_HTML_SHARED_CACHE.get(key)
         if cached is not None:
@@ -433,13 +337,13 @@ def _rich_html_shared_get(source: str) -> str | None:
     return None
 
 
-def _rich_html_shared_put(source: str, sanitized: str) -> None:
+def _rich_html_shared_put(source: str, sanitized: str, clean: _CleanMethod) -> None:
     global _RICH_HTML_SHARED_CACHE_BYTES
     if ((not has_request_context() and not _RICH_HTML_PREPARATION_CACHE.get()) or
             max(len(source), len(sanitized)) > _RICH_HTML_SHARED_CACHE_MAX_VALUE_CHARS
             or _RICH_HTML_SHARED_CACHE_MAX_ENTRIES <= 0):
         return
-    key = _rich_html_shared_key(source)
+    key = _rich_html_shared_key(source, clean)
     charge = (sys.getsizeof(source) + sys.getsizeof(sanitized) + sys.getsizeof(key)
               + sum(sys.getsizeof(item) for item in key if isinstance(item, tuple)) + 256)
     if charge > _RICH_HTML_SHARED_CACHE_MAX_BYTES:
@@ -457,36 +361,48 @@ def _rich_html_shared_put(source: str, sanitized: str) -> None:
         _RICH_HTML_SHARED_CACHE_BYTES += charge
 
 
-def _sanitize_rich_html_uncached(source: str) -> str:
-    request_cleaner: bleach.sanitizer.Cleaner | None = None
-    if has_request_context():
-        cached_cleaner = getattr(g, "_rich_html_cleaner", None)
-        if isinstance(cached_cleaner, bleach.sanitizer.Cleaner):
-            request_cleaner = cached_cleaner
-        else:
-            request_cleaner = _build_rich_html_cleaner()
-            g._rich_html_cleaner = request_cleaner
-    cleaner = request_cleaner or _build_rich_html_cleaner()
+def _sanitize_rich_html_uncached(
+    source: str,
+    cleaner_type: type[bleach.sanitizer.Cleaner],
+    clean: _CleanMethod,
+) -> tuple[str, bool]:
+    in_request = has_request_context()
+    cleaner = getattr(g, "_rich_html_cleaner", None) if in_request else None
+    if cleaner is None:
+        cleaner = _build_rich_html_cleaner(cleaner_type)
+        if not enable_reusable_cleaner(cleaner):
+            return cleaner.clean(source), False
+        if in_request:
+            g._rich_html_cleaner = cleaner
+
     try:
-        sanitized = cleaner.clean(source)
+        sanitized = clean(cleaner, source)
+        if in_request:
+            release_cleaner_parse(cleaner)
+        else:
+            dispose_reusable_cleaner(cleaner)
     except BaseException:
-        if request_cleaner is not None:
+        if in_request:
             g.pop("_rich_html_cleaner", None)
         try:
-            _dispose_rich_html_cleaner(cleaner)
+            dispose_reusable_cleaner(cleaner)
         except Exception:
             pass
         raise
-    _cleanup_rich_html_cleaner_transients(cleaner)
-    if request_cleaner is None:
-        _dispose_rich_html_cleaner(cleaner)
-    return sanitized
+    return sanitized, True
 
 
 def sanitize_rich_html(value: Any) -> str:
     """Return allowlisted presentation HTML safe for every legacy and current read path."""
 
     source = str(value or "")
+    cleaner_type = bleach.sanitizer.Cleaner
+    clean = qualified_cleaner_method(cleaner_type)
+    if clean is None:
+        if has_request_context():
+            _dispose_request_cleaner()
+        return _build_rich_html_cleaner(cleaner_type).clean(source)
+
     request_cache: dict[str, str] | None = None
     if has_request_context():
         cached = getattr(g, "_rich_html_sanitizer_cache", None)
@@ -498,10 +414,12 @@ def sanitize_rich_html(value: Any) -> str:
             request_cache = {}
             g._rich_html_sanitizer_cache = request_cache
 
-    sanitized = _rich_html_shared_get(source)
+    sanitized = _rich_html_shared_get(source, clean)
     if sanitized is None:
-        sanitized = _sanitize_rich_html_uncached(source)
-        _rich_html_shared_put(source, sanitized)
+        sanitized, cacheable = _sanitize_rich_html_uncached(source, cleaner_type, clean)
+        if not cacheable:
+            return sanitized
+        _rich_html_shared_put(source, sanitized, clean)
     if request_cache is not None and _RICH_HTML_REQUEST_CACHE_MAX_ENTRIES > 0:
         if (
             source not in request_cache

@@ -3,23 +3,26 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from player_wiki.config import Config
+from player_wiki.local_export_output import export_destination
+from player_wiki.sqlite_safety import snapshot_sqlite_database
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Export a Campaign Player Wiki campaign as a migration-ready package."
+        description="Export a private operator reference package for one local campaign."
     )
     parser.add_argument("campaign_slug", help="Campaign slug to export.")
     parser.add_argument(
         "--output-dir",
         help=(
-            "Output package directory. Defaults to "
+            "New package directory. Defaults to "
             ".local/campaign-exports/<campaign_slug>-<timestamp>."
         ),
     )
@@ -34,8 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--image-report",
         help=(
-            "Optional Markdown image association report with live WebP and source PNG columns. "
-            "When provided, source PNG paths are folded into assets/image-associations.jsonl."
+            "Optional legacy Markdown report with campaign page, live asset, and source PNG links. "
+            "Matched source PNG paths appear in assets/image-associations.jsonl."
         ),
     )
     parser.add_argument(
@@ -55,14 +58,8 @@ def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
 
-    if args.campaigns_dir:
-        Config.CAMPAIGNS_DIR = Path(args.campaigns_dir).resolve()
-    if args.db_path:
-        Config.DB_PATH = Path(args.db_path).resolve()
-
-    from player_wiki.app import create_app
-    from player_wiki.campaign_package_exporter import export_campaign_package
-    from player_wiki.db import init_database
+    source_path = Path(args.db_path or Config.DB_PATH).resolve()
+    campaigns_dir = Path(args.campaigns_dir or Config.CAMPAIGNS_DIR).resolve()
 
     output_dir = (
         Path(args.output_dir)
@@ -72,19 +69,46 @@ def main() -> int:
         / "campaign-exports"
         / f"{args.campaign_slug}-{_timestamp_for_path()}"
     )
+    try:
+        output_dir = export_destination(
+            output_dir, database=source_path,
+            source_roots=(campaigns_dir, REPO_ROOT / "player_wiki" / "static"),
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if not (campaigns_dir / args.campaign_slug).is_dir():
+        parser.error("The campaign source root is missing.")
     image_report_path = Path(args.image_report).resolve() if args.image_report else None
 
-    app = create_app()
-    with app.app_context():
-        init_database()
-        summary = export_campaign_package(
-            app=app,
-            campaign_slug=args.campaign_slug,
-            output_dir=output_dir,
-            image_report_path=image_report_path,
-            base_url=args.base_url,
-            include_inactive_characters=not args.visible_characters_only,
-        )
+    from player_wiki.app import create_app
+    from player_wiki.campaign_package_exporter import (
+        CampaignPackageExportError, export_campaign_package, normalize_reference_base_url,
+    )
+    from player_wiki.db import init_database
+
+    try:
+        base_url = normalize_reference_base_url(args.base_url)
+    except CampaignPackageExportError as exc:
+        parser.error(str(exc))
+
+    old_db, old_campaigns = Config.DB_PATH, Config.CAMPAIGNS_DIR
+    with TemporaryDirectory(prefix="cpw-reference-input-") as workspace:
+        working_db = Path(workspace) / "reference.sqlite3"
+        if source_path.exists():
+            snapshot_sqlite_database(source_path=source_path, destination_path=working_db)
+        try:
+            Config.DB_PATH = working_db
+            Config.CAMPAIGNS_DIR = campaigns_dir
+            app = create_app()
+            with app.app_context():
+                init_database()
+                summary = export_campaign_package(
+                    app=app, campaign_slug=args.campaign_slug, output_dir=output_dir,
+                    provenance_db_path=source_path, image_report_path=image_report_path,
+                    base_url=base_url, include_inactive_characters=not args.visible_characters_only,
+                )
+        finally:
+            Config.DB_PATH, Config.CAMPAIGNS_DIR = old_db, old_campaigns
 
     print(f"Wrote {summary['output_dir']}")
     print(

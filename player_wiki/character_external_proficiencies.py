@@ -403,7 +403,7 @@ def prepare(record, values, *, systems_service, item_catalog, campaign_page_reco
     if values[ACTION] == RECORD and (values.get("expected_source_digest") != authority.source_snapshot_digest
             or values.get("expected_candidate_digest") != proof["definition_digest"]):
         raise CharacterStateConflictError("The acquisition review changed; preview it again before saving.")
-    preview = {"category": category, "name": row["name"], "kind": kind, "origin": origin,
+    preview = {"category": row["category"], "name": row["name"], "kind": row["kind"], "origin": row["origin"],
         "occurred_at": row["occurred_at"], "evidence": row["evidence"], "current_state_preserved": True,
         "import_preserved": True, "candidate_digest": proof["definition_digest"],
         "source_digest": authority.source_snapshot_digest, "generation": record.committed_revision,

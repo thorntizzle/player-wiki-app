@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import tempfile
 from collections import Counter, defaultdict
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,15 @@ from player_wiki.operations import (  # noqa: E402
     resolve_fly_machine_id,
     run_flyctl_command,
 )
+
+from player_wiki.campaign_cutover_exporter import (
+    CampaignCutoverExportError,
+    _APPROVED_LEGACY_MISSING_CHECKS,
+    _table_schema_contract,
+    _validate_check_predicate_rows,
+)
+from player_wiki.local_export_output import export_destination, staged_export
+from player_wiki.migrations import MIGRATIONS, MigrationError, inspect_migration_ledger
 
 REMOTE_DB_PATH = "/data/player_wiki.sqlite3"
 
@@ -139,6 +149,8 @@ def main() -> int:
         if args.output_dir
         else REPO_ROOT / ".local" / "account-exports" / f"account-data-{source_label}-{timestamp_local}"
     )
+
+    output_dir = export_destination(output_dir)
 
     if args.from_fly:
         with tempfile.TemporaryDirectory(prefix="campaign-player-wiki-account-export-") as temp_dir_name:
@@ -259,13 +271,64 @@ def export_account_data(
     exported_at: datetime,
     source: dict[str, Any],
 ) -> dict[str, Any]:
-    if not db_path.exists():
-        raise FileNotFoundError(f"SQLite database not found: {db_path}")
+    destination = export_destination(output_dir, database=db_path)
+    if not db_path.is_file():
+        raise FileNotFoundError("The account export requires an existing SQLite database.")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    with staged_export(destination) as stage:
+        return _build_account_export(
+            db_path=db_path, output_dir=stage, destination=destination,
+            exported_at=exported_at, source=source,
+        )
+
+
+class AccountExportSchemaError(ValueError):
+    """The source could not be admitted as a versioned CPW account snapshot."""
+
+
+def _account_table_contract(connection: sqlite3.Connection, table: str) -> dict[str, Any]:
+    table_info = connection.execute(f"PRAGMA main.table_list({qid(table)})").fetchone()
+    if table_info is None or table_info["type"] != "table":
+        raise AccountExportSchemaError(f"The CPW account schema requires a table named {table}.")
+    columns = connection.execute(f"PRAGMA main.table_xinfo({qid(table)})").fetchall()
+    # Historical upgrades appended some preferences columns instead of
+    # creating them in declaration order. Export rows are keyed by name.
+    return _table_schema_contract(connection, table, columns=sorted(columns, key=lambda col: col["name"]))
+
+
+def _verify_account_schema(connection: sqlite3.Connection) -> None:
     try:
+        migration = inspect_migration_ledger(connection)
+        if migration.applied_version < 1:
+            raise AccountExportSchemaError("The account export requires a recognized CPW schema migration ledger.")
+        # Derive the account-specific contract from the admitted version,
+        # including historical schemas. Build only on a private memory handle.
+        with closing(sqlite3.connect(":memory:")) as trusted:
+            trusted.row_factory = sqlite3.Row
+            trusted.executescript(MIGRATIONS[migration.applied_version - 1].payload.schema_sql)
+            for table in sorted(CORE_TABLES):
+                expected = _account_table_contract(trusted, table)
+                actual = _account_table_contract(connection, table)
+                expected_checks = set(expected["constraints"].pop("checks"))
+                actual_checks = set(actual["constraints"].pop("checks"))
+                missing_checks = expected_checks - actual_checks
+                if (actual != expected or not actual_checks <= expected_checks
+                        or not missing_checks.issubset(_APPROVED_LEGACY_MISSING_CHECKS.get(table, ()))):
+                    raise AccountExportSchemaError(f"The CPW account table {table} has an incompatible schema.")
+                for predicate in sorted(missing_checks):
+                    _validate_check_predicate_rows(connection=connection, table_name=table, predicate=predicate)
+    except (MigrationError, CampaignCutoverExportError, sqlite3.Error):
+        raise AccountExportSchemaError("The account export requires a supported CPW account schema.") from None
+
+
+def _build_account_export(*, db_path: Path, output_dir: Path, destination: Path,
+                          exported_at: datetime, source: dict[str, Any]) -> dict[str, Any]:
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
+        _verify_account_schema(conn)
         local_integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
         users_raw = read_table(conn, "users", "lower(email) ASC, id ASC")
         users = [sanitize_user(row) for row in users_raw]
@@ -342,7 +405,7 @@ def export_account_data(
         json_dump(output_dir / "references" / "user-reference-summary.json", reference_summary)
 
         summary = build_summary(
-            output_dir=output_dir,
+            output_dir=destination,
             exported_at=exported_at,
             source=source,
             local_integrity=local_integrity,
@@ -361,17 +424,25 @@ def export_account_data(
         json_dump(output_dir / "summary.json", summary)
         write_readme(output_dir, summary)
 
-        validation = validate_export(output_dir, source, local_integrity)
-        json_dump(output_dir / "validation.json", validation)
-        write_manifest(output_dir, exported_at, summary["source"], summary["sanitization"])
-
-        return {
-            "output_dir": str(output_dir),
-            "counts": summary["counts"],
-            "validation_passed": validation["passed"],
-        }
-    finally:
-        conn.close()
+    artifacts = _account_artifacts(output_dir)
+    validation = validate_export(output_dir, source, local_integrity, table_counts, summary["counts"])
+    if not validation["passed"]:
+        raise ValueError("The account export failed integrity, count, relationship or sanitization checks.")
+    validation_bytes = _json_bytes(validation)
+    (output_dir / "validation.json").write_bytes(validation_bytes)
+    artifacts.append({"path": "validation.json", "bytes": len(validation_bytes),
+                      "sha256": hashlib.sha256(validation_bytes).hexdigest()})
+    manifest_bytes = write_manifest(
+        output_dir, exported_at, summary["source"], summary["sanitization"], artifacts,
+    )
+    verify_manifest(output_dir)
+    if (output_dir / "manifest.json").read_bytes() != manifest_bytes:
+        raise ValueError("The account export manifest changed after validation.")
+    return {
+        "output_dir": str(destination),
+        "counts": summary["counts"],
+        "validation_passed": True,
+    }
 
 
 def build_account_aggregates(
@@ -555,7 +626,46 @@ def build_summary(
     }
 
 
-def validate_export(output_dir: Path, source: dict[str, Any], local_integrity: str) -> dict[str, Any]:
+def read_jsonl(path: Path):
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            yield json.loads(line)
+
+
+def _missing_user_refs(row: dict[str, Any], users: set[int]) -> int:
+    return sum(value is not None and (type(value) is not int or value not in users)
+               for key, value in row.items() if key == "user_id" or key.endswith("_user_id"))
+
+
+def _verify_account_relationships(output_dir: Path, table_counts, summary_counts):
+    counts = json.loads((output_dir / "schema" / "database-table-counts.json").read_text(encoding="utf-8"))
+    summary = json.loads((output_dir / "summary.json").read_text(encoding="utf-8"))
+    users = {row["id"] for row in read_jsonl(output_dir / "tables" / "users.jsonl")}
+    aggregates = json.loads((output_dir / "accounts" / "accounts.json").read_text(encoding="utf-8"))
+    aggregate_ids = [account["id"] for account in aggregates]
+    counts_match = (counts == table_counts and summary["counts"] == summary_counts
+                    and len(users) == counts.get("users")
+                    and len(aggregate_ids) == len(users) and set(aggregate_ids) == users)
+    missing_users = 0
+    for table in sorted(CORE_TABLES):
+        actual = 0
+        for row in read_jsonl(output_dir / "tables" / f"{table}.jsonl"):
+            missing_users += _missing_user_refs(row, users)
+            actual += 1
+        counts_match &= actual == counts.get(table) == summary_counts[table]
+
+    refs = Counter()
+    for record in read_jsonl(output_dir / "references" / "account-linked-records.jsonl"):
+        missing_users += _missing_user_refs(record["row"], users)
+        refs[record["table"]] += 1
+    references = json.loads((output_dir / "references" / "user-reference-summary.json").read_text(encoding="utf-8"))
+    expected_refs = Counter({table: entry["matching_row_count"] for table, entry in references.items()})
+    counts_match &= refs == expected_refs and refs.total() == summary_counts["account_linked_reference_rows"]
+    return counts_match, missing_users
+
+
+def validate_export(output_dir: Path, source: dict[str, Any], local_integrity: str,
+                    table_counts: dict[str, int], summary_counts: dict[str, int]) -> dict[str, Any]:
     payload_paths = list((output_dir / "tables").glob("*.jsonl")) + [
         output_dir / "accounts" / "accounts.json",
         output_dir / "references" / "account-linked-records.jsonl",
@@ -570,6 +680,7 @@ def validate_export(output_dir: Path, source: dict[str, Any], local_integrity: s
         for path in output_dir.rglob("*")
         if path.suffix.lower() in {".sqlite", ".sqlite3", ".db"}
     ]
+    counts_match, missing_users = _verify_account_relationships(output_dir, table_counts, summary_counts)
     remote_integrity = source.get("remote_snapshot_integrity", "ok")
     return {
         "remote_snapshot_integrity": remote_integrity,
@@ -577,31 +688,62 @@ def validate_export(output_dir: Path, source: dict[str, Any], local_integrity: s
         "forbidden_raw_secret_keys_in_payloads": forbidden_payload_keys,
         "sqlite_or_db_files_in_export": sqlite_files,
         "payload_files_scanned": [str(path.relative_to(output_dir)) for path in payload_paths],
-        "passed": local_integrity == "ok" and remote_integrity == "ok" and not forbidden_payload_keys and not sqlite_files,
+        "counts_match_snapshot": counts_match,
+        "unresolved_account_references": missing_users,
+        "passed": (local_integrity == "ok" and remote_integrity == "ok" and counts_match
+                   and not missing_users and not forbidden_payload_keys and not sqlite_files),
     }
 
 
-def write_manifest(output_dir: Path, exported_at: datetime, source: dict[str, Any], sanitization: dict[str, Any]) -> None:
-    files = []
-    for path in sorted(file_path for file_path in output_dir.rglob("*") if file_path.is_file() and file_path.name != "manifest.json"):
-        files.append(
-            {
-                "path": path.relative_to(output_dir).as_posix(),
-                "bytes": path.stat().st_size,
-                "sha256": sha256_path(path),
-            }
-        )
-    json_dump(
-        output_dir / "manifest.json",
-        {
-            "format_version": 1,
-            "export_type": "campaign_player_wiki_account_data",
-            "exported_at": exported_at.isoformat(),
-            "source": source,
-            "sanitization": sanitization,
-            "files": files,
-        },
-    )
+def _account_artifacts(output_dir: Path) -> list[dict[str, Any]]:
+    artifacts = []
+    for path in sorted(output_dir.rglob("*")):
+        if path.is_symlink() or path.is_junction():
+            raise ValueError("The account export contains an unsafe link.")
+        if path.is_file():
+            artifacts.append({"path": path.relative_to(output_dir).as_posix(),
+                              "bytes": path.stat().st_size, "sha256": sha256_path(path)})
+    return artifacts
+
+
+def write_manifest(output_dir: Path, exported_at: datetime, source: dict[str, Any],
+                   sanitization: dict[str, Any], artifacts: list[dict[str, Any]]) -> bytes:
+    manifest = {
+        "format_version": 1,
+        "export_type": "campaign_player_wiki_account_data",
+        "exported_at": exported_at.isoformat(),
+        "source": source,
+        "sanitization": sanitization,
+        "files": sorted(artifacts, key=lambda entry: entry["path"]),
+    }
+    manifest_bytes = _json_bytes(manifest)
+    (output_dir / "manifest.json").write_bytes(manifest_bytes)
+    return manifest_bytes
+
+
+def verify_manifest(output_dir: Path) -> None:
+    manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
+    expected = {f"tables/{table}.jsonl" for table in CORE_TABLES} | {
+        "accounts/accounts.json", "schema/database-table-counts.json", "schema/tables.json",
+        "references/account-linked-records.jsonl", "references/user-reference-summary.json",
+        "summary.json", "validation.json", "README.md",
+    }
+    actual = set()
+    for path in output_dir.rglob("*"):
+        if path.is_symlink() or path.is_junction():
+            raise ValueError("The account export contains an unsafe link.")
+        if path.is_file():
+            actual.add(path.relative_to(output_dir).as_posix())
+        elif not path.is_dir():
+            raise ValueError("The account export contains an unsupported artifact.")
+    entries = manifest["files"]
+    if (actual != expected | {"manifest.json"} or len(entries) != len(expected)
+            or {entry["path"] for entry in entries} != expected):
+        raise ValueError("The account export inventory is incomplete or unexpected.")
+    for item in entries:
+        artifact = output_dir / item["path"]
+        if artifact.is_symlink() or artifact.stat().st_size != item["bytes"] or sha256_path(artifact) != item["sha256"]:
+            raise ValueError("An account export artifact failed verification.")
 
 
 def write_readme(output_dir: Path, summary: dict[str, Any]) -> None:
@@ -630,9 +772,14 @@ def write_readme(output_dir: Path, summary: dict[str, Any]) -> None:
     (output_dir / "README.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+def _json_bytes(payload: Any) -> bytes:
+    text = json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    return text.replace("\n", os.linesep).encode("utf-8")
+
+
 def json_dump(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_bytes(_json_bytes(payload))
 
 
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -659,8 +806,6 @@ def sha256_path(path: Path) -> str:
 
 
 def read_table(conn: sqlite3.Connection, table: str, order_by: str = "id ASC") -> list[dict[str, Any]]:
-    if not table_exists(conn, table):
-        return []
     query = f"SELECT * FROM {qid(table)}"
     if order_by:
         query += f" ORDER BY {order_by}"
@@ -860,4 +1005,7 @@ def find_forbidden_payload_keys(path: Path) -> list[str]:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except AccountExportSchemaError as exc:
+        raise SystemExit(str(exc)) from None

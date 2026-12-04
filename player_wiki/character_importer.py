@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import closing
 from copy import deepcopy
 import fnmatch
 import re
-from dataclasses import dataclass
-from hashlib import sha1
+import sqlite3
+from dataclasses import dataclass, replace
+from hashlib import file_digest, sha1, sha256
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import yaml
@@ -22,22 +27,30 @@ from .character_builder import (
     NATIVE_PROGRESSION_FEATURE_SOURCE_KIND,
     normalize_definition_to_native_model,
 )
+from .character_markdown_format import is_presentation_markdown
 from .character_models import CharacterDefinition, CharacterImportMetadata
 from .character_path_safety import (
     CharacterPathSafetyError,
     resolve_character_path,
     validate_character_slug,
 )
-from .character_profile import ensure_profile_class_rows
-from .character_repository import CampaignCharacterConfig, load_campaign_character_config
+from .character_profile import ensure_profile_class_rows, sync_profile_class_summary
+from .character_repository import (
+    CampaignCharacterConfig,
+    load_campaign_character_config,
+    load_campaign_character_file_config,
+)
 from .character_service import build_initial_state, merge_state_with_definition
-from .character_store import CharacterStateStore, CharacterStateWriteResult
-from .db import init_database
+from .db import get_db, init_database
 from .file_publication import atomic_write_text
 from .repository import slugify
-from .rich_text import sanitize_selected_markdown_fields
+from .rich_text import (
+    _normalize_markdown_for_block_classification,
+    _python_markdown_fenced_spans,
+    sanitize_selected_markdown_fields,
+)
 
-PARSER_VERSION = "2026-04-06.4"
+PARSER_VERSION = "2026-12-02.1"
 CHARACTER_DEFINITION_RICH_MARKDOWN_FIELDS = frozenset(
     {
         "additional_notes_markdown",
@@ -153,11 +166,33 @@ def resolve_source_path(config: CampaignCharacterConfig, source_arg: str) -> Pat
     raise CharacterImportError(f"Character sheet '{source_arg}' is ambiguous. Matches:\n{options}")
 
 
+def _markdown_without_fenced_literals(source: str) -> str:
+    """Mask rendered code blocks without shifting original source offsets."""
+    if "```" not in source and "~~~" not in source:
+        return source
+    normalized, boundaries = _normalize_markdown_for_block_classification(source)
+    parts = []
+    cursor = 0
+    for start, end in _python_markdown_fenced_spans(normalized):
+        original_start, original_end = boundaries[start], boundaries[end]
+        parts.append(source[cursor:original_start])
+        parts.append(re.sub(r"[^\r\n]", " ", source[original_start:original_end]))
+        cursor = original_end
+    parts.append(source[cursor:])
+    return "".join(parts)
+
+
+def _markdown_source_lines(markdown_text: str) -> Iterator[tuple[str, str]]:
+    text = markdown_text.replace("\r\n", "\n")
+    structure = _markdown_without_fenced_literals(text)
+    return zip(text.split("\n"), structure.split("\n"), strict=True)
+
+
 def split_sections(markdown_text: str, marker: str) -> dict[str, str]:
     sections: dict[str, list[str]] = {}
     current_key: str | None = None
-    for line in markdown_text.replace("\r\n", "\n").splitlines():
-        if line.startswith(f"{marker} "):
+    for line, structural_line in _markdown_source_lines(markdown_text):
+        if structural_line.startswith(f"{marker} "):
             current_key = line[len(marker) + 1 :].strip()
             sections[current_key] = []
             continue
@@ -167,7 +202,7 @@ def split_sections(markdown_text: str, marker: str) -> dict[str, str]:
 
 
 def extract_first_table(section_text: str) -> list[dict[str, str]]:
-    lines = section_text.splitlines()
+    lines = _markdown_without_fenced_literals(section_text).splitlines()
     block: list[str] = []
     in_table = False
     for line in lines:
@@ -196,13 +231,13 @@ def extract_first_table(section_text: str) -> list[dict[str, str]]:
 def parse_bullet_items(section_text: str) -> list[str]:
     items: list[str] = []
     current: list[str] = []
-    for raw_line in section_text.splitlines():
+    for raw_line, structural_line in _markdown_source_lines(section_text):
         stripped = raw_line.strip()
         if not stripped:
             if current:
                 current.append("")
             continue
-        if stripped.startswith("- "):
+        if structural_line.strip().startswith("- "):
             if current:
                 items.append("\n".join(current).strip())
             current = [stripped[2:].strip()]
@@ -211,21 +246,6 @@ def parse_bullet_items(section_text: str) -> list[str]:
     if current:
         items.append("\n".join(current).strip())
     return items
-
-
-def split_text_blocks(section_text: str) -> list[str]:
-    blocks: list[str] = []
-    current: list[str] = []
-    for raw_line in section_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped:
-            if current:
-                current.append("")
-            continue
-        current.append(stripped)
-    if current:
-        blocks.append("\n".join(current).strip())
-    return [block for block in blocks if block]
 
 
 def normalize_feature_text(value: str) -> str:
@@ -453,11 +473,11 @@ def parse_action_feature_blocks(section_text: str) -> list[dict[str, str]]:
     blocks: list[dict[str, str]] = []
     current_header = ""
     current_lines: list[str] = []
-    for raw_line in section_text.splitlines():
+    for raw_line, structural_line in _markdown_source_lines(section_text):
         stripped = raw_line.strip()
-        if not stripped:
+        if not structural_line.strip():
             if current_header:
-                current_lines.append("")
+                current_lines.append(stripped)
             continue
         if looks_like_action_feature_header(stripped):
             if current_header:
@@ -547,17 +567,23 @@ def clean_text_value(value: str) -> str:
     return value.strip().replace("`", "")
 
 
-def parse_int(value: str | None) -> int | None:
+def parse_int(value: str | None, *, strict: bool = False) -> int | None:
     if value is None:
         return None
     cleaned = value.strip()
     if not cleaned or cleaned == "--":
         return None
+    if strict:
+        if not re.fullmatch(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)", cleaned):
+            return None
+        return int(cleaned.replace(",", ""))
     match = re.search(r"-?\d+", cleaned.replace(",", ""))
     return int(match.group(0)) if match else None
 
 
-def parse_signed_int(value: str | None) -> int | None:
+def parse_signed_int(value: str | None, *, strict: bool = False) -> int | None:
+    if strict:
+        return parse_int(value, strict=True)
     if value is None:
         return None
     cleaned = value.strip()
@@ -674,7 +700,7 @@ def extract_trackers_from_text(
 ) -> list[dict[str, Any]]:
     trackers: list[dict[str, Any]] = []
     display_order = display_start
-    for raw_line in section_text.splitlines():
+    for raw_line in _markdown_without_fenced_literals(section_text).splitlines():
         line = raw_line.strip().lstrip("-").strip()
         if not line:
             continue
@@ -760,26 +786,26 @@ def parse_sheet_summary(section_text: str, warnings: list[str]) -> dict[str, Any
     }
 
 
-def parse_core_stats(section_text: str, warnings: list[str]) -> dict[str, Any]:
+def parse_core_stats(section_text: str, warnings: list[str], *, sparse: bool = False) -> dict[str, Any]:
     stats_rows = extract_first_table(section_text)
     if not stats_rows:
         warnings.append("Defenses And Core Stats table was not found.")
         return {}
     stats_map = {row.get("Metric", "").strip(): row.get("Value", "").strip() for row in stats_rows}
     return {
-        "armor_class": parse_int(stats_map.get("Armor Class")),
-        "initiative_bonus": parse_signed_int(stats_map.get("Initiative")),
+        "armor_class": parse_int(stats_map.get("Armor Class"), strict=sparse),
+        "initiative_bonus": parse_signed_int(stats_map.get("Initiative"), strict=sparse),
         "speed": clean_text_value(stats_map.get("Speed", "")),
-        "max_hp": parse_int(stats_map.get("Max HP")),
-        "proficiency_bonus": parse_signed_int(stats_map.get("Proficiency Bonus")),
-        "passive_perception": parse_int(stats_map.get("Passive Perception")),
-        "passive_insight": parse_int(stats_map.get("Passive Insight")),
-        "passive_investigation": parse_int(stats_map.get("Passive Investigation")),
+        "max_hp": parse_int(stats_map.get("Max HP"), strict=sparse),
+        "proficiency_bonus": parse_signed_int(stats_map.get("Proficiency Bonus"), strict=sparse),
+        "passive_perception": parse_int(stats_map.get("Passive Perception"), strict=sparse),
+        "passive_insight": parse_int(stats_map.get("Passive Insight"), strict=sparse),
+        "passive_investigation": parse_int(stats_map.get("Passive Investigation"), strict=sparse),
         "ability_scores": {},
     }
 
 
-def parse_ability_scores(section_text: str) -> dict[str, dict[str, int | None]]:
+def parse_ability_scores(section_text: str, *, sparse: bool = False) -> dict[str, dict[str, int | None]]:
     ability_rows = extract_first_table(section_text)
     scores: dict[str, dict[str, int | None]] = {}
     for row in ability_rows:
@@ -787,28 +813,33 @@ def parse_ability_scores(section_text: str) -> dict[str, dict[str, int | None]]:
         if not ability:
             continue
         scores[ability] = {
-            "score": parse_int(row.get("Score")),
-            "modifier": parse_signed_int(row.get("Modifier")),
-            "save_bonus": parse_signed_int(row.get("Save")),
+            "score": parse_int(row.get("Score"), strict=sparse),
+            "modifier": parse_signed_int(row.get("Modifier"), strict=sparse),
+            "save_bonus": parse_signed_int(row.get("Save"), strict=sparse),
         }
     return scores
 
 
-def parse_skills(section_text: str) -> list[dict[str, Any]]:
+def parse_skills(section_text: str, *, sparse: bool = False) -> list[dict[str, Any]]:
     skill_rows = extract_first_table(section_text)
     skills: list[dict[str, Any]] = []
     for row in skill_rows:
         proficiency = row.get("Proficiency", "").strip().lower()
-        if "expert" in proficiency:
+        if sparse and proficiency in {"none", "not proficient", "untrained"}:
+            proficiency_level = "none"
+        elif "expert" in proficiency:
             proficiency_level = "expertise"
         elif "proficient" in proficiency:
             proficiency_level = "proficient"
         else:
-            proficiency_level = "none"
+            proficiency_level = None if sparse else "none"
+        bonus = parse_signed_int(row.get("Bonus"), strict=sparse)
+        if sparse and proficiency_level is None and bonus is None:
+            continue
         skills.append(
             {
                 "name": row.get("Skill", "").strip(),
-                "bonus": parse_signed_int(row.get("Bonus")),
+                "bonus": bonus,
                 "proficiency_level": proficiency_level,
             }
         )
@@ -817,7 +848,7 @@ def parse_skills(section_text: str) -> list[dict[str, Any]]:
 
 def parse_proficiencies(section_text: str) -> dict[str, list[str]]:
     result = {"armor": [], "weapons": [], "tools": [], "languages": []}
-    for item in parse_bullet_items(section_text):
+    for item in parse_bullet_items(_markdown_without_fenced_literals(section_text)):
         key, _, value = item.partition(":")
         normalized_key = key.strip().lower()
         parsed_values = parse_csv_values(value)
@@ -832,7 +863,7 @@ def parse_proficiencies(section_text: str) -> dict[str, list[str]]:
     return result
 
 
-def parse_attacks(section_text: str) -> list[dict[str, Any]]:
+def parse_attacks(section_text: str, *, sparse: bool = False) -> list[dict[str, Any]]:
     attack_rows = extract_first_table(section_text)
     attacks: list[dict[str, Any]] = []
     for index, row in enumerate(attack_rows, start=1):
@@ -849,7 +880,7 @@ def parse_attacks(section_text: str) -> list[dict[str, Any]]:
             {
                 "id": f"{slugify(name)}-{index}",
                 "name": name,
-                "attack_bonus": parse_signed_int(row.get("Hit")),
+                "attack_bonus": parse_signed_int(row.get("Hit"), strict=sparse),
                 "damage": row.get("Damage", "").strip(),
                 "damage_type": "",
                 "notes": row.get("Notes", "").strip(),
@@ -980,18 +1011,19 @@ def parse_feature_groups(section_text: str, warnings: list[str]) -> tuple[list[d
     return features, list(tracker_templates.values())
 
 
-def parse_equipment(section_text: str) -> list[dict[str, Any]]:
+def parse_equipment(section_text: str, *, sparse: bool = False) -> list[dict[str, Any]]:
     equipment_rows = extract_first_table(section_text)
     equipment: list[dict[str, Any]] = []
     for index, row in enumerate(equipment_rows, start=1):
         item_name = row.get("Item", "").strip()
         if not item_name:
             continue
+        quantity = parse_int(row.get("Qty"), strict=sparse)
         equipment.append(
             {
                 "id": f"{slugify(item_name)}-{index}",
                 "name": item_name,
-                "default_quantity": parse_int(row.get("Qty")) or 0,
+                "default_quantity": quantity if sparse else quantity or 0,
                 "weight": row.get("Weight", "").strip(),
                 "notes": "",
                 "tags": [],
@@ -1000,20 +1032,30 @@ def parse_equipment(section_text: str) -> list[dict[str, Any]]:
     return equipment
 
 
-def parse_spellcasting(section_text: str, warnings: list[str]) -> dict[str, Any]:
+def parse_spellcasting(section_text: str, warnings: list[str], *, sparse: bool = False) -> dict[str, Any]:
     subsections = split_sections(section_text, "###")
-    preamble = section_text.split("###", 1)[0].strip()
+    structure = _markdown_without_fenced_literals(section_text)
+    first_subsection = re.search(r"(?m)^### ", structure)
+    preamble = section_text[:first_subsection.start()] if first_subsection is not None else section_text
     summary_rows = extract_first_table(preamble)
     summary = {row.get("Field", "").strip(): row.get("Value", "").strip() for row in summary_rows}
 
     slot_progression: list[dict[str, Any]] = []
     slot_level = 1
-    for line in subsections.get("Slots", "").splitlines():
-        stripped = line.strip().lstrip("-").strip()
+    for line in _markdown_without_fenced_literals(subsections.get("Slots", "")).splitlines():
+        stripped = line.strip().removeprefix("- ").strip() if sparse else line.strip().lstrip("-").strip()
         if not stripped or stripped.lower() == "(at will)":
             continue
-        match = re.match(r"(?P<count>\d+)\s+Slots", stripped, re.IGNORECASE)
+        if sparse and stripped == "--":
+            slot_level += 1
+            continue
+        match = (
+            re.fullmatch(r"(?P<count>\d+)\s+Slots?", stripped, re.IGNORECASE)
+            if sparse else re.match(r"(?P<count>\d+)\s+Slots", stripped, re.IGNORECASE)
+        )
         if not match:
+            if sparse:
+                raise CharacterImportError("Use a slot count or -- in each supplied Markdown spell slot position.")
             warnings.append(f"Could not parse spell slot line: {stripped}")
             continue
         slot_progression.append({"level": slot_level, "max_slots": int(match.group("count"))})
@@ -1047,8 +1089,8 @@ def parse_spellcasting(section_text: str, warnings: list[str]) -> dict[str, Any]
     return {
         "spellcasting_class": clean_text_value(summary.get("Spellcasting Class", "")),
         "spellcasting_ability": clean_text_value(summary.get("Spellcasting Ability", "")),
-        "spell_save_dc": parse_int(summary.get("Spell Save DC")),
-        "spell_attack_bonus": parse_signed_int(summary.get("Spell Attack Bonus")),
+        "spell_save_dc": parse_int(summary.get("Spell Save DC"), strict=sparse),
+        "spell_attack_bonus": parse_signed_int(summary.get("Spell Attack Bonus"), strict=sparse),
         "slot_progression": slot_progression,
         "spells": spells,
     }
@@ -1136,6 +1178,21 @@ def parse_actions(
     return custom_sections, list(tracker_templates.values()), action_features
 
 
+def _require_character_source_markdown(raw_text: str) -> None:
+    if is_presentation_markdown(raw_text):
+        raise CharacterImportError(
+            "CPW presentation Markdown cannot be imported. Use the original Character source sheet."
+        )
+
+
+def _supplied_markdown_fields(fields: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in fields.items() if value not in (None, "", "--", [], {})}
+
+
+def _supplied_markdown_rows(rows: list[dict[str, Any]], label: str = "name") -> list[dict[str, Any]]:
+    return [supplied for row in rows if (supplied := _supplied_markdown_fields(row)).get(label)]
+
+
 def parse_character_sheet_text(
     campaign_slug: str,
     raw_text: str,
@@ -1145,11 +1202,22 @@ def parse_character_sheet_text(
     imported_from: str,
     parser_version: str = PARSER_VERSION,
     character_slug: str | None = None,
+    normalize: bool = True,
 ) -> tuple[CharacterDefinition, CharacterImportMetadata]:
+    _require_character_source_markdown(raw_text)
     sections = split_sections(raw_text, "##")
     warnings: list[str] = []
+    markdown_source = source_type == "markdown_character_sheet"
 
     profile = parse_sheet_summary(sections.get("Sheet Summary", ""), warnings)
+    if markdown_source:
+        profile = _supplied_markdown_fields(profile)
+        if "class_level_text" not in profile:
+            profile.pop("classes", None)
+        for row in profile.get("classes", []):
+            if row["level"] <= 0:
+                row.pop("level")
+            row.pop("subclass_name")
     source_name = imported_from.strip() or Path(str(source_path)).name
     fallback_name = source_name.replace(" - Character Sheet", "").replace(".pdf", "").strip()
     name = profile.get("display_name") or fallback_name
@@ -1159,19 +1227,28 @@ def parse_character_sheet_text(
     except CharacterPathSafetyError as exc:
         raise CharacterImportError(str(exc)) from exc
 
-    stats = parse_core_stats(sections.get("Defenses And Core Stats", ""), warnings)
-    stats["ability_scores"] = parse_ability_scores(sections.get("Ability Scores", ""))
+    stats = parse_core_stats(sections.get("Defenses And Core Stats", ""), warnings, sparse=markdown_source)
+    stats["ability_scores"] = parse_ability_scores(sections.get("Ability Scores", ""), sparse=markdown_source)
     # A fresh source score is an explicit input before app-managed overlays.
     # Reimport's existing progression precedence may later retain older inputs.
     from .character_ability_inputs import LABELS, effective_scores, seed_base_inputs
+    if markdown_source:
+        ability_scores = stats["ability_scores"]
+        stats["ability_scores"] = {
+            label.lower(): supplied
+            for key, label in LABELS.items()
+            if (supplied := _supplied_markdown_fields(ability_scores.get(key, ability_scores.get(label.lower(), {}))))
+        }
+        stats = _supplied_markdown_fields(stats)
     seed_base_inputs(stats, effective_scores(stats), provenance="fresh_imported_source")
+    ability_scores = stats.get("ability_scores", {})
     stats["ability_inputs"]["scores"] = {
         key: row for key, row in stats["ability_inputs"]["scores"].items()
-        if type(dict(stats["ability_scores"].get(key, stats["ability_scores"].get(LABELS[key].lower(), {}))).get("score")) is int
+        if type(ability_scores.get(key, ability_scores.get(LABELS[key].lower(), {})).get("score")) is int
     }
-    skills = parse_skills(sections.get("Skills", ""))
+    skills = parse_skills(sections.get("Skills", ""), sparse=markdown_source)
     proficiencies = parse_proficiencies(sections.get("Proficiencies And Languages", ""))
-    attacks = parse_attacks(sections.get("Attacks And Cantrips", ""))
+    attacks = parse_attacks(sections.get("Attacks And Cantrips", ""), sparse=markdown_source)
     features, feature_trackers = parse_feature_groups(sections.get("Features And Traits", ""), warnings)
     _, action_trackers, action_features = parse_actions(sections.get("Actions", ""), warnings)
     features = merge_action_features_into_features(features, action_features)
@@ -1179,8 +1256,8 @@ def parse_character_sheet_text(
         sections.get("Personality And Story", ""),
         warnings,
     )
-    spellcasting = parse_spellcasting(sections.get("Spellcasting", ""), warnings)
-    equipment_catalog = parse_equipment(sections.get("Equipment", ""))
+    spellcasting = parse_spellcasting(sections.get("Spellcasting", ""), warnings, sparse=markdown_source)
+    equipment_catalog = parse_equipment(sections.get("Equipment", ""), sparse=markdown_source)
 
     tracker_templates: dict[str, dict[str, Any]] = {}
     for tracker in feature_trackers + action_trackers + note_trackers:
@@ -1189,6 +1266,44 @@ def parse_character_sheet_text(
     custom_sections = list(reference_notes.get("custom_sections") or [])
     if reference_notes.get("personality_markdown"):
         profile["personality_markdown"] = reference_notes["personality_markdown"]
+    reference_notes = {
+        "additional_notes_markdown": reference_notes.get("additional_notes_markdown", ""),
+        "allies_and_organizations_markdown": reference_notes.get("allies_and_organizations_markdown", ""),
+        "custom_sections": custom_sections,
+    }
+    if markdown_source:
+        skills = _supplied_markdown_rows(skills)
+        proficiencies = _supplied_markdown_fields({
+            key: [value for value in values if value != "--"] for key, values in proficiencies.items()
+        })
+        attacks = _supplied_markdown_rows(attacks)
+        features = _supplied_markdown_rows(features)
+        for feature in features:
+            if feature.get("activation_type") == "passive":
+                feature.pop("activation_type")
+        equipment_catalog = _supplied_markdown_rows(equipment_catalog)
+        spellcasting["spells"] = _supplied_markdown_rows(spellcasting["spells"])
+        for spell in spellcasting["spells"]:
+            if "mark" not in spell:
+                spell.pop("is_always_prepared")
+            if not spell["is_ritual"]:
+                spell.pop("is_ritual")
+        spellcasting = _supplied_markdown_fields(spellcasting)
+        reference_notes["custom_sections"] = [
+            row for row in custom_sections if row["body_markdown"] != "--"
+        ]
+        personality = {
+            title: body for title, body in split_sections(profile.pop("personality_markdown", ""), "###").items()
+            if body != "--"
+        }
+        if personality:
+            profile["personality_markdown"] = build_personality_markdown(personality)
+        reference_notes = _supplied_markdown_fields(reference_notes)
+        if not stats["ability_inputs"]["scores"]:
+            stats.pop("ability_inputs")
+        if not any((profile, stats, skills, proficiencies, attacks, features,
+                    spellcasting, equipment_catalog, reference_notes, tracker_templates)):
+            raise CharacterImportError("Markdown must contain a usable value in a supported Character sheet section.")
 
     definition = CharacterDefinition(
         campaign_slug=campaign_slug,
@@ -1203,11 +1318,7 @@ def parse_character_sheet_text(
         features=features,
         spellcasting=spellcasting,
         equipment_catalog=equipment_catalog,
-        reference_notes={
-            "additional_notes_markdown": reference_notes.get("additional_notes_markdown", ""),
-            "allies_and_organizations_markdown": reference_notes.get("allies_and_organizations_markdown", ""),
-            "custom_sections": custom_sections,
-        },
+        reference_notes=reference_notes,
         resource_templates=list(tracker_templates.values()),
         source={
             "source_path": str(source_path),
@@ -1217,7 +1328,8 @@ def parse_character_sheet_text(
             "parse_warnings": warnings,
         },
     )
-    definition = normalize_definition_to_native_model(definition)
+    if normalize:
+        definition = normalize_definition_to_native_model(definition)
     import_metadata = CharacterImportMetadata(
         campaign_slug=campaign_slug,
         character_slug=resolved_character_slug,
@@ -1236,7 +1348,19 @@ def parse_character_sheet(
     *,
     character_slug: str | None = None,
 ) -> tuple[CharacterDefinition, CharacterImportMetadata]:
-    raw_text = source_path.read_text(encoding="utf-8")
+    definition, metadata = _parse_markdown_character_sheet(
+        campaign_slug, source_path, source_path.read_text(encoding="utf-8"), character_slug=character_slug,
+    )
+    return normalize_definition_to_native_model(definition), metadata
+
+
+def _parse_markdown_character_sheet(
+    campaign_slug: str,
+    source_path: Path,
+    raw_text: str,
+    *,
+    character_slug: str | None,
+) -> tuple[CharacterDefinition, CharacterImportMetadata]:
     return parse_character_sheet_text(
         campaign_slug,
         raw_text,
@@ -1245,7 +1369,195 @@ def parse_character_sheet(
         imported_from=source_path.name,
         parser_version=PARSER_VERSION,
         character_slug=character_slug,
+        normalize=False,
     )
+
+
+def _match_markdown_rows(
+    supplied: list[dict[str, Any]],
+    retained: list[dict[str, Any]],
+    *,
+    label: str | None,
+    key_builder=None,
+) -> list[dict[str, Any] | None]:
+    def match_keys(row):
+        keys = [key for key in key_builder(row) if key[0] != "id"] if key_builder else []
+        value = _normalize_import_match_text(row.get(label)) if label else ""
+        if value:
+            keys.append(("markdown-label", value))
+        return keys
+
+    return _match_import_overrides(supplied, retained, match_keys, reimport=True)
+
+
+def _merge_markdown_rows(
+    supplied: list[dict[str, Any]],
+    retained: list[dict[str, Any]],
+    *,
+    label: str | None = None,
+    key_builder=None,
+    retained_ids: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    if not supplied:
+        return retained, {}
+    retained_ids = retained_ids or {}
+    unbound = [row for row in supplied if row.get("id") not in retained_ids]
+    unbound_matches = iter(_match_markdown_rows(unbound, retained, label=label, key_builder=key_builder))
+    updates = {}
+    additions = []
+    remapped_ids = {}
+    existing_ids = {row.get("id") for row in retained}
+    for row in supplied:
+        source_id = row.get("id")
+        if source_id in retained_ids:
+            bound = [entry for entry in retained if entry.get("id") == retained_ids[source_id]]
+            if len(bound) != 1:
+                raise CharacterImportError("Markdown reimport needs an exact saved feature tracker.")
+            previous = bound[0]
+        else:
+            previous = next(unbound_matches)
+        if previous is None:
+            if source_id:
+                if source_id in existing_ids:
+                    raise CharacterImportError("Markdown reimport could not disambiguate a saved Character row.")
+                existing_ids.add(source_id)
+            additions.append(row)
+            continue
+        if id(previous) in updates:
+            raise CharacterImportError("Markdown reimport would update one saved Character row more than once.")
+        merged = {**previous, **row}
+        if previous.get("page_ref") and previous.get("name"):
+            merged["name"] = previous["name"]
+        previous_id = previous.get("id")
+        if source_id and previous_id:
+            merged["id"] = previous_id
+            remapped_ids[source_id] = previous_id
+        updates[id(previous)] = merged
+    return [updates.get(id(row), row) for row in retained] + additions, remapped_ids
+
+
+def _merge_markdown_personality(retained: str, supplied: str) -> str:
+    sections = split_sections(supplied, "###")
+    structure = _markdown_without_fenced_literals(retained)
+    parts = []
+    cursor = 0
+    for heading in re.finditer(r"(?m)^#{1,6} [^\r\n]+(?:\r?\n|$)", structure):
+        parts.append(retained[cursor:heading.start()])
+        parts.append(retained[heading.start():heading.end()])
+        cursor = heading.end()
+    parts.append(retained[cursor:])
+    amended: set[str] = set()
+    for index in range(1, len(parts), 2):
+        heading = parts[index]
+        title = heading[4:].strip() if heading.startswith("### ") else ""
+        if title not in sections:
+            continue
+        if title in amended:
+            raise CharacterImportError("Markdown reimport cannot match a repeated saved personality heading.")
+        amended.add(title)
+        separator = "\n" if heading.endswith("\n") else "\n\n"
+        parts[index + 1] = separator + sections[title] + ("\n\n" if index + 2 < len(parts) else "")
+    pending = build_personality_markdown({title: body for title, body in sections.items() if title not in amended})
+    merged = "".join(parts)
+    if pending:
+        merged += ("\n\n" if merged and not merged.endswith("\n\n") else "") + pending
+    return merged
+
+
+def _merge_markdown_reimport(
+    imported: CharacterDefinition, existing: CharacterDefinition,
+) -> CharacterDefinition:
+    """Overlay source observations on the exact retained Character."""
+    from .character_ability_inputs import LABELS, VERSION
+
+    payload = deepcopy(existing.to_dict())
+    payload["source"] = imported.source
+    if "sheet_name" in imported.profile:
+        payload["name"] = imported.name
+    profile = dict(imported.profile)
+    classes = profile.pop("classes", [])
+    if classes:
+        payload["profile"]["classes"], _ = _merge_markdown_rows(
+            classes, ensure_profile_class_rows(existing.profile), label="class_name",
+        )
+    if personality := profile.pop("personality_markdown", ""):
+        profile["personality_markdown"] = _merge_markdown_personality(
+            str(existing.profile.get("personality_markdown") or ""), personality,
+        )
+    payload["profile"].update(profile)
+
+    for key, observations in imported.proficiencies.items():
+        payload["proficiencies"][key] = [*existing.proficiencies.get(key, []), *observations]
+    notes = dict(imported.reference_notes)
+    custom_sections = notes.pop("custom_sections", [])
+    if custom_sections:
+        payload["reference_notes"]["custom_sections"], _ = _merge_markdown_rows(
+            custom_sections, list(existing.reference_notes.get("custom_sections") or []), label="title",
+        )
+    payload["reference_notes"].update(notes)
+
+    spellcasting = dict(imported.spellcasting)
+    for field, key_builder in (
+        ("spells", _spell_match_keys),
+        ("slot_progression", lambda row: [("slot-level", row.get("level"))]),
+    ):
+        observations = spellcasting.pop(field, [])
+        if observations:
+            payload["spellcasting"][field], _ = _merge_markdown_rows(
+                observations, list(existing.spellcasting.get(field) or []), key_builder=key_builder,
+            )
+    payload["spellcasting"].update(spellcasting)
+    # Convergence verifies and carries native grant ownership separately.
+    payload["spellcasting"].pop("native_spell_grants", None)
+
+    stats = dict(imported.stats)
+    scores = stats.pop("ability_scores", {})
+    inputs = stats.pop("ability_inputs", {}).get("scores", {})
+    payload["stats"].update(stats)
+    if scores:
+        retained_scores = dict(payload["stats"].get("ability_scores") or {})
+        for key, label in LABELS.items():
+            label = label.lower()
+            if label not in scores:
+                continue
+            stored_key = key if key in retained_scores else label
+            retained = retained_scores.get(stored_key, {})
+            retained = retained if isinstance(retained, dict) else {"score": retained}
+            retained_scores[stored_key] = {**retained, **scores[label]}
+        payload["stats"]["ability_scores"] = retained_scores
+    if inputs:
+        retained_inputs = payload["stats"].get("ability_inputs") or {}
+        retained_scores = retained_inputs.get("scores", {}) if retained_inputs.get("version") == VERSION else {}
+        payload["stats"]["ability_inputs"] = {"version": VERSION, "scores": {**retained_scores, **inputs}}
+
+    feature_matches = _match_markdown_rows(
+        imported.features, payload["features"], label="name", key_builder=_feature_match_keys,
+    )
+    tracker_bindings: dict[str, str] = {}
+    for observation, previous in zip(imported.features, feature_matches, strict=True):
+        parsed_tracker = observation.get("tracker_ref")
+        saved_tracker = previous.get("tracker_ref") if previous is not None else None
+        if parsed_tracker and saved_tracker:
+            if tracker_bindings.setdefault(parsed_tracker, saved_tracker) != saved_tracker:
+                raise CharacterImportError("Markdown reimport would assign one tracker to different saved trackers.")
+    payload["resource_templates"], tracker_ids = _merge_markdown_rows(
+        imported.resource_templates, payload["resource_templates"], label="label",
+        key_builder=_resource_template_match_keys, retained_ids=tracker_bindings,
+    )
+    features = [
+        {**row, "tracker_ref": tracker_ids[row["tracker_ref"]]} if row.get("tracker_ref") in tracker_ids else row
+        for row in imported.features
+    ]
+    for field, observations, key_builder in (
+        ("skills", imported.skills, None),
+        ("attacks", imported.attacks, _attack_match_keys),
+        ("features", features, _feature_match_keys),
+        ("equipment_catalog", imported.equipment_catalog, _equipment_match_keys),
+    ):
+        payload[field], _ = _merge_markdown_rows(
+            observations, payload[field], label="name", key_builder=key_builder,
+        )
+    return CharacterDefinition.from_dict(payload)
 
 
 def render_character_yaml(path_name: str, payload: dict[str, Any]) -> str:
@@ -1482,10 +1794,60 @@ def _matched_existing_entry(
     return None
 
 
+def _match_import_overrides(
+    incoming: list[dict[str, Any]], retained: list[dict[str, Any]], key_builder, *, reimport: bool,
+) -> list[dict[str, Any] | None]:
+    if not reimport:
+        lookup = _build_existing_match_lookup(retained, key_builder)
+        return [_matched_existing_entry(dict(row or {}), lookup, key_builder) for row in incoming]
+
+    by_key: dict[tuple[Any, ...], set[int]] = {}
+    for index, record in enumerate(retained):
+        for key in key_builder(dict(record or {})):
+            by_key.setdefault(key, set()).add(index)
+
+    observed = set()
+    matches = []
+    for record in incoming:
+        payload = dict(record or {})
+        keys = key_builder(payload)
+        row_id = str(payload.get("id") or "").strip()
+        # Item, attack, spell and feature parsers generate name/index IDs.
+        # A source row's position cannot resolve indistinguishable observations.
+        name = slugify(str(payload.get("name") or ""))
+        if name and re.fullmatch(r"(?:.+-)?" + re.escape(name) + r"-[1-9][0-9]*", row_id):
+            keys = [key for key in keys if key[0] != "id"] + [key for key in keys if key[0] == "id"]
+        by_strength: dict[str, set[int]] = {}
+        for key in keys:
+            by_strength.setdefault(key[0], set()).update(by_key.get(key, ()))
+        candidates = next((indices for indices in by_strength.values() if indices), set())
+        if not candidates:
+            matches.append(None)
+            continue
+        if len(candidates) != 1 or not observed.isdisjoint(candidates):
+            raise CharacterImportError(
+                "Reimport could not match Character rows one-to-one. Review retained overrides and the source sheet before retrying."
+            )
+        index = next(iter(candidates))
+        observed.add(index)
+        matches.append(retained[index])
+    return matches
+
+
 def _clone_link_payload(value: Any) -> Any:
     if isinstance(value, dict):
         return dict(value)
     return value
+
+
+def _preserve_retained_links(payload, existing):
+    if not (existing.get("systems_ref") or existing.get("page_ref")):
+        return
+    for field in ("systems_ref", "page_ref"):
+        if existing.get(field):
+            payload[field] = _clone_link_payload(existing[field])
+        else:
+            payload.pop(field, None)
 
 
 def _merge_existing_native_managed_entries(
@@ -1655,6 +2017,8 @@ def _merge_existing_native_managed_overlays(
 def _preserve_existing_profile_refs(
     imported_profile: dict[str, Any],
     existing_profile: dict[str, Any],
+    *,
+    reimport: bool,
 ) -> dict[str, Any]:
     def _class_row_identity(row: dict[str, Any]) -> tuple[str, str, str, str]:
         payload = dict(row or {})
@@ -1669,11 +2033,15 @@ def _preserve_existing_profile_refs(
 
     profile = dict(imported_profile or {})
     previous_profile = dict(existing_profile or {})
-    for field in ("class_ref", "subclass_ref", "species_ref", "background_ref"):
-        if profile.get(field):
-            continue
-        if previous_profile.get(field):
-            profile[field] = dict(previous_profile.get(field) or {})
+    for field, label_field in (
+        ("class_ref", None), ("subclass_ref", None), ("species_ref", "species"), ("background_ref", "background"),
+    ):
+        label = _normalize_import_match_text(profile.get(label_field)) if label_field else ""
+        if previous_profile.get(field) and (
+            not profile.get(field)
+            or reimport and label and label == _normalize_import_match_text(previous_profile.get(label_field))
+        ):
+            profile[field] = dict(previous_profile[field])
     imported_classes = ensure_profile_class_rows(profile)
     existing_classes = ensure_profile_class_rows(previous_profile)
     if imported_classes and existing_classes:
@@ -1698,12 +2066,16 @@ def _preserve_existing_profile_refs(
                 existing_row = dict(existing_classes[index] or {})
             if existing_row is not None:
                 payload["row_id"] = str(existing_row.get("row_id") or row_id).strip() or row_id
-                if existing_row.get("systems_ref") and not payload.get("systems_ref"):
-                    payload["systems_ref"] = dict(existing_row.get("systems_ref") or {})
-                if existing_row.get("subclass_ref") and not payload.get("subclass_ref"):
-                    payload["subclass_ref"] = dict(existing_row.get("subclass_ref") or {})
+                for field, label_field in (("systems_ref", "class_name"), ("subclass_ref", "subclass_name")):
+                    label = _normalize_import_match_text(payload.get(label_field))
+                    previous_label = _normalize_import_match_text(existing_row.get(label_field))
+                    preserve = not payload.get(field) or reimport and label and label == previous_label
+                    if existing_row.get(field) and preserve:
+                        payload[field] = dict(existing_row[field])
             preserved_classes.append(payload)
         profile["classes"] = preserved_classes
+        if reimport:
+            profile = sync_profile_class_summary(profile)
     return profile
 
 
@@ -1744,25 +2116,28 @@ def _preserve_existing_attack_or_equipment_overrides(
     existing_entries: list[dict[str, Any]],
     *,
     key_builder,
+    reimport: bool = True,
 ) -> list[dict[str, Any]]:
-    existing_lookup = _build_existing_match_lookup(existing_entries, key_builder)
+    matches = _match_import_overrides(imported_entries, existing_entries, key_builder, reimport=reimport)
     merged: list[dict[str, Any]] = []
-    for entry in imported_entries:
+    for entry, existing in zip(imported_entries, matches, strict=True):
         payload = dict(entry or {})
-        existing = _matched_existing_entry(payload, existing_lookup, key_builder)
         if existing is not None:
             existing_id = str(existing.get("id") or "").strip()
             if existing_id:
                 payload["id"] = existing_id
-            existing_page_ref = existing.get("page_ref")
-            if existing_page_ref:
-                payload["page_ref"] = _clone_link_payload(existing_page_ref)
-                payload.pop("systems_ref", None)
+            if reimport:
+                _preserve_retained_links(payload, existing)
+            else:
+                if existing.get("page_ref"):
+                    payload["page_ref"] = _clone_link_payload(existing["page_ref"])
+                    payload.pop("systems_ref", None)
+                elif existing.get("systems_ref") and not payload.get("systems_ref"):
+                    payload["systems_ref"] = dict(existing["systems_ref"])
+            if existing.get("page_ref"):
                 existing_name = str(existing.get("name") or "").strip()
                 if existing_name:
                     payload["name"] = existing_name
-            elif existing.get("systems_ref") and not payload.get("systems_ref"):
-                payload["systems_ref"] = dict(existing.get("systems_ref") or {})
         merged.append(payload)
     return merged
 
@@ -1770,24 +2145,28 @@ def _preserve_existing_attack_or_equipment_overrides(
 def _preserve_existing_spell_overrides(
     imported_spells: list[dict[str, Any]],
     existing_spells: list[dict[str, Any]],
+    *,
+    reimport: bool = True,
 ) -> list[dict[str, Any]]:
-    existing_lookup = _build_existing_match_lookup(existing_spells, _spell_match_keys)
+    matches = _match_import_overrides(imported_spells, existing_spells, _spell_match_keys, reimport=reimport)
     merged: list[dict[str, Any]] = []
-    for spell in imported_spells:
+    for spell, existing in zip(imported_spells, matches, strict=True):
         payload = dict(spell or {})
-        existing = _matched_existing_entry(payload, existing_lookup, _spell_match_keys)
         if existing is not None:
             existing_id = str(existing.get("id") or "").strip()
             if existing_id:
                 payload["id"] = existing_id
-            existing_page_ref = existing.get("page_ref")
-            if existing_page_ref:
-                payload["page_ref"] = _clone_link_payload(existing_page_ref)
+            if reimport:
+                _preserve_retained_links(payload, existing)
+            else:
+                if existing.get("page_ref"):
+                    payload["page_ref"] = _clone_link_payload(existing["page_ref"])
+                if existing.get("systems_ref") and not payload.get("systems_ref"):
+                    payload["systems_ref"] = dict(existing["systems_ref"])
+            if existing.get("page_ref"):
                 existing_name = str(existing.get("name") or "").strip()
                 if existing_name:
                     payload["name"] = existing_name
-            if existing.get("systems_ref") and not payload.get("systems_ref"):
-                payload["systems_ref"] = dict(existing.get("systems_ref") or {})
         merged.append(payload)
     return merged
 
@@ -1795,27 +2174,33 @@ def _preserve_existing_spell_overrides(
 def _preserve_existing_feature_overrides(
     imported_features: list[dict[str, Any]],
     existing_features: list[dict[str, Any]],
+    *,
+    reimport: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    existing_lookup = _build_existing_match_lookup(existing_features, _feature_match_keys)
+    matches = _match_import_overrides(imported_features, existing_features, _feature_match_keys, reimport=reimport)
     tracker_id_map: dict[str, str] = {}
     merged: list[dict[str, Any]] = []
-    for feature in imported_features:
+    for feature, existing in zip(imported_features, matches, strict=True):
         payload = dict(feature or {})
-        existing = _matched_existing_entry(payload, existing_lookup, _feature_match_keys)
         if existing is not None:
             existing_id = str(existing.get("id") or "").strip()
             if existing_id:
                 payload["id"] = existing_id
-            existing_page_ref = existing.get("page_ref")
-            if existing_page_ref and not payload.get("page_ref"):
-                payload["page_ref"] = _clone_link_payload(existing_page_ref)
-            if existing.get("systems_ref") and not payload.get("systems_ref"):
-                payload["systems_ref"] = dict(existing.get("systems_ref") or {})
+            if reimport:
+                _preserve_retained_links(payload, existing)
+            else:
+                if existing.get("page_ref") and not payload.get("page_ref"):
+                    payload["page_ref"] = _clone_link_payload(existing["page_ref"])
+                if existing.get("systems_ref") and not payload.get("systems_ref"):
+                    payload["systems_ref"] = dict(existing["systems_ref"])
             old_tracker_ref = str(existing.get("tracker_ref") or "").strip()
             new_tracker_ref = str(payload.get("tracker_ref") or "").strip()
             if old_tracker_ref:
                 payload["tracker_ref"] = old_tracker_ref
-                if new_tracker_ref and new_tracker_ref != old_tracker_ref:
+                if new_tracker_ref and reimport:
+                    if tracker_id_map.setdefault(new_tracker_ref, old_tracker_ref) != old_tracker_ref:
+                        raise CharacterImportError("Reimport would assign one tracker to different retained trackers.")
+                elif new_tracker_ref and new_tracker_ref != old_tracker_ref:
                     tracker_id_map[new_tracker_ref] = old_tracker_ref
         merged.append(payload)
     return merged, tracker_id_map
@@ -1826,15 +2211,16 @@ def _preserve_existing_resource_template_overrides(
     existing_templates: list[dict[str, Any]],
     *,
     tracker_id_map: dict[str, str],
+    reimport: bool = True,
 ) -> list[dict[str, Any]]:
-    existing_lookup = _build_existing_match_lookup(existing_templates, _resource_template_match_keys)
-    merged: list[dict[str, Any]] = []
-    for template in imported_templates:
-        payload = dict(template or {})
+    remapped = [dict(template or {}) for template in imported_templates]
+    for payload in remapped:
         template_id = str(payload.get("id") or "").strip()
         if template_id in tracker_id_map:
             payload["id"] = tracker_id_map[template_id]
-        existing = _matched_existing_entry(payload, existing_lookup, _resource_template_match_keys)
+    matches = _match_import_overrides(remapped, existing_templates, _resource_template_match_keys, reimport=reimport)
+    merged: list[dict[str, Any]] = []
+    for payload, existing in zip(remapped, matches, strict=True):
         if existing is not None:
             existing_id = str(existing.get("id") or "").strip()
             if existing_id:
@@ -2052,6 +2438,8 @@ def converge_imported_definition(
     resolved_subclass: Any | None = None,
     resolved_species: Any | None = None,
     resolved_background: Any | None = None,
+    reimport: bool = False,
+    markdown_reimport: bool = False,
 ) -> CharacterDefinition:
     if existing_definition is not None and isinstance(existing_definition.source.get("native_reconstruction"), dict):
         # A sheet reimport is new import evidence, not permission to replace a
@@ -2073,7 +2461,7 @@ def converge_imported_definition(
         return CharacterDefinition.from_dict(payload)
     native_retention = (_native_import_retention_rows(definition, existing_definition)
                         if existing_definition is not None else None)
-    if existing_definition is not None:
+    if existing_definition is not None and not markdown_reimport:
         definition = _merge_existing_native_managed_overlays(
             definition,
             existing_definition,
@@ -2131,33 +2519,40 @@ def converge_imported_definition(
     payload["profile"] = _preserve_existing_profile_refs(
         dict(payload.get("profile") or {}),
         dict(existing_payload.get("profile") or {}),
+        reimport=reimport,
     )
-    payload["attacks"] = _preserve_existing_attack_or_equipment_overrides(
-        list(payload.get("attacks") or []),
-        list(existing_payload.get("attacks") or []),
-        key_builder=_attack_match_keys,
-    )
-    payload["equipment_catalog"] = _preserve_existing_attack_or_equipment_overrides(
-        list(payload.get("equipment_catalog") or []),
-        list(existing_payload.get("equipment_catalog") or []),
-        key_builder=_equipment_match_keys,
-    )
-    payload["features"], tracker_id_map = _preserve_existing_feature_overrides(
-        list(payload.get("features") or []),
-        list(existing_payload.get("features") or []),
-    )
-    payload["resource_templates"] = _preserve_existing_resource_template_overrides(
-        list(payload.get("resource_templates") or []),
-        list(existing_payload.get("resource_templates") or []),
-        tracker_id_map=tracker_id_map,
-    )
-    spellcasting = dict(payload.get("spellcasting") or {})
-    existing_spellcasting = dict(existing_payload.get("spellcasting") or {})
-    spellcasting["spells"] = _preserve_existing_spell_overrides(
-        list(spellcasting.get("spells") or []),
-        list(existing_spellcasting.get("spells") or []),
-    )
-    payload["spellcasting"] = spellcasting
+    if not markdown_reimport:
+        payload["attacks"] = _preserve_existing_attack_or_equipment_overrides(
+            list(payload.get("attacks") or []),
+            list(existing_payload.get("attacks") or []),
+            key_builder=_attack_match_keys,
+            reimport=reimport,
+        )
+        payload["equipment_catalog"] = _preserve_existing_attack_or_equipment_overrides(
+            list(payload.get("equipment_catalog") or []),
+            list(existing_payload.get("equipment_catalog") or []),
+            key_builder=_equipment_match_keys,
+            reimport=reimport,
+        )
+        payload["features"], tracker_id_map = _preserve_existing_feature_overrides(
+            list(payload.get("features") or []),
+            list(existing_payload.get("features") or []),
+            reimport=reimport,
+        )
+        payload["resource_templates"] = _preserve_existing_resource_template_overrides(
+            list(payload.get("resource_templates") or []),
+            list(existing_payload.get("resource_templates") or []),
+            tracker_id_map=tracker_id_map,
+            reimport=reimport,
+        )
+        spellcasting = dict(payload.get("spellcasting") or {})
+        existing_spellcasting = dict(existing_payload.get("spellcasting") or {})
+        spellcasting["spells"] = _preserve_existing_spell_overrides(
+            list(spellcasting.get("spells") or []),
+            list(existing_spellcasting.get("spells") or []),
+            reimport=reimport,
+        )
+        payload["spellcasting"] = spellcasting
     renormalized = normalize_definition_to_native_model(
         CharacterDefinition.from_dict(payload),
         item_catalog=item_catalog,
@@ -2178,56 +2573,6 @@ def converge_imported_definition(
         CharacterDefinition.from_dict(_assign_missing_imported_ids(renormalized_payload)),
         existing_definition, native_retention,
     )
-
-
-def preserve_existing_character_overrides(
-    definition: CharacterDefinition,
-    character_dir: Path,
-    *,
-    item_catalog: dict[str, Any] | None = None,
-    spell_catalog: dict[str, Any] | None = None,
-    systems_service: Any | None = None,
-    campaign_page_records: list[Any] | None = None,
-) -> CharacterDefinition:
-    existing_definition = _load_existing_character_definition(
-        character_dir, campaign_slug=definition.campaign_slug,
-        character_slug=definition.character_slug,
-    )
-    return converge_imported_definition(
-        definition,
-        existing_definition=existing_definition,
-        item_catalog=item_catalog,
-        spell_catalog=spell_catalog,
-        systems_service=systems_service,
-        campaign_page_records=campaign_page_records,
-    )
-
-
-def initialize_or_reconcile_imported_state(
-    state_store: CharacterStateStore,
-    definition: CharacterDefinition,
-    *,
-    previous_definition: CharacterDefinition | None = None,
-) -> CharacterStateWriteResult:
-    existing = state_store.get_state(definition.campaign_slug, definition.character_slug)
-    if existing is None:
-        initial_state = build_initial_state(definition)
-        return state_store.initialize_state_if_missing(definition, initial_state)
-
-    reconciled_state = reconcile_imported_state(
-        definition,
-        existing.state,
-        previous_definition=previous_definition,
-    )
-    if reconciled_state == existing.state:
-        return CharacterStateWriteResult(record=existing, created=False)
-
-    updated = state_store.replace_state(
-        definition,
-        reconciled_state,
-        expected_revision=existing.revision,
-    )
-    return CharacterStateWriteResult(record=updated, created=False)
 
 
 def reconcile_imported_state(
@@ -2253,17 +2598,66 @@ def reconcile_imported_state(
         for template in list(definition.resource_templates or [])
         if str(template.get("id") or "").strip()
     }
-    reconciled_state = merge_state_with_definition(
+    return merge_state_with_definition(
         definition, existing_state, source_authority=source_authority,
+        removed_resource_ids=previous_resource_ids - current_resource_ids,
     )
-    if previous_resource_ids:
-        reconciled_state = merge_state_with_definition(
-            definition,
-            existing_state,
-            source_authority=source_authority,
-            removed_resource_ids=previous_resource_ids - current_resource_ids,
-        )
-    return reconciled_state
+
+
+def _database_file_digests(paths: tuple[Path, ...]) -> tuple[str | None, ...]:
+    digests = []
+    for path in paths:
+        try:
+            with path.open("rb") as source:
+                digests.append(file_digest(source, "sha256").hexdigest())
+        except FileNotFoundError:
+            digests.append(None)
+    return tuple(digests)
+
+
+def copy_verified_sqlite_inputs(
+    database: Path, copied_database: Path, *, allow_rollback_journal: bool,
+) -> None:
+    """Copy stable database and recovery bytes before opening SQLite."""
+    suffixes = ("", "-wal", "-journal")
+    paths = tuple(Path(f"{database}{suffix}") for suffix in suffixes)
+    copies = tuple(Path(f"{copied_database}{suffix}") for suffix in suffixes)
+    expected = _database_file_digests(paths)
+    if expected[0] is None:
+        raise CharacterImportError("The Character source database changed. Resolve the sheet again.")
+    if not allow_rollback_journal and expected[-1] not in (None, sha256(b"").hexdigest()):
+        raise CharacterImportError("The Character source database has a rollback journal. Use a stable database copy.")
+    for path, copied, digest in zip(paths, copies, expected, strict=True):
+        if digest is not None:
+            copyfile(path, copied)
+    if _database_file_digests(copies) != expected or _database_file_digests(paths) != expected:
+        raise CharacterImportError("The Character source database changed. Resolve the sheet again.")
+
+
+def _markdown_import_source_config(
+    campaigns_dir: Path, database: Path, campaign_slug: str,
+) -> CampaignCharacterConfig:
+    """Resolve configured paths without touching the installed SQLite files."""
+    if database.exists():
+        database = database.resolve()
+        try:
+            with TemporaryDirectory(prefix="cpw-import-settings-") as directory:
+                copied_database = Path(directory) / database.name
+                copy_verified_sqlite_inputs(database, copied_database, allow_rollback_journal=True)
+                with closing(sqlite3.connect(copied_database)) as connection:
+                    connection.row_factory = sqlite3.Row
+                    connection.execute("BEGIN")
+                    if connection.execute(
+                        "SELECT 1 FROM main.sqlite_schema WHERE name IN "
+                        "('schema_migrations', 'committed_source_activation') LIMIT 1"
+                    ).fetchone():
+                        return load_campaign_character_config(campaigns_dir, campaign_slug, connection=connection)
+        except (OSError, sqlite3.Error) as exc:
+            raise CharacterImportError("Could not read stable campaign settings for Character import.") from exc
+
+    # Fresh or unversioned legacy installations still load campaign.yaml.
+    # The writable importer checks the resulting config again after migration.
+    return load_campaign_character_file_config(campaigns_dir, campaign_slug)
 
 
 def import_character(
@@ -2276,111 +2670,172 @@ def import_character(
     from .app import create_app
 
     app = create_app()
+    campaigns_dir = Path(app.config["CAMPAIGNS_DIR"])
+    source_path = Path(source_arg)
+    source_config = None
+    if not source_path.is_absolute() or not source_path.exists():
+        source_config = _markdown_import_source_config(campaigns_dir, Path(app.config["DB_PATH"]), campaign_slug)
+        source_path = resolve_source_path(source_config, source_arg)
+    definition, import_metadata = _parse_markdown_character_sheet(
+        campaign_slug, source_path, source_path.read_text(encoding="utf-8"), character_slug=character_slug,
+    )
+
     with app.app_context():
         init_database()
-        state_store: CharacterStateStore = app.extensions["character_state_store"]
-        repository = app.extensions["character_repository"]
-        systems_service = app.extensions["systems_service"]
-        campaign_page_records = list(app.extensions["campaign_page_store"].list_page_records(campaign_slug))
-        campaigns_dir: Path = app.config["CAMPAIGNS_DIR"]
         config = load_campaign_character_config(campaigns_dir, campaign_slug)
-        source_path = resolve_source_path(config, source_arg)
-        definition, import_metadata = parse_character_sheet(
-            campaign_slug,
-            source_path,
-            character_slug=character_slug,
+        from .system_policy import character_mechanics_paused, XIANXIA_MECHANICS_PAUSED_MESSAGE
+
+        if character_mechanics_paused(config.system):
+            raise CharacterImportError(XIANXIA_MECHANICS_PAUSED_MESSAGE)
+        if source_config is not None and (source_config.source_root, source_config.source_glob) != (
+            config.source_root, config.source_glob,
+        ):
+            raise CharacterImportError("The campaign's Character source settings changed. Resolve the sheet again.")
+        return publish_imported_character(app, config, definition, import_metadata, operation_kind="markdown_import")
+
+
+def read_pdf_import_configuration(
+    campaign_slug: str, connection: sqlite3.Connection,
+) -> tuple[tuple[str, int | None, str], bytes | None]:
+    """Read the current config authority without using the repository reload cache."""
+    from flask import current_app
+    from .committed_publication import active, config
+
+    if active(connection):
+        source, _ = config(campaign_slug, connection=connection)
+        return ("committed", source["revision"], source["primary_sha256"]), None
+    try:
+        path = resolve_character_path(Path(current_app.config["CAMPAIGNS_DIR"]), campaign_slug, "campaign.yaml")
+        settings = path.read_bytes()
+    except (CharacterPathSafetyError, OSError) as exc:
+        raise CharacterImportError("The campaign settings are unavailable for PDF import.") from exc
+    return ("legacy", None, sha256(settings).hexdigest()), settings
+
+
+@dataclass(frozen=True, slots=True)
+class PdfImportSourceBasis:
+    campaign_slug: str
+    systems_revision: str
+    configuration: tuple[str, int | None, str]
+
+    @classmethod
+    def read(cls, campaign_slug: str, connection: sqlite3.Connection) -> PdfImportSourceBasis:
+        from .auth import get_systems_service
+
+        configuration, _ = read_pdf_import_configuration(campaign_slug, connection)
+        revision = get_systems_service().store.get_durable_revision(connection=connection)
+        return cls(campaign_slug, revision, configuration)
+
+
+def require_current_pdf_import_sources(
+    operation_kind: str,
+    campaign_slug: str,
+    basis: PdfImportSourceBasis | None,
+    connection: sqlite3.Connection,
+) -> None:
+    if operation_kind != "pdf_import":
+        return
+    if type(basis) is not PdfImportSourceBasis or basis != PdfImportSourceBasis.read(campaign_slug, connection):
+        raise CharacterImportError("Systems sources changed during PDF import. Review the source sheet again.")
+
+
+def publish_imported_character(
+    app: Any,
+    config: CampaignCharacterConfig,
+    definition: CharacterDefinition,
+    import_metadata: CharacterImportMetadata,
+    *,
+    operation_kind: str,
+    pdf_source_basis: PdfImportSourceBasis | None = None,
+    systems_service=None,
+) -> CharacterImportResult:
+    """Admit one target and hand its exact preimage to the publication owner."""
+    from .committed_publication import active
+
+    campaign_slug, character_slug = definition.campaign_slug, definition.character_slug
+    if campaign_slug != config.campaign_slug:
+        raise CharacterImportError("Character campaign must match the import target.")
+    if definition.system != config.system:
+        raise CharacterImportError("Character ruleset must match its campaign.")
+    try:
+        character_dir = resolve_character_path(config.characters_dir, character_slug)
+    except CharacterPathSafetyError as exc:
+        raise CharacterImportError(str(exc)) from exc
+    require_current_pdf_import_sources(operation_kind, campaign_slug, pdf_source_basis, get_db())
+    coordinator = app.extensions["character_publication_coordinator"]
+    coordinator.recover_key(campaign_slug, character_slug)
+    activated = active()
+    repository = app.extensions["character_repository"]
+    prior_record = repository.get_character(campaign_slug, character_slug, initialize_missing_state=False)
+    state_store = app.extensions["character_state_store"]
+    existing_state = state_store.get_state(campaign_slug, character_slug)
+    if activated:
+        definition_exists = import_exists = prior_record is not None
+    else:
+        definition_exists = (character_dir / "definition.yaml").exists()
+        import_exists = (character_dir / "import.yaml").exists()
+    evidence = definition_exists, import_exists, existing_state is not None
+    if evidence not in {(False, False, False), (True, True, True)} or (definition_exists and prior_record is None):
+        raise CharacterImportError(
+            "The character target is incomplete or its import identity differs and requires repair before import."
         )
-        try:
-            character_dir = resolve_character_path(
-                config.characters_dir, definition.character_slug
-            )
-        except CharacterPathSafetyError as exc:
-            raise CharacterImportError(str(exc)) from exc
-        coordinator = app.extensions["character_publication_coordinator"]
-        coordinator.recover_key(campaign_slug, definition.character_slug)
-        from .committed_publication import active
-        activated = active()
-        if activated:
-            prior_committed = repository.get_character(campaign_slug, definition.character_slug)
-            definition_exists = import_exists = prior_committed is not None
-        else:
-            definition_exists = (character_dir / "definition.yaml").exists()
-            import_exists = (character_dir / "import.yaml").exists()
-        existing_state = state_store.get_state(campaign_slug, definition.character_slug)
-        if (definition_exists, import_exists, existing_state is not None) not in {
-            (False, False, False),
-            (True, True, True),
-        }:
-            raise CharacterImportError(
-                "The character target is incomplete and requires repair before import."
-            )
-        prior_record = None
-        if definition_exists and import_exists and existing_state is not None:
-            prior_record = repository.get_character(
-                campaign_slug,
-                definition.character_slug,
-            )
-            if prior_record is None:
-                raise CharacterImportError(
-                    "The character target is incomplete and requires repair before import."
-                )
-        definition = converge_imported_definition(
-            definition,
-            existing_definition=(
-                prior_record.definition if prior_record is not None else None
-            ),
-            systems_service=systems_service,
-            campaign_page_records=campaign_page_records,
+
+    if operation_kind == "markdown_import":
+        if prior_record is not None:
+            definition = _merge_markdown_reimport(definition, prior_record.definition)
+        definition = normalize_definition_to_native_model(definition)
+
+    definition = converge_imported_definition(
+        definition,
+        existing_definition=prior_record.definition if prior_record is not None else None,
+        systems_service=systems_service if systems_service is not None else app.extensions["systems_service"],
+        campaign_page_records=list(app.extensions["campaign_page_store"].list_page_records(campaign_slug)),
+        reimport=True,
+        markdown_reimport=operation_kind == "markdown_import" and prior_record is not None,
+    )
+    if prior_record is None:
+        coordinator.create(
+            definition, import_metadata, build_initial_state(definition), operation_kind=operation_kind,
+            pdf_source_basis=pdf_source_basis,
         )
-        if not definition_exists and not import_exists and existing_state is None:
-            coordinator.create(
-                definition,
-                import_metadata,
-                build_initial_state(definition),
-                operation_kind="markdown_import",
-            )
-            return CharacterImportResult(
-                definition=definition,
-                import_metadata=import_metadata,
-                character_dir=character_dir,
-                state_created=True,
-            )
-        if prior_record is None:
-            raise CharacterImportError(
-                "The character target is incomplete and requires repair before import."
-            )
+    else:
+        profile = dict(definition.profile)
+        retained_profile = prior_record.definition.profile
+        for field in ("portrait_asset_ref", "portrait_alt", "portrait_caption"):
+            if field in retained_profile:
+                profile[field] = retained_profile[field]
+            else:
+                profile.pop(field, None)
+        definition = replace(definition, profile=profile)
         try:
+            current_state = prior_record.state_record.state
             reimport_authority = (
                 coordinator.numeric_authority_provider(prior_record, definition)
                 if activated and coordinator.numeric_authority_provider is not None else None
             )
             desired_state = reconcile_imported_state(
-                definition,
-                prior_record.state_record.state,
-                previous_definition=prior_record.definition,
-                source_authority=reimport_authority,
+                definition, current_state,
+                previous_definition=prior_record.definition, source_authority=reimport_authority,
             )
+            if reimport_authority is not None and desired_state != current_state:
+                # The publication proof is bound to the reconciled state,
+                # including any changes to catalog metadata mirrored there.
+                reconciled_authority = coordinator.numeric_authority_provider(prior_record, definition, desired_state)
+                if (reconciled_authority is None
+                        or reconciled_authority.source_snapshot_digest != reimport_authority.source_snapshot_digest):
+                    raise CharacterImportError("Character source changed during reimport. Inspect the Character and retry.")
+                reimport_authority = reconciled_authority
         except ValueError as exc:
             raise CharacterImportError(
                 "Reimport needs current Character source or state repair. Inspect the Character and repair the affected source links before retrying."
             ) from exc
         coordinator.update(
-            prior_record,
-            definition,
-            import_metadata,
-            desired_state,
-            expected_revision=prior_record.state_record.revision,
-            updated_by_user_id=None,
-            operation_kind="markdown_import",
-            reconcile_reimport_state=activated,
-            reimport_source_authority=reimport_authority,
+            prior_record, definition, import_metadata, desired_state,
+            expected_revision=prior_record.state_record.revision, updated_by_user_id=None,
+            operation_kind=operation_kind, reconcile_reimport_state=activated,
+            reimport_source_authority=reimport_authority, pdf_source_basis=pdf_source_basis,
         )
-        return CharacterImportResult(
-            definition=definition,
-            import_metadata=import_metadata,
-            character_dir=character_dir,
-            state_created=False,
-        )
+    return CharacterImportResult(definition, import_metadata, character_dir, state_created=prior_record is None)
 
 
 def command_search(project_root: Path, args: argparse.Namespace) -> int:
@@ -2421,6 +2876,8 @@ def command_import(project_root: Path, args: argparse.Namespace) -> int:
 def command_pdf_pilot(project_root: Path, args: argparse.Namespace) -> int:
     from .character_pdf_importer import run_pdf_pilot
 
+    if args.output_dir == "":
+        raise CharacterImportError("The PDF pilot output directory cannot be empty.")
     result = run_pdf_pilot(
         project_root,
         args.campaign,
@@ -2489,7 +2946,7 @@ def build_parser() -> argparse.ArgumentParser:
     pdf_pilot_parser.add_argument("--character-slug", help="Override the generated character slug")
     pdf_pilot_parser.add_argument(
         "--output-dir",
-        help="Optional output directory for draft files. Defaults to .local/character_pdf_pilots/<slug>",
+        help="New directory for all draft files. Defaults to a unique directory under .local/character_pdf_pilots/.",
     )
 
     pdf_import_parser = subparsers.add_parser(

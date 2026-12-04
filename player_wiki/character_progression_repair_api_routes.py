@@ -3,12 +3,21 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import Blueprint, current_app, request
+from flask import Blueprint, jsonify, request
 
 from .character_builder import CharacterBuildError
+from .character_progression_repair import (
+    ProgressionRepairAuthorityChanged,
+    ProgressionRepairDisplayError,
+    REPAIR_ACCESS_CHANGED,
+    REPAIR_SAVED,
+    present_progression_repair_response,
+    save_progression_repair,
+)
 from .character_service import CharacterStateValidationError
+from .character_session_mutations import read_character_json_revision
 from .character_store import CharacterStateConflictError
-from .character_reconciliation import PendingReviewedSourceProof
+from .character_reconciliation import CharacterPublicationConflict
 
 
 @dataclass(frozen=True)
@@ -18,6 +27,7 @@ class CharacterProgressionRepairApiDependencies:
     load_character_progression_repair_target: Callable[[str, str], tuple[Any, Any, Any | None]]
     character_progression_repair_readiness: Callable[[str, Any, Any], dict[str, Any]]
     character_progression_repair_is_supported: Callable[[dict[str, Any]], bool]
+    build_character_progression_repair_display: Callable[..., tuple[dict[str, Any], dict[str, Any] | None]]
     serialize_character_progression_repair_response: Callable[..., Any]
     normalize_character_progression_repair_values: Callable[[dict[str, Any]], dict[str, str]]
     build_character_progression_repair_context_parts: Callable[..., dict[str, Any]]
@@ -26,30 +36,7 @@ class CharacterProgressionRepairApiDependencies:
     load_character_record: Callable[[str, str], Any]
     finalize_character_definition_for_write: Callable[[str, Any], Any]
     get_current_user: Callable[[], Any | None]
-    apply_imported_progression_repairs: Callable[..., tuple[Any, Any]]
-    merge_state_with_definition: Callable[..., dict[str, Any]]
     character_publication_coordinator: object
-
-
-def _prospective_numeric_authority(
-    coordinator: object, record: object, definition: object,
-) -> object | None:
-    from .committed_publication import active
-
-    if not active():
-        return None
-    provider = coordinator.numeric_authority_provider
-    if not callable(provider):
-        raise ValueError("Character numeric authority is unavailable.")
-    return provider(record, definition)
-
-
-def _reviewed_config_revision(definition: object) -> int | None:
-    from .committed_publication import active
-    if not active():
-        return None
-    from .committed_character_publication import config
-    return config(definition.campaign_slug)[0]["revision"]
 
 
 def register_character_progression_repair_api_routes(
@@ -63,27 +50,20 @@ def register_character_progression_repair_api_routes(
         )
         if access_error is not None:
             return access_error
-        readiness = dependencies.character_progression_repair_readiness(
-            campaign_slug, campaign, record
-        )
-        if not dependencies.character_progression_repair_is_supported(readiness):
-            return dependencies.serialize_character_progression_repair_response(
-                campaign_slug, campaign, record, readiness=readiness
-            )
         form_values = dependencies.normalize_character_progression_repair_values(
             dict(request.args)
         )
         try:
-            repair_context = dependencies.build_character_progression_repair_context_parts(
+            readiness, repair_context = dependencies.build_character_progression_repair_display(
                 campaign_slug,
                 campaign,
                 record,
                 form_values=form_values or None,
             )
-        except CharacterBuildError as exc:
+        except ProgressionRepairDisplayError as exc:
             readiness = {"status": "unsupported", "message": str(exc)}
             return dependencies.serialize_character_progression_repair_response(
-                campaign_slug, campaign, record, readiness=readiness
+                campaign_slug, campaign, record, readiness=readiness, navigation_readiness=exc.readiness,
             )
         return dependencies.serialize_character_progression_repair_response(
             campaign_slug,
@@ -117,9 +97,18 @@ def register_character_progression_repair_api_routes(
                 "Authentication required.", 401, code="auth_required"
             )
 
+        def changed_access():
+            return dependencies.json_error(REPAIR_ACCESS_CHANGED, 409, code="state_conflict")
+
+        def present(permitted, redacted=changed_access):
+            return present_progression_repair_response(
+                campaign_slug, user.id, dependencies.character_publication_coordinator,
+                permitted=permitted, redacted=redacted,
+            )
+
         try:
             payload = dependencies.load_json_object()
-            expected_revision = int(payload.get("expected_revision"))
+            expected_revision = read_character_json_revision(payload.get("expected_revision"))
             form_values = dependencies.normalize_character_progression_repair_values(
                 payload
             )
@@ -129,46 +118,21 @@ def register_character_progression_repair_api_routes(
                 record,
                 form_values=form_values,
             )
-            from .committed_publication import active
-            from .character_source_repair import load_verified_manual_actions, load_verified_numeric_actions
-            from .character_page_records import list_visible_character_page_records
-            authority_pages = list_visible_character_page_records(
-                current_app.extensions["campaign_page_store"], campaign_slug, campaign,
-                excluded_sections={"Sessions"})
-            definition, import_metadata = dependencies.apply_imported_progression_repairs(
-                campaign_slug,
-                record.definition,
-                record.import_metadata,
-                repair_context,
-                form_values,
-                state=record.state_record.state or {}, state_revision=record.state_record.revision,
-                authority_page_records=authority_pages,
-                verified_manual_actions=(load_verified_manual_actions(campaign_slug, character_slug) if active() else ()),
-                verified_numeric_actions=(load_verified_numeric_actions(campaign_slug, character_slug) if active() else ()),
+            definition, _ = save_progression_repair(
+                campaign_slug, campaign, record, repair_context, form_values,
+                expected_revision=expected_revision, actor_id=user.id,
+                finalize_definition=lambda candidate: dependencies.finalize_character_definition_for_write(
+                    campaign_slug, candidate,
+                ),
+                publisher=dependencies.character_publication_coordinator,
             )
-            definition = dependencies.finalize_character_definition_for_write(
-                campaign_slug,
-                definition,
-            )
-            config_revision = _reviewed_config_revision(definition)
-            prospective_authority = _prospective_numeric_authority(
-                dependencies.character_publication_coordinator, record, definition,
-            )
-            merged_state = dependencies.merge_state_with_definition(
-                definition, record.state_record.state,
-                source_authority=prospective_authority,
-            )
-            dependencies.character_publication_coordinator.update(
-                record,
-                definition,
-                import_metadata,
-                merged_state,
-                expected_revision=expected_revision,
-                updated_by_user_id=user.id,
-                reviewed_source_proof=(PendingReviewedSourceProof.capture(
-                    record, definition, merged_state, prospective_authority,
-                    config_revision=config_revision,
-                ) if prospective_authority is not None else None),
+        except ProgressionRepairAuthorityChanged:
+            return changed_access()
+        except CharacterPublicationConflict:
+            return dependencies.json_error(
+                "The progression repair needs reconciliation. Its saved outcome is uncertain. Inspect the current Character before submitting again.",
+                409,
+                code="publication_conflict",
             )
         except CharacterStateConflictError:
             return dependencies.json_error(
@@ -182,44 +146,39 @@ def register_character_progression_repair_api_routes(
             TypeError,
             ValueError,
         ) as exc:
-            return dependencies.json_error(
-                str(exc), 400, code="validation_error"
+            return present(lambda: dependencies.json_error(str(exc), 400, code="validation_error"))
+
+        def saved_response():
+            refreshed_record = dependencies.load_character_record(
+                campaign_slug, character_slug
+            )
+            refreshed_readiness, refreshed_context = dependencies.build_character_progression_repair_display(
+                campaign_slug, campaign, refreshed_record
+            )
+            if dependencies.character_progression_repair_is_supported(
+                refreshed_readiness
+            ):
+                repair_message = (
+                    "Progression repair saved, but this character still needs a few more "
+                    "linked details before native level-up."
+                )
+            elif str(refreshed_readiness.get("status") or "").strip() == "ready":
+                repair_message = f"{definition.name} is ready for native level-up."
+            else:
+                repair_message = str(
+                    refreshed_readiness.get("message")
+                    or "This character cannot use the current native progression flow."
+                )
+            return dependencies.serialize_character_progression_repair_response(
+                campaign_slug,
+                campaign,
+                refreshed_record,
+                readiness=refreshed_readiness,
+                repair_context=refreshed_context,
+                message=repair_message,
             )
 
-        refreshed_record = dependencies.load_character_record(
-            campaign_slug, character_slug
-        )
-        refreshed_readiness = dependencies.character_progression_repair_readiness(
-            campaign_slug, campaign, refreshed_record
-        )
-        refreshed_context = None
-        if dependencies.character_progression_repair_is_supported(
-            refreshed_readiness
-        ):
-            refreshed_context = (
-                dependencies.build_character_progression_repair_context_parts(
-                    campaign_slug, campaign, refreshed_record
-                )
-            )
-            repair_message = (
-                "Progression repair saved, but this character still needs a few more "
-                "linked details before native level-up."
-            )
-        elif str(refreshed_readiness.get("status") or "").strip() == "ready":
-            repair_message = f"{definition.name} is ready for native level-up."
-        else:
-            repair_message = str(
-                refreshed_readiness.get("message")
-                or "This character cannot use the current native progression flow."
-            )
-        return dependencies.serialize_character_progression_repair_response(
-            campaign_slug,
-            campaign,
-            refreshed_record,
-            readiness=refreshed_readiness,
-            repair_context=refreshed_context,
-            message=repair_message,
-        )
+        return present(saved_response, lambda: jsonify(ok=True, message=REPAIR_SAVED))
 
     character_progression_repair_read_view = (
         dependencies.api_campaign_scope_access_required("characters")(

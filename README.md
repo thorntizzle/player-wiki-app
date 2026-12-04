@@ -72,10 +72,19 @@ folder name or parent directory:
 ```powershell
 $python = 'C:\path\to\python-3.12.12\python.exe'
 & $python -m pip install --require-hashes -r .\requirements-dev.lock
+$env:PLAYER_WIKI_DB_PATH = 'C:\path\to\cpw-data\player_wiki.sqlite3'
+$env:PLAYER_WIKI_CAMPAIGNS_DIR = 'C:\path\to\cpw-data\campaigns'
 & $python .\manage.py init-db
 & $python .\manage.py create-admin admin@example.com "Admin User" --password "replace-me"
+& $python .\ops.py prepare-runtime --db-path $env:PLAYER_WIKI_DB_PATH --campaigns-dir $env:PLAYER_WIKI_CAMPAIGNS_DIR --backup-root 'C:\path\to\cpw-backups' --confirm-target $env:PLAYER_WIKI_DB_PATH
 & $python .\run.py
 ```
+
+Place the campaign data at the configured campaigns path before preparation.
+Keep the database, campaign tree and backups outside the repository. Run the
+same migration and preparation steps for a legacy upgrade with CPW stopped.
+Preparation reports the failing source identity if it cannot admit the corpus.
+Start serving after preparation reports ready.
 
 Then open `http://127.0.0.1:5000`.
 
@@ -84,19 +93,21 @@ Then open `http://127.0.0.1:5000`.
 If you want a single Windows-friendly entrypoint, use:
 
 ```powershell
+$env:PLAYER_WIKI_PYTHON_PATH = $python
 powershell -ExecutionPolicy Bypass -File .\local.ps1 -Action bootstrap -AdminEmail admin@example.com -AdminName "Admin User" -AdminPassword "replace-me"
+# Run ops.py prepare-runtime with the confirmed paths shown above.
 powershell -ExecutionPolicy Bypass -File .\local.ps1 -Action run
 ```
 
 Useful actions:
 
-- `bootstrap`: install dev dependencies, initialize the local DB, and optionally create or confirm an admin user
+- `install`: install or refresh the hashed development lock in the selected Python environment
+- `bootstrap`: verify that installation, initialize the local DB, and optionally create or confirm an admin user
 - `run`: start the local Flask app
 - `environment-check`: inspect the exact development interpreter and dependency lock
 - `runtime-check`: build and exercise the pinned production image in a disposable local Docker container
 - `backup`: create a timestamped archive of the local SQLite DB and `campaigns/` content
 - `restore`: restore a backup archive back into the active local DB and `campaigns/` content
-- `prepare-fly-campaigns`: seed Fly's `/data/campaigns` volume from the current image if the volume is still empty
 - `sync-fly`: mirror Fly's live DB and campaign content into the active local app paths
 - `deploy-fly`: deploy to the real Fly app using a locally supplied `PLAYER_WIKI_FLY_APP` value
 
@@ -110,6 +121,11 @@ For ordinary actions, `local.ps1` resolves Python from explicit `-PythonPath`,
 then `PLAYER_WIKI_PYTHON_PATH`, then the shared workspace or repo-local
 `.venv`; a linked worktree can also resolve the primary checkout's shared
 workspace environment.
+
+`install` and `bootstrap` require the exact interpreter in `.python-version`.
+They install `requirements-dev.lock` with pip hash enforcement and verify the
+result with the same checks as `environment-check`. Bootstrap begins database
+initialization after the dependency checks pass.
 
 For isolated local runs, you can also override the SQLite target with `-DbPath`.
 
@@ -132,7 +148,10 @@ The app is private by default now:
 - campaign access for `dm`, `player`, and `observer` is managed separately from the Markdown content
 - the player-facing wiki stays read-only for players, while DMs/admins can manage published pages through the DM Content `Player Wiki` lane or the content API
 
-For local authoring, content reload is enabled by default. That makes Windows iteration easy: edit content in the vault, run the app locally, and use the CLI to manage access without needing a real server or domain first.
+Prepare drafts in the vault or with the CLI. Publish through DM Content or
+the content API. The prepared runtime reads the committed SQLite
+publication. Editing or deleting a Markdown mirror leaves the published page in place
+until a supported publication action changes it.
 
 The repo keeps live campaign content out of Git.
 
@@ -143,11 +162,15 @@ The app now treats deployed functionality and live content as separate concerns:
 - app code ships through Git and `fly deploy`
 - live SQLite-backed content is updated through the JSON API
 - live campaign files on Fly live on the mounted `/data/campaigns` volume instead of inside the image
-- campaign config, published assets, published wiki pages, and character definition/import files can also be managed through the JSON API
-- Flask is the only browser frontend; the JSON-backed character create/import, Advanced Editor, Level Up, Retraining, Progression Repair, and Xianxia Cultivation flows now support Flask routes and API clients without a separate preview frontend
+- the JSON API supports management of campaign config, published assets,
+  published wiki pages, and Character definition and import records
+- Flask serves the browser UI. DND-5E creation, import, and Character editing
+  use the supported browser and JSON API routes.
 - DMs/admins can create, edit, attach images to, promote staged/session articles into, unpublish/archive, and hard-delete published wiki page files from the browser under DM Content -> Player Wiki; hard delete is blocked when backlinks, character hooks, or session provenance make removal risky
 - shared DND 5E source ingest can now be driven through an admin-only JSON API upload plus import-run history endpoints
-- Xianxia is a first-class campaign system lane using the shared `Xianxia` Systems library and `XIANXIA-HOMEBREW` source; its Systems Wiki defaults to DM-only while Player Wiki access remains player-facing until changed through the existing visibility/source controls
+- Existing Xianxia campaigns and Character sheets remain readable under their
+  existing access rules. Xianxia Character mechanics are paused. The Systems
+  Wiki defaults to DM-only for those campaigns.
 - systems source policy and combat tracker state now have API coverage in addition to the browser UI
 - the Systems UI now exposes an initial DM-default DMG book-backed browse slice (`Treasure`, `Running the Game`, and `Dungeon Master's Workshop`) through the normal source/category/detail path while keeping it hidden from players under source policy
 - the Systems UI now also exposes player-visible XGE and TCE `Book Chapters` slices through the normal source/category/detail flow; XGE includes the readable `Shared Campaigns` wrapper plus `Tool Proficiencies`, `Spellcasting`, `Encounter Building`, `Random Encounters: A World of Possibilities`, `Traps Revisited`, `Downtime Revisited`, and `Awarding Magic Items`, while the current TCE slice includes `Ten Rules to Remember`, `Customizing Your Origin`, `Changing a Skill`, and `Changing Your Subclass`
@@ -160,7 +183,6 @@ The app now treats deployed functionality and live content as separate concerns:
 Useful commands for that workflow:
 
 ```powershell
-& $python .\ops.py prepare-fly-campaigns
 & $python .\ops.py sync-from-fly --output-dir $privateBackupRoot --yes
 & $python .\ops.py pull-fly-db
 ```
@@ -173,12 +195,18 @@ commands stopped for the capture window. The private output directory retains
 the source archive, provenance, and the mandatory pre-restore backup when the
 local target is nonempty.
 The wrapper form is `local.ps1 -Action sync-fly -ForceSyncFromFly -BackupDir $privateBackupRoot`.
+
 Stop the local app before restoring. An interrupted local restore is inspected
 with `ops.py restore-status`, then explicitly resumed or rolled back with the
 corresponding restore command. The standalone `pull-fly-db` command downloads
 only the SQLite main file and is not a safe restore source when WAL is active.
 
-The app now surfaces a visible version/build footer in the UI and includes version metadata in `/healthz` and `/api/v1/app`. The semantic app version lives in the repo-root `VERSION` file, while deploy builds can stamp the exact Git state through `PLAYER_WIKI_BUILD_ID` and `PLAYER_WIKI_GIT_SHA`.
+The app surfaces a version/build footer in the UI. The public `/healthz` and
+`/api/v1/app` endpoints include the app version and build ID. The semantic app version lives in the repo-root `VERSION` file, while deploy builds can stamp the exact Git state through `PLAYER_WIKI_BUILD_ID` and `PLAYER_WIKI_GIT_SHA`.
+
+The image excludes campaign data. For legacy volume seeding, supply a
+separately provisioned, authorized source via `--remote-source-dir`. Verify
+that the target is empty before running `ops.py prepare-fly-campaigns`.
 
 ## Fly Identity Hygiene
 
@@ -206,7 +234,7 @@ For live content automation, use bearer tokens against `/api/v1/campaigns/<campa
 - published asset files under `assets/`
 - published page files under `content/`
 - staged session articles, including snapshots pulled from visible published wiki pages or Systems entries
-- character `definition.yaml` and `import.yaml` files under `characters/`
+- Character definition and import records through the content endpoints
 - systems source policy and entry overrides
 - combat tracker state and DM-side combat mutations
 
@@ -350,83 +378,81 @@ Each campaign defines its own metadata in `campaign.yaml`. The important fields 
 - `player_content_dir`
 - `source_wiki_root`
 
-For the Xianxia system lane, set both `system` and `systems_library` to `Xianxia`. Existing DND-5E campaigns can leave those fields absent or set them to `DND-5E`; the app normalizes the value during repository load and API campaign-config writes.
+Set `system: DND-5E` explicitly when preparing a new DND-5E campaign.
+Omit `systems_library` to select the default library, which preparation seeds
+if the catalog is empty. An explicit library must already exist and match the
+campaign's ruleset. Existing archived Xianxia campaigns retain their binding.
 
 Only content in the player content directory is published by the app. This avoids accidentally exposing GM-only notes.
 
-An empty `content/` directory is still a valid state if you want to reset a campaign and rebuild from drafts. In that case, the campaign landing page continues to work and simply shows that there are no visible wiki pages yet.
+A new campaign can start with an empty `content/` directory. For a prepared
+campaign, use the supported unpublish action to remove a published page from
+player view.
 
 ## Draft And Publish Workflow
 
-The safe workflow is:
-
-1. Search the GM-side wiki source
-2. Import a source page into `drafts/`
-3. Review and redact the draft
-4. Promote the reviewed draft into `content/`
-
-Example commands:
+Use the CLI to find source pages and import them into local drafts.
 
 ```powershell
 & $python .\publish.py search sample-campaign Rowan
 & $python .\publish.py draft sample-campaign "Sample Campaign\NPCs\Harbor Watch\Captain Rowan Vale.md" --dry-run
 & $python .\publish.py draft sample-campaign "Sample Campaign\NPCs\Harbor Watch\Captain Rowan Vale.md"
-& $python .\publish.py promote sample-campaign "npcs\harbor-watch\captain-rowan-vale.md" --dry-run
-& $python .\publish.py promote sample-campaign "npcs\harbor-watch\captain-rowan-vale.md"
 ```
 
-Draft imports are marked with `published: false` and written into the campaign's `drafts/` directory, which the app does not serve.
-
-When a reviewed draft is promoted into `content/`, the CLI also refreshes the SQLite page read model so the published page is immediately available through the app's DB-backed wiki routes.
+Draft imports are marked with `published: false` and written to the campaign's
+`drafts/` directory, outside the player Wiki. Review and redact the Markdown,
+then open **DM Content → Player Wiki** in CPW and create a Wiki draft from the
+reviewed material. Publish the draft there when it is ready for players.
 
 ## Character Import Workflow
 
-Character sheets now follow a separate import path from the wiki pages:
+Import a Markdown source sheet on a prepared installation by passing its
+absolute path.
 
-- character definitions and import metadata live on disk under `campaigns/<campaign-slug>/characters/<character-slug>/`
-- mutable character state lives in SQLite
-- re-import updates definition files but preserves live mutable state by default
-
-For a local campaign, the source root can be configured to read from:
-
-```text
-Campaign Wiki/Player Characters
+```powershell
+& $python .\characters.py import sample-campaign 'C:\path\to\Rowan - Character Sheet.md'
 ```
 
-Search available character sheets:
+For offline source discovery before runtime preparation, `characters.py search`
+reads `character_source_root` and `character_source_glob` from the local campaign
+configuration in the default project layout.
 
 ```powershell
 & $python .\characters.py search sample-campaign Rowan
 ```
 
-Import one character sheet:
+Markdown must supply a usable value in a supported sheet section. Presentation
+Markdown exported by CPW is for reference. The importer can turn parseable
+trackers into structured resources and retain ambiguous source text for review.
+
+For DND-5E PDF form exports, use `pdf-pilot` to review a draft bundle or
+`pdf-import` to commit the sheet. The pilot uses a temporary copy of an existing
+SQLite database. Both commands require a usable form value, such as class and level,
+Armor Class, maximum HP, or an ability score.
 
 ```powershell
-& $python .\characters.py import sample-campaign Rowan
+& $python .\characters.py pdf-pilot sample-campaign .\Rowan.pdf
+& $python .\characters.py pdf-import sample-campaign .\Rowan.pdf
 ```
 
-That creates:
+SQLite stores the authoritative Character definition, import metadata, and
+versioned play state. An import commits a new definition and import generation
+with the corresponding state. First import initializes state. Reimport keeps
+prior generations and reconciles the current state without resetting play
+progress. If reconciliation leaves state unchanged, its saved value and
+revision stay exact. Partial Markdown refreshes supplied values and preserves
+omitted or blank values. Both formats retain approved links, spent tracker
+state, and the managed portrait where applicable.
 
-```text
-campaigns/sample-campaign/characters/rowan-vale/definition.yaml
-campaigns/sample-campaign/characters/rowan-vale/import.yaml
-```
+The publication queue maintains `definition.yaml` and `import.yaml` under
+`campaigns/<campaign-slug>/characters/<character-slug>/` by default. These files
+are derived mirrors of the committed generation. Use the documented Character
+and backup recovery paths if a save or mirror needs repair. A verified backup
+captures SQLite together with campaign files.
 
-and initializes a `character_state` row in SQLite if one does not already exist.
-
-The sanitized test fixture set includes:
-
-- `arden-march`
-- `selene-brook`
-- `tobin-slate`
-
-The importer is designed for partial success:
-
-- stable sheet data becomes structured YAML
-- mutable play data starts in SQLite
-- parseable trackers become `resource_templates`
-- ambiguous or unusual source material is preserved in definition text instead of being silently discarded
-- re-import does not wipe player state
+- [Character data contract](docs/current-state/characters-overview.md#current-data-contract)
+- [DND-5E source and reimport rules](docs/current-state/characters-dnd5e.md#source-locking-and-reimport)
+- [Local backup and restore](#local-backup-and-restore)
 
 ## Character Read Routes
 
@@ -437,16 +463,23 @@ Imported characters now have dedicated player-facing routes:
 
 The roster route is campaign-scoped and read-only. It includes a lightweight search over the character set.
 
-Native in-app character authoring dispatches by campaign system. DND-5E keeps the level-1 builder, native edit, level-up, progression-repair, PDF import, and spellcasting management lanes. Xianxia has its own native create lane plus a Cultivation workflow for Insight counters, advancement spends, and Realm Ascension records; DND-5E-only edit, level-up, repair, PDF, and spellcasting routes stay hidden for Xianxia campaigns. Other non-5E systems keep roster, read-mode, session-mode, and controls access where permissions allow, with unsupported write routes redirecting back to the nearest implemented surface.
+The campaign's ruleset determines which Character operations are available.
+DND-5E supports the level-1 builder, native editing, level-up, progression
+repair, PDF import, and spellcasting management. Existing Xianxia Characters
+remain readable with their existing permissions. Xianxia creation, import,
+editing, deletion, and Cultivation are paused.
 
 The detail route renders the structured character definition plus live SQLite-backed state in read mode:
 
 - system-aware subpage navigation: DND-5E sheets include lanes such as `Quick Reference`, `Spellcasting`, `Features`, `Equipment`, `Inventory`, `Personal`, `Notes`, and `Controls`; Xianxia sheets use `Quick Reference`, `Martial Arts`, `Techniques`, `Resources`, `Skills`, `Equipment`, `Inventory`, `Personal`, `Notes`, and `Controls`
-- a read-mode `Equipment` manager for editable users so they can add Systems-linked or custom supplemental gear without opening the advanced editor
+- an `Equipment` manager for authorized DND-5E editors to add Systems-linked
+  or custom gear
 - a portrait slot on `Personal`, stored as a campaign asset and shown in read mode and on editable Character views
-- a permissioned `Controls` subpage for editable users, including player-owner status, admin owner assignment/clear, and checked character deletion
+- a permissioned `Controls` subpage with owner status, and admin assignment
+  and checked deletion where supported
 - current HP and temp HP
-- Xianxia current Stance, Jing/Qi/Shen, Yin/Yang, Dao, and manual active Stance/Aura state on the Resources lane for authorized inline editors
+- saved Xianxia Stance, Jing/Qi/Shen, Yin/Yang, Dao, and active Stance/Aura
+  values on the Resources subpage
 - resource trackers
 - spell slots
 - attacks
@@ -456,8 +489,9 @@ The detail route renders the structured character definition plus live SQLite-ba
 
 ## Character Edit Paths
 
-Character sheets now use the normal Character page as the default destination for quick state-backed edits. Legacy
-`?mode=session` Character links now resolve to that same page with the requested `page` argument:
+The normal DND-5E Character page supports quick state-backed edits. Legacy
+`?mode=session` Character links resolve to that page with the requested `page`
+argument:
 
 - `/campaigns/<campaign-slug>/characters/<character-slug>?mode=session`
 
@@ -471,12 +505,14 @@ The quick in-page edit lane on the normal Character page is available to:
 
 Campaign `observer` users remain read-only and do not get inline state-edit forms.
 
-The app now keeps the three editing lanes explicit in the browser UI:
-
-- The normal Character page is the in-page state-edit lane for quick HP/resource/spell/inventory/currency and notes updates
-- `Advanced Editor` is the durable sheet-structure lane for spell-list edits, level-up, and other definition-level changes
-- `Session Character` is the active-session lane for live play during an active session
-- `Combat` or DM-side `Encounter status` is the encounter-context lane tied to the selected `combatant=<id>` deep link
+- Character supports HP, resource, spell, inventory, currency, and notes edits
+  where authorized.
+- `Advanced Editor` opens definition-level edits. Level-up and retraining have
+  their own flows.
+- Play Character opens the sheet during table play. Older `/session/character`
+  bookmarks redirect to `/play?view=character`.
+- Play Combat is a compact board with additional controls for the DM. The
+  separate DM-only NPC view holds statblock details.
 
 ### Editable MVP State
 
@@ -490,18 +526,9 @@ For DND-5E sheets, the current normal Character inline lane supports:
 - currency values
 - player notes
 
-For Xianxia sheets, the current normal Character inline lane supports:
-
-- current HP and temp HP
-- current Stance and temp Stance
-- current Jing, Qi, and Shen
-- current Yin and Yang
-- current Dao
-- manual active Stance and active Aura names
-- modeled inventory add, edit, remove, quantity, equip, and unequip actions
-- Coin, Supply, and Spirit Stones
-- player notes
-- existing Dao Immolating use request forms and DM/admin use-recording forms where already authorized
+Archived Xianxia sheets display saved state. See
+[the Xianxia reference](docs/current-state/characters-xianxia.md) for the retained
+model and paused mechanics.
 
 ### Save Behavior
 
@@ -631,7 +658,8 @@ That writes a timestamped zip archive under:
 
 Each archive includes:
 
-- a SQLite snapshot of the current local auth and character-state DB
+- a SQLite snapshot with accounts, committed Character definitions and import
+  metadata, other committed sources, and versioned play state
 - the current `campaigns/` directory
 - a small manifest describing the archive format
 
@@ -641,22 +669,40 @@ You can add an optional filename label:
 & $python .\ops.py backup --label before-import
 ```
 
-Restore is intentionally guarded because it overwrites the active local DB and campaign content:
+Backups from the current runtime use verified format v3. Use `inspect` to read
+an archive's format and eligibility or `restore-rehearsal` to verify restoration
+in a disposable workspace.
 
 ```powershell
-& $python .\ops.py restore .\.local\backups\player-wiki-backup-EXAMPLE.zip --yes
+$archive = '.\.local\backups\player-wiki-backup-EXAMPLE.zip'
+& $python .\ops.py inspect $archive
+& $python .\ops.py restore-rehearsal $archive
 ```
 
-By default, restore creates an automatic pre-restore safety backup first. Use `--skip-pre-restore-backup` only if you explicitly do not want that extra safety copy.
+Direct restore and rehearsal accept verified v3 archives. Supported v1 and v2
+archives can be inspected. For a direct restore, stop CPW and confirm the
+database and campaigns paths selected by `PLAYER_WIKI_DB_PATH` and
+`PLAYER_WIKI_CAMPAIGNS_DIR`. Use a genuinely absent target or one whose database
+contents and campaign files match the archive. A genuinely absent target has
+no database, SQLite sidecars, or campaign files. An existing database, including
+one containing only the schema, requires a verified pre-restore safety backup
+with a transaction-generated name. Use `--output-dir` to choose its directory.
 
-The same operations are available through `local.ps1`:
+```powershell
+& $python .\ops.py restore $archive --yes
+```
+
+The `local.ps1` wrapper provides backup, rehearsal, and restore.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\local.ps1 -Action backup -BackupLabel before-session
-powershell -ExecutionPolicy Bypass -File .\local.ps1 -Action restore -BackupArchive .\.local\backups\player-wiki-backup-EXAMPLE.zip -ForceRestore
+powershell -ExecutionPolicy Bypass -File .\local.ps1 -Action restore-rehearsal -BackupArchive $archive
+powershell -ExecutionPolicy Bypass -File .\local.ps1 -Action restore -BackupArchive $archive -ForceRestore
 ```
 
-Restore should be run while the local app is stopped.
+The wrapper uses `-BackupDir` for the safety backup directory. Follow the
+reported runtime status for any migration or preparation required before serving.
+[Backup, migration, and recovery](docs/current-state/ops-deploy.md#backup-migration-and-recovery-contract)
 
 ## Configuration
 
@@ -693,24 +739,19 @@ Bookworm to an immutable OCI index digest and preserves the real startup path:
 timeout. The tracked `iad` region and `player_wiki_data` volume name in
 `fly.toml` are generic sample defaults; real Fly app identity stays local.
 
-Static contract tests enforce the Docker, WSGI, Fly, systemd-example, and
-validation-script topology. When a local Docker engine is available, exercise
-the actual image without Fly access or real data mounts:
+Use a local Docker Unix socket or Windows named pipe to exercise the pinned
+image's default startup.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\local.ps1 -Action runtime-check
 ```
 
-That command builds the current repo under a unique local tag, starts the real
-entrypoint on an ephemeral localhost port with disposable data and secret
-values, checks `/healthz`, Python 3.12.12, Gunicorn 23.0.0, `pip check`,
-production WSGI metadata, and the single-worker process shape, then removes the
-container and image. This engine-backed check has passed on Docker Desktop's
-Linux/amd64 engine: the real entrypoint runs `manage.py init-db`, `/healthz`
-returns HTTP 200 with `status: ok`, the production WSGI/routes load, `pip check`
-passes, and Gunicorn runs one master with one worker. The failure
-harness also confirms that a post-health metadata failure emits container logs
-and still removes the disposable container and image.
+The check prepares a disposable Docker volume and starts the image with its
+default command on an ephemeral localhost port. It checks health, public app
+metadata, dependency pins, and the single Gunicorn worker. It also confirms that
+readiness fails when the fixture's campaign directory is missing and leaves
+the directory absent. The check removes its containers, image, and volume.
+[Runtime verification details](docs/current-state/ops-deploy.md#verification-contract)
 
 For a secondary standalone Linux example, create a Python 3.12 environment and
 install the same production lock:
@@ -741,7 +782,8 @@ equally validated production target:
 - Sample nginx config: `deploy/nginx-campaign-player-wiki.conf`
 - Health endpoint: `/healthz`
 
-The app now caches the loaded repository and only rescans content when reload mode is enabled. That keeps local authoring convenient without making production re-parse every Markdown file on every request.
+Prepared deployments serve committed campaign data from SQLite. Local draft
+edits enter that data through the supported publication workflow.
 
 The local-first workflow is still the recommended place to iterate:
 

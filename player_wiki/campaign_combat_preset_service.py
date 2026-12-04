@@ -8,7 +8,7 @@ import json
 import sqlite3
 from typing import Any
 
-from .auth_store import AuthStore
+from .auth_store import AuthStore, serialize_audit_metadata
 from .campaign_combat_preset_store import (
     CampaignCombatPresetConflictError,
     CampaignCombatPresetStore,
@@ -38,6 +38,7 @@ from .db import get_db
 
 MAX_PRESET_ENTRIES = 50
 MAX_LIST_LIMIT = 50
+_APPLIED_EVENT = "campaign_encounter_preset_applied"
 
 
 class CampaignCombatPresetAuthorizationError(PermissionError):
@@ -314,29 +315,6 @@ class CampaignCombatPresetService:
         except CampaignCombatPresetSourceValidationError as exc:
             raise CampaignCombatPresetValidationError(str(exc)) from exc
 
-    def resolve_entries_for_apply(
-        self,
-        campaign_slug: str,
-        entries: Sequence[
-            CampaignCombatPresetEntryInput | CampaignCombatPresetEntryRecord
-        ],
-    ) -> tuple[CampaignCombatPresetMaterializedSeed, ...]:
-        context = self._authorize(campaign_slug, mutation=True)
-        try:
-            normalized_entries = tuple(entries)
-        except TypeError as exc:
-            raise CampaignCombatPresetValidationError(
-                "Invalid encounter preset entries."
-            ) from exc
-        self._require_source_access(context, normalized_entries)
-        try:
-            return self.source_resolver.resolve_entries_for_apply(
-                campaign_slug,
-                normalized_entries,
-            )
-        except CampaignCombatPresetSourceValidationError as exc:
-            raise CampaignCombatPresetValidationError(str(exc)) from exc
-
     def review_preset_apply(
         self,
         campaign_slug: str,
@@ -425,6 +403,10 @@ class CampaignCombatPresetService:
                 commit=False,
             )
             tracker_revision = tracker.revision
+            self._verify_materialized_apply(
+                campaign_slug, expected_operations, tuple(created_ids),
+                tracker_revision=tracker_revision,
+            )
             counter_count = sum(
                 len(operation.resource_counter_seeds)
                 for operation in expected_operations
@@ -433,20 +415,24 @@ class CampaignCombatPresetService:
                 len(operation.resource_note_seeds)
                 for operation in expected_operations
             )
+            audit_metadata = {
+                "preset_id": preset.id,
+                "preset_revision": preset.revision,
+                "combatant_count": len(created_ids),
+                "counter_count": counter_count,
+                "note_count": note_count,
+                "tracker_revision": tracker_revision,
+                "combatant_ids": created_ids,
+                "confirmation_digest": parsed_digest,
+            }
             self.auth_store.insert_audit_event(
-                event_type="campaign_encounter_preset_applied",
+                event_type=_APPLIED_EVENT,
                 actor_user_id=context.actor_user_id,
                 campaign_slug=campaign_slug,
-                metadata={
-                    "preset_id": preset.id,
-                    "preset_revision": preset.revision,
-                    "combatant_count": len(created_ids),
-                    "counter_count": counter_count,
-                    "note_count": note_count,
-                    "tracker_revision": tracker_revision,
-                },
+                metadata=audit_metadata,
                 commit=False,
             )
+            audit_id = connection.execute("SELECT last_insert_rowid()").fetchone()[0]
             try:
                 connection.commit()
             except BaseException as exc:
@@ -471,10 +457,7 @@ class CampaignCombatPresetService:
         assert preset is not None
         try:
             self._verify_apply_receipt(
-                campaign_slug,
-                expected_operations,
-                tuple(created_ids),
-                tracker_revision=tracker_revision,
+                audit_id, campaign_slug, context.actor_user_id, audit_metadata,
             )
         except BaseException as exc:
             raise CampaignCombatPresetApplyOutcomeUnconfirmedError(
@@ -565,6 +548,24 @@ class CampaignCombatPresetService:
         )
 
     def _verify_apply_receipt(
+        self,
+        audit_id: int,
+        campaign_slug: str,
+        actor_user_id: int,
+        metadata: dict[str, Any],
+    ) -> None:
+        row = get_db().execute(
+            """SELECT event_type, campaign_slug, actor_user_id, metadata_json
+                 FROM auth_audit_log WHERE id = ?""",
+            (audit_id,),
+        ).fetchone()
+        expected = serialize_audit_metadata(
+            self.auth_store.sanitize_audit_metadata(metadata), event_type=_APPLIED_EVENT,
+        )
+        if row is None or tuple(row) != (_APPLIED_EVENT, campaign_slug, actor_user_id, expected):
+            raise RuntimeError("Encounter preset audit receipt mismatch.")
+
+    def _verify_materialized_apply(
         self,
         campaign_slug: str,
         operations: tuple[CampaignCombatPresetMaterializedSeed, ...],

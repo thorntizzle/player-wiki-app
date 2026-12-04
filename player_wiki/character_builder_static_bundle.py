@@ -40,42 +40,39 @@ __all__ = [
 ]
 
 
-def _build_builder_bundle_contents(systems_service, campaign_slug, campaign_page_records, *, catalog_source=None):
-    """Shared ordered sibling production; private sources alter representation only."""
-    page_records = list(campaign_page_records or [])
-    class_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "class")
-    subclass_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "subclass")
-    race_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "race")
-    background_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "background")
-    feat_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "feat")
-    optionalfeature_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "optionalfeature")
-    item_entries = (_list_campaign_enabled_entries(systems_service, campaign_slug, "item")
-                    if catalog_source is None else catalog_source.capture("item"))
-    spell_entries = (_list_campaign_enabled_entries(systems_service, campaign_slug, "spell")
-                     if catalog_source is None else catalog_source.capture("spell"))
-    species_options = _build_mixed_character_options(
-        race_entries,
-        page_records,
-        kind="species",
+def _list_builder_profile_entries(systems_service, campaign_slug):
+    return tuple(
+        _list_campaign_enabled_entries(systems_service, campaign_slug, family)
+        for family in ("class", "subclass", "race", "background")
     )
-    background_options = _build_mixed_character_options(
-        background_entries,
-        page_records,
-        kind="background",
-    )
-    feat_options = _build_mixed_character_options(
-        feat_entries,
-        page_records,
-        kind="feat",
-    )
+
+
+def _build_builder_profile_options(entries, page_records):
+    class_entries, subclass_entries, race_entries, background_entries = entries
     return {
         "class_entries": class_entries,
         "supported_class_entries": [
             entry for entry in class_entries if _supports_native_class_entry(entry)
         ],
         "subclass_entries": subclass_entries,
-        "species_options": species_options,
-        "background_options": background_options,
+        "species_options": _build_mixed_character_options(race_entries, page_records, kind="species"),
+        "background_options": _build_mixed_character_options(background_entries, page_records, kind="background"),
+    }
+
+
+def _build_builder_choice_catalogs(systems_service, campaign_slug, page_records, *, catalog_source=None):
+    feat_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "feat")
+    optionalfeature_entries = _list_campaign_enabled_entries(systems_service, campaign_slug, "optionalfeature")
+    item_entries = (_list_campaign_enabled_entries(systems_service, campaign_slug, "item")
+                    if catalog_source is None else catalog_source.capture("item"))
+    spell_entries = (_list_campaign_enabled_entries(systems_service, campaign_slug, "spell")
+                     if catalog_source is None else catalog_source.capture("spell"))
+    feat_options = _build_mixed_character_options(
+        feat_entries,
+        page_records,
+        kind="feat",
+    )
+    return {
         "feat_options": feat_options,
         "feat_catalog": _build_feat_catalog(feat_options),
         "optionalfeature_catalog": _build_entry_slug_catalog(optionalfeature_entries),
@@ -84,6 +81,16 @@ def _build_builder_bundle_contents(systems_service, campaign_slug, campaign_page
         ) if catalog_source is None else catalog_source.build_item(item_entries, page_records)),
         "spell_catalog": (_build_spell_catalog(spell_entries) if catalog_source is None
                           else catalog_source.build_spell(spell_entries)),
+    }
+
+
+def _build_builder_bundle_contents(systems_service, campaign_slug, campaign_page_records, *, catalog_source=None):
+    """Shared ordered sibling production; private sources alter representation only."""
+    page_records = list(campaign_page_records or [])
+    profile_entries = _list_builder_profile_entries(systems_service, campaign_slug)
+    return {
+        **_build_builder_profile_options(profile_entries, page_records),
+        **_build_builder_choice_catalogs(systems_service, campaign_slug, page_records, catalog_source=catalog_source),
         "campaign_feature_options": _build_campaign_page_choice_options(
             page_records,
             include_items=False,
@@ -250,7 +257,8 @@ def _build_campaign_item_choice_fields(
 
 
 _NATIVE_READ_BUNDLE_RECIPE = tuple((name, globals()[name]) for name in (
-    "_build_builder_bundle_contents", "_build_mixed_character_options",
+    "_build_builder_bundle_contents", "_build_builder_choice_catalogs", "_list_builder_profile_entries",
+    "_build_builder_profile_options", "_build_mixed_character_options",
     "_build_feat_catalog", "_build_entry_slug_catalog", "_supports_native_class_entry",
     "_build_campaign_page_choice_options", "_list_campaign_enabled_entries",
     "_builder_request_page_key", "_builder_service_cache_identity", "_builder_static_revision_key",

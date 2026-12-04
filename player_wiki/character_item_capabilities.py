@@ -24,6 +24,35 @@ def _keys(value: Any, keys: set[str]) -> bool:
     return type(value) is dict and set(value) == keys
 
 
+def item_action_audit_rows(connection, definition, event_type):
+    return connection.execute(
+        """
+        SELECT id, actor_user_id, metadata_json
+        FROM auth_audit_log
+        WHERE campaign_slug = ? AND character_slug = ? AND event_type = ?
+        ORDER BY id DESC
+        """,
+        (definition.campaign_slug, definition.character_slug, event_type),
+    ).fetchall()
+
+
+def item_action_receipt_identity(data, *, source, valid_identity):
+    if type(data) is not dict or data.get("source") != source:
+        return None
+    item_id = data.get("item_id")
+    return item_id if valid_identity(item_id) else None
+
+
+def item_checkpoint_matches(checkpoint, authority, entry, ledger, digest):
+    return not (
+        type(checkpoint) is not dict
+        or type(authority.state_revision) is not int
+        or checkpoint["state_revision"] > authority.state_revision
+        or checkpoint["basis"] != entry["source_basis_digest"]
+        or checkpoint["ledger_digest"] != digest(ledger)
+    )
+
+
 def normalize_item_capabilities(value: Any) -> dict[str, Any]:
     """Accept a complete versioned contract, never partially trust a clause."""
     if value is None or value == {}:
@@ -128,7 +157,7 @@ def validate_capability_spell_support(capability: Any, blocks: Any) -> None:
     if casting is None:
         return
     from .item_spell_support import parse_item_spell_support
-    parsed = parse_item_spell_support(blocks, strict=True)
+    parsed = parse_item_spell_support(blocks)
     if parsed.diagnostics or len(parsed.records) != 1:
         raise ValueError("Item use ownership needs one unambiguous current spell declaration.")
     record = parsed.records[0]

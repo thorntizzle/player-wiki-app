@@ -1,15 +1,24 @@
 from __future__ import annotations
 
 import csv
-import json
 import io
+import json
+from collections.abc import Iterator
+from contextlib import ExitStack
 from datetime import timedelta
 from typing import Any
 
 from flask import Flask, Response, abort, current_app, flash, redirect, render_template, request, url_for
 
+from .admin_character_assignments import (
+    AccountAssignmentDenied,
+    AccountAssignmentTargetMissing,
+    AccountAssignmentValidationError,
+    change_account_character_assignment,
+)
 from .admin_audit import (
     EVENT_TITLES,
+    ActivityFilters,
     build_activity_params,
     get_activity_filters,
     list_audit_event_type_choices,
@@ -29,8 +38,17 @@ from .admin_context import (
     list_campaign_choices,
     list_character_choices,
 )
-from .auth import admin_required, get_auth_store, get_current_user, get_repository
+from .auth import (
+    admin_required,
+    get_auth_store,
+    get_current_user,
+    get_repository,
+    has_current_admin_authority,
+)
 from .auth_store import (
+    AccountAdminTargetMissing,
+    AccountAdminValidationError,
+    AccountDisableDenied,
     AuditEventRecord,
     AuthStore,
     UserAccount,
@@ -38,11 +56,17 @@ from .auth_store import (
     matches_user_deletion_confirmation,
 )
 from .character_repository import CharacterRepository
+from .request_lifecycle import CaptureBoundStreamResponse
 
 
 def register_admin(app: Flask) -> None:
     def get_character_repository() -> CharacterRepository:
         return current_app.extensions["character_repository"]
+
+    def authorize_account_write(actor: UserAccount | None, store: AuthStore) -> bool:
+        if not has_current_admin_authority(actor, store):
+            abort(403)
+        return True
 
     def build_local_url(path: str) -> str:
         return f"{current_app.config['BASE_URL'].rstrip('/')}{path}"
@@ -64,7 +88,7 @@ def register_admin(app: Flask) -> None:
         display_name: str | None,
         email: str | None,
     ) -> dict[str, str] | None:
-        if user_id is None or email is None:
+        if user_id is None:
             return None
         return build_user_reference_payload(
             user_id,
@@ -73,12 +97,9 @@ def register_admin(app: Flask) -> None:
             href=url_for("admin_user_detail", user_id=user_id),
         )
 
-    def render_audit_csv(
-        *,
-        filename: str,
-        events: list[AuditEventRecord],
-        campaign_lookup: dict[str, str],
-    ) -> Response:
+    def audit_csv_chunks(
+        events: Iterator[AuditEventRecord], campaign_lookup: dict[str, str],
+    ) -> Iterator[str]:
         buffer = io.StringIO()
         writer = csv.writer(buffer)
         writer.writerow(
@@ -95,6 +116,9 @@ def register_admin(app: Flask) -> None:
                 "metadata_json",
             ]
         )
+        yield buffer.getvalue()
+        buffer.seek(0)
+        buffer.truncate(0)
         for event in events:
             writer.writerow(
                 [
@@ -110,8 +134,36 @@ def register_admin(app: Flask) -> None:
                     json.dumps(event.metadata or {}, sort_keys=True),
                 ]
             )
+            if buffer.tell() >= 64 * 1024:
+                yield buffer.getvalue()
+                buffer.seek(0)
+                buffer.truncate(0)
+        if buffer.tell():
+            yield buffer.getvalue()
 
-        response = Response(buffer.getvalue(), mimetype="text/csv")
+    def render_audit_csv(
+        *,
+        filename: str,
+        store: AuthStore,
+        activity_filters: ActivityFilters,
+        campaign_lookup: dict[str, str],
+        user_id: int | None = None,
+    ) -> Response:
+        if request.method == "HEAD":
+            response = Response(mimetype="text/csv")
+            response.automatically_set_content_length = False
+        else:
+            with ExitStack() as resources:
+                events = resources.enter_context(store.open_audit_export(
+                    query=activity_filters["query"] or None,
+                    event_type=activity_filters["event_type"] or None,
+                    campaign_slug=activity_filters["campaign_slug"] or None,
+                    actor_or_target_user_id=user_id,
+                ))
+                response = CaptureBoundStreamResponse(
+                    audit_csv_chunks(events, campaign_lookup), resources=resources, mimetype="text/csv",
+                )
+
         response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         return response
 
@@ -120,8 +172,6 @@ def register_admin(app: Flask) -> None:
         repository = get_repository()
         users = store.list_users()
         campaign_choices = list_campaign_choices(repository)
-        character_choices = list_character_choices(repository, get_character_repository())
-        assignment_label_lookup = build_character_assignment_label_lookup(character_choices)
         campaign_lookup = build_campaign_lookup(repository)
 
         dashboard_audit_context = load_dashboard_audit_context(
@@ -140,8 +190,8 @@ def register_admin(app: Flask) -> None:
             "user_cards": build_user_card_summaries(
                 store,
                 users,
-                campaign_lookup,
-                assignment_label_lookup=assignment_label_lookup,
+                repository,
+                get_character_repository(),
             ),
             **dashboard_audit_context,
         }
@@ -203,44 +253,6 @@ def register_admin(app: Flask) -> None:
             abort(404)
         return user
 
-    def list_all_dashboard_audit_events(
-        store: AuthStore,
-        activity_filters: dict[str, Any],
-    ) -> list[AuditEventRecord]:
-        total_events = store.count_recent_audit_events(
-            query=activity_filters["query"] or None,
-            event_type=activity_filters["event_type"] or None,
-            campaign_slug=activity_filters["campaign_slug"] or None,
-        )
-        return store.list_recent_audit_events(
-            limit=max(total_events, 1),
-            offset=0,
-            query=activity_filters["query"] or None,
-            event_type=activity_filters["event_type"] or None,
-            campaign_slug=activity_filters["campaign_slug"] or None,
-        )
-
-    def list_all_user_audit_events(
-        store: AuthStore,
-        activity_filters: dict[str, Any],
-        *,
-        user_id: int,
-    ) -> list[AuditEventRecord]:
-        total_events = store.count_audit_events_for_user(
-            user_id,
-            query=activity_filters["query"] or None,
-            event_type=activity_filters["event_type"] or None,
-            campaign_slug=activity_filters["campaign_slug"] or None,
-        )
-        return store.list_audit_events_for_user(
-            user_id,
-            limit=max(total_events, 1),
-            offset=0,
-            query=activity_filters["query"] or None,
-            event_type=activity_filters["event_type"] or None,
-            campaign_slug=activity_filters["campaign_slug"] or None,
-        )
-
     @app.get("/admin")
     @admin_required
     def admin_dashboard():
@@ -255,10 +267,10 @@ def register_admin(app: Flask) -> None:
         campaign_choices = list_campaign_choices(repository)
         campaign_lookup = build_campaign_lookup(repository)
         activity_filters = get_activity_filters(request.args, campaign_choices)
-        events = list_all_dashboard_audit_events(store, activity_filters)
         return render_audit_csv(
             filename="admin-activity-export.csv",
-            events=events,
+            store=store,
+            activity_filters=activity_filters,
             campaign_lookup=campaign_lookup,
         )
 
@@ -293,53 +305,19 @@ def register_admin(app: Flask) -> None:
         if not email or not display_name:
             flash("Email and display name are required.", "error")
             return redirect(url_for("admin_dashboard"))
-        if store.get_user_by_email(email) is not None:
-            flash(f"User already exists: {email}", "error")
-            return redirect(url_for("admin_dashboard"))
-
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        user = store.create_user(
-            email,
-            display_name,
-            is_admin=make_admin,
-            status="invited",
-        )
-        invite_token = store.issue_invite_token(
-            user.id,
-            expires_in=timedelta(hours=current_app.config["INVITE_TTL_HOURS"]),
-            created_by_user_id=actor_user_id,
-        )
-        store.write_audit_event(
-            event_type="user_created",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"is_admin": make_admin, "source": "admin_screen"},
-        )
-        store.write_audit_event(
-            event_type="user_invited",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
-        )
-        if requested_user_type in {"dm", "player"}:
-            membership = store.upsert_membership(
-                user.id,
-                campaign_slug,
-                role=requested_user_type,
-                status="active",
+        try:
+            user, invite_token = store.create_invited_account(
+                email, display_name, is_admin=make_admin,
+                expires_in=timedelta(hours=current_app.config["INVITE_TTL_HOURS"]),
+                actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+                campaign_slug=campaign_slug if requested_user_type in {"dm", "player"} else None,
+                campaign_role=requested_user_type if requested_user_type in {"dm", "player"} else None,
+                authorize=lambda: authorize_account_write(actor, store),
             )
-            store.write_audit_event(
-                event_type="membership_created",
-                actor_user_id=actor_user_id,
-                target_user_id=user.id,
-                campaign_slug=campaign_slug,
-                metadata={
-                    "role": membership.role,
-                    "status": membership.status,
-                    "source": "admin_screen",
-                },
-            )
+        except AccountAdminValidationError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("admin_dashboard"))
         flash(f"Invite URL: {build_local_url(f'/invite/{invite_token}')}", "success")
         return redirect(url_for("admin_user_detail", user_id=user.id))
 
@@ -359,10 +337,11 @@ def register_admin(app: Flask) -> None:
         campaign_choices = list_campaign_choices(repository)
         campaign_lookup = build_campaign_lookup(repository)
         activity_filters = get_activity_filters(request.args, campaign_choices)
-        events = list_all_user_audit_events(store, activity_filters, user_id=user.id)
         return render_audit_csv(
             filename=f"user-activity-{user.email.replace('@', '_at_')}.csv",
-            events=events,
+            store=store,
+            activity_filters=activity_filters,
+            user_id=user.id,
             campaign_lookup=campaign_lookup,
         )
 
@@ -386,22 +365,14 @@ def register_admin(app: Flask) -> None:
             return redirect(url_for("admin_user_detail", user_id=user.id))
 
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        previous = store.get_membership(user.id, campaign_slug, statuses=None)
-        membership = store.upsert_membership(user.id, campaign_slug, role=role, status=status)
-        if previous is None or previous.status == "removed":
-            event_type = "membership_created"
-        elif membership.status == "removed":
-            event_type = "membership_removed"
-        else:
-            event_type = "membership_role_changed"
-        store.write_audit_event(
-            event_type=event_type,
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=campaign_slug,
-            metadata={"role": membership.role, "status": membership.status, "source": "admin_screen"},
-        )
+        try:
+            membership = store.change_account_membership(
+                user.id, campaign_slug, role=role, status=status, source="admin_screen",
+                actor_user_id=actor.id if actor is not None else None,
+                authorize=lambda: authorize_account_write(actor, store),
+            )
+        except AccountAdminTargetMissing:
+            abort(404)
         flash(
             f"Membership updated: {campaign_slug} -> {membership.role} ({membership.status})",
             "success",
@@ -414,113 +385,60 @@ def register_admin(app: Flask) -> None:
         user = require_user(user_id)
         store = get_auth_store()
         campaign_slug = request.form.get("campaign_slug", "").strip()
-        membership = store.get_membership(user.id, campaign_slug, statuses=None)
-        if membership is None:
-            flash("Choose a valid membership to remove.", "error")
-            return redirect(url_for("admin_user_detail", user_id=user.id))
-        if membership.status == "removed":
-            flash("That membership is already removed.", "error")
-            return redirect(url_for("admin_user_detail", user_id=user.id))
-
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        updated_membership = store.upsert_membership(
-            user.id,
-            membership.campaign_slug,
-            role=membership.role,
-            status="removed",
-        )
-        store.write_audit_event(
-            event_type="membership_removed",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=membership.campaign_slug,
-            metadata={
-                "role": updated_membership.role,
-                "status": updated_membership.status,
-                "source": "admin_screen",
-            },
-        )
+        try:
+            membership = store.change_account_membership(
+                user.id, campaign_slug, source="admin_screen",
+                actor_user_id=actor.id if actor is not None else None,
+                authorize=lambda: authorize_account_write(actor, store),
+            )
+        except AccountAdminValidationError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("admin_user_detail", user_id=user.id))
+        except AccountAdminTargetMissing:
+            abort(404)
         flash(f"Removed membership for {membership.campaign_slug}.", "success")
+        return redirect(url_for("admin_user_detail", user_id=user.id))
+
+    def change_account_assignment(user: UserAccount, campaign_slug: str, character_slug: str, *, remove: bool):
+        try:
+            user, character_label, campaign_title = change_account_character_assignment(
+                get_auth_store(), get_character_repository(), user.id, campaign_slug, character_slug,
+                remove=remove,
+                load_campaign_title=lambda: build_campaign_lookup(get_repository()).get(campaign_slug, campaign_slug),
+            )
+        except AccountAssignmentDenied:
+            abort(403)
+        except AccountAssignmentTargetMissing:
+            abort(404)
+        except AccountAssignmentValidationError as exc:
+            flash(str(exc), "error")
+        else:
+            if remove:
+                flash(f"Cleared assignment for {character_label} in {campaign_title}.", "success")
+            else:
+                flash(f"Assigned {character_label} in {campaign_title} to {user.email}.", "success")
         return redirect(url_for("admin_user_detail", user_id=user.id))
 
     @app.post("/admin/users/<int:user_id>/assignment")
     @admin_required
     def admin_assign_character(user_id: int):
         user = require_user(user_id)
-        store = get_auth_store()
         raw_assignment = request.form.get("character_ref", "").strip()
         if "::" not in raw_assignment:
             flash("Choose a valid character.", "error")
             return redirect(url_for("admin_user_detail", user_id=user.id))
 
         campaign_slug, character_slug = raw_assignment.split("::", 1)
-        record = get_character_repository().get_visible_character(campaign_slug, character_slug)
-        if record is None:
-            flash("Choose a valid visible character.", "error")
-            return redirect(url_for("admin_user_detail", user_id=user.id))
-        campaign_title = build_campaign_lookup(get_repository()).get(campaign_slug, campaign_slug)
-        character_label = record.definition.name
-
-        membership = store.get_membership(user.id, campaign_slug, statuses=("active",))
-        if membership is None or membership.role != "player":
-            flash("Character owners must have an active player membership in that campaign.", "error")
-            return redirect(url_for("admin_user_detail", user_id=user.id))
-
-        actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        previous = store.get_character_assignment(campaign_slug, character_slug)
-        assignment = store.upsert_character_assignment(user.id, campaign_slug, character_slug)
-        store.write_audit_event(
-            event_type="character_assignment_created",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=campaign_slug,
-            character_slug=character_slug,
-            metadata={
-                "previous_user_id": previous.user_id if previous is not None else None,
-                "assignment_type": assignment.assignment_type,
-                "source": "admin_screen",
-            },
-        )
-        flash(f"Assigned {character_label} in {campaign_title} to {user.email}.", "success")
-        return redirect(url_for("admin_user_detail", user_id=user.id))
+        return change_account_assignment(user, campaign_slug, character_slug, remove=False)
 
     @app.post("/admin/users/<int:user_id>/assignment/remove")
     @admin_required
     def admin_remove_character_assignment(user_id: int):
         user = require_user(user_id)
-        store = get_auth_store()
         campaign_slug = request.form.get("campaign_slug", "").strip()
         character_slug = request.form.get("character_slug", "").strip()
-        campaign_title = build_campaign_lookup(get_repository()).get(campaign_slug, campaign_slug)
-        record = get_character_repository().get_visible_character(campaign_slug, character_slug)
-        character_label = record.definition.name if record is not None else character_slug
-        assignment = store.get_character_assignment(campaign_slug, character_slug)
-        if assignment is None or assignment.user_id != user.id:
-            flash("Choose a valid character assignment to remove.", "error")
-            return redirect(url_for("admin_user_detail", user_id=user.id))
-
-        actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        removed_assignment = store.delete_character_assignment(campaign_slug, character_slug)
-        if removed_assignment is None:
-            flash("That character assignment no longer exists.", "error")
-            return redirect(url_for("admin_user_detail", user_id=user.id))
-
-        store.write_audit_event(
-            event_type="character_assignment_removed",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=campaign_slug,
-            character_slug=character_slug,
-            metadata={
-                "assignment_type": removed_assignment.assignment_type,
-                "source": "admin_screen",
-            },
-        )
-        flash(f"Cleared assignment for {character_label} in {campaign_title}.", "success")
-        return redirect(url_for("admin_user_detail", user_id=user.id))
+        return change_account_assignment(user, campaign_slug, character_slug, remove=True)
 
     @app.post("/admin/users/<int:user_id>/invite")
     @admin_required
@@ -531,19 +449,18 @@ def register_admin(app: Flask) -> None:
             return redirect(url_for("admin_user_detail", user_id=user.id))
 
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
         store = get_auth_store()
-        invite_token = store.issue_invite_token(
-            user.id,
-            expires_in=timedelta(hours=current_app.config["INVITE_TTL_HOURS"]),
-            created_by_user_id=actor_user_id,
-        )
-        store.write_audit_event(
-            event_type="user_invited",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
-        )
+        try:
+            invite_token = store.issue_account_access_link(
+                user.id, invite=True, expires_in=timedelta(hours=current_app.config["INVITE_TTL_HOURS"]),
+                actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+                authorize=lambda: authorize_account_write(actor, store),
+            )
+        except AccountAdminValidationError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("admin_user_detail", user_id=user.id))
+        except AccountAdminTargetMissing:
+            abort(404)
         flash(f"Invite URL: {build_local_url(f'/invite/{invite_token}')}", "success")
         return redirect(url_for("admin_user_detail", user_id=user.id))
 
@@ -556,19 +473,18 @@ def register_admin(app: Flask) -> None:
             return redirect(url_for("admin_user_detail", user_id=user.id))
 
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
         store = get_auth_store()
-        reset_token = store.issue_password_reset_token(
-            user.id,
-            expires_in=timedelta(hours=current_app.config["RESET_TTL_HOURS"]),
-            created_by_user_id=actor_user_id,
-        )
-        store.write_audit_event(
-            event_type="password_reset_issued",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
-        )
+        try:
+            reset_token = store.issue_account_access_link(
+                user.id, invite=False, expires_in=timedelta(hours=current_app.config["RESET_TTL_HOURS"]),
+                actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+                authorize=lambda: authorize_account_write(actor, store),
+            )
+        except AccountAdminValidationError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("admin_user_detail", user_id=user.id))
+        except AccountAdminTargetMissing:
+            abort(404)
         flash(f"Password reset URL: {build_local_url(f'/reset/{reset_token}')}", "success")
         return redirect(url_for("admin_user_detail", user_id=user.id))
 
@@ -583,17 +499,17 @@ def register_admin(app: Flask) -> None:
 
         store = get_auth_store()
         actor_user_id = actor.id if actor is not None else None
-        store.disable_user(user.id)
-        store.revoke_all_user_sessions(user.id)
-        store.revoke_all_user_api_tokens(user.id)
-        store.write_audit_event(
-            event_type="user_disabled",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
-        )
-        flash(f"Disabled user {user.email}.", "success")
-        return redirect(url_for("admin_user_detail", user_id=user.id))
+        try:
+            updated_user = store.disable_user(
+                user.id, actor_user_id=actor_user_id, source="admin_screen",
+                authorize=lambda: has_current_admin_authority(actor, store),
+            )
+        except AccountDisableDenied:
+            abort(403)
+        if updated_user is None:
+            abort(404)
+        flash(f"Disabled user {updated_user.email}.", "success")
+        return redirect(url_for("admin_user_detail", user_id=updated_user.id))
 
     @app.post("/admin/users/<int:user_id>/enable")
     @admin_required
@@ -609,14 +525,16 @@ def register_admin(app: Flask) -> None:
             return redirect(url_for("admin_user_detail", user_id=user.id))
 
         store = get_auth_store()
-        actor_user_id = actor.id if actor is not None else None
-        enabled_user = store.enable_user(user.id)
-        store.write_audit_event(
-            event_type="user_enabled",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"status": enabled_user.status, "source": "admin_screen"},
-        )
+        try:
+            enabled_user = store.reenable_account(
+                user.id, actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+                authorize=lambda: authorize_account_write(actor, store),
+            )
+        except AccountAdminValidationError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("admin_user_detail", user_id=user.id))
+        except AccountAdminTargetMissing:
+            abort(404)
         if enabled_user.status == "active":
             flash(f"Re-enabled user {enabled_user.email}.", "success")
         else:
@@ -648,7 +566,10 @@ def register_admin(app: Flask) -> None:
         store = get_auth_store()
         actor_user_id = actor.id if actor is not None else None
         try:
-            deleted_user = store.delete_user(user.id, confirm_account=confirm_account)
+            deleted_user = store.delete_user(
+                user.id, confirm_account=confirm_account, actor_user_id=actor_user_id, source="admin_screen",
+                authorize=lambda: authorize_account_write(actor, store),
+            )
         except UserDeletionConfirmationConflict:
             current_user = require_user(user.id)
             context = build_user_detail_context(current_user)
@@ -661,15 +582,8 @@ def register_admin(app: Flask) -> None:
         if deleted_user is None:
             abort(404)
 
-        store.write_audit_event(
-            event_type="user_deleted",
-            actor_user_id=actor_user_id,
-            metadata={
-                "email": deleted_user.email,
-                "status": deleted_user.status,
-                "is_admin": deleted_user.is_admin,
-                "source": "admin_screen",
-            },
-        )
-        flash(f"Deleted user {deleted_user.email}.", "success")
+        if deleted_user.retired_at is not None:
+            flash("Account deleted. Historical attribution is anonymous.", "success")
+        else:
+            flash(f"Deleted user {deleted_user.email}.", "success")
         return redirect(url_for("admin_dashboard"))

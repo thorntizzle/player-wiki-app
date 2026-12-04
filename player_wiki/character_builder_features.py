@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .character_builder_choices import CharacterBuildError
+
 from copy import deepcopy
 import json
 import re
@@ -29,6 +31,7 @@ from .character_feature_trackers import (
     feature_has_effect as _feature_has_effect_impl,
 )
 from .character_models import CharacterDefinition
+from .character_feat_mechanics import FEAT_STAT_EFFECTS, feat_stat_effects
 from .character_spell_grants import (
     AcquisitionContext, GrantContractError, feature_acquisition_id, owner_occurrence_id,
 )
@@ -244,6 +247,8 @@ def _build_feature_payload(
             feature_payload["class_row_id"] = str(class_row_id or "").strip()
         if page_ref:
             feature_payload["page_ref"] = page_ref
+        elif effects := feat_stat_effects(entry):
+            feature_payload[FEAT_STAT_EFFECTS] = effects
         if campaign_option:
             feature_payload["campaign_option"] = campaign_option
         spell_manager = dict(feature_entry.get("spell_manager") or {})
@@ -381,6 +386,8 @@ def _build_feature_payload(
             feature_payload["class_row_id"] = str(class_row_id or "").strip()
         if page_ref:
             feature_payload["page_ref"] = page_ref
+        elif effects := feat_stat_effects(systems_entry):
+            feature_payload[FEAT_STAT_EFFECTS] = effects
         if campaign_option:
             feature_payload["campaign_option"] = campaign_option
         spell_manager = dict(feature_entry.get("spell_manager") or {})
@@ -498,7 +505,6 @@ def _continuation_pool_ids(features) -> set[str]:
 
 def _require_known_continuation_resource_observations(definition, state) -> None:
     """Refuse before legacy state reconciliation can turn UNKNOWN into zero."""
-    from .character_builder_progression import CharacterBuildError
     managed_ids = _continuation_pool_ids(definition.features)
     for row in definition.resource_templates:
         if row.get("id") in managed_ids and "initial_current" in row and (type(row["initial_current"]) is not int or row["initial_current"] < 0):
@@ -510,7 +516,6 @@ def _require_known_continuation_resource_observations(definition, state) -> None
 
 def _require_preserved_continuation_resource_state(prior, candidate, state, *, allow_new_pools=False) -> None:
     """Refuse a dependent pool transition that the legacy merge would lose."""
-    from .character_builder_progression import CharacterBuildError
     from .character_service import build_resource_state
     _require_known_continuation_resource_observations(candidate, state)
     managed_ids = _continuation_pool_ids(candidate.features)
@@ -564,7 +569,6 @@ def _derive_continuation_tracker_templates(
     """
     from .character_source_authority import (build_reconciled_source_authority,
         _current_systems_entry, _current_managed_pool_owners, _eligible_page_records)
-    from .character_builder_progression import CharacterBuildError
 
     if not _activated_committed_character_mode():
         return _apply_tracker_templates_to_feature_payloads(features, ability_scores=ability_scores,

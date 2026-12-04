@@ -25,7 +25,12 @@
     {% elif ammunition.payload.kind == 'mundane' %}<p>Current load: mundane ammunition.</p>
     {% else %}<p>Current load: {{ ammunition.loaded_choice.title }}, paid slot level {{ ammunition.payload.slot_level }}.</p>{{ choice_rules(ammunition.loaded_choice, ammunition.payload.slot_level) }}{% endif %}
     {% if ammunition.activation_note %}<p class="meta">{{ ammunition.activation_note }} Reload timing, ammunition, attack rolls, hits and target effects are resolved at the table.</p>{% endif %}
-    {% if ammunition.choices %}<details><summary>Developed ammunition rules</summary>{% for choice in ammunition.choices %}{{ choice_rules(choice) }}{% endfor %}</details>{% endif %}
+    {% if ammunition.choices %}
+      <details{% if item_disclosure_key is defined %} data-live-disclosure-key="{{ item_disclosure_key ~ ':ammunition-rules' if item_disclosure_key else '' }}"{% endif %}>
+        <summary>Developed ammunition rules</summary>
+        {% for choice in ammunition.choices %}{{ choice_rules(choice) }}{% endfor %}
+      </details>
+    {% endif %}
     {% if item_uses_editable | default(false) %}
       {% if ammunition.can_load %}
         <form class="session-inline-form" method="post" action="{{ url_for('character_session_inventory', campaign_slug=campaign.slug, character_slug=character.slug, item_id=item.id) }}">

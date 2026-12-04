@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import wraps
@@ -64,6 +65,7 @@ from .login_throttle import LoginThrottle, account_digest, canonical_client_key
 from .repository import Repository
 from .repository_store import CampaignAccessFacts, RepositoryStore
 from .committed_publication import CommittedSourceConflict
+from .runtime_health import HEALTH_PROBE_ENDPOINTS
 from .themes import ThemePreset, get_theme_preset, is_valid_theme_key, list_theme_presets, normalize_theme_key
 
 AUTH_SESSION_KEY = "auth_session_token"
@@ -97,80 +99,171 @@ def _path_supports_view_as(path: str) -> bool:
     )
 
 
-def register_auth(app: Flask) -> None:
-    def load_authenticated_user(
-        user: UserAccount,
-        *,
-        auth_source: str,
-        memberships: list[CampaignMembership],
-        preferences_row,
-        session_record=None,
-        api_token_record: ApiTokenRecord | None = None,
-    ) -> None:
-        preferences = get_auth_store().map_joined_user_preferences(preferences_row, user_id=user.id)
-        g.authenticated_user = user
-        g.authenticated_memberships = memberships
-        g.current_user = user
-        g.current_memberships = memberships
-        g.view_as_user = None
-        g.view_as_memberships = []
-        g.current_session_record = session_record
-        g.current_api_token_record = api_token_record
-        g.current_auth_source = auth_source
-        g.current_user_preferences = preferences
-        g.current_theme = get_theme_preset(preferences.theme_key)
+def load_authenticated_user(
+    user: UserAccount,
+    *,
+    auth_source: str,
+    memberships: list[CampaignMembership],
+    preferences_row,
+    session_record=None,
+    api_token_record: ApiTokenRecord | None = None,
+) -> None:
+    preferences = get_auth_store().map_joined_user_preferences(preferences_row, user_id=user.id)
+    g.authenticated_user = user
+    g.authenticated_memberships = memberships
+    g.current_user = user
+    g.current_memberships = memberships
+    g.view_as_user = None
+    g.view_as_memberships = []
+    g.current_session_record = session_record
+    g.current_api_token_record = api_token_record
+    g.current_auth_source = auth_source
+    g.current_user_preferences = preferences
+    g.current_theme = get_theme_preset(preferences.theme_key)
 
-    def apply_view_as_identity_if_requested(store: AuthStore):
-        requested_user_id = _coerce_view_as_user_id(session.get(VIEW_AS_SESSION_KEY))
-        if requested_user_id is None:
-            session.pop(VIEW_AS_SESSION_KEY, None)
-            return None
 
-        actor = get_authenticated_user()
-        if actor is None or not actor.is_admin:
-            session.pop(VIEW_AS_SESSION_KEY, None)
-            return None
-
-        target = store.get_user_by_id(requested_user_id)
-        if target is None or not target.is_active:
-            session.pop(VIEW_AS_SESSION_KEY, None)
-            return None
-
-        if not _path_supports_view_as(request.path):
-            return None
-
-        if request.method not in VIEW_AS_SAFE_METHODS:
-            if request.path.startswith("/api/"):
-                return jsonify(
-                    {
-                        "ok": False,
-                        "error": {
-                            "code": "view_as_read_only",
-                            "message": "View As mode is read-only for campaign API writes. Exit View As before making changes.",
-                            "details": {},
-                        },
-                    }
-                ), 403
-            abort(403)
-
-        memberships = store.list_memberships_for_user(target.id, statuses=("active",))
-        g.view_as_user = target
-        g.view_as_memberships = memberships
-        g.current_user = target
-        g.current_memberships = memberships
-        g.current_auth_source = "view_as"
+def apply_view_as_identity_if_requested(store: AuthStore):
+    requested_user_id = _coerce_view_as_user_id(session.get(VIEW_AS_SESSION_KEY))
+    if requested_user_id is None:
+        session.pop(VIEW_AS_SESSION_KEY, None)
         return None
 
-    def extract_api_bearer_token() -> str | None:
-        raw_header = request.headers.get("Authorization", "").strip()
-        if not raw_header:
-            return None
-        scheme, _, credentials = raw_header.partition(" ")
-        if scheme.lower() != "bearer":
-            return None
-        token = credentials.strip()
-        return token or None
+    actor = get_authenticated_user()
+    if actor is None or not actor.is_admin:
+        session.pop(VIEW_AS_SESSION_KEY, None)
+        return None
 
+    target = store.get_user_by_id(requested_user_id)
+    if target is None or not target.is_active:
+        session.pop(VIEW_AS_SESSION_KEY, None)
+        return None
+
+    if not _path_supports_view_as(request.path):
+        return None
+
+    if request.method not in VIEW_AS_SAFE_METHODS:
+        if request.path.startswith("/api/"):
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": {
+                        "code": "view_as_read_only",
+                        "message": "View As mode is read-only for campaign API writes. Exit View As before making changes.",
+                        "details": {},
+                    },
+                }
+            ), 403
+        abort(403)
+
+    memberships = store.list_memberships_for_user(target.id, statuses=("active",))
+    g.view_as_user = target
+    g.view_as_memberships = memberships
+    g.current_user = target
+    g.current_memberships = memberships
+    g.current_auth_source = "view_as"
+    return None
+
+
+def extract_api_bearer_token() -> str | None:
+    raw_header = request.headers.get("Authorization", "").strip()
+    if not raw_header:
+        return None
+    scheme, _, credentials = raw_header.partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    token = credentials.strip()
+    return token or None
+
+
+def load_request_identity() -> None:
+    if request.endpoint in HEALTH_PROBE_ENDPOINTS or request.path.startswith("/static/"):
+        return
+
+    g.current_user = None
+    g.authenticated_user = None
+    g.current_memberships = []
+    g.authenticated_memberships = []
+    g.view_as_user = None
+    g.view_as_memberships = []
+    g.current_session_record = None
+    g.current_api_token_record = None
+    g.current_auth_source = "anonymous"
+    g.campaign_visibility_cache = {}
+    g.current_user_preferences = UserPreferences(
+        user_id=0,
+        theme_key=get_theme_preset(None).key,
+        session_chat_order=DEFAULT_SESSION_CHAT_ORDER,
+        frontend_mode=DEFAULT_FRONTEND_MODE,
+        updated_at=utcnow(),
+    )
+    g.current_theme = get_theme_preset(None)
+
+    store = get_auth_store()
+    raw_api_token = extract_api_bearer_token()
+    api_token_to_revoke: ApiTokenRecord | None = None
+    if raw_api_token is not None:
+        api_token_record = store.get_active_api_token(raw_api_token)
+        if api_token_record is not None:
+            user, preferences_row = store.get_user_with_preferences_row(api_token_record.user_id)
+            if user is None or not user.is_active:
+                api_token_to_revoke = api_token_record
+            else:
+                memberships = store.list_memberships_for_user(user.id, statuses=("active",))
+                load_authenticated_user(
+                    user,
+                    auth_source="api_token",
+                    memberships=memberships,
+                    preferences_row=preferences_row,
+                    api_token_record=api_token_record,
+                )
+
+                touch_after_seconds = current_app.config["SESSION_TOUCH_INTERVAL_SECONDS"]
+                if (utcnow() - api_token_record.last_used_at).total_seconds() >= touch_after_seconds:
+                    store.touch_api_token(api_token_record.id)
+                return
+
+    raw_token = session.get(AUTH_SESSION_KEY)
+    if not raw_token:
+        if api_token_to_revoke is not None:
+            store.revoke_api_token(api_token_to_revoke.id)
+        return
+
+    session_record = store.get_active_session(raw_token)
+    if session_record is None:
+        session.pop(AUTH_SESSION_KEY, None)
+        return
+
+    user, preferences_row = store.get_user_with_preferences_row(session_record.user_id)
+    if user is None or not user.is_active:
+        store.revoke_session(session_record.id)
+        session.pop(AUTH_SESSION_KEY, None)
+        return
+
+    memberships = store.list_memberships_for_user(user.id, statuses=("active",))
+    load_authenticated_user(
+        user,
+        auth_source="browser_session",
+        memberships=memberships,
+        preferences_row=preferences_row,
+        session_record=session_record,
+    )
+
+    view_as_response = apply_view_as_identity_if_requested(store)
+    if view_as_response is not None:
+        return view_as_response
+
+    csrf_response = enforce_csrf()
+    if csrf_response is not None:
+        return csrf_response
+
+    touch_after_seconds = current_app.config["SESSION_TOUCH_INTERVAL_SECONDS"]
+    if (utcnow() - session_record.last_seen_at).total_seconds() >= touch_after_seconds:
+        store.touch_session(session_record.id)
+
+    if api_token_to_revoke is not None:
+        store.revoke_api_token(api_token_to_revoke.id)
+
+def register_auth(app: Flask) -> None:
     def render_account_settings_page(*, status_code: int = 200):
         rendered = render_template(
             "account_settings.html",
@@ -182,95 +275,6 @@ def register_auth(app: Flask) -> None:
         if status_code == 200:
             return rendered
         return rendered, status_code
-
-    @app.before_request
-    def load_request_identity() -> None:
-        if request.path.startswith("/static/"):
-            return
-
-        g.current_user = None
-        g.authenticated_user = None
-        g.current_memberships = []
-        g.authenticated_memberships = []
-        g.view_as_user = None
-        g.view_as_memberships = []
-        g.current_session_record = None
-        g.current_api_token_record = None
-        g.current_auth_source = "anonymous"
-        g.campaign_visibility_cache = {}
-        g.current_user_preferences = UserPreferences(
-            user_id=0,
-            theme_key=get_theme_preset(None).key,
-            session_chat_order=DEFAULT_SESSION_CHAT_ORDER,
-            frontend_mode=DEFAULT_FRONTEND_MODE,
-            updated_at=utcnow(),
-        )
-        g.current_theme = get_theme_preset(None)
-
-        store = get_auth_store()
-        raw_api_token = extract_api_bearer_token()
-        api_token_to_revoke: ApiTokenRecord | None = None
-        if raw_api_token is not None:
-            api_token_record = store.get_active_api_token(raw_api_token)
-            if api_token_record is not None:
-                user, preferences_row = store.get_user_with_preferences_row(api_token_record.user_id)
-                if user is None or not user.is_active:
-                    api_token_to_revoke = api_token_record
-                else:
-                    memberships = store.list_memberships_for_user(user.id, statuses=("active",))
-                    load_authenticated_user(
-                        user,
-                        auth_source="api_token",
-                        memberships=memberships,
-                        preferences_row=preferences_row,
-                        api_token_record=api_token_record,
-                    )
-
-                    touch_after_seconds = current_app.config["SESSION_TOUCH_INTERVAL_SECONDS"]
-                    if (utcnow() - api_token_record.last_used_at).total_seconds() >= touch_after_seconds:
-                        store.touch_api_token(api_token_record.id)
-                    return
-
-        raw_token = session.get(AUTH_SESSION_KEY)
-        if not raw_token:
-            if api_token_to_revoke is not None:
-                store.revoke_api_token(api_token_to_revoke.id)
-            return
-
-        session_record = store.get_active_session(raw_token)
-        if session_record is None:
-            session.pop(AUTH_SESSION_KEY, None)
-            return
-
-        user, preferences_row = store.get_user_with_preferences_row(session_record.user_id)
-        if user is None or not user.is_active:
-            store.revoke_session(session_record.id)
-            session.pop(AUTH_SESSION_KEY, None)
-            return
-
-        memberships = store.list_memberships_for_user(user.id, statuses=("active",))
-        load_authenticated_user(
-            user,
-            auth_source="browser_session",
-            memberships=memberships,
-            preferences_row=preferences_row,
-            session_record=session_record,
-        )
-
-        view_as_response = apply_view_as_identity_if_requested(store)
-        if view_as_response is not None:
-            return view_as_response
-
-        csrf_response = enforce_csrf()
-        if csrf_response is not None:
-            return csrf_response
-
-        touch_after_seconds = current_app.config["SESSION_TOUCH_INTERVAL_SECONDS"]
-        if (utcnow() - session_record.last_seen_at).total_seconds() >= touch_after_seconds:
-            store.touch_session(session_record.id)
-
-        if api_token_to_revoke is not None:
-            store.revoke_api_token(api_token_to_revoke.id)
 
     @app.context_processor
     def inject_auth_context() -> dict[str, object]:
@@ -630,22 +634,6 @@ def get_public_campaign_entries(repository: Repository | None = None) -> list[Ca
     return sorted(entries, key=lambda entry: entry.campaign.title.lower())
 
 
-def can_view_campaign(campaign_slug: str) -> bool:
-    return can_access_campaign_scope(campaign_slug, "campaign")
-
-
-def has_campaign_membership_access(campaign_slug: str) -> bool:
-    user = get_current_user()
-    if user is None:
-        return False
-    if user.is_admin:
-        return get_campaign_access_facts(campaign_slug) is not None
-    return any(
-        membership.campaign_slug == campaign_slug and membership.status == "active"
-        for membership in get_current_memberships()
-    )
-
-
 def can_access_campaign(campaign_slug: str) -> bool:
     return can_access_campaign_scope(campaign_slug, "campaign")
 
@@ -677,6 +665,20 @@ def get_campaign_role(campaign_slug: str) -> str | None:
     return membership.role if membership else None
 
 
+def get_owned_character_slugs(campaign_slug: str) -> set[str]:
+    user = get_current_user()
+    if (
+        user is None
+        or get_campaign_role(campaign_slug) != "player"
+        or not can_access_campaign_scope(campaign_slug, "campaign")
+    ):
+        return set()
+    assignments = get_auth_store().list_character_assignments_for_user(
+        user.id,
+        campaign_slug=campaign_slug,
+    )
+    return {assignment.character_slug for assignment in assignments}
+
 def can_access_own_character(campaign_slug: str, character_slug: str) -> bool:
     user = get_current_user()
     if user is None or get_campaign_role(campaign_slug) != "player":
@@ -685,6 +687,23 @@ def can_access_own_character(campaign_slug: str, character_slug: str) -> bool:
         return False
     assignment = get_auth_store().get_character_assignment(campaign_slug, character_slug)
     return assignment is not None and assignment.user_id == user.id
+
+
+def can_access_campaign_route_scope(
+    campaign_slug: str,
+    scope: str,
+    *,
+    scope_access: Callable[[str, str], bool],
+    character_access: Callable[[str, str], bool],
+    own_character: bool,
+    character_slug: object,
+) -> bool:
+    return scope_access(campaign_slug, scope) or (
+        own_character
+        and scope == "characters"
+        and isinstance(character_slug, str)
+        and character_access(campaign_slug, character_slug)
+    )
 
 
 def can_edit_character(campaign_slug: str, character_slug: str) -> bool:
@@ -705,8 +724,8 @@ def has_session_mode_access(campaign_slug: str, character_slug: str) -> bool:
     return can_edit_character(campaign_slug, character_slug)
 
 
-def can_manage_campaign_session(campaign_slug: str) -> bool:
-    if not can_access_campaign_scope(campaign_slug, "session"):
+def _can_manage_campaign_scope(campaign_slug: str, scope: str) -> bool:
+    if not can_access_campaign_scope(campaign_slug, scope):
         return False
     user = get_current_user()
     if user is None:
@@ -714,39 +733,22 @@ def can_manage_campaign_session(campaign_slug: str) -> bool:
     if user.is_admin:
         return True
     return get_campaign_role(campaign_slug) == "dm"
+
+
+def can_manage_campaign_session(campaign_slug: str) -> bool:
+    return _can_manage_campaign_scope(campaign_slug, "session")
 
 
 def can_manage_campaign_combat(campaign_slug: str) -> bool:
-    if not can_access_campaign_scope(campaign_slug, "combat"):
-        return False
-    user = get_current_user()
-    if user is None:
-        return False
-    if user.is_admin:
-        return True
-    return get_campaign_role(campaign_slug) == "dm"
+    return _can_manage_campaign_scope(campaign_slug, "combat")
 
 
 def can_manage_campaign_dm_content(campaign_slug: str) -> bool:
-    if not can_access_campaign_scope(campaign_slug, "dm_content"):
-        return False
-    user = get_current_user()
-    if user is None:
-        return False
-    if user.is_admin:
-        return True
-    return get_campaign_role(campaign_slug) == "dm"
+    return _can_manage_campaign_scope(campaign_slug, "dm_content")
 
 
 def can_manage_campaign_systems(campaign_slug: str) -> bool:
-    if not can_access_campaign_scope(campaign_slug, "systems"):
-        return False
-    user = get_current_user()
-    if user is None:
-        return False
-    if user.is_admin:
-        return True
-    return get_campaign_role(campaign_slug) == "dm"
+    return _can_manage_campaign_scope(campaign_slug, "systems")
 
 
 def can_edit_shared_systems_entries(campaign_slug: str) -> bool:
@@ -765,13 +767,17 @@ def can_edit_shared_systems_entries(campaign_slug: str) -> bool:
     return bool(policy and policy.allow_dm_shared_core_entry_edits)
 
 
-def can_manage_campaign_content(campaign_slug: str) -> bool:
+def _can_manage_campaign(campaign_slug: str) -> bool:
     user = get_current_user()
     if user is None:
         return False
     if user.is_admin:
         return get_campaign_access_facts(campaign_slug) is not None
     return get_campaign_role(campaign_slug) == "dm" and can_access_campaign_scope(campaign_slug, "campaign")
+
+
+def can_manage_campaign_content(campaign_slug: str) -> bool:
+    return _can_manage_campaign(campaign_slug)
 
 
 def get_effective_campaign_systems_source_visibility(campaign_slug: str, source_id: str) -> str:
@@ -888,6 +894,73 @@ def campaign_systems_search_visibilities(campaign_slug: str) -> tuple[str, ...]:
     )
 
 
+def campaign_systems_browse_access(campaign_slug: str) -> tuple[tuple[str, ...], bool]:
+    """Resolve this request's audience within the same snapshot as its entries."""
+    campaign = get_campaign_access_facts(campaign_slug)
+    if campaign is None:
+        return (), False
+    store = get_auth_store()
+    role = None
+    user = get_current_user()
+    if user is not None:
+        actor = get_authenticated_user()
+        if actor is None:
+            return (), False
+        current_actor = store.get_user_by_id(actor.id)
+        if (current_actor is None or not current_actor.is_active
+                or current_actor.auth_version != actor.auth_version or current_actor.is_admin != actor.is_admin):
+            return (), False
+        auth_source = get_current_auth_source()
+        if auth_source == "api_token":
+            token = getattr(g, "current_api_token_record", None)
+            current_token = store.get_api_token_by_id(token.id) if token is not None else None
+            if current_token is None or current_token.user_id != actor.id or not current_token.is_active:
+                return (), False
+        elif auth_source in {"browser_session", "view_as"}:
+            saved_session = get_current_session_record()
+            session_token = session.get(AUTH_SESSION_KEY)
+            current_session = store.get_active_session(session_token) if isinstance(session_token, str) else None
+            if (saved_session is None or current_session is None
+                    or current_session.id != saved_session.id or current_session.user_id != actor.id):
+                return (), False
+        else:
+            return (), False
+        if auth_source == "view_as":
+            if not current_actor.is_admin:
+                return (), False
+            current_user = store.get_user_by_id(user.id)
+            if (current_user is None or not current_user.is_active
+                    or current_user.auth_version != user.auth_version or current_user.is_admin != user.is_admin):
+                return (), False
+        elif user.id != current_actor.id:
+            return (), False
+        if user.is_admin:
+            return tuple(VISIBILITY_ORDER), True
+        membership = store.get_membership(user.id, campaign_slug)
+        role = membership.role if membership is not None else None
+        if role != get_campaign_role(campaign_slug):
+            return (), False
+
+    visible_to = systems_browse_visibilities_for_role(campaign_slug, campaign.system, role, store=store)
+    return visible_to, role == "dm" and bool(visible_to)
+
+
+def systems_browse_visibilities_for_role(
+    campaign_slug: str, system_code: str, role: str | None, *, store: AuthStore,
+) -> tuple[str, ...]:
+    """Evaluate the Systems audience floor for a role already resolved by the caller."""
+    settings = build_default_campaign_visibility_by_scope(system_code)
+    for setting in store.list_campaign_visibility_settings(campaign_slug):
+        if setting.scope in CAMPAIGN_VISIBILITY_SCOPES:
+            settings[setting.scope] = setting.visibility
+    floor = most_private_visibility(settings["campaign"], settings["systems"])
+    visible_to = tuple(
+        visibility for visibility in VISIBILITY_ORDER
+        if role_satisfies_visibility(role, most_private_visibility(floor, visibility))
+    )
+    return visible_to
+
+
 def can_post_campaign_session_messages(campaign_slug: str) -> bool:
     if not can_access_campaign_scope(campaign_slug, "session"):
         return False
@@ -913,12 +986,144 @@ def login_required(view):
 
 
 def can_manage_campaign_visibility(campaign_slug: str) -> bool:
-    user = get_current_user()
-    if user is None:
+    return _can_manage_campaign(campaign_slug)
+
+
+def load_campaign_management_state(
+    campaign_slug: str, actor_user_id: int, *, scope: str, campaign_system: str | None = None,
+):
+    """Read mutable authorization and visibility on the caller's connection."""
+    store = get_auth_store()
+    user = store.get_user_by_id(actor_user_id)
+    if user is None or not user.is_active:
+        return None
+    if campaign_system is None:
+        campaign = get_campaign_access_facts(campaign_slug)
+        if campaign is None:
+            return None
+        campaign_system = campaign.system
+    defaults = build_default_campaign_visibility_by_scope(campaign_system)
+    configured = {
+        setting.scope: setting.visibility
+        for setting in store.list_campaign_visibility_settings(campaign_slug)
+    }
+    if not user.is_admin:
+        membership = store.get_membership(user.id, campaign_slug)
+        floor = most_private_visibility(
+            configured.get("campaign", defaults["campaign"]),
+            configured.get(scope, defaults[scope]),
+        )
+        if membership is None or membership.role != "dm" or not role_satisfies_visibility("dm", floor):
+            return None
+    return user, defaults, configured
+
+
+def has_current_character_manager_authority(
+    campaign_slug: str, actor_id: int, auth_store: AuthStore, *, campaign_system: str | None = None,
+) -> bool:
+    """Verify the original request credential and current manager scopes."""
+    actor, effective = get_authenticated_user(), get_current_user()
+    if actor is None or effective is None or actor.id != actor_id or effective.id != actor_id:
         return False
-    if user.is_admin:
-        return get_campaign_access_facts(campaign_slug) is not None
-    return get_campaign_role(campaign_slug) == "dm" and can_access_campaign_scope(campaign_slug, "campaign")
+    management = load_campaign_management_state(
+        campaign_slug, actor_id, scope="session", campaign_system=campaign_system,
+    )
+    if management is None or load_campaign_management_state(
+        campaign_slug, actor_id, scope="characters", campaign_system=campaign_system,
+    ) is None:
+        return False
+    current, _, _ = management
+    if current.auth_version != actor.auth_version or current.is_admin != actor.is_admin:
+        return False
+    return _current_request_credential_active(actor_id, auth_store)
+
+
+def get_current_admin_account(actor: UserAccount | None, auth_store: AuthStore) -> UserAccount | None:
+    """Return the current Admin account after rechecking the request credential."""
+    if actor is None or not actor.is_admin:
+        return None
+    current = auth_store.get_user_by_id(actor.id)
+    if (current is not None and current.is_active and current.is_admin
+            and current.auth_version == actor.auth_version
+            and _current_request_credential_active(actor.id, auth_store)):
+        return current
+    return None
+
+
+def has_current_admin_authority(actor: UserAccount | None, auth_store: AuthStore) -> bool:
+    """Re-admit the Admin request against its current account and credential."""
+    return get_current_admin_account(actor, auth_store) is not None
+
+
+def has_current_request_read_identity() -> bool:
+    """Recheck the authenticated credential and effective read identity together."""
+    actor, viewer = get_authenticated_user(), get_current_user()
+    source = get_current_auth_source()
+    if actor is None:
+        return viewer is None and source == "anonymous"
+    store = get_auth_store()
+    if (viewer is None or not actor.is_active or store.get_user_by_id(actor.id) != actor
+            or not _current_request_credential_active(actor.id, store, allow_view_as=True)):
+        return False
+    if source == "view_as":
+        if (not actor.is_admin or viewer != get_view_as_user() or not viewer.is_active
+                or store.get_user_by_id(viewer.id) != viewer):
+            return False
+    elif viewer != actor:
+        return False
+    return store.list_memberships_for_user(viewer.id) == get_current_memberships()
+
+
+def _current_request_credential_active(
+    actor_id: int, auth_store: AuthStore, *, allow_view_as: bool = False,
+) -> bool:
+    auth_source = get_current_auth_source()
+    if auth_source == "api_token":
+        observed = getattr(g, "current_api_token_record", None)
+        token = auth_store.get_api_token_by_id(observed.id) if observed is not None else None
+        return token is not None and token.user_id == actor_id and token.is_active
+    if auth_source == "browser_session" or (allow_view_as and auth_source == "view_as"):
+        observed = get_current_session_record()
+        raw = session.get(AUTH_SESSION_KEY)
+        current_session = auth_store.get_active_session(raw) if isinstance(raw, str) else None
+        return (observed is not None and current_session is not None
+                and current_session.id == observed.id and current_session.user_id == actor_id)
+    return False
+
+
+def has_current_structured_character_editor_access(
+    campaign_slug: str, character_slug: str, actor_id: int | None,
+) -> bool:
+    """Recheck the editor's authenticated actor and exact target in the current transaction."""
+    actor, effective = get_authenticated_user(), get_current_user()
+    if actor is None or effective is None or actor.id != actor_id or effective.id != actor_id:
+        return False
+    store = get_auth_store()
+    current = store.get_user_by_id(actor.id)
+    if (current is None or not current.is_active or current.auth_version != actor.auth_version
+            or current.is_admin != actor.is_admin or not _current_request_credential_active(actor.id, store)):
+        return False
+    campaign = get_campaign_access_facts(campaign_slug)
+    if campaign is None:
+        return False
+    if current.is_admin:
+        return True
+    membership = store.get_membership(current.id, campaign_slug)
+    if membership is None:
+        return False
+    defaults = build_default_campaign_visibility_by_scope(campaign.system)
+    configured = {
+        setting.scope: setting.visibility for setting in store.list_campaign_visibility_settings(campaign_slug)
+    }
+    floor = configured.get("campaign", defaults["campaign"])
+    if membership.role == "dm":
+        return role_satisfies_visibility("dm", most_private_visibility(
+            floor, configured.get("characters", defaults["characters"]),
+        ))
+    if membership.role == "player" and role_satisfies_visibility("player", floor):
+        assignment = store.get_character_assignment(campaign_slug, character_slug)
+        return assignment is not None and assignment.user_id == actor.id
+    return False
 
 
 def admin_required(view):
@@ -930,20 +1135,6 @@ def admin_required(view):
             access_decision("deny", "forbidden", scope="admin")
             abort(403)
         access_decision("allow", scope="admin", role="admin")
-        return view(*args, **kwargs)
-
-    return wrapped
-
-
-def campaign_access_required(view):
-    @wraps(view)
-    @login_required
-    def wrapped(*args, **kwargs):
-        campaign_slug = kwargs.get("campaign_slug")
-        if not isinstance(campaign_slug, str) or not has_campaign_membership_access(campaign_slug):
-            access_decision("deny", "hidden", scope="campaign")
-            abort(404)
-        access_decision("allow", scope="campaign")
         return view(*args, **kwargs)
 
     return wrapped
@@ -963,12 +1154,11 @@ def campaign_scope_access_required(scope: str, *, own_character: bool = False):
                     access_decision("deny", "missing", scope=normalized_scope)
                     abort(404)
 
-                character_slug = kwargs.get("character_slug")
-                allowed = can_access_campaign_scope(campaign_slug, normalized_scope) or (
-                    own_character
-                    and normalized_scope == "characters"
-                    and isinstance(character_slug, str)
-                    and can_access_own_character(campaign_slug, character_slug)
+                allowed = can_access_campaign_route_scope(
+                    campaign_slug, normalized_scope, own_character=own_character,
+                    character_slug=kwargs.get("character_slug"),
+                    scope_access=lambda slug, scope: can_access_campaign_scope(slug, scope),
+                    character_access=lambda slug, character: can_access_own_character(slug, character),
                 )
                 if not allowed and get_current_user() is None and get_effective_campaign_visibility(campaign_slug, normalized_scope) != VISIBILITY_PUBLIC:
                     access_decision("redirect", "authentication_required", scope=normalized_scope)

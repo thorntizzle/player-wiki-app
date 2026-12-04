@@ -9,10 +9,14 @@ from dataclasses import dataclass, field, replace
 import json
 import re
 
+from .character_item_capabilities import (
+    item_action_receipt_identity,
+    item_checkpoint_matches,
+)
+from .character_item_receipts import AMMUNITION_EVENT as EVENT, checkpoint_rows
 from .character_spell_slots import slot_value_digest
 
 KEY = "item_prepared_ammunition"
-EVENT = "character_prepared_item_action_applied"
 OPERATIONS = frozenset({"prepared_observe", "prepared_load", "prepared_discharge"})
 _SEAL = object()
 _DAMAGE = {"acid", "bludgeoning", "cold", "fire", "force", "lightning", "necrotic", "piercing", "poison", "psychic", "radiant", "slashing", "thunder"}
@@ -85,34 +89,48 @@ def context(authority):
         return {}
 
 
-def load_checkpoints(definition):
+def _decode_receipt(row):
+    from .character_item_capabilities import _text
+
+    data = json.loads(row["metadata_json"])
+    identity = item_action_receipt_identity(data, source="prepared_item_action_v1", valid_identity=_text)
+    if identity is None:
+        raise ValueError("Unknown prepared-ammunition receipt identity.")
+    return identity, data
+
+
+def _receipt_checkpoint(row, data):
+    actor = row["actor_user_id"]
+    if (type(actor) is not int or actor < 1 or type(data.get("state_revision")) is not int
+            or data["state_revision"] < 1 or data.get("prior_state_revision") != data["state_revision"] - 1
+            or data.get("ledger_digest") != slot_value_digest(data.get("ledger"))):
+        return None
+    return {"audit_id": row["id"], "state_revision": data["state_revision"],
+            "basis": data.get("source_basis_digest"), "ledger_digest": data["ledger_digest"]}
+
+
+def classify_receipt(row):
+    identity, data = _decode_receipt(row)
+    _receipt_checkpoint(row, data)
+    return "witness", identity
+
+
+def load_checkpoints(definition, physical_ids=None):
     from .db import get_db
+
     try:
-        rows = get_db().execute("SELECT id,actor_user_id,metadata_json FROM auth_audit_log WHERE campaign_slug=? AND character_slug=? AND event_type=? ORDER BY id DESC",
-            (definition.campaign_slug, definition.character_slug, EVENT)).fetchall()
+        rows = checkpoint_rows(get_db(), definition, EVENT, physical_ids)
     except RuntimeError:
         return {}
     found = {}
     for row in rows:
         try:
-            data = json.loads(row["metadata_json"])
-            from .character_item_capabilities import _text
-            if type(data) is not dict or data.get("source") != "prepared_item_action_v1" or not _text(data.get("item_id")):
-                return {}
-            identity = data["item_id"]
-            if identity in found:
-                continue
-            found[identity] = None
-            if (type(row["actor_user_id"]) is not int or row["actor_user_id"] < 1
-                    or type(data.get("state_revision")) is not int or data["state_revision"] < 1
-                    or data.get("prior_state_revision") != data["state_revision"] - 1
-                    or data.get("ledger_digest") != slot_value_digest(data.get("ledger"))):
-                continue
-            found[identity] = {"audit_id": row["id"], "state_revision": data["state_revision"],
-                "basis": data.get("source_basis_digest"), "ledger_digest": data["ledger_digest"]}
+            identity, data = _decode_receipt(row)
+            if identity not in found:
+                found[identity] = _receipt_checkpoint(row, data)
         except (TypeError, ValueError, AttributeError):
             return {}
-    return found
+    return found if physical_ids is None else {key: found[key] for key in physical_ids if key in found}
 
 
 def _bearer_save_dc(authority, projected, definition):
@@ -147,7 +165,11 @@ def _bearer_save_dc(authority, projected, definition):
 
 
 def bind_context(authority, projected, definition, state):
-    if definition is None or state is None or not any(e["capability"].get("schema_version") == 4 for e in authority.item_capability_entries(definition)):
+    if definition is None or state is None:
+        return authority
+    physical_ids = {entry["physical_id"] for entry in authority.item_capability_entries(definition)
+                    if entry["capability"].get("schema_version") == 4}
+    if not physical_ids:
         return authority
     dc = _bearer_save_dc(authority, projected, definition)
     modifiers = {}
@@ -155,7 +177,7 @@ def bind_context(authority, projected, definition, state):
         status = authority.field_status(f"stats.ability_scores.{ability}.score")
         if status.is_effective and type(status.effective) is int:
             modifiers[ability] = (status.effective - 10) // 2
-    facts = {"checkpoints": load_checkpoints(definition), "save_dc": dc, "ability_modifiers": modifiers}
+    facts = {"checkpoints": load_checkpoints(definition, physical_ids), "save_dc": dc, "ability_modifiers": modifiers}
     return replace(authority, item_prepared_context_json=json.dumps(facts, sort_keys=True, separators=(",", ":")))
 
 
@@ -191,9 +213,7 @@ def qualified_ledger(state, authority, entry):
             or ledger.get("provenance") == "discharged" and ledger.get("payload") is not None
             or ledger.get("provenance") == "qualified_slot_load" and (type(ledger.get("payload")) is not dict or ledger["payload"].get("kind") != "enchanted")
             or not _valid_payload(ledger.get("payload"), entry["capability"]["prepared_ammunition"])
-            or type(checkpoint) is not dict or type(authority.state_revision) is not int
-            or checkpoint["state_revision"] > authority.state_revision or checkpoint["basis"] != entry["source_basis_digest"]
-            or checkpoint["ledger_digest"] != slot_value_digest(ledger)):
+            or not item_checkpoint_matches(checkpoint, authority, entry, ledger, slot_value_digest)):
         return None, "The recorded load or its current source needs repair; the observation is preserved."
     return ledger, ""
 

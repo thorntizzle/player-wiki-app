@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import re
 import secrets
 
-from flask import Flask, g, request
+from flask import Flask, current_app, g, request
+
+from .runtime_health import HEALTH_PROBE_ENDPOINTS
+from .session_chat_read import is_session_chat_history_request
 
 _NONCE_BYTES = 32
 _AUTH_HTML_ENDPOINTS = frozenset(
@@ -15,6 +19,34 @@ _AUTH_HTML_ENDPOINTS = frozenset(
         "account_theme_update",
         "account_session_chat_order_update",
     }
+)
+
+_CREDENTIAL_RESPONSE_ENDPOINTS = frozenset({
+    "api.admin_invite_user_api",
+    "api.admin_issue_invite_api",
+    "api.admin_issue_password_reset_api",
+})
+
+MECHANICS_IMPACT_BROWSER_ENDPOINTS = frozenset({
+    "campaign_systems_mechanics_impact_queue",
+    "campaign_systems_mechanics_impact_detail",
+})
+_PRIVATE_DIAGNOSTIC_ENDPOINTS = MECHANICS_IMPACT_BROWSER_ENDPOINTS | {
+    "campaign_manager_tools_view",
+    "campaign_session_readiness_view",
+    "campaign_session_closeouts_view",
+    "campaign_session_closeout_view",
+    "campaign_session_closeout_open",
+    "campaign_session_closeout_item_update",
+    "campaign_session_closeout_complete",
+    "campaign_session_closeout_reopen",
+    "campaign_session_closeout_delete_session_history",
+    "campaign_source_health_view",
+    "character_update_preview_view",
+}
+_PRIVATE_DIAGNOSTIC_PATH = re.compile(
+    r"/campaigns/[^/]+/(?:manager-tools(?:/session-readiness|/session-closeouts(?:/.*)?)?"
+    r"|source-health|systems/mechanics-impact(?:/review)?)"
 )
 
 _PERMISSIONS_POLICY = "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
@@ -46,11 +78,51 @@ def register_security_headers(app: Flask) -> None:
         else:
             response.headers.pop("Strict-Transport-Security", None)
 
-        if getattr(g, "managed_wiki_asset_request", False):
-            response.headers["Cache-Control"] = "private, no-store"
-        elif response.mimetype == "text/html" and _is_auth_or_token_html_endpoint():
-            response.headers["Cache-Control"] = "private, no-store"
+        apply_response_privacy(response)
         return response
+
+
+def apply_response_privacy(response) -> None:
+    if request.endpoint == "static" or request.path.startswith("/static/"):
+        return
+
+    data_response = response.is_json or response.mimetype == "text/csv"
+    if data_response:
+        response.vary.add("Authorization")
+        response.vary.add("Cookie")
+
+    private_document = (
+        request.endpoint in _CREDENTIAL_RESPONSE_ENDPOINTS
+        or request.endpoint in _PRIVATE_DIAGNOSTIC_ENDPOINTS
+        or _PRIVATE_DIAGNOSTIC_PATH.fullmatch(request.path) is not None
+        or is_session_chat_history_request()
+    )
+    if private_document or (data_response and _request_has_private_data_context(response.status_code)):
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+    elif getattr(g, "managed_wiki_asset_request", False) or (
+        response.mimetype == "text/html" and (
+            _is_auth_or_token_html_endpoint()
+            or getattr(g, "current_session_record", None) is not None
+            or getattr(g, "current_api_token_record", None) is not None
+            or getattr(g, "csrf_token_rendered", False)
+            or getattr(g, "browser_session_started", False)
+        )
+    ):
+        response.headers["Cache-Control"] = "private, no-store"
+
+
+def _request_has_private_data_context(status_code: int) -> bool:
+    if request.endpoint not in HEALTH_PROBE_ENDPOINTS:
+        if "authenticated_user" in g:
+            return g.authenticated_user is not None
+        if status_code < 400:
+            return False
+    # Protect probes and early ingress errors using credential presence alone.
+    return bool(
+        request.headers.get("Authorization")
+        or request.cookies.get(current_app.config["SESSION_COOKIE_NAME"])
+    )
 
 
 def get_csp_nonce() -> str:

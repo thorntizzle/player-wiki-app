@@ -5,6 +5,12 @@ from typing import Any, Callable
 
 from flask import Blueprint, abort, jsonify, request
 
+from .character_repository import CharacterRepository
+
+
+_NATIVE_VISIBLE_LIST = CharacterRepository.list_visible_characters
+_NATIVE_RECORD_LIST = CharacterRepository.list_characters
+
 
 @dataclass(frozen=True)
 class CharacterListApiDependencies:
@@ -18,6 +24,7 @@ class CharacterListApiDependencies:
     serialize_campaign: Callable[..., dict[str, Any]]
     serialize_character_roster_tools: Callable[..., dict[str, Any]]
     serialize_character_roster_links: Callable[..., dict[str, Any]]
+    native_definition_search: bool = False
 
 
 def register_character_list_api_route(
@@ -45,27 +52,36 @@ def register_character_list_api_route(
                 code="forbidden",
             )
 
-        records = dependencies.get_character_repository().list_visible_characters(
-            campaign_slug
-        )
-        if not can_access_character_roster:
-            records = [
-                record
-                for record in records
-                if record.definition.character_slug in owned_character_slugs
-            ]
         query = request.args.get("q", "").strip()
+        repository = dependencies.get_character_repository()
+        definition_search = (
+            dependencies.native_definition_search
+            and type(repository) is CharacterRepository
+            and "list_visible_characters" not in vars(repository)
+            and "list_characters" not in vars(repository)
+            and vars(CharacterRepository).get("list_visible_characters") is _NATIVE_VISIBLE_LIST
+            and vars(CharacterRepository).get("list_characters") is _NATIVE_RECORD_LIST
+        )
+        if definition_search:
+            records = repository.list_visible_characters(
+                campaign_slug, omit_held=True,
+                character_slugs=None if can_access_character_roster else owned_character_slugs,
+                query=query,
+            )
+        else:
+            records = repository.list_visible_characters(campaign_slug, omit_held=True)
+            if not can_access_character_roster:
+                records = [record for record in records
+                           if record.definition.character_slug in owned_character_slugs]
         character_cards = [
             dependencies.serialize_character_summary(campaign, record)
             for record in records
         ]
-        if query:
+        if query and not definition_search:
+            # The injected serializer owns its search fields.
             normalized_query = query.lower()
-            character_cards = [
-                card
-                for card in character_cards
-                if normalized_query in str(card.get("search_text") or "")
-            ]
+            character_cards = [card for card in character_cards
+                               if normalized_query in str(card.get("search_text") or "")]
         return jsonify(
             {
                 "ok": True,

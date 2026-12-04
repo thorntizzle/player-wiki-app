@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from flask import Blueprint, current_app
 
+from .system_policy import XIANXIA_MECHANICS_PAUSED_MESSAGE, character_mechanics_paused
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError
 
@@ -50,7 +51,9 @@ def register_character_cultivation_api_routes(
             return access_error
         if not dependencies.character_cultivation_is_supported(campaign, record):
             return dependencies.json_error(
-                "Cultivation is only available for Xianxia character sheets.",
+                XIANXIA_MECHANICS_PAUSED_MESSAGE
+                if character_mechanics_paused(campaign.system)
+                else "Cultivation is only available for Xianxia character sheets.",
                 400,
                 code="unsupported_campaign_system",
             )

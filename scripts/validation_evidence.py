@@ -1,4 +1,4 @@
-"""Deterministic validation identity, reuse, and compact failure receipts.
+"""Read and reproduce historical suite-based validation evidence.
 
 This module deliberately does not run tests, measurements, Git transport,
 deployments, or live checks.  It records the identities that those gates bind
@@ -560,7 +560,7 @@ def _verify_receipt_fly_blobs(
 
 
 def verify_frozen_identity(root: Path, value: Any) -> dict[str, Any]:
-    """Verify a frozen identity's complete schema and repository bindings."""
+    """Verify the version-1 frozen identity against its original suite and Git objects."""
 
     receipt = verify_receipt(value, expected_kind="FROZEN_IDENTITY")
     receipt = require_exact_keys(receipt, FROZEN_RECEIPT_KEYS, label="FROZEN_IDENTITY")

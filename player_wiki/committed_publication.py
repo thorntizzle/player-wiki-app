@@ -1,21 +1,27 @@
-"""Activated config/page authority. Files are recoverable mirrors, never inputs.
+"""Activated config/page authority. Published content comes from committed generations.
 
 The marker is proved against the exact trusted migration schema. The private
 operator transition lives in committed_activation, never in a web route.
+The retained index file is observed only to verify its exclusion proof.
 """
 from __future__ import annotations
 
 import hashlib
 import errno
 import json
+import logging
+from marshal import dumps
 import os
 import sqlite3
 import stat
 import sys
-from contextlib import closing
+from abc import ABCMeta
+from contextlib import closing, contextmanager
 from copy import deepcopy
-from datetime import datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 from functools import lru_cache, wraps
 from contextvars import ContextVar
@@ -23,15 +29,36 @@ from types import FunctionType, ModuleType
 
 import yaml
 from flask import has_app_context, has_request_context, request
+from PIL import Image, ImageFile, ImageSequence
 
 from .db import get_db, _InstrumentedConnection, _InstrumentedCursor
+from . import campaign_content_service as _image_content_service
 from . import db as _page_mapper_db
+from . import input_limits as _image_input_limits
+from . import raster_media as _image_raster_media
+from . import sqlite_read_proof as _sqlite_reader
+from .sqlite_read_proof import (
+    BATCH_CONNECTION_RECIPE as _SQLITE_BATCH_RECIPE,
+    PROVIDER_BINDINGS as _SQLITE_READ_PROVIDER_BINDINGS,
+    SNAPSHOT_FACADE_RECIPE as _SQLITE_SNAPSHOT_RECIPE,
+    batch_connection_supported as _stock_batch_connection_supported,
+    snapshot_facade_supported as _stock_snapshot_facade_supported,
+)
 from .campaign_content_service import CampaignContentError
-from ._native_read_policy import _capture_class_recipe, _class_recipe_matches
+from ._native_read_policy import (
+    _capture_class_recipe, _capture_function_recipe, _class_recipe_matches, _function_recipe_matches,
+)
+
+
+_SQLITE_READER_MODULE = _sqlite_reader
+_SQLITE_DB_MODULE = _page_mapper_db
 
 
 _projection_payload = ContextVar("committed_page_projection", default=None)
 _read_snapshot_owner = ContextVar("committed_read_snapshot_owner", default=None)
+_combat_read_proof = ContextVar("committed_combat_read_proof", default=None)
+_source_health_activation_owner = ContextVar("source_health_activation_owner", default=None)
+_reconstruction_read_snapshot = ContextVar("reconstruction_read_snapshot", default=None)
 
 
 class _ReadSnapshotOwner:
@@ -47,6 +74,163 @@ class _ReadSnapshotOwner:
     def current(self, connection):
         return (self.active and self.connection is connection
                 and connection.in_transaction and self.changes == connection.total_changes)
+
+
+class _ReconstructionSourceSnapshot(_ReadSnapshotOwner):
+    __slots__ = ("campaign_slug", "settings", "systems_identities", "transaction_guard")
+
+    def __init__(self, connection, campaign_slug, transaction_guard):
+        super().__init__(connection)
+        self.campaign_slug = campaign_slug
+        self.settings = None
+        self.systems_identities = {}
+        self.transaction_guard = transaction_guard
+
+    def current(self, connection):
+        return not self.transaction_guard.failed and super().current(connection)
+
+
+class _CombatReadProof(_ReadSnapshotOwner):
+    __slots__ = (
+        "verified", "settings", "systems_revisions", "systems_entries", "snapshot", "page_basis", "reserved",
+    )
+
+    def __init__(self, connection, snapshot, *, reserved):
+        super().__init__(connection)
+        self.verified = False
+        self.reserved = reserved
+        self.snapshot = snapshot
+        self.settings = {}
+        self.systems_revisions = {}
+        self.systems_entries = {}
+        self.page_basis = None
+
+
+@contextmanager
+def combat_read_proof(connection, snapshot=None, *, reserved=False):
+    """Share source proofs inside one native Combat observation."""
+    if (not has_request_context() or _combat_read_proof.get() is not None
+            or type(connection) is not _InstrumentedConnection
+            or not _snapshot_connection_supported(connection)
+            or get_db() is not connection or not connection.in_transaction):
+        yield
+        return
+    campaign_slug = (request.view_args or {}).get("campaign_slug")
+    if not _combat_source_request(campaign_slug) or not _native_page_proof(campaign_slug):
+        yield
+        return
+    if reserved:
+        from .character_store import source_writer_reserved
+        from .source_transaction import current_source_guard as _rules_guard
+        if (request.endpoint != "campaign_combat_advance_turn"
+                or request.method != "POST" or not source_writer_reserved(connection)
+                or _rules_guard(connection) is not None):
+            yield
+            return
+    elif connection.execute("PRAGMA query_only").fetchone()[0] != 1:
+        yield
+        return
+
+    marker = "combat_read_" + uuid4().hex
+    connection.execute("SAVEPOINT " + marker)
+    proof = _CombatReadProof(connection, snapshot, reserved=reserved)
+    token = _combat_read_proof.set(proof)
+    try:
+        yield
+    finally:
+        _combat_read_proof.reset(token)
+        if (get_db() is not connection or not connection.in_transaction
+                or not _snapshot_connection_supported(connection)
+                or (not reserved and (not proof.current(connection)
+                    or connection.execute("PRAGMA query_only").fetchone()[0] != 1))):
+            raise CommittedSourceConflict("Combat source observation lost its read-only snapshot.")
+        try:
+            connection.execute("RELEASE " + marker)
+        except sqlite3.Error as error:
+            raise CommittedSourceConflict("Combat source observation lost its read-only snapshot.") from error
+
+
+def combat_snapshot_systems_cache():
+    """Invocation-owned cache identities for Systems reads on this SQL snapshot."""
+    proof = _combat_read_proof.get()
+    if proof is None or not proof.verified or not proof.current(get_db()):
+        return None
+    return proof.systems_revisions, proof.systems_entries
+
+
+def proved_play_poll_version(connection):
+    """Return the version of this poll or post-Advance query-only snapshot."""
+    proof = _combat_read_proof.get()
+    if proof is None or not proof.verified or proof.reserved or not proof.current(connection):
+        return None
+    if (request.endpoint == "campaign_play_combat_reference"
+            and request.method in {"GET", "HEAD"} and request.args.get("poll") == "1"):
+        return proof.snapshot
+    if request.endpoint == "campaign_combat_advance_turn":
+        from .play_combat_read import is_play_combat_board_action
+
+        if is_play_combat_board_action():
+            return proof.snapshot
+    return None
+
+
+def reconstruction_snapshot_systems_identities(campaign_slug):
+    owner = _reconstruction_read_snapshot.get()
+    if (owner is None or type(campaign_slug) is not str
+            or owner.campaign_slug != campaign_slug or not owner.current(get_db())):
+        return None
+    return owner.systems_identities
+
+
+def reuse_combat_character_projection(record, build):
+    """Use a detached projection for proved current sources in this transaction."""
+    proof = _combat_read_proof.get()
+    if (proof is None or not proof.verified or proof.snapshot is None
+            or not proof.current(get_db())):
+        return build()
+    if request.method not in {"GET", "HEAD"}:
+        from .play_combat_read import is_play_combat_board_action
+
+        if request.endpoint != "campaign_combat_advance_turn" or not is_play_combat_board_action():
+            return build()
+    cache, before = proof.snapshot
+    campaign_slug = record.definition.campaign_slug
+    character_slug = record.definition.character_slug
+    key = (campaign_slug, character_slug, record.committed_revision, record.state_record.revision)
+    input_version = None
+    if request.endpoint in {
+        "campaign_play_view", "campaign_play_combat_reference", "campaign_combat_advance_turn",
+    }:
+        from .combat_observation_cache import combat_character_input_version
+
+        # The combat overlay and audience are always read from this request's
+        # snapshot. Only the independent Character source calculation can wait
+        # until the next source, Systems, or Character-state change.
+        input_version = combat_character_input_version(proof.connection, campaign_slug, character_slug)
+
+    if proof.reserved:
+        # A reserved writer can only consume an already completed read result
+        # when its full source proof matches. It never publishes a calculation
+        # from uncommitted inputs or falls back to a database-version hit.
+        saved = cache.find(before, key, input_version) if input_version is not None else None
+        return saved if saved is not None else build()
+
+    def validated_build():
+        connection = proof.connection
+        marker = "combat_projection_" + uuid4().hex
+        connection.execute("SAVEPOINT " + marker)
+        try:
+            return build()
+        finally:
+            if get_db() is not connection or not proof.current(connection):
+                raise CommittedSourceConflict("Combat projection lost its read-only snapshot.")
+            try:
+                connection.execute("RELEASE " + marker)
+            except sqlite3.Error as error:
+                raise CommittedSourceConflict("Combat projection lost its read-only snapshot.") from error
+
+    authority = cache.project(before, key, validated_build, input_version=input_version)
+    return authority if authority is not None else build()
 
 
 class CommittedSourceConflict(CampaignContentError):
@@ -101,6 +285,114 @@ def _activation_schema_matches(connection, *, version=17, absent=False):
     return not observed if absent else observed == expected
 
 
+@contextmanager
+def reuse_source_health_activation(campaign_slug):
+    """Keep a positive activation proof in one read-only report snapshot."""
+    owner = _read_snapshot_owner.get()
+    connection = get_db()
+    if (not has_request_context() or request.endpoint != "campaign_source_health_view"
+            or request.method not in {"GET", "HEAD"}
+            or (request.view_args or {}).get("campaign_slug") != campaign_slug
+            or _source_health_activation_owner.get() is not None
+            or not _snapshot_owner_current(owner, connection)):
+        yield
+        return
+    was_query_only = connection.execute("PRAGMA query_only").fetchone()[0] == 1
+    marker = "source_health_" + uuid4().hex
+    token = None
+    try:
+        if not was_query_only:
+            connection.execute("PRAGMA query_only=ON")
+        connection.execute("SAVEPOINT " + marker)
+        if not active(connection):
+            raise CommittedSourceConflict("Source Health activation changed during its read.")
+        token = _source_health_activation_owner.set(owner)
+        try:
+            yield
+        finally:
+            if (get_db() is not connection or _read_snapshot_owner.get() is not owner
+                    or not _snapshot_owner_current(owner, connection)
+                    or connection.execute("PRAGMA query_only").fetchone()[0] != 1):
+                raise CommittedSourceConflict("Source Health lost its read-only source snapshot.")
+            try:
+                connection.execute("RELEASE " + marker)
+            except sqlite3.Error as exc:
+                raise CommittedSourceConflict("Source Health lost its read-only source snapshot.") from exc
+    finally:
+        if token is not None:
+            _source_health_activation_owner.reset(token)
+        if not was_query_only:
+            connection.execute("PRAGMA query_only=OFF")
+
+
+@contextmanager
+def reconstruction_source_snapshot(campaign_slug):
+    """Share validated source observations in one read-only preparation."""
+    from .source_transaction import (current_source_guard as _rules_guard, install_rules_writer_guard,
+                                     remove_rules_writer_guard, quarantine_source_read_connection,
+                                     rollback_source_read_connection)
+
+    connection = get_db()
+    if (_reconstruction_read_snapshot.get() is not None or _rules_guard() is not None
+            or type(campaign_slug) is not str
+            or type(connection) is not _InstrumentedConnection
+            or not _snapshot_owner_supported()
+            or not _snapshot_connection_supported(connection)):
+        yield
+        return
+
+    owned = not connection.in_transaction
+    was_query_only = connection.execute("PRAGMA query_only").fetchone()[0] == 1
+    marker = "reconstruction_source_" + uuid4().hex
+    token = owner = primary = None
+    began = marker_open = guarded = False
+    try:
+        if not was_query_only:
+            connection.execute("PRAGMA query_only=ON")
+        if owned:
+            began = True
+            connection.execute("BEGIN")
+        connection.execute("SAVEPOINT " + marker)
+        marker_open = True
+        if not active(connection):
+            raise CommittedSourceConflict("Reconstruction source authority is unavailable.")
+        guarded = install_rules_writer_guard(connection, read_only=True)
+        if not guarded:
+            raise CommittedSourceConflict("Reconstruction cannot protect its source transaction.")
+        owner = _ReconstructionSourceSnapshot(connection, campaign_slug, _rules_guard(connection))
+        token = _reconstruction_read_snapshot.set(owner)
+        yield
+        if (get_db() is not connection or not owner.current(connection)
+                or not _snapshot_owner_supported() or not _snapshot_connection_supported(connection)
+                or connection.execute("PRAGMA query_only").fetchone()[0] != 1):
+            raise CommittedSourceConflict("Reconstruction lost its read-only source snapshot.")
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        if token is not None:
+            owner.active = False
+            _reconstruction_read_snapshot.reset(token)
+        if guarded:
+            remove_rules_writer_guard(connection)
+        if began:
+            rollback_source_read_connection(connection, primary=primary)
+        try:
+            if get_db() is not connection:
+                raise CommittedSourceConflict("Reconstruction source connection changed.")
+            if not owned and marker_open and connection.in_transaction:
+                connection.execute("RELEASE " + marker)
+            query_only = connection.execute("PRAGMA query_only").fetchone()[0] == 1
+            if query_only != was_query_only:
+                connection.execute("PRAGMA query_only=" + ("ON" if was_query_only else "OFF"))
+        except BaseException as cleanup:
+            try:
+                quarantine_source_read_connection(connection)
+            except BaseException as fatal:
+                failures = [primary, cleanup] if primary is not None else [cleanup]
+                raise fatal from BaseExceptionGroup("Reconstruction source cleanup failed", failures)
+
+
 def active(connection=None) -> bool:
     if connection is None and not has_app_context():
         # Standalone helpers must not silently bypass an activated configured DB.
@@ -116,6 +408,16 @@ def active(connection=None) -> bool:
             raise CommittedSourceConflict("Committed source activation proof is unavailable; repair required.") from None
         return False
     connection = connection or get_db()
+    reconstruction_owner = _reconstruction_read_snapshot.get()
+    if reconstruction_owner is not None and reconstruction_owner.current(connection):
+        return True
+    proof = _combat_read_proof.get()
+    if proof is not None and proof.verified and proof.current(connection):
+        return True
+    source_health_owner = _source_health_activation_owner.get()
+    if (source_health_owner is not None and _read_snapshot_owner.get() is source_health_owner
+            and _snapshot_owner_current(source_health_owner, connection)):
+        return True
     from .migrations import MigrationError, inspect_migration_ledger
 
     # Hold the ledger and marker observations in one snapshot. An existing caller
@@ -190,6 +492,14 @@ def active(connection=None) -> bool:
                 raise CommittedSourceConflict("Committed source activation proof is inconsistent; repair required.") from None
             if timestamp.tzinfo is None or timestamp.utcoffset() is None:
                 raise CommittedSourceConflict("Committed source activation proof is inconsistent; repair required.")
+            if proof is not None and proof.current(connection):
+                proof.verified = True
+                if proof.snapshot is not None:
+                    # Check once, immediately after the first positive database read.
+                    # Later commits cannot change this invocation's pinned snapshot.
+                    cache, before = proof.snapshot
+                    if cache.observe() is not before:
+                        proof.snapshot = None
             return True
         finally:
             if owned:
@@ -285,7 +595,32 @@ def _decode_config_mapping(primary_bytes):
 
 
 def config(campaign_slug, *, connection=None):
-    return _read_validated_config(campaign_slug, connection=connection, system_only=False)
+    reconstruction = _reconstruction_read_snapshot.get()
+    if (reconstruction is not None and type(campaign_slug) is str
+            and reconstruction.campaign_slug == campaign_slug
+            and reconstruction.current(connection if connection is not None else get_db())):
+        saved = reconstruction.settings
+        if saved is not None:
+            source, settings = saved
+            return source.copy(), deepcopy(settings)
+        source, settings = _read_validated_config(campaign_slug, connection=connection, system_only=False)
+        if (has_request_context() and len(source["primary_bytes"]) <= 64 * 1024
+                and _page_batch_ordinary_config_cache()):
+            reconstruction.settings = (source.copy(), deepcopy(settings))
+        return source, settings
+    proof = _combat_read_proof.get()
+    if (proof is None or not proof.verified or type(campaign_slug) is not str
+            or not proof.current(connection if connection is not None else get_db())):
+        return _read_validated_config(campaign_slug, connection=connection, system_only=False)
+    saved = proof.settings.get(campaign_slug)
+    if saved is not None:
+        source, settings = saved
+        return source.copy(), deepcopy(settings)
+    source, settings = _read_validated_config(campaign_slug, connection=connection, system_only=False)
+    if (len(proof.settings) < 8 and len(source["primary_bytes"]) <= 64 * 1024
+            and _page_batch_ordinary_config_cache()):
+        proof.settings[campaign_slug] = (source.copy(), deepcopy(settings))
+    return source, settings
 
 
 def _config_system_code(campaign_slug, *, connection=None):
@@ -434,11 +769,7 @@ def _page_batch_supported(campaign_slug, connection):
                       and request.endpoint == "character_equipment_state_update")
     native_read_post = rest_post or equipment_post
     if (request.method not in {"GET", "HEAD"} and not native_read_post
-            or type(campaign_slug) is not str
-            or any(globals()[name] is not provider for name, provider in _PAGE_BATCH_PROVIDERS)
-            or any(getattr(module, name) is not provider
-                   for module, name, provider in _PAGE_BATCH_EXTERNAL_PROVIDERS)
-            or not _page_batch_yaml_policy_matches()
+            or not _native_page_proof(campaign_slug)
             or not _page_batch_ordinary_config_cache()):
         return False
     # These native POST prefixes may batch only their existing lexical read snapshot.
@@ -448,48 +779,106 @@ def _page_batch_supported(campaign_slug, connection):
     return _page_batch_connection_supported(connection)
 
 
-def _page_batch_connection_supported(connection):
-    if type(connection) is _InstrumentedConnection:
-        if (not _page_mapper_db._stock_facade_declarations()
-                or set(vars(connection)) != {"_connection"}
-                or any(getattr(_InstrumentedConnection, name) is not provider
-                       for name, provider in _PAGE_BATCH_CONNECTION_PROVIDERS)):
+def _page_batch_external_providers_current():
+    return all(type(module) is ModuleType and vars(module).get(name) is provider
+               for module, name, provider in _PAGE_BATCH_EXTERNAL_PROVIDERS)
+
+
+def _native_page_proof(campaign_slug):
+    return (type(campaign_slug) is str
+            and all(globals()[name] is provider for name, provider in _PAGE_BATCH_PROVIDERS)
+            and _page_batch_external_providers_current()
+            and _page_batch_yaml_policy_matches())
+
+
+def _combat_source_request(campaign_slug):
+    if not has_request_context() or type(campaign_slug) is not str:
+        return False
+    endpoint = request.endpoint
+    if endpoint == "campaign_play_view":
+        if request.args.get("view") != "combat":
             return False
-        raw = object.__getattribute__(connection, "_connection")
-    else:
-        raw = connection
-    return (type(raw) is sqlite3.Connection and raw.row_factory is sqlite3.Row
-            and raw.text_factory is str)
+    elif endpoint not in {
+        "campaign_play_combat_reference", "campaign_combat_dm_view",
+        "campaign_combat_dm_live_state", "campaign_combat_advance_turn",
+    }:
+        return False
+    return ((request.view_args or {}).get("campaign_slug") == campaign_slug
+            and (request.method in {"GET", "HEAD"}
+                 or (request.method == "POST" and endpoint == "campaign_combat_advance_turn")))
+
+
+def combat_page_basis(campaign_slug, connection):
+    """Take a bounded exact observation of the current page and config inputs."""
+    if (not _combat_source_request(campaign_slug) or not connection.in_transaction
+            or not _snapshot_connection_supported(connection)
+            or not _native_page_proof(campaign_slug)
+            or any(globals()[name] is not provider
+                   for name, provider in (*_MAPPER_PAGE_PROVIDERS, *_MAPPER_STAMP_PROVIDERS))):
+        return None
+    proof = _combat_read_proof.get()
+    if (proof is not None and proof.verified and proof.current(connection)
+            and proof.page_basis is not None and proof.page_basis[0] == campaign_slug):
+        return proof.page_basis
+    try:
+        if connection.execute("SELECT 1 FROM sqlite_temp_schema LIMIT 1").fetchone():
+            return None
+        schema = connection.execute("PRAGMA main.schema_version").fetchone()[0]
+        cursor = connection.execute(
+            """SELECT c.object_kind,c.object_ref,c.revision,
+                      a.revision,a.status,g.primary_bytes,g.primary_sha256,g.system_code,g.tombstone,
+                      p.*
+               FROM main.committed_source_current c
+               LEFT JOIN main.committed_source_admission a
+                 ON a.campaign_slug=c.campaign_slug AND a.object_kind=c.object_kind AND a.object_ref=c.object_ref
+               LEFT JOIN main.committed_source_generations g
+                 ON g.campaign_slug=c.campaign_slug AND g.object_kind=c.object_kind
+                    AND g.object_ref=c.object_ref AND g.revision=c.revision
+               LEFT JOIN main.campaign_pages p
+                 ON c.object_kind='page' AND p.campaign_slug=c.campaign_slug AND p.page_ref=c.object_ref
+               WHERE c.campaign_slug=? AND c.object_kind IN ('config','page')
+               ORDER BY c.object_kind,c.object_ref LIMIT 1025""",
+            (campaign_slug,),
+        )
+        signature = hashlib.sha256()
+        count = size = 0
+        while chunk := cursor.fetchmany(16):
+            for row in chunk:
+                # Native SQLite values only. Format 2 encodes types and values
+                # without object-reference sharing between equal inputs.
+                encoded = dumps(tuple(row), 2)
+                count += 1
+                size += len(encoded)
+                if count > 1024 or size > 32 * 1024 * 1024:
+                    return None
+                signature.update(encoded)
+        basis = (campaign_slug, schema, signature.digest())
+        if proof is not None and proof.verified and proof.current(connection):
+            proof.page_basis = basis
+        return basis
+    except (sqlite3.Error, UnicodeError):
+        # The ordinary reader owns errors and per-page omission semantics.
+        return None
+
+
+def _sqlite_reader_binding_current(name, function, recipe):
+    return (_page_mapper_db is _SQLITE_DB_MODULE
+            and _sqlite_reader is _SQLITE_READER_MODULE and type(_sqlite_reader) is ModuleType
+            and vars(_sqlite_reader).get(name) is function
+            and _function_recipe_matches(recipe, function))
+
+
+def _page_batch_connection_supported(connection):
+    return (_sqlite_reader_binding_current(
+                "batch_connection_supported", _stock_batch_connection_supported, _SQLITE_BATCH_RECIPE)
+            and _stock_batch_connection_supported(connection, _InstrumentedConnection))
 
 
 def _snapshot_connection_supported(connection):
-    # Check original types and the factory actually reached by cursor() before
-    # inspecting any class attributes. Unknown constructors retain point reads.
-    if (_InstrumentedConnection is not _MAPPER_CONNECTION_TYPE
-            or _InstrumentedCursor is not _MAPPER_CURSOR_TYPE
-            or _page_mapper_db._InstrumentedConnection is not _MAPPER_CONNECTION_TYPE
-            or _page_mapper_db._InstrumentedCursor is not _MAPPER_CURSOR_TYPE):
-        return False
-    if (not _class_recipe_matches(_MAPPER_CONNECTION_RECIPE)
-            or not _class_recipe_matches(_MAPPER_CURSOR_RECIPE)):
-        return False
-    if type(connection) is _MAPPER_CONNECTION_TYPE:
-        state = object.__getattribute__(connection, "__dict__")
-        if (type(state) is not dict or len(state) != 1
-                or any(type(name) is not str for name in state)
-                or "_connection" not in state):
-            return False
-    if (type(sqlite3.adapters) is not dict or len(sqlite3.adapters) != len(_PAGE_BATCH_SQLITE_ADAPTERS)
-            or any(key is not old_key or value is not old_value
-                   for (key, value), (old_key, old_value)
-                   in zip(sqlite3.adapters.items(), _PAGE_BATCH_SQLITE_ADAPTERS))):
-        return False
-    if (type(sqlite3.converters) is not dict or len(sqlite3.converters) != len(_PAGE_BATCH_SQLITE_CONVERTERS)
-            or any(key is not old_key or value is not old_value
-                   for (key, value), (old_key, old_value)
-                   in zip(sqlite3.converters.items(), _PAGE_BATCH_SQLITE_CONVERTERS))):
-        return False
-    return _page_batch_connection_supported(connection)
+    return (_sqlite_reader_binding_current(
+                "snapshot_facade_supported", _stock_snapshot_facade_supported, _SQLITE_SNAPSHOT_RECIPE)
+            and _stock_snapshot_facade_supported(connection, _InstrumentedConnection, _InstrumentedCursor)
+            and _page_batch_connection_supported(connection))
 
 
 def _snapshot_owner_supported():
@@ -679,13 +1068,14 @@ _PAGE_BATCH_PROVIDERS = tuple((name, globals()[name]) for name in (
     "current", "page_row", "page_rows", "_config_system_code", "_read_validated_config",
     "_config_content_entry", "_decode_config_mapping", "_expected_page_payload", "digest",
     "_prove_current_row", "_page_generation_matches", "_prove_page_projection",
+    "_page_batch_external_providers_current", "_sqlite_reader_binding_current",
 ))
 _MAPPER_PAGE_PROVIDERS = tuple((name, globals()[name]) for name in (
     "_validated_config_parts", "_batch_page_facts", "read_snapshot", "active", "_mapper_page_rows",
     "_snapshot_owner_supported", "_snapshot_owner_current",
 ))
 _MAPPER_STAMP_PROVIDERS = tuple((name, globals()[name]) for name in (
-    "current", "digest", "_prove_current_row", "active", "read_snapshot", "_snapshot_connection_supported",
+    "current", "config", "digest", "_prove_current_row", "active", "read_snapshot", "_snapshot_connection_supported",
     "_snapshot_owner_supported", "_snapshot_owner_current",
 ))
 _MAPPER_OWNER_TYPE = _ReadSnapshotOwner
@@ -698,34 +1088,14 @@ _MAPPER_OWNER_NAMESPACE = (type.__getattribute__(_ReadSnapshotOwner, "__dict__")
                            if _MAPPER_OWNER_RECIPE is not None else {})
 _MAPPER_OWNER_CURRENT = _MAPPER_OWNER_NAMESPACE.get("current") if _MAPPER_OWNER_RECIPE is not None else None
 _MAPPER_OWNER_ACTIVE = _MAPPER_OWNER_NAMESPACE.get("active") if _MAPPER_OWNER_RECIPE is not None else None
-_MAPPER_CONNECTION_TYPE = _InstrumentedConnection
-_MAPPER_CURSOR_TYPE = _InstrumentedCursor
-_MAPPER_CONNECTION_RECIPE = _capture_class_recipe(
-    _InstrumentedConnection, functions=("__init__", "execute", "cursor", "__getattr__", "__getattribute__"),
-    inherited=("__new__", "__setattr__"),
-    absent=("_connection", "in_transaction", "total_changes"), getsets=("__dict__",),
-)
-_MAPPER_CURSOR_RECIPE = _capture_class_recipe(
-    _InstrumentedCursor, functions=("__init__", "execute", "__getattr__", "__getattribute__"),
-    inherited=("__new__", "__setattr__"),
-    absent=("_cursor", "fetchone", "fetchall"), getsets=("__dict__",),
-)
-_PAGE_BATCH_CONNECTION_PROVIDERS = tuple((name, getattr(_InstrumentedConnection, name))
-                                        for name in ("execute", "cursor", "__getattr__", "__getattribute__"))
-_PAGE_BATCH_SQLITE_ADAPTERS = tuple(sqlite3.adapters.items())
-_PAGE_BATCH_SQLITE_CONVERTERS = tuple(sqlite3.converters.items())
 _PAGE_BATCH_GET_DB = get_db
 
 from . import committed_source_store as _page_batch_source_store
 from . import repository as _page_batch_repository
 from . import campaign_page_refresh as _page_batch_refresh
 
-_PAGE_BATCH_EXTERNAL_PROVIDERS = tuple(
+_PAGE_BATCH_EXTERNAL_PROVIDERS = _SQLITE_READ_PROVIDER_BINDINGS + tuple(
     (module, name, getattr(module, name)) for module, names in (
-        (_page_mapper_db, ("_connection_handle", "_cursor_handle", "_cursor_connection_owner", "_stock_connection", "_stock_cursor",
-                           "_stock_declaration", "_stock_facade_declarations",
-                           "_source_read_function_registrar", "_SOURCE_READ_FUNCTIONS", "_SOURCE_READ_FUNCTION_ROWS",
-                           "_stock_handle_access", "_STOCK_CONNECTION_ACCESS", "_STOCK_CURSOR_ACCESS")),
         (_page_batch_source_store, ("_validate_config_payload", "_decode_mapping", "_load_committed_yaml",
                                     "_parse_yaml_bytes_uncached", "_yaml_mapping_cache_charge")),
         (_page_batch_repository, ("parse_frontmatter",)),
@@ -829,8 +1199,7 @@ def _source_phase_page_row_facts(owner, campaign_slug, *, connection, config_sou
             or type(sys.modules) is not dict
             or any(sys.modules.get(name) is not module for name, module in _PHASE_PAGE_MODULES)
             or any(globals().get(name) is not provider for name, provider in _PAGE_BATCH_PROVIDERS)
-            or any(type(module) is not ModuleType or vars(module).get(name) is not provider
-                   for module, name, provider in _PAGE_BATCH_EXTERNAL_PROVIDERS)):
+            or not _page_batch_external_providers_current()):
         return None
     for namespace, name, function, expected in _PHASE_PAGE_FUNCTIONS:
         if namespace.get(name) is not function or expected is None:
@@ -875,7 +1244,7 @@ def revision(campaign_slug, kind, ref="", *, connection=None):
 
 
 def _append(connection, campaign_slug, kind, ref, primary, *, expected, system, actor=None):
-    from .committed_source_store import _now, _record_status
+    from .committed_source_store import _now, append_publication_rows
     prior = current(campaign_slug, kind, ref, connection=connection, allow_tombstone=True)
     actual = int(prior["revision"]) if prior else None
     # A blocked current pointer must not be mistaken for an unoccupied object.
@@ -885,34 +1254,20 @@ def _append(connection, campaign_slug, kind, ref, primary, *, expected, system, 
         raise CommittedSourceConflict("Source admission is blocked; manager repair required.")
     if actual != expected:
         raise CommittedSourceConflict("This source changed; reload before saving.")
-    number = (actual or 0) + 1
     timestamp = _now()
     operation = uuid4().hex
-    previous_digest = prior["primary_sha256"] if prior else None
-    connection.execute("""INSERT INTO committed_source_generations
-        (campaign_slug,object_kind,object_ref,revision,system_code,primary_bytes,primary_sha256,tombstone,actor_user_id,reason,committed_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)""", (campaign_slug,kind,ref,number,system,primary,digest(primary),
-        int(primary is None),actor,"deletion" if primary is None else "publication",timestamp))
+    after_generation = None
     if kind == "config" and primary is not None:
         from .campaign_rules_settings import stamp
-        stamp(connection, campaign_slug, number, primary)
-    connection.execute("""INSERT INTO committed_source_current VALUES (?,?,?,?)
-        ON CONFLICT(campaign_slug,object_kind,object_ref) DO UPDATE SET revision=excluded.revision""",
-        (campaign_slug,kind,ref,number))
-    _record_status(connection,campaign_slug,kind,ref,"admitted","publication",number)
-    connection.execute("""INSERT INTO committed_source_publications
-        (operation_id,campaign_slug,object_kind,object_ref,state,expected_revision,expected_primary_sha256,
-         desired_primary_bytes,desired_primary_sha256,committed_revision,actor_user_id,created_at,updated_at)
-        VALUES (?,?,?,?,'committed',?,?,?,?,?,?,?,?)""",
-        (operation,campaign_slug,kind,ref,expected,previous_digest,primary,digest(primary),number,actor,timestamp,timestamp))
-    outstanding = connection.execute("""SELECT expected_primary_sha256 FROM committed_source_outbox
-        WHERE campaign_slug=? AND object_kind=? AND object_ref=? AND state IN ('pending','retry')
-        ORDER BY revision LIMIT 1""", (campaign_slug,kind,ref)).fetchone()
-    mirror_basis = outstanding[0] if outstanding is not None else previous_digest
-    connection.execute("""INSERT INTO committed_source_outbox
-        (campaign_slug,object_kind,object_ref,revision,expected_primary_sha256,state,created_at,updated_at)
-        VALUES (?,?,?,?,?,'pending',?,?)""", (campaign_slug,kind,ref,number,mirror_basis,timestamp,timestamp))
-    return number
+
+        def after_generation(number):
+            stamp(connection, campaign_slug, number, primary)
+
+    return append_publication_rows(
+        connection, campaign_slug=campaign_slug, kind=kind, ref=ref, previous=prior,
+        system=system, primary=primary, actor=actor, timestamp=timestamp,
+        operation_id=lambda: operation, after_generation=after_generation,
+    )
 
 
 def _reserve(connection, *, source_read_cleanup=False):
@@ -941,7 +1296,7 @@ def _reserve(connection, *, source_read_cleanup=False):
             raise CommittedSourceConflict("Committed publication proof is unavailable; repair required.")
     except BaseException as primary:
         if source_read_cleanup and begin_attempted:
-            from .db import rollback_source_read_connection
+            from .source_transaction import rollback_source_read_connection
             rollback_source_read_connection(connection, primary=primary)
         elif admission_started:
             # Default callers retain their original admission-only cleanup.
@@ -977,7 +1332,17 @@ def publish_config(campaigns_dir, campaign_slug, updates):
         locked = current(campaign_slug, "config", connection=connection)
         if locked is None or locked["revision"] != previous["revision"]:
             raise CommittedSourceConflict("Campaign settings changed; reload before saving.")
-        _append(connection,campaign_slug,"config","",payload,expected=previous["revision"],system=value["system"])
+        number = _append(
+            connection, campaign_slug, "config", "", payload,
+            expected=previous["revision"], system=value["system"],
+        )
+        published = current(campaign_slug, "config", connection=connection)
+        if published is None or published["revision"] != number:
+            raise CommittedSourceConflict("The published campaign settings could not be verified.")
+        record = CampaignConfigRecord(
+            campaign_slug, Path(campaigns_dir) / campaign_slug / "campaign.yaml",
+            value, published["committed_at"], number,
+        )
         connection.commit()
     except sqlite3.IntegrityError as exc:
         connection.rollback()
@@ -986,9 +1351,8 @@ def publish_config(campaigns_dir, campaign_slug, updates):
         raise
     except BaseException:
         connection.rollback(); raise
-    _attempt_replay(campaigns_dir, campaign_slug=campaign_slug)
-    row,_ = config(campaign_slug)
-    return CampaignConfigRecord(campaign_slug,Path(campaigns_dir)/campaign_slug/"campaign.yaml",value,row["committed_at"])
+    attempt_mirror_replay(campaigns_dir, campaign_slug=campaign_slug)
+    return record
 
 
 def publish_page(reconciler, campaign, prepared, *, operation_kind, prepared_image=None,
@@ -1079,9 +1443,16 @@ def publish_page(reconciler, campaign, prepared, *, operation_kind, prepared_ima
             page_row(slug, ref, connection=connection)
         elif projection is not None:
             raise CommittedSourceConflict("Page projection lacks current proof; manager repair required.")
+        if operation_kind == "update" and (
+            existing is None or existing["tombstone"] or existing["revision"] != expected
+        ):
+            raise PlayerWikiStalePageConflict("The saved page changed before the edit could be published.")
         if delete_record is not None and not force_delete:
             try:
-                blockers = _locked_hard_delete_blockers(reconciler.page_store, slug, ref)
+                blockers = _locked_hard_delete_blockers(
+                    reconciler.page_store, campaign, ref,
+                    campaigns_dir=reconciler.repository_store.campaigns_dir,
+                )
             except CommittedHardDeleteBlocked:
                 raise
             except (CommittedSourceConflict, ValueError, TypeError, UnicodeError, yaml.YAMLError) as exc:
@@ -1119,34 +1490,110 @@ def publish_page(reconciler, campaign, prepared, *, operation_kind, prepared_ima
         if audit[0]:
             reconciler.auth_store.insert_audit_event(event_type=audit[0],actor_user_id=audit[1],campaign_slug=slug,
                 metadata=json.loads(audit[2]),commit=False)
-        committed_row = connection.execute("SELECT * FROM campaign_pages WHERE campaign_slug=? AND page_ref=?", (slug,ref)).fetchone()
+        result = delete_record
+        if result is None:
+            committed_row = connection.execute(
+                "SELECT * FROM campaign_pages WHERE campaign_slug=? AND page_ref=?", (slug, ref),
+            ).fetchone()
+            record = reconciler.page_store._map_record(committed_row, include_body=True)
+            result = build_campaign_page_file_record(campaign, record)
+            published_campaign = replace(campaign, current_session=int(settings.get("current_session", 0)))
+            result.committed_revision = number
+            result.committed_visibility = published_campaign.is_page_visible(record.page)
         connection.commit()
     except BaseException:
         connection.rollback()
         raise
-    _attempt_replay(reconciler.repository_store.campaigns_dir,campaign_slug=slug)
-    if delete_record:
-        return delete_record
-    # Return the acknowledged generation even if another writer immediately
-    # updates or deletes it. Repository reads rebuild from canonical pointers.
-    record=reconciler.page_store._map_record(committed_row,include_body=True)
-    return build_campaign_page_file_record(campaign,record)
+    attempt_mirror_replay(reconciler.repository_store.campaigns_dir,campaign_slug=slug)
+    return result
 
 
-def _locked_hard_delete_blockers(page_store, campaign_slug, page_ref):
-    """Read only admitted, current references under the caller's writer reservation."""
+def committed_character_page_reference_records(campaign_slug, *, connection):
+    """Prove current definition references independently of import provenance."""
+    from types import SimpleNamespace
+    from .committed_source_store import _decode_mapping
+
+    characters = []
+    character_pointers = connection.execute(
+        "SELECT object_ref FROM committed_source_current WHERE campaign_slug=? AND object_kind='character'",
+        (campaign_slug,),
+    ).fetchall()
+    for pointer in character_pointers:
+        source = current(campaign_slug, "character", pointer[0], connection=connection, allow_tombstone=True)
+        if source is None:
+            raise CommittedSourceConflict("Character reference proof is unavailable.")
+        if source["tombstone"]:
+            continue
+        if (not isinstance(source["secondary_bytes"], bytes) or
+                digest(source["secondary_bytes"]) != source["secondary_sha256"]):
+            raise CommittedSourceConflict("Character reference proof is unavailable.")
+        definition = _decode_mapping(source["primary_bytes"])
+        if (definition is None or definition.get("campaign_slug") != campaign_slug or
+                definition.get("character_slug") != pointer[0]):
+            raise CommittedSourceConflict("Character reference proof is unavailable.")
+        characters.append(SimpleNamespace(definition=SimpleNamespace(
+            name=definition.get("name", ""), character_slug=pointer[0],
+            to_dict=lambda value=definition: value,
+        )))
+    return characters
+
+
+def _proved_index_reference_targets(connection, campaign, campaigns_dir):
+    from .campaign_page_refresh import StaleCampaignRefreshPlan, ancestor_witnesses, validate_witnesses
+    from .legacy_page_exclusion import proved_exclusions
+    from .repository import extract_obsidian_targets
+
+    path = Path(campaign.player_content_dir).absolute() / "index.md"
+    try:
+        relative = path.relative_to(Path(campaigns_dir).absolute()).as_posix()
+        _safe_mirror_path(path)
+        witness = ancestor_witnesses(path)
+        source = _mirror_bytes(path)
+        _safe_mirror_path(path)
+        validate_witnesses(witness)
+    except (ValueError, OSError, StaleCampaignRefreshPlan):
+        return None
+    if not source:
+        return None
+    proof = proved_exclusions(
+        connection, {relative: (len(source), digest(source))},
+        source_contents={relative: source}, visible_campaigns={campaign.slug},
+    )
+    if (campaign.slug, "page", "index") not in proof:
+        return None
+    row = connection.execute(
+        "SELECT body_markdown FROM campaign_pages WHERE campaign_slug=? AND page_ref='index'",
+        (campaign.slug,),
+    ).fetchone()
+    if row is None:
+        return None
+    return tuple(extract_obsidian_targets(row["body_markdown"]))
+
+
+def _locked_hard_delete_blockers(page_store, campaign, page_ref, *, campaigns_dir):
+    """Read proved references under the caller's writer reservation."""
     from types import SimpleNamespace
     from .campaign_wiki_safety import build_dm_player_wiki_removal_safety_index
-    from .committed_source_store import _decode_mapping
     connection = get_db()
     if not connection.in_transaction:
         raise CommittedSourceConflict("Deletion safety requires a writer reservation.")
+    campaign_slug = campaign.slug
+    retained_index_targets = ()
     for kind in ("page", "character"):
-        if connection.execute(
-            "SELECT 1 FROM committed_source_admission WHERE campaign_slug=? AND object_kind=? AND status<>'admitted' LIMIT 1",
+        blocked = connection.execute(
+            "SELECT object_ref FROM committed_source_admission WHERE campaign_slug=? "
+            "AND object_kind=? AND status<>'admitted' LIMIT 2",
             (campaign_slug, kind),
-        ).fetchone():
-            raise CommittedHardDeleteBlocked((f"{kind.title()} reference proof is unavailable.",))
+        ).fetchall()
+        if blocked:
+            retained_targets = (
+                _proved_index_reference_targets(connection, campaign, campaigns_dir)
+                if kind == "page" and len(blocked) == 1 and blocked[0]["object_ref"] == "index"
+                else None
+            )
+            if retained_targets is None:
+                raise CommittedHardDeleteBlocked((f"{kind.title()} reference proof is unavailable.",))
+            retained_index_targets = retained_targets
         if connection.execute(
             """SELECT 1 FROM committed_source_admission a LEFT JOIN committed_source_current c
                ON c.campaign_slug=a.campaign_slug AND c.object_kind=a.object_kind AND c.object_ref=a.object_ref
@@ -1178,189 +1625,317 @@ def _locked_hard_delete_blockers(page_store, campaign_slug, page_ref):
            or not isinstance(row["title"], str) for row in article_rows):
         raise CommittedHardDeleteBlocked(("Session reference proof is unavailable.",))
     articles = [SimpleNamespace(**dict(row)) for row in article_rows]
-    characters = []
-    character_pointers = connection.execute(
-        "SELECT object_ref FROM committed_source_current WHERE campaign_slug=? AND object_kind='character'",
-        (campaign_slug,),
-    ).fetchall()
-    for pointer in character_pointers:
-        source = current(campaign_slug, "character", pointer[0], connection=connection, allow_tombstone=True)
-        if source is None:
-            raise CommittedHardDeleteBlocked(("Character reference proof is unavailable.",))
-        if source["tombstone"]:
-            continue
-        if (not isinstance(source["secondary_bytes"], bytes) or
-                digest(source["secondary_bytes"]) != source["secondary_sha256"]):
-            raise CommittedHardDeleteBlocked(("Character reference proof is unavailable.",))
-        definition = _decode_mapping(source["primary_bytes"])
-        if (definition is None or definition.get("campaign_slug") != campaign_slug or
-                definition.get("character_slug") != pointer[0]):
-            raise CommittedHardDeleteBlocked(("Character reference proof is unavailable.",))
-        characters.append(SimpleNamespace(definition=SimpleNamespace(
-            name=definition.get("name", ""), character_slug=pointer[0],
-            to_dict=lambda value=definition: value,
-        )))
+    try:
+        characters = committed_character_page_reference_records(campaign_slug, connection=connection)
+    except CommittedSourceConflict as exc:
+        raise CommittedHardDeleteBlocked(("Character reference proof is unavailable.",)) from exc
     safety = build_dm_player_wiki_removal_safety_index(
         campaign_slug, None, records, session_articles=articles, character_records=characters,
+        retained_index_targets=retained_index_targets,
     ).get(page_ref)
     if safety is None:
         raise CommittedHardDeleteBlocked(("Page reference proof is unavailable.",))
     return tuple(safety["hard_delete_blockers"])
 
 
-def _attempt_replay(campaigns_dir, *, campaign_slug):
-    # The committed generation is the success boundary. A postcommit mirror
-    # failure remains retryable in the outbox, without returning a false failure.
-    import sqlite3
+_MIRROR_QUEUE_INDEX = "committed_source_outbox_work"
+_MIRROR_CAMPAIGN_QUEUE_INDEX = "committed_source_outbox_campaign_work"
+# Match the partial-index predicate added by migration 34.
+_MIRROR_QUEUE_STATES = "(state IN ('pending', 'retry') OR (state = 'conflict' AND object_kind = 'page'))"
+_MIRROR_PAGE_CONFLICT = "state = 'conflict' AND object_kind = 'page'"
+_MIRROR_QUEUE_COLUMNS = "id,state,attempt_count,updated_at"
+
+
+class CommittedMirrorRecovery:
+    """Own the request-wide sweep and the startup page-conflict retry."""
+
+    def __init__(self, campaigns_dir):
+        self.campaigns_dir = campaigns_dir
+        self._conflict_retry_guard = Lock()
+        self._conflict_retry_available = True
+
+    def recover_pending(self, *, limit):
+        with self._conflict_retry_guard:
+            if self._conflict_retry_available:
+                existing = get_db().execute(
+                    f"SELECT 1 FROM committed_source_outbox INDEXED BY {_MIRROR_QUEUE_INDEX} "
+                    f"WHERE {_MIRROR_QUEUE_STATES} AND {_MIRROR_PAGE_CONFLICT} LIMIT 1"
+                ).fetchone()
+                self._conflict_retry_available = existing is not None
+            if self._conflict_retry_available:
+                outcome = replay_mirrors(self.campaigns_dir, limit=limit, retry_conflicts=True)
+                if outcome.pop("_conflict_retry_selected"):
+                    self._conflict_retry_available = False
+                return outcome
+        return replay_mirrors(self.campaigns_dir, limit=limit)
+
+
+def attempt_mirror_replay(campaigns_dir, *, campaign_slug):
+    # The durable generation is the publication success boundary. The replay
+    # runner still propagates global errors to callers that require a verdict.
     try:
-        replay_mirrors(campaigns_dir, campaign_slug=campaign_slug)
-    except (OSError, sqlite3.Error, CommittedSourceConflict):
-        pass
+        outcome = replay_mirrors(campaigns_dir, campaign_slug=campaign_slug)
+    except Exception as exc:
+        _mirror_logger.warning("postcommit_mirror_replay_failed exception_type=%s", type(exc).__name__)
+    else:
+        if outcome["conflict"] or outcome["pending"]:
+            _mirror_logger.warning(
+                "postcommit_mirror_replay_attention conflict=%d pending=%d",
+                outcome["conflict"], outcome["pending"],
+            )
+
+
+_MIRROR_RETRY_DELAY = timedelta(seconds=30)
+_mirror_logger = logging.getLogger(__name__)
+
+
+def _select_mirror_work(connection, *, campaign_slug, retry_before, limit, retry_conflicts):
+    if campaign_slug is None:
+        index, scope = _MIRROR_QUEUE_INDEX, ""
+    else:
+        index, scope = _MIRROR_CAMPAIGN_QUEUE_INDEX, " AND campaign_slug = :campaign_slug"
+    work = (f"SELECT {_MIRROR_QUEUE_COLUMNS} FROM committed_source_outbox INDEXED BY {index} "
+            f"WHERE {_MIRROR_QUEUE_STATES}{scope}")
+    # SQLite merges two ordered index ranges. The retry range skips work
+    # that is still cooling down, even when it predates pending work.
+    selection = f"""
+        {work} AND state = 'pending'
+        UNION ALL
+        {work} AND state = 'retry' AND updated_at <= :retry_before
+        ORDER BY updated_at, id LIMIT :limit
+    """
+    if retry_conflicts:
+        # One statement keeps both categories in the same snapshot. At most
+        # two batches reach the final sort, with regular work taking priority.
+        conflicts = f"""
+            {work} AND {_MIRROR_PAGE_CONFLICT}
+            ORDER BY updated_at, id LIMIT :limit
+        """
+        selection = f"""
+            SELECT {_MIRROR_QUEUE_COLUMNS} FROM (
+                SELECT *, 0 AS conflict_priority FROM ({selection})
+                UNION ALL
+                SELECT *, 1 AS conflict_priority FROM ({conflicts})
+            )
+            ORDER BY conflict_priority, updated_at, id LIMIT :limit
+        """
+    return connection.execute(selection, {
+        "campaign_slug": campaign_slug, "retry_before": retry_before, "limit": limit,
+    }).fetchall()
 
 
 def replay_mirrors(campaigns_dir, *, campaign_slug=None, limit=64, retry_conflicts=False):
-    """Replay only committed generations. A changed disk file remains a draft.
-
-    Serialize replay with publishers through SQLite so an older outbox item
-    cannot overwrite a later generation. The filesystem compare also preserves
-    an already-observed external draft; file edits never change source authority.
-    """
+    """Advance eligible rows independently while the committed store is trustworthy."""
+    from .character_path_safety import CharacterPathSafetyError
     from .committed_source_store import _now
-    from .file_publication import atomic_move_file, atomic_write_bytes_no_replace
-    connection=get_db()
-    if not active(connection):
-        raise CommittedSourceConflict("Committed mirror replay requires activated authority.")
+
+    connection = get_db()
     if connection.in_transaction:
         raise CommittedSourceConflict("Mirror replay needs its own transaction.")
-    limit=max(1,min(int(limit),64))
-    rows=connection.execute("""SELECT id,state FROM committed_source_outbox
-        WHERE (state IN ('pending','retry') OR (? AND state='conflict' AND object_kind='page'))
-          AND (? IS NULL OR campaign_slug=?)
-        ORDER BY CASE WHEN state='conflict' THEN 1 ELSE 0 END,id LIMIT ?""",
-                            (int(bool(retry_conflicts)),campaign_slug,campaign_slug,limit)).fetchall()
-    counts={"recovered":0,"conflict":0,"pending":0,"aborted":0}
+    if not active(connection):
+        raise CommittedSourceConflict("Committed mirror replay requires activated authority.")
+    # Store timestamps are canonical UTC ISO strings. Order eligible work by
+    # its last progress so a retry neither monopolizes nor starves in the queue.
+    retry_before = (datetime.now(UTC) - _MIRROR_RETRY_DELAY).isoformat()
+    limit = max(1, min(int(limit), 64))
+    rows = _select_mirror_work(
+        connection, campaign_slug=campaign_slug, retry_before=retry_before,
+        limit=limit, retry_conflicts=retry_conflicts,
+    )
+    counts = {"recovered": 0, "conflict": 0, "pending": 0, "aborted": 0}
     if retry_conflicts:
         counts["_conflict_retry_selected"] = sum(item["state"] == "conflict" for item in rows)
     for item in rows:
+        # The reservation serializes publishers and replay. A concurrent
+        # sweeper may have consumed the same selection before we acquired it.
         connection.execute("BEGIN IMMEDIATE")
         try:
-            row=connection.execute("SELECT * FROM committed_source_outbox WHERE id=?",(item[0],)).fetchone()
-            if row["state"] not in {"pending","retry"} and not (retry_conflicts and row["state"] == "conflict" and row["object_kind"] == "page"):
-                connection.rollback(); continue
-            slug,kind,ref=row["campaign_slug"],row["object_kind"],row["object_ref"]
-            if kind not in {"config","page","character"}:
-                connection.rollback(); continue
-            if kind == "character":
-                from .committed_character_publication import exact_character
-                latest=exact_character(slug,ref,connection=connection,allow_tombstone=True)
-            else:
-                latest=current(slug,kind,ref,connection=connection,allow_tombstone=True)
-            if latest is None:
-                raise CommittedSourceConflict("Mirror source needs repair.")
-            if latest["revision"]!=row["revision"]:
-                connection.execute("UPDATE committed_source_outbox SET state='complete',error_code='superseded' WHERE id=?",(row["id"],))
-                connection.commit(); continue
-            _,settings=config(slug,connection=connection)
-            if kind == "character":
-                from .committed_character_publication import replay_character_mirror
-                try:
-                    state=replay_character_mirror(connection,campaigns_dir,row,latest,settings)
-                    counts["recovered" if state=="complete" else "conflict"]+=1
-                    connection.commit()
-                except OSError:
-                    connection.execute("UPDATE committed_source_outbox SET state='retry',attempt_count=attempt_count+1,error_code='mirror_io',updated_at=? WHERE id=?",(_now(),row["id"]))
-                    connection.commit(); counts["pending"]+=1
+            row = connection.execute(
+                "SELECT * FROM committed_source_outbox "
+                "WHERE id=? AND state=? AND attempt_count=? AND updated_at=?", tuple(item),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
                 continue
-            root=Path(campaigns_dir)/slug
-            path=root/"campaign.yaml" if kind=="config" else root/settings.get("player_content_dir","content")/(ref+".md")
-            desired=latest["primary_bytes"]
+            if not active(connection):
+                raise CommittedSourceConflict("Committed mirror replay requires activated authority.")
+            connection.execute("SAVEPOINT mirror_entry")
             try:
-                # Move the old inode into deterministic retained custody before
-                # comparing it. A later editor-created file wins the no-replace
-                # publication and is never overwritten. A crash retains the old
-                # inode and replay resumes using the same outbox identity.
-                path = _safe_mirror_path(path, create_parents=True)
-                retained = path.with_name(path.name + f".committed-{row['id']}.draft")
-                actual=_mirror_bytes(path)
-                state="complete"
-                if digest(actual) != digest(desired):
-                    if path.exists() and not retained.exists():
-                        if digest(actual) != row["expected_primary_sha256"]:
-                            state="conflict"
-                        else:
-                            atomic_move_file(path, retained)
-                    captured = _mirror_bytes(retained) if retained.exists() else actual
-                    if state != "conflict" and digest(captured) != row["expected_primary_sha256"]:
-                        state="conflict"
-                    if state == "conflict":
-                        if not path.exists() and captured is not None:
-                            atomic_write_bytes_no_replace(path, captured)
-                        actual = _mirror_bytes(path) if path.exists() else captured
-                    elif desired is not None:
-                        path.parent.mkdir(parents=True,exist_ok=True)
-                        try:
-                            atomic_write_bytes_no_replace(path,desired)
-                        except FileExistsError:
-                            actual=_mirror_bytes(path)
-                            if digest(actual)!=digest(desired): state="conflict"
-                    elif path.exists():
-                        actual=_mirror_bytes(path)
-                        state="conflict"
-                if kind == "page" and desired is not None:
-                    from .managed_wiki_images import managed_wiki_image_path
-                    image_conflict = False
-                    for image in connection.execute("SELECT asset_ref,image_bytes,sha256 FROM committed_page_images WHERE campaign_slug=? AND page_ref=? AND revision=?",
-                                                     (slug,ref,row["revision"])).fetchall():
-                        if not _valid_committed_image(image):
-                            raise CommittedSourceConflict("Committed image proof failed; manager repair required.")
-                        asset_root=root/settings.get("asset_dir","assets")
-                        reason=_image_mirror_reason(asset_root,image["asset_ref"],image["sha256"])
-                        if reason == "missing":
-                            try:
-                                image_path=managed_wiki_image_path(asset_root,image["asset_ref"])
-                                _safe_mirror_path(image_path,create_parents=True)
-                                managed_wiki_image_path(asset_root,image["asset_ref"])
-                                atomic_write_bytes_no_replace(image_path,image["image_bytes"])
-                            except FileExistsError:
-                                pass  # Compare the competing file below.
-                            except (CampaignContentError, CommittedSourceConflict):
-                                image_conflict = True
-                            except OSError as exc:
-                                try:
-                                    managed_wiki_image_path(asset_root,image["asset_ref"])
-                                except CampaignContentError:
-                                    image_conflict = True
-                                else:
-                                    if exc.errno in {errno.ELOOP, errno.EISDIR, errno.ENOTDIR}:
-                                        image_conflict = True
-                                    else:
-                                        raise
-                            reason=_image_mirror_reason(asset_root,image["asset_ref"],image["sha256"])
-                        image_conflict |= reason is not None
-                    if image_conflict:
-                        state="conflict"
-                # Publication may have replaced or removed the original inode.
-                # Observe the final safe path, including a competing editor's
-                # file, rather than recording the pre-publication local value.
+                state, error = _replay_mirror_entry(connection, campaigns_dir, row)
+            except (CommittedSourceConflict, CharacterPathSafetyError, OSError) as exc:
+                # Roll back entry metadata before recording a bounded receipt.
+                # Any filesystem progress remains under this row's retained
+                # custody and can be resumed when the entry becomes due.
+                connection.execute("ROLLBACK TO mirror_entry")
+                state = "retry"
+                error = "mirror_io" if isinstance(exc, OSError) else "source_proof"
+            connection.execute("RELEASE mirror_entry")
+            if error == "superseded":
+                connection.execute(
+                    "UPDATE committed_source_outbox SET state='complete',error_code=? WHERE id=?",
+                    (error, row["id"]),
+                )
+            else:
+                connection.execute(
+                    "UPDATE committed_source_outbox SET state=?,attempt_count=attempt_count+1,"
+                    "error_code=?,updated_at=? WHERE id=?",
+                    (state, error, _now(), row["id"]),
+                )
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        if error != "superseded":
+            counts[{"complete": "recovered", "conflict": "conflict", "retry": "pending"}[state]] += 1
+    return counts
+
+
+def _replay_mirror_entry(connection, campaigns_dir, row):
+    slug, kind, ref = row["campaign_slug"], row["object_kind"], row["object_ref"]
+    if kind == "character":
+        from .committed_character_publication import exact_character
+        latest = exact_character(slug, ref, connection=connection, allow_tombstone=True)
+    else:
+        latest = current(slug, kind, ref, connection=connection, allow_tombstone=True)
+    if latest is None:
+        raise CommittedSourceConflict("Mirror source needs repair.")
+    if latest["revision"] > row["revision"]:
+        return "complete", "superseded"
+    if latest["revision"] < row["revision"]:
+        raise CommittedSourceConflict("Mirror source revision is behind the selected entry.")
+    _, settings = config(slug, connection=connection)
+    if kind == "character":
+        from .committed_character_publication import replay_character_mirror
+        return replay_character_mirror(connection, campaigns_dir, row, latest, settings), None
+    return _replay_page_or_config(connection, campaigns_dir, row, latest, settings), None
+
+
+def _replay_page_image(connection, slug, ref, revision):
+    from .managed_wiki_images import is_canonical_managed_wiki_image_ref
+
+    try:
+        page = page_row(slug, ref, connection=connection)
+    except (ValueError, TypeError, yaml.YAMLError, OverflowError, RecursionError) as exc:
+        raise CommittedSourceConflict("Committed page projection proof failed.") from exc
+    if page is None:
+        raise CommittedSourceConflict("Committed page projection proof is missing.")
+
+    asset_ref = page["image_path"]
+    proof_rows = connection.execute(
+        "SELECT asset_ref,sha256 FROM committed_page_images "
+        "WHERE campaign_slug=? AND page_ref=? AND revision=? LIMIT 2",
+        (slug, ref, revision),
+    ).fetchall()
+    if not is_canonical_managed_wiki_image_ref(asset_ref):
+        if proof_rows or str(asset_ref).startswith("wiki-managed"):
+            raise CommittedSourceConflict("Committed image identity proof failed.")
+        return None
+    if len(proof_rows) != 1 or proof_rows[0]["asset_ref"] != asset_ref:
+        raise CommittedSourceConflict("Committed image identity proof failed.")
+    payload, reason = _proved_page_image(slug, ref, revision, asset_ref)
+    if reason is not None:
+        raise CommittedSourceConflict("Committed image payload proof failed.")
+    data, _media_type = payload
+    return asset_ref, proof_rows[0]["sha256"], data
+
+
+def _replay_page_image_file(asset_root, asset_ref, sha256, data):
+    from .file_publication import atomic_write_bytes_no_replace
+    from .managed_wiki_images import managed_wiki_image_path
+
+    reason = _image_mirror_reason(asset_root, asset_ref, sha256)
+    if reason != "missing":
+        return reason is not None
+
+    try:
+        image_path = managed_wiki_image_path(asset_root, asset_ref)
+        _safe_mirror_path(image_path, create_parents=True)
+        managed_wiki_image_path(asset_root, asset_ref)
+        atomic_write_bytes_no_replace(image_path, data)
+    except FileExistsError:
+        pass  # Compare the competing file below.
+    except CampaignContentError:
+        return True
+    except OSError as exc:
+        try:
+            managed_wiki_image_path(asset_root, asset_ref)
+        except CampaignContentError:
+            return True
+        if exc.errno in {errno.ELOOP, errno.EISDIR, errno.ENOTDIR}:
+            return True
+        raise
+    return _image_mirror_reason(asset_root, asset_ref, sha256) is not None
+
+
+def _replay_page_or_config(connection, campaigns_dir, row, latest, settings):
+    from .committed_source_store import _now
+    from .file_publication import atomic_move_file, atomic_write_bytes_no_replace
+
+    slug, kind, ref = row["campaign_slug"], row["object_kind"], row["object_ref"]
+    root = Path(campaigns_dir) / slug
+    path = root / "campaign.yaml" if kind == "config" else (
+        root / settings.get("player_content_dir", "content") / (ref + ".md")
+    )
+    desired = latest["primary_bytes"]
+    image = None
+    if kind == "page" and desired is not None:
+        image = _replay_page_image(connection, slug, ref, row["revision"])
+
+    # Move the old inode into deterministic retained custody before
+    # comparing it. A later editor-created file wins the no-replace
+    # publication and is never overwritten. A crash retains the old
+    # inode and replay resumes using the same outbox identity.
+    path = _safe_mirror_path(path, create_parents=True)
+    retained = path.with_name(path.name + f".committed-{row['id']}.draft")
+    actual = _mirror_bytes(path)
+    state = "complete"
+    if digest(actual) != digest(desired):
+        if path.exists() and not retained.exists():
+            if digest(actual) != row["expected_primary_sha256"]:
+                state = "conflict"
+            else:
+                atomic_move_file(path, retained)
+        captured = _mirror_bytes(retained) if retained.exists() else actual
+        if state != "conflict" and digest(captured) != row["expected_primary_sha256"]:
+            state = "conflict"
+        if state == "conflict":
+            if not path.exists() and captured is not None:
+                atomic_write_bytes_no_replace(path, captured)
+            actual = _mirror_bytes(path) if path.exists() else captured
+        elif desired is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                atomic_write_bytes_no_replace(path, desired)
+            except FileExistsError:
                 actual = _mirror_bytes(path)
                 if digest(actual) != digest(desired):
                     state = "conflict"
-                connection.execute("""INSERT INTO committed_source_mirrors
-                    (campaign_slug,object_kind,object_ref,expected_primary_sha256,mirrored_revision,state,draft_primary_bytes,observed_primary_sha256,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(campaign_slug,object_kind,object_ref) DO UPDATE SET
-                    expected_primary_sha256=excluded.expected_primary_sha256,mirrored_revision=excluded.mirrored_revision,state=excluded.state,
-                    draft_primary_bytes=excluded.draft_primary_bytes,observed_primary_sha256=excluded.observed_primary_sha256,updated_at=excluded.updated_at""",
-                    (slug,kind,ref,digest(desired),row["revision"],"matching" if state=="complete" else "conflict",
-                     actual if state=="conflict" and digest(actual)!=digest(desired) else None,digest(actual),_now()))
-                connection.execute("UPDATE committed_source_outbox SET state=?,attempt_count=attempt_count+1,error_code=NULL,updated_at=? WHERE id=?",(state,_now(),row["id"]))
-                counts["recovered" if state=="complete" else "conflict"]+=1
-                connection.commit()
-            except OSError:
-                connection.execute("UPDATE committed_source_outbox SET state='retry',attempt_count=attempt_count+1,error_code='mirror_io',updated_at=? WHERE id=?",(_now(),row["id"]))
-                connection.commit(); counts["pending"]+=1
-        except BaseException:
-            connection.rollback(); raise
-    return counts
+        elif path.exists():
+            actual = _mirror_bytes(path)
+            state = "conflict"
+    if image is not None:
+        asset_ref, sha256, image_bytes = image
+        asset_root = root / settings.get("asset_dir", "assets")
+        if _replay_page_image_file(asset_root, asset_ref, sha256, image_bytes):
+            state = "conflict"
+    # Publication may have replaced or removed the original inode.
+    # Observe the final safe path, including a competing editor's
+    # file, rather than recording the pre-publication local value.
+    actual = _mirror_bytes(path)
+    if digest(actual) != digest(desired):
+        state = "conflict"
+    connection.execute(
+        """INSERT INTO committed_source_mirrors
+           (campaign_slug,object_kind,object_ref,expected_primary_sha256,mirrored_revision,
+            state,draft_primary_bytes,observed_primary_sha256,updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(campaign_slug,object_kind,object_ref) DO UPDATE SET
+           expected_primary_sha256=excluded.expected_primary_sha256,mirrored_revision=excluded.mirrored_revision,
+           state=excluded.state,draft_primary_bytes=excluded.draft_primary_bytes,
+           observed_primary_sha256=excluded.observed_primary_sha256,updated_at=excluded.updated_at""",
+        (slug, kind, ref, digest(desired), row["revision"], "matching" if state == "complete" else "conflict",
+         actual if state == "conflict" and digest(actual) != digest(desired) else None, digest(actual), _now()),
+    )
+    return state
 
 
 def reobserve_config_mirror(campaign_slug, *, expected_revision,
@@ -1440,8 +2015,7 @@ def reobserve_config_mirror(campaign_slug, *, expected_revision,
             ("committed_source_publications", "state IN ('prepared','conflict')"),
             ("committed_source_outbox", "state != 'complete'"),
             ("committed_source_mirrors", "state != 'matching'"),
-            ("character_reconciliation_operations", "state IN ('prepared','repository_pending','conflict')"),
-            ("character_deletion_operations", "state IN ('prepared','repository_pending','conflict')"),
+            ("character_operation_holds", "1"),
             ("player_wiki_reconciliation_operations", "state IN ('prepared','repository_pending','conflict')"),
             ("player_wiki_deletion_operations", "state IN ('prepared','repository_pending','conflict')"),
         ):
@@ -1474,28 +2048,60 @@ def reobserve_config_mirror(campaign_slug, *, expected_revision,
 
 
 @read_snapshot
-def image_bytes(campaign_slug, asset_ref, *, manager=False):
-    _,settings=config(campaign_slug)
+def image_payload(campaign_slug, asset_ref, *, manager=False):
+    from .managed_wiki_images import is_canonical_managed_wiki_image_ref
     from .models import is_deprecated_wiki_identity
+
+    if not is_canonical_managed_wiki_image_ref(asset_ref):
+        return None
+    _,settings=config(campaign_slug)
     for page in page_rows(campaign_slug):
         if page["image_path"] != asset_ref:
             continue
-        if not manager and (not page["published"] or page["reveal_after_session"]>int(settings["current_session"])
+        if not manager and (not page["published"] or page["reveal_after_session"]>int(settings.get("current_session", 0))
                             or is_deprecated_wiki_identity(page["section"],page["page_type"])):
             continue
-        source=current(campaign_slug,"page",page["page_ref"])
-        if _image_repair_reason(campaign_slug, page, source) is None:
-            row=get_db().execute("SELECT image_bytes FROM committed_page_images WHERE campaign_slug=? AND page_ref=? AND revision=? AND asset_ref=?",
-                                 (campaign_slug,page["page_ref"],source["revision"],asset_ref)).fetchone()
-            return row[0]
+        ref = page["page_ref"]
+        source = current(campaign_slug, "page", ref)
+        if source is not None:
+            payload, _ = _proved_page_image(campaign_slug, ref, source["revision"], asset_ref)
+            if payload is not None:
+                return payload
     return None
+
+
+def image_bytes(campaign_slug, asset_ref, *, manager=False):
+    payload = image_payload(campaign_slug, asset_ref, manager=manager)
+    return payload[0] if payload is not None else None
 
 
 @read_snapshot
 def page_image_payload(campaign_slug, page_ref, page_revision, config_revision, asset_ref):
     """Return only the selected page generation's proved managed image."""
-    from .campaign_content_service import validated_campaign_asset_media_type
-    from .input_limits import MAX_INGRESS_FILE_BYTES
+    _require_visible_page_image(campaign_slug, page_ref, page_revision, config_revision, asset_ref)
+    return _require_page_image_payload(campaign_slug, page_ref, page_revision, asset_ref)
+
+
+@read_snapshot
+def page_image_media_type(campaign_slug, page_ref, page_revision, config_revision, asset_ref):
+    """Discover image metadata under the same page and visibility proof as a pull."""
+    from .repository_store import reuse_public_wiki_image_media_type
+
+    decoder_basis = _native_page_image_decoder_basis()
+    if decoder_basis is None:
+        return page_image_payload(campaign_slug, page_ref, page_revision, config_revision, asset_ref)[1]
+
+    _require_visible_page_image(campaign_slug, page_ref, page_revision, config_revision, asset_ref)
+
+    def prove():
+        return _require_page_image_payload(campaign_slug, page_ref, page_revision, asset_ref)[1]
+
+    return reuse_public_wiki_image_media_type(
+        campaign_slug, page_ref, page_revision, asset_ref, decoder_basis, prove,
+    )
+
+
+def _require_visible_page_image(campaign_slug, page_ref, page_revision, config_revision, asset_ref):
     from .managed_wiki_images import is_canonical_managed_wiki_image_ref
     from .models import is_deprecated_wiki_identity
 
@@ -1507,48 +2113,129 @@ def page_image_payload(campaign_slug, page_ref, page_revision, config_revision, 
     if (source is None or page is None or source["revision"] != page_revision
             or settings_source["revision"] != config_revision
             or page["image_path"] != asset_ref or not page["published"]
-            or page["reveal_after_session"] > int(settings["current_session"])
+            or page["reveal_after_session"] > int(settings.get("current_session", 0))
             or is_deprecated_wiki_identity(page["section"], page["page_type"])):
         raise CommittedSourceConflict("Selected wiki page or image changed; refresh and retry.")
+
+
+def _require_page_image_payload(campaign_slug, page_ref, page_revision, asset_ref):
+    payload, reason = _proved_page_image(campaign_slug, page_ref, page_revision, asset_ref)
+    if reason == "managed_image_bytes_invalid":
+        raise CommittedSourceConflict("Committed page image bytes are invalid; manager repair required.")
+    if payload is None:
+        raise CommittedSourceConflict("Committed page image proof failed; manager repair required.")
+    return payload
+
+
+def _proved_page_image(campaign_slug, page_ref, revision, asset_ref):
+    from .campaign_content_service import validated_campaign_asset_media_type
+    from .input_limits import MAX_INGRESS_FILE_BYTES
+
     row = get_db().execute(
         """SELECT image_bytes,sha256 FROM committed_page_images
            WHERE campaign_slug=? AND page_ref=? AND revision=? AND asset_ref=?""",
-        (campaign_slug, page_ref, page_revision, asset_ref),
-    ).fetchone()
-    if (row is None or not isinstance(row["image_bytes"], bytes)
-            or len(row["image_bytes"]) == 0 or len(row["image_bytes"]) > MAX_INGRESS_FILE_BYTES
-            or not isinstance(row["sha256"], str)
-            or digest(row["image_bytes"]) != row["sha256"]):
-        raise CommittedSourceConflict("Committed page image proof failed; manager repair required.")
-    media_type = validated_campaign_asset_media_type(Path(asset_ref), data_blob=row["image_bytes"])
-    if media_type is None:
-        raise CommittedSourceConflict("Committed page image bytes are invalid; manager repair required.")
-    return bytes(row["image_bytes"]), media_type
-
-
-def _image_repair_reason(campaign_slug, page, source):
-    from .campaign_content_service import validated_campaign_asset_media_type
-    from .managed_wiki_images import is_canonical_managed_wiki_image_ref
-    asset_ref = str(page["image_path"] or "")
-    if not asset_ref:
-        return None
-    if not is_canonical_managed_wiki_image_ref(asset_ref):
-        return "managed_image_ref_invalid" if asset_ref.startswith("wiki-managed") else None
-    row = get_db().execute(
-        "SELECT asset_ref,sha256,image_bytes FROM committed_page_images WHERE campaign_slug=? AND page_ref=? AND revision=? AND asset_ref=?",
-        (campaign_slug, page["page_ref"], source["revision"], asset_ref),
+        (campaign_slug, page_ref, revision, asset_ref),
     ).fetchone()
     if row is None:
         other = get_db().execute(
             "SELECT 1 FROM committed_page_images WHERE campaign_slug=? AND page_ref=? AND revision=? LIMIT 1",
-            (campaign_slug, page["page_ref"], source["revision"]),
+            (campaign_slug, page_ref, revision),
         ).fetchone()
-        return "managed_image_ref_mismatch" if other else "managed_image_proof_missing"
-    if digest(row["image_bytes"]) != row["sha256"]:
-        return "managed_image_digest_invalid"
-    if not validated_campaign_asset_media_type(Path(asset_ref), data_blob=row["image_bytes"]):
-        return "managed_image_bytes_invalid"
-    return None
+        return None, "managed_image_ref_mismatch" if other else "managed_image_proof_missing"
+    data = row["image_bytes"]
+    if not isinstance(data, bytes) or not isinstance(row["sha256"], str):
+        return None, "managed_image_digest_invalid"
+    if not 0 < len(data) <= MAX_INGRESS_FILE_BYTES:
+        return None, "managed_image_bytes_invalid"
+    if digest(data) != row["sha256"]:
+        return None, "managed_image_digest_invalid"
+    media_type = validated_campaign_asset_media_type(Path(asset_ref), data_blob=data)
+    if media_type is None:
+        return None, "managed_image_bytes_invalid"
+    return (data, media_type), None
+
+
+_NATIVE_PAGE_IMAGE_PAYLOAD = page_image_payload
+_NATIVE_PAGE_IMAGE_PAYLOAD_CODE = page_image_payload.__code__
+_NATIVE_PAGE_IMAGE_PROOF_RECIPES = tuple(
+    (namespace, name, _capture_function_recipe(namespace[name]))
+    for namespace, names in (
+        (globals(), ("_require_page_image_payload", "_proved_page_image", "digest")),
+        (vars(_image_content_service), ("validated_campaign_asset_media_type", "validated_raster_media_type")),
+        (vars(_image_raster_media), ("validated_raster_media_type", "_gif_within_decode_limits")),
+        (vars(Image), ("open",)),
+    )
+    for name in names
+)
+_NATIVE_PAGE_IMAGE_MEDIA_TYPES = dict(_image_raster_media.CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION)
+_NATIVE_PAGE_IMAGE_FORMATS = dict(_image_raster_media.CAMPAIGN_ASSET_FORMAT_BY_EXTENSION)
+_NATIVE_PAGE_IMAGE_MAX_BYTES = _image_input_limits.MAX_INGRESS_FILE_BYTES
+_NATIVE_PAGE_IMAGE_MAX_PIXELS = Image.MAX_IMAGE_PIXELS
+_NATIVE_PAGE_IMAGE_TRUNCATION = ImageFile.LOAD_TRUNCATED_IMAGES
+_NATIVE_PAGE_IMAGE_ITERATOR = ImageSequence.Iterator
+_NATIVE_PIL_DECODER_MODULES = frozenset(f"PIL.{name}" for name in Image._plugins)
+
+
+def _native_page_image_proof():
+    """Reuse only the stock managed image and raster interpretation."""
+    media_types = _image_raster_media.CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION
+    formats = _image_raster_media.CAMPAIGN_ASSET_FORMAT_BY_EXTENSION
+    return (page_image_payload is _NATIVE_PAGE_IMAGE_PAYLOAD
+            and page_image_payload.__code__ is _NATIVE_PAGE_IMAGE_PAYLOAD_CODE
+            and _image_input_limits.MAX_INGRESS_FILE_BYTES == _NATIVE_PAGE_IMAGE_MAX_BYTES
+            and Image.MAX_IMAGE_PIXELS == _NATIVE_PAGE_IMAGE_MAX_PIXELS
+            and ImageFile.LOAD_TRUNCATED_IMAGES is _NATIVE_PAGE_IMAGE_TRUNCATION
+            and ImageSequence.Iterator is _NATIVE_PAGE_IMAGE_ITERATOR
+            and type(media_types) is dict and media_types == _NATIVE_PAGE_IMAGE_MEDIA_TYPES
+            and type(formats) is dict and formats == _NATIVE_PAGE_IMAGE_FORMATS
+            and all(_function_recipe_matches(recipe, namespace.get(name))
+                    for namespace, name, recipe in _NATIVE_PAGE_IMAGE_PROOF_RECIPES))
+
+
+def _native_page_image_decoder_basis():
+    """Capture Pillow's actual ordered decoder registry without loading plugins."""
+    if not _native_page_image_proof() or type(Image.ID) is not list or type(Image.OPEN) is not dict:
+        return None
+    decoders = []
+    for image_format in tuple(Image.ID):
+        if type(image_format) is not str:
+            return None
+        registration = Image.OPEN.get(image_format)
+        if type(registration) is not tuple or len(registration) != 2:
+            return None
+        factory, accept = registration
+        if not _native_pillow_decoder(factory) or (accept is not None and not _native_pillow_decoder(accept)):
+            return None
+        decoders.append((image_format, factory, accept))
+    return tuple(decoders)
+
+
+def _native_pillow_decoder(handler):
+    kind = type(handler)
+    if kind is FunctionType:
+        module_name = handler.__module__
+    elif kind in (type, ABCMeta):
+        module_name = vars(handler).get("__module__")
+    else:
+        return False
+    if type(module_name) is not str or module_name not in _NATIVE_PIL_DECODER_MODULES:
+        return False
+    module = sys.modules.get(module_name)
+    if type(module) is not ModuleType:
+        return False
+    namespace = vars(module)
+    return (namespace.get(handler.__name__) is handler
+            and (kind is not FunctionType or handler.__globals__ is namespace))
+
+
+def _image_repair_reason(campaign_slug, page, source):
+    from .managed_wiki_images import is_canonical_managed_wiki_image_ref
+
+    asset_ref = str(page["image_path"] or "")
+    if not is_canonical_managed_wiki_image_ref(asset_ref):
+        return "managed_image_ref_invalid" if asset_ref.startswith("wiki-managed") else None
+    _, reason = _proved_page_image(campaign_slug, page["page_ref"], source["revision"], asset_ref)
+    return reason
 
 
 def _valid_committed_image(image):
@@ -1662,6 +2349,8 @@ def inspect_page_mirrors(campaign_slug, content_dir, asset_root):
 def _safe_mirror_path(path, *, create_parents=False):
     import stat
     path = Path(path).absolute()
+    if "\0" in os.fspath(path):
+        raise CommittedSourceConflict("Mirror path is unsafe; manager repair required.")
     for parent in reversed(path.parents):
         try:
             details = parent.lstat()

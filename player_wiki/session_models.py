@@ -7,6 +7,7 @@ import json
 
 SESSION_ARTICLE_SOURCE_KIND_PAGE = "page"
 SESSION_ARTICLE_SOURCE_KIND_SYSTEMS = "systems"
+SESSION_CHAT_PAGE_SIZE = 24
 
 SESSION_CLOSEOUT_STATUS_OPEN = "open"
 SESSION_CLOSEOUT_STATUS_COMPLETED = "completed"
@@ -102,6 +103,14 @@ class CampaignSessionReadinessSummary:
     revealed_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class SessionArticleProvenance:
+    id: int
+    title: str
+    source_page_ref: str
+    status: str
+
+
 @dataclass(slots=True)
 class SessionArticleRecord:
     id: int
@@ -119,6 +128,12 @@ class SessionArticleRecord:
     @property
     def is_revealed(self) -> bool:
         return self.status == "revealed"
+
+
+@dataclass(frozen=True, slots=True)
+class SessionArticleImageLabel:
+    alt_text: str
+    caption: str
 
 
 @dataclass(slots=True)

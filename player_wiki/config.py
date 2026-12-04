@@ -29,13 +29,6 @@ def env_float(name: str, default: float) -> float:
     return float(raw_value)
 
 
-def env_path(name: str, default: Path) -> Path:
-    raw_value = os.getenv(name)
-    if raw_value is None:
-        return default
-    return Path(raw_value)
-
-
 def build_default_base_url(host: str, port: int, scheme: str) -> str:
     visible_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
     default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
@@ -70,11 +63,6 @@ class Config:
         value.strip() for value in os.getenv("PLAYER_WIKI_PREPARED_DM_STATUS_CAMPAIGNS", "").split(",")
         if value.strip()
     )
-    COMBAT_PLAYER_SNAPSHOT_SYNC_INTERVAL_SECONDS = env_float(
-        "PLAYER_WIKI_COMBAT_PLAYER_SNAPSHOT_SYNC_INTERVAL_SECONDS",
-        3.0 if APP_ENV == "production" else 0.0,
-    )
-
     MAX_CONTENT_LENGTH = input_limits.MAX_CONTENT_LENGTH
     MAX_FORM_MEMORY_SIZE = input_limits.MAX_FORM_MEMORY_SIZE
     MAX_FORM_PARTS = input_limits.MAX_FORM_PARTS

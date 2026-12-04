@@ -136,6 +136,14 @@ LEVEL_UP_PREVIEW_REGION_IDS = (
     PREVIEW_SPELL_SLOTS_REGION_ID,
 )
 LEVEL_UP_LIVE_REGION_IDS = (ADVANCEMENT_REGION_ID, CHOICE_SECTIONS_REGION_ID, *LEVEL_UP_PREVIEW_REGION_IDS)
+LEVEL_UP_CHOICE_INPUT_REGION_IDS = frozenset({
+    CHOICE_SECTIONS_REGION_ID,
+    PREVIEW_SUMMARY_REGION_ID,
+    PREVIEW_FEATURES_REGION_ID,
+    PREVIEW_RESOURCES_REGION_ID,
+    PREVIEW_SPELLS_REGION_ID,
+    PREVIEW_ATTACKS_REGION_ID,
+})
 BUILDER_CHOICE_PREVIEW_DEBOUNCE_MS = 120
 BUILDER_MODE_PREVIEW_DEBOUNCE_MS = 100
 BUILDER_TEXT_PREVIEW_DEBOUNCE_MS = 650
@@ -166,19 +174,17 @@ LEVEL_ONE_BUILDER_STATIC_KEYS = frozenset(
         *ABILITY_KEYS,
     }
 )
-LEVEL_UP_BUILDER_STATIC_KEYS = frozenset(
-    {
-        "hp_gain",
-        "advancement_record_type",
-        "advancement_recorded_at",
-        "advancement_evidence",
-        "subclass_slug",
-        "advancement_mode",
-        "target_class_row_id",
-        "new_class_slug",
-        "new_subclass_slug",
-    }
+LEVEL_UP_FORM_FIELDS = (
+    "advancement_mode",
+    "new_class_slug",
+    "new_subclass_slug",
+    "target_class_row_id",
+    "hp_gain",
+    "advancement_record_type",
+    "advancement_recorded_at",
+    "advancement_evidence",
 )
+LEVEL_UP_BUILDER_STATIC_KEYS = frozenset((*LEVEL_UP_FORM_FIELDS, "subclass_slug"))
 ABILITY_LABELS = {
     "str": "Strength",
     "dex": "Dexterity",
@@ -493,24 +499,6 @@ ABILITY_SCORE_IMPROVEMENT_NAMES = {
     normalize_lookup("Ability Score Improvement"),
     normalize_lookup("Ability Score Increase"),
 }
-SPELLCASTING_ABILITY_BY_CLASS = {
-    "Bard": "Charisma",
-    "Cleric": "Wisdom",
-    "Druid": "Wisdom",
-    "Paladin": "Charisma",
-    "Ranger": "Wisdom",
-    "Sorcerer": "Charisma",
-    "Warlock": "Charisma",
-    "Wizard": "Intelligence",
-}
-LEVEL_ONE_SPELL_SLOTS_BY_CLASS = {
-    "Bard": [{"level": 1, "max_slots": 2}],
-    "Cleric": [{"level": 1, "max_slots": 2}],
-    "Druid": [{"level": 1, "max_slots": 2}],
-    "Sorcerer": [{"level": 1, "max_slots": 2}],
-    "Warlock": [{"level": 1, "max_slots": 1}],
-    "Wizard": [{"level": 1, "max_slots": 2}],
-}
 LEVEL_ONE_SPELL_RULES_BY_CLASS = {
     "Bard": {"cantrip_count": 2, "level_one_mode": "known", "level_one_count": 4},
     "Cleric": {"cantrip_count": 3, "level_one_mode": "prepared", "ability_key": "wis"},
@@ -763,6 +751,7 @@ __all__ = [
     'LEVEL_ONE_LIVE_REGION_IDS',
     'LEVEL_UP_PREVIEW_REGION_IDS',
     'LEVEL_UP_LIVE_REGION_IDS',
+    'LEVEL_UP_CHOICE_INPUT_REGION_IDS',
     'BUILDER_CHOICE_PREVIEW_DEBOUNCE_MS',
     'BUILDER_MODE_PREVIEW_DEBOUNCE_MS',
     'BUILDER_TEXT_PREVIEW_DEBOUNCE_MS',
@@ -792,8 +781,6 @@ __all__ = [
     'SIZE_CARRYING_CAPACITY_MULTIPLIERS',
     'REDUNDANT_SPECIES_TRAIT_NAMES',
     'ABILITY_SCORE_IMPROVEMENT_NAMES',
-    'SPELLCASTING_ABILITY_BY_CLASS',
-    'LEVEL_ONE_SPELL_SLOTS_BY_CLASS',
     'LEVEL_ONE_SPELL_RULES_BY_CLASS',
     'LEVEL_TWO_SPELL_SLOTS_BY_CLASS',
     'LEVEL_TWO_SPELL_RULES_BY_CLASS',

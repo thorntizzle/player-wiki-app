@@ -1,15 +1,16 @@
 """Request adapters for selected prepared Character presentation sections.
 
 Call these only after ordinary route authorization and native-provider/config
-admission. A participating unavailable read is explicit; it never invokes a
-repository, mechanics producer, source proof or preparation worker. Permission
-and active Session observations belong to this request, never to the artifact.
+admission. Prepared sheet reads use current signed mechanics. The Play
+chooser can read current source identities while its prepared directory refreshes.
+Permission and active Session observations belong to this request.
 """
 from __future__ import annotations
 from .play_navigation import is_play_character_request
 
 import hashlib
 import json
+import sqlite3
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -19,7 +20,7 @@ from werkzeug.exceptions import HTTPException
 from . import auth
 from .db import get_db
 from .committed_publication import CommittedSourceConflict
-from .prepared_campaign_availability import read_summary, campaign_token
+from .prepared_campaign_availability import read_summary, campaign_token, character_directory
 from .prepared_character_live import (overlay_metadata, overlay_section, LiveOverlayUnavailable)
 from .prepared_character_store import current_token, read_section, current_live_state
 from .session_presenter import present_session_record
@@ -110,8 +111,11 @@ def _snapshot():
         db.rollback()
 
 
-def _campaign(db, slug, *, required=True):
-    summary = read_summary(db, slug)
+def _campaign(db, slug, *, required=True, include_directory=False):
+    summary = read_summary(db, slug, include_directory=include_directory)
+    refresh_directory = include_directory and summary is None
+    if refresh_directory:
+        summary = read_summary(db, slug, include_directory=False)
     if summary is None:
         if not required:
             return None
@@ -127,15 +131,23 @@ def _campaign(db, slug, *, required=True):
         if not required:
             return None
         abort(503, description=_PREPARING)
-    token = campaign_token(db, slug)
+    token = campaign_token(db, slug, include_directory=include_directory)
     if token is None:
         if not required:
             return None
         abort(503, description=_PREPARING)
+    if refresh_directory:
+        try:
+            summary["character_directory"] = character_directory(current_app, slug)
+            summary["directory_schema"] = 1
+        except (CommittedSourceConflict, ValueError, sqlite3.Error):
+            if not required:
+                return None
+            abort(503, description=_PREPARING)
     consumed = getattr(g, "prepared_campaign_reads", None)
     if consumed is None:
         consumed = g.prepared_campaign_reads = []
-    consumed.append((slug, token))
+    consumed.append((slug, token, include_directory))
     return SimpleNamespace(**{key: fields[key] for key in
         ("slug", "title", "summary", "system", "current_session")},
         _prepared_directory_schema=summary.get("directory_schema"),
@@ -658,8 +670,7 @@ def build_character_context(campaign_slug, character_slug, *, enabled,
             and readiness and readiness.get("status") == "repairable"),
         "can_use_xianxia_cultivation": False, "can_retrain": False,
         "level_up_readiness": readiness, "linked_feature_authoring_message": "",
-        "character_session_surface_href": "", "character_combat_surface_href": "",
-        "character_combat_surface_action_label": "", "rest_preview": rest_preview,
+        "rest_preview": rest_preview,
         "character_controls": None, "inventory_manager": inventory_manager if can_edit else None,
         "equipment_state_manager": equipment_manager, "spell_manager": _prepared_spell_manager(character, can_edit=can_edit),
         **_management(campaign_slug, character_slug, page),
@@ -695,7 +706,8 @@ def build_session_context(campaign_slug, *, enabled, session_service,
                     else selected_character_slug).strip()
     close_requested = selected_character_slug is None and can_manage and request.args.get("closed") == "1"
     with _snapshot() as db:
-        campaign = _campaign(db, campaign_slug, required=page not in {"equipment", "inventory"})
+        campaign = _campaign(db, campaign_slug, required=page not in {"equipment", "inventory"},
+                             include_directory=True)
         if campaign is None:
             return None
         directory = _directory(campaign, required=page not in {"equipment", "inventory"})

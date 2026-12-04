@@ -15,6 +15,7 @@ from flask import current_app, g, has_app_context, has_request_context, request
 # Retain the real partial app bootstrap once; never import or adopt a later app.
 import sys as _inventory_sys
 from types import ModuleType as _InventoryModuleType, FunctionType as _InventoryFunctionType
+from ._native_read_policy import _capture_function_recipe
 from ._native_read_policy import _function_recipe_matches as _inventory_recipe_matches
 _INVENTORY_SYS_MODULES = _inventory_sys.modules
 _INVENTORY_APP = _INVENTORY_SYS_MODULES.get("player_wiki.app")
@@ -62,7 +63,8 @@ _AVATAR_EFFECTS = {
 _SLOT_FUNCTIONS = tuple((name, vars(slot_rules)[name], vars(slot_rules)[name].__code__,
     vars(slot_rules)[name].__defaults__, vars(slot_rules)[name].__kwdefaults__,
     _plain_recipe((vars(slot_rules)[name].__defaults__, vars(slot_rules)[name].__kwdefaults__)))
-    for name in ("normalize_spell_slot_lane_id", "spell_slot_contributions"))
+    for name in ("normalize_spell_slot_lane_id", "normalize_spell_slot_progression",
+                 "spell_slot_lanes_from_spellcasting", "bind_class_slot_observations", "spell_slot_contributions"))
 _STORE_METHODS = tuple((name, vars(CharacterStateStore)[name], vars(CharacterStateStore)[name].__code__)
     for name in ("replace_state", "_map_state", "get_state", "get_exact_state"))
 _AUTH_METHODS = tuple((name, vars(AuthStore)[name], vars(AuthStore)[name].__code__)
@@ -159,6 +161,14 @@ def _basis(state, plan, maximum, resource_plan, avatar_proof=None):
                 detached.pop("feature_states")
         detached["exhaustion_level"] = state.get("exhaustion_level", 0)
     return _digest(detached)
+
+
+# Both Inventory consumers bind these exact providers at bootstrap. Each
+# consumer still verifies its own full policy before using a signed plan.
+_INVENTORY_STATE_BASIS_RECIPES = tuple(
+    (_inventory_sys.modules[__name__], name, _capture_function_recipe(globals()[name]))
+    for name in ("_basis", "_canonical", "_digest")
+)
 
 
 def _action_basis(state, slot_index=None, resource_index=None, *, player_notes=False, inventory_index=None):
@@ -530,6 +540,10 @@ def _counter_context(service, record, *, expected_revision, updated_by_user_id, 
             or any(type(row) is not CampaignMembership for row in memberships)):
         return None
     admission = getattr(g, "character_session_admission", None)
+    if notes_only and admission is None:
+        from .prepared_character_runtime import participating_write_request
+        if not participating_write_request(campaign, character):
+            return None
     from .character_session_admission import validate_session_admission
     validate_session_admission(admission, campaign, character,
         request_identity=request._get_current_object(), user_id=updated_by_user_id, issuance_state=g)
@@ -682,11 +696,11 @@ def _persist_counter(service, record, context, proposed, *, expected_revision,
         SET revision=revision+1,state_json=?,updated_at=?,updated_by_user_id=?
         WHERE campaign_slug=? AND character_slug=? AND revision=? AND {_UNPROTECTED_STATE_WRITE}""",
         (json.dumps(proposed, sort_keys=True), now, updated_by_user_id, campaign, character,
-         expected_revision, campaign, character, campaign, character))
+         expected_revision, campaign, character))
     if cursor.rowcount != 1:
         available = connection.execute(f"""SELECT EXISTS(SELECT 1 FROM main.character_state
             WHERE campaign_slug=? AND character_slug=?) AND ({_UNPROTECTED_STATE_WRITE})""",
-            (campaign, character, campaign, character, campaign, character)).fetchone()[0]
+            (campaign, character, campaign, character)).fetchone()[0]
         error = CharacterStateConflictError if available else CharacterStateUnavailableError
         raise error("Character state changed before the prepared state action.")
     # Every operation after UPDATE either returns its outcome or raises. Never
@@ -840,8 +854,8 @@ def try_write_spell_slots(service, record, level, *, slot_lane_id="", expected_r
         return None  # Includes legacy blank-lane-to-named relabeling.
     entry = matches[0]
     proposed = json.loads(_canonical(state))
-    service._apply_spell_slots_update(proposed, level, slot_lane_id=slot_lane_id,
-                                     used=used, delta_used=delta_used)
+    service._apply_spell_slots_update(proposed, level, spellcasting=record.definition.spellcasting,
+                                     slot_lane_id=slot_lane_id, used=used, delta_used=delta_used)
     next_used = proposed["spell_slots"][entry["index"]]["used"]
     if next_used < 0 or next_used > entry["max"]:
         label = f" in slot lane '{lane}'" if lane else ""

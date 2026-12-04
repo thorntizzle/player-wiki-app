@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any
 from uuid import uuid4
 
-from .prepared_character_schema import install_schema, owned_write
+from .prepared_character_schema import owned_write
 from .prepared_character_signing import (producer_identity_available, recipe_identity,
                                          section_signature, verify_section)
 
@@ -23,6 +23,8 @@ MAX_SECTIONS = 16
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _ERROR_CODE = re.compile(r"[a-zA-Z0-9_]{1,64}\Z")
+CAMPAIGN_PREREQUISITE_ERROR = "campaign_unavailable"
+COMBAT_RULES_DEFERRED = "combat_rules_deferred"
 
 
 def _producer_identity():
@@ -30,7 +32,7 @@ def _producer_identity():
     # semantics are a separate input, so capability changes stale old heads.
     from .prepared_counter_capability import PRODUCER_VERSION
     return recipe_identity(RECIPE_VERSION + ":" + PRODUCER_VERSION
-        + ":live-player-notes-v1:closed-long-rest-v1:closed-session-equipment-v2:equipment-dependency-v1:closed-session-inventory-v1:closed-full-inventory-v1:full-inventory-neutral-quantity-v1:current-snapshot-inventory-quantity-write-v1:closed-full-equipment-current-v1:combat-facts-v1")
+        + ":live-player-notes-v1:closed-long-rest-v1:closed-session-equipment-v2:equipment-dependency-v1:closed-session-inventory-v1:closed-full-inventory-v1:full-inventory-neutral-quantity-v1:current-snapshot-inventory-quantity-write-v1:closed-full-equipment-current-v1:combat-facts-v2:typed-item-spell-support-v1:native-replacement-tools-v1")
 
 # One indexed, bounded metadata join. Canonical source bytes and page bodies are
 # absent. All selected source-input mutations advance durable epochs in the
@@ -44,7 +46,7 @@ _CURRENT_FROM = """
     FROM main.prepared_character_heads AS head
     JOIN main.prepared_character_baseline_epochs AS baseline_epoch
       USING(campaign_slug,character_slug)
-    JOIN main.prepared_character_campaign_epochs AS campaign_epoch USING(campaign_slug)
+    JOIN main.prepared_character_mechanics_epochs AS campaign_epoch USING(campaign_slug)
     JOIN main.prepared_character_global_epoch AS global_epoch ON global_epoch.singleton=1
       AND global_epoch.schema_version=1
     JOIN main.systems_revision AS systems ON systems.singleton=1
@@ -78,6 +80,13 @@ _CURRENT_FROM = """
       AND state.character_slug=head.character_slug
 """
 _TARGET = " WHERE head.campaign_slug=? AND head.character_slug=?"
+# Keep the existing head readable while its optional Combat sections are
+# deferred. Only a retained disabled selection can follow an active override.
+_COMBAT_REFRESH_SQL = f"""EXISTS (
+    SELECT 1 FROM main.campaign_rules_selections AS rules
+    JOIN main.prepared_character_sections AS deferred
+      ON deferred.version_id=head.version_id AND deferred.section='{COMBAT_RULES_DEFERRED}'
+    WHERE rules.campaign_slug=head.campaign_slug AND rules.enabled=0)"""
 
 
 def _missing_schema(exc):
@@ -100,7 +109,7 @@ def current_token(connection, campaign, character) -> str | None:
     return str(row[0]) if row is not None else None
 
 
-def claim(connection, campaign, character, owner, lease_seconds=120) -> str | None:
+def claim(connection, campaign, character, owner, lease_seconds=120, *, expected_token=None) -> str | None:
     """Coalesce one current token across processes using a short owned lease.
 
     The owner is a fresh attempt UUID, never a reusable process identifier.
@@ -113,16 +122,19 @@ def claim(connection, campaign, character, owner, lease_seconds=120) -> str | No
         return None
     with owned_write(connection):
         token = current_token(connection, campaign, character)
-        if token is None:
+        if token is None or (expected_token is not None and token != expected_token):
             return None
-        updated = connection.execute("""UPDATE main.prepared_character_heads
+        updated = connection.execute(f"""UPDATE main.prepared_character_heads AS head
             SET lease_owner=?,lease_token=?,lease_until=unixepoch('now')+?,
+                failed_token=CASE WHEN error_code=? THEN NULL ELSE failed_token END,
+                failed_at=CASE WHEN error_code=? THEN NULL ELSE failed_at END,
                 error_code=NULL
             WHERE campaign_slug=? AND character_slug=?
               AND (lease_until IS NULL OR lease_until<=unixepoch('now'))
-              AND (input_token IS NULL OR input_token<>?)
-              AND (failed_token IS NULL OR failed_token<>?)""",
-            (owner, token, lease_seconds, campaign, character, token, token))
+              AND (input_token IS NULL OR input_token<>? OR {_COMBAT_REFRESH_SQL})
+              AND (failed_token IS NULL OR failed_token<>? OR error_code=?)""",
+            (owner, token, lease_seconds, CAMPAIGN_PREREQUISITE_ERROR, CAMPAIGN_PREREQUISITE_ERROR,
+             campaign, character, token, token, CAMPAIGN_PREREQUISITE_ERROR))
         return token if updated.rowcount == 1 else None
 
 
@@ -260,6 +272,10 @@ def publish(connection, campaign, character, owner, token,
         raise ValueError("Prepared issues must be a list.")
     if any(not isinstance(name, str) or not _IDENTIFIER.fullmatch(name) for name in sections):
         raise ValueError("Invalid prepared section name.")
+    from .character_combat_facts import ORDER_SECTION, QUICK_SECTION, has_native_rules_basis
+
+    native_combat = ORDER_SECTION in sections or QUICK_SECTION in sections
+    combat_deferred = COMBAT_RULES_DEFERRED in sections
     encoded = {name: _encode(payload) for name, payload in sections.items()}
     issues_json = _encode(issues)
     if sum(len(value.encode("utf-8")) for value in (*encoded.values(), issues_json)) > MAX_PAYLOAD_BYTES:
@@ -270,6 +286,11 @@ def publish(connection, campaign, character, owner, token,
             from .character_source_reads import SourceReadConflict
             raise SourceReadConflict("Prepared Character counters changed before publication.")
         if current_token(connection, campaign, character) != token:
+            _release_lease(connection, campaign, character, owner, token)
+            return False
+        if (native_combat and combat_deferred) or (
+                (native_combat or combat_deferred)
+                and native_combat != has_native_rules_basis(connection, campaign)):
             _release_lease(connection, campaign, character, owner, token)
             return False
         lease = connection.execute("""SELECT 1 FROM main.prepared_character_heads
@@ -493,8 +514,43 @@ def read_inventory_dependency_pair(connection, campaign, character):
 
 
 
-def pending_heads(connection, limit=32, *, campaign_slug=None, character_slugs=()) -> list[dict[str, str]]:
-    """Return bounded stale/missing work, excluding leased and same-token failures."""
+_HEAD_COLUMNS = """head.campaign_slug AS campaign_slug,head.character_slug AS character_slug,
+    head.input_token AS published_token,head.failed_token AS failed_token,
+    head.error_code AS error_code,head.lease_until AS lease_until,head.published_at AS published_at,
+    """ + _COMBAT_REFRESH_SQL + " AS combat_refresh," + _TOKEN_SQL + " AS token "
+_PENDING_HEAD_SQL = """(published_token IS NULL OR published_token<>token OR combat_refresh)
+    AND (failed_token IS NULL OR failed_token<>token OR error_code=?)
+    AND (lease_until IS NULL OR lease_until<=unixepoch('now'))"""
+
+
+def observe_worker_heads(connection, targets):
+    """Observe configured tokens and pending work together without claiming."""
+    if not targets:
+        return {}
+    if len(targets) > 256:
+        raise ValueError("Prepared worker scope exceeds 256 target pairs.")
+    producer = _producer_identity()
+    if producer is None:
+        return {}
+    pairs = ",".join("(?,?)" for _ in targets)
+    parameters = [producer, *(part for target in targets for part in target), CAMPAIGN_PREREQUISITE_ERROR]
+    try:
+        rows = connection.execute(
+            "WITH candidates AS MATERIALIZED (SELECT " + _HEAD_COLUMNS + _CURRENT_FROM
+            + " WHERE (head.campaign_slug,head.character_slug) IN (VALUES " + pairs + "))"
+            + " SELECT campaign_slug,character_slug,token,(" + _PENDING_HEAD_SQL + ") FROM candidates",
+            parameters,
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if _missing_schema(exc):
+            return {}
+        raise
+    return {(row[0], row[1]): (row[2], bool(row[3])) for row in rows}
+
+
+def pending_heads(connection, limit=32, *, campaign_slug=None, character_slugs=(),
+                  deferred_campaigns=(), after_campaign=None) -> list[dict[str, str]]:
+    """Return bounded stale/missing work, including interrupted prerequisite recovery."""
     if type(limit) is not int or not 1 <= limit <= 256:
         raise ValueError("Prepared pending limit must be 1..256.")
     if campaign_slug is not None and (type(campaign_slug) is not str or not campaign_slug):
@@ -511,18 +567,20 @@ def pending_heads(connection, limit=32, *, campaign_slug=None, character_slugs=(
     if character_slugs:
         scope += " AND head.character_slug IN (" + ",".join("?" for _ in character_slugs) + ")"
         parameters.extend(character_slugs)
+    if deferred_campaigns:
+        scope += " AND head.campaign_slug NOT IN (" + ",".join("?" for _ in deferred_campaigns) + ")"
+        parameters.extend(deferred_campaigns)
+    parameters.append(CAMPAIGN_PREREQUISITE_ERROR)
+    order = "COALESCE(published_at,0),campaign_slug,character_slug"
+    if after_campaign is not None:
+        order = "CASE WHEN campaign_slug>? THEN 0 ELSE 1 END,campaign_slug,COALESCE(published_at,0),character_slug"
+        parameters.append(after_campaign)
     parameters.append(limit)
     try:
-        rows = connection.execute("""WITH candidates AS (SELECT
-            head.campaign_slug AS campaign_slug,head.character_slug AS character_slug,
-            head.input_token AS published_token,head.failed_token AS failed_token,
-            head.lease_until AS lease_until,head.published_at AS published_at,
-            """ + _TOKEN_SQL + " AS token " + _CURRENT_FROM + scope + """
-            ) SELECT campaign_slug,character_slug,token FROM candidates
-            WHERE (published_token IS NULL OR published_token<>token)
-              AND (failed_token IS NULL OR failed_token<>token)
-              AND (lease_until IS NULL OR lease_until<=unixepoch('now'))
-            ORDER BY COALESCE(published_at,0),campaign_slug,character_slug LIMIT ?""",
+        rows = connection.execute(
+            "WITH candidates AS (SELECT " + _HEAD_COLUMNS + _CURRENT_FROM + scope
+            + ") SELECT campaign_slug,character_slug,token FROM candidates WHERE " + _PENDING_HEAD_SQL
+            + " ORDER BY " + order + " LIMIT ?",
             parameters).fetchall()
     except sqlite3.OperationalError as exc:
         if _missing_schema(exc):

@@ -110,6 +110,7 @@ class CampaignCombatStore:
                 updated_by_user_id
             )
             VALUES (?, 1, NULL, 1, ?, ?)
+            ON CONFLICT(campaign_slug) DO NOTHING
             """,
             (campaign_slug, isoformat(utcnow()), updated_by_user_id),
         )

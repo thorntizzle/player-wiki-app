@@ -1,20 +1,35 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
+import re
 from typing import Any, Callable
 
-from flask import Blueprint, abort, current_app, flash, render_template, request
+from flask import Blueprint, abort, current_app, flash, make_response, render_template, request, url_for
 
 from .auth import (
+    can_manage_campaign_content,
     can_manage_campaign_dm_content,
+    can_manage_campaign_session,
+    can_manage_campaign_systems,
     campaign_scope_access_required,
     get_auth_store,
     get_current_user,
 )
 from .campaign_dm_content_service import (
     CampaignDMContentValidationError,
+    ConditionEditConflictError,
     build_statblock_parser_feedback,
 )
+from .campaign_session_service import CampaignSessionValidationError, SessionArticleEditConflictError
+from .session_models import SESSION_ARTICLE_SOURCE_KIND_SYSTEMS
+from .campaign_wiki_safety import build_dm_player_wiki_page_summary, build_dm_player_wiki_removal_safety_index
+from .campaign_content_service import list_campaign_page_files
+from .models import subsection_sort_key
+from .publishing_mutations import build_dm_player_wiki_form
+from .session_article_publisher import list_section_choices
+from .session_presenter import retain_session_article_draft
+from .session_source_presenter import LEGACY_WIKI_IMAGE_OMISSION_NOTICE
 from .input_limits import MAX_MARKDOWN_BYTES, read_bounded_upload
 from .system_policy import DND_5E_SYSTEM_CODE, supports_dnd5e_statblock_upload
 
@@ -107,14 +122,18 @@ def campaign_dm_content_update_statblock(campaign_slug: str, statblock_id: int):
         abort(403)
 
     dependencies = _dependencies()
-    body_markdown = request.form.get("body_markdown", "")
-    subsection = request.form.get("subsection", "")
+    body_markdown = request.form.get("body_markdown")
+    subsection = request.form.get("subsection")
+    edit_token = request.form.get("expected_edit_token", "")
     try:
+        if body_markdown is None and subsection is None:
+            raise CampaignDMContentValidationError("Supply a statblock field to update.")
         statblock = dependencies.get_service().update_statblock(
             campaign_slug,
             statblock_id,
             body_markdown=body_markdown,
             subsection=subsection,
+            expected_edit_token=edit_token,
             updated_by_user_id=user.id,
         )
     except CampaignDMContentValidationError as exc:
@@ -126,6 +145,7 @@ def campaign_dm_content_update_statblock(campaign_slug: str, statblock_id: int):
                 statblock_id: {
                     "subsection": subsection,
                     "body_markdown": body_markdown,
+                    "expected_edit_token": edit_token,
                 }
             },
         )
@@ -220,27 +240,41 @@ def campaign_dm_content_update_condition_definition(campaign_slug: str, conditio
     dependencies = _dependencies()
     name = request.form.get("name", "")
     description_markdown = request.form.get("description_markdown", "")
+    tokens = request.form.getlist("expected_edit_token")
+    edit_token = tokens[0] if len(tokens) == 1 else ""
     try:
+        if re.fullmatch(r"[0-9a-f]{64}", edit_token) is None:
+            raise ConditionEditConflictError("This draft needs a saved Condition version before it can be applied.")
         condition_definition = dependencies.get_service().update_condition_definition(
             campaign_slug,
             condition_definition_id,
             name=name,
             description_markdown=description_markdown,
+            expected_edit_token=edit_token,
             updated_by_user_id=user.id,
         )
     except CampaignDMContentValidationError as exc:
-        flash(str(exc), "error")
-        context = dependencies.build_page_context(
-            campaign_slug,
-            dm_content_subpage="conditions",
-            dm_condition_form_overrides={
-                condition_definition_id: {
-                    "name": name,
-                    "description_markdown": description_markdown,
+        context = dependencies.build_page_context(campaign_slug, dm_content_subpage="conditions")
+        draft = {"name": name, "description_markdown": description_markdown}
+        if not isinstance(exc, ConditionEditConflictError):
+            current = next((condition for condition in context["custom_condition_definitions"]
+                            if condition.id == condition_definition_id), None)
+            if current is not None and current.edit_token == edit_token:
+                flash(str(exc), "error")
+                context["dm_condition_form_overrides"] = {
+                    condition_definition_id: {**draft, "expected_edit_token": edit_token},
                 }
-            },
-        )
-        return render_template("dm_content.html", **context), 400
+                return render_template("dm_content.html", **context), 400
+            exc = ConditionEditConflictError(
+                "That custom Condition is no longer available." if current is None
+                else "The saved Condition changed after you opened this editor."
+            )
+        context["dm_condition_conflict"] = {
+            **draft, "id": condition_definition_id, "message": str(exc),
+        }
+        response = make_response(render_template("dm_content.html", **context), 409)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
 
     get_auth_store().write_audit_event(
         event_type="campaign_dm_condition_updated",
@@ -336,3 +370,438 @@ def register_dm_content_routes(
         redirect_to_dm_content=redirect_to_dm_content,
     )
     app.register_blueprint(dm_content)
+
+DM_CONTENT_SUBPAGE_LABELS = {
+    "statblocks": "Statblocks",
+    "player-wiki": "Player Wiki",
+    "systems": "Systems",
+    "staged-articles": "Staged Articles",
+    "conditions": "Conditions",
+}
+
+def normalize_dm_content_subpage(value: str, *, allow_default: bool = False) -> str:
+    normalized = (value or "").strip().lower().replace("_", "-")
+    if not normalized:
+        return "statblocks" if allow_default else ""
+
+    aliases = {
+        "player-wiki": "player-wiki",
+        "playerwiki": "player-wiki",
+        "wiki": "player-wiki",
+        "wiki-pages": "player-wiki",
+        "player-wiki-pages": "player-wiki",
+        "pages": "player-wiki",
+        "system": "systems",
+        "systems": "systems",
+        "systems-management": "systems",
+        "systems-settings": "systems",
+        "source-management": "systems",
+        "statblock": "statblocks",
+        "statblocks": "statblocks",
+        "staged-article": "staged-articles",
+        "staged-articles": "staged-articles",
+        "stagedarticles": "staged-articles",
+        "condition": "conditions",
+        "conditions": "conditions",
+    }
+    return aliases.get(normalized, "")
+
+def build_dm_statblock_subsection_groups(statblocks) -> tuple[list[object], list[dict[str, object]]]:
+    top_level_statblocks = []
+    subsection_map = defaultdict(list)
+    for statblock in statblocks:
+        normalized_subsection = str(getattr(statblock, "subsection", "") or "").strip()
+        if normalized_subsection:
+            subsection_map[normalized_subsection].append(statblock)
+            continue
+        top_level_statblocks.append(statblock)
+
+    top_level_statblocks.sort(key=lambda statblock: (statblock.title.lower(), statblock.id))
+    subsection_groups = []
+    for subsection_name in sorted(
+        subsection_map,
+        key=lambda subsection_name: subsection_sort_key("Statblocks", subsection_name),
+    ):
+        subsection_groups.append(
+            {
+                "name": subsection_name,
+                "statblocks": sorted(
+                    subsection_map[subsection_name],
+                    key=lambda statblock: (statblock.title.lower(), statblock.id),
+                ),
+            }
+        )
+    return top_level_statblocks, subsection_groups
+
+
+def build_dm_content_page_context(
+    campaign_slug: str,
+    *,
+    load_campaign_context: Callable[..., Any],
+    get_campaign_dm_content_service: Callable[..., Any],
+    build_campaign_systems_control_context: Callable[..., Any],
+    get_systems_service: Callable[..., Any],
+    get_campaign_page_store: Callable[..., Any],
+    get_campaign_session_service: Callable[..., Any],
+    get_character_repository: Callable[..., Any],
+    build_campaign_session_page_context: Callable[..., Any],
+    normalize_session_article_form_mode: Callable[..., Any],
+    dm_content_subpage: str = "statblocks",
+    dm_statblock_form_overrides=None,
+    dm_condition_form_overrides=None,
+    player_wiki_edit_record=None,
+    player_wiki_form_data=None,
+    custom_systems_edit_entry=None,
+    custom_systems_entry_form_data=None,
+    systems_import_form_data=None,
+    systems_source_enablement_validation_active: bool = False,
+    systems_entry_override_validation_active: bool = False,
+) -> dict[str, object]:
+    campaign = load_campaign_context(campaign_slug)
+    dm_content_service = get_campaign_dm_content_service()
+    can_manage_dm_content = can_manage_campaign_dm_content(campaign_slug)
+    can_manage_content = can_manage_campaign_content(campaign_slug)
+    can_manage_session = can_manage_campaign_session(campaign_slug)
+    can_manage_systems = can_manage_campaign_systems(campaign_slug)
+    normalized_subpage = normalize_dm_content_subpage(dm_content_subpage, allow_default=True)
+    statblocks = []
+    if normalized_subpage == "statblocks":
+        statblocks = dm_content_service.list_statblocks(campaign_slug)
+        statblock_count = len(statblocks)
+    else:
+        statblock_count = dm_content_service.count_statblocks(campaign_slug)
+    top_level_statblocks, statblock_subsection_groups = build_dm_statblock_subsection_groups(statblocks)
+    custom_conditions = []
+    if normalized_subpage == "conditions":
+        custom_conditions = dm_content_service.list_condition_definitions(campaign_slug)
+        condition_count = len(custom_conditions)
+    else:
+        condition_count = dm_content_service.count_condition_definitions(campaign_slug)
+    systems_management_context: dict[str, object] = {}
+    systems_management_count = 0
+    if can_manage_systems:
+        if normalized_subpage == "systems":
+            systems_management_context = build_campaign_systems_control_context(
+                campaign_slug,
+                return_to="dm-content-systems",
+                active_nav="dm_content",
+                custom_systems_edit_entry=custom_systems_edit_entry,
+                custom_systems_entry_form_data=custom_systems_entry_form_data,
+                systems_import_form_data=systems_import_form_data,
+                systems_source_enablement_validation_active=(
+                    systems_source_enablement_validation_active
+                ),
+                systems_entry_override_validation_active=(
+                    systems_entry_override_validation_active
+                ),
+            )
+            systems_management_count = int(systems_management_context.get("systems_management_count") or 0)
+        else:
+            systems_management_count = get_systems_service().count_management_sources(campaign_slug)
+    player_wiki_records = []
+    player_wiki_pages = []
+    player_wiki_form = None
+    player_wiki_editor_open = False
+    player_wiki_advanced_open = False
+    player_wiki_image_reselection_required = False
+    player_wiki_page_count = len(campaign.pages) if can_manage_content else 0
+    player_wiki_query = request.args.get("q", "").strip()
+    if can_manage_content and normalized_subpage == "player-wiki":
+        player_wiki_records = list_campaign_page_files(
+            campaign,
+            page_store=get_campaign_page_store(),
+        )
+        player_wiki_page_count = len(player_wiki_records)
+        player_wiki_removal_safety = build_dm_player_wiki_removal_safety_index(
+            campaign_slug,
+            campaign,
+            player_wiki_records,
+            session_articles=get_campaign_session_service().list_article_provenance(campaign_slug),
+            character_records=get_character_repository().list_character_page_reference_records(campaign_slug),
+        )
+        for record in player_wiki_records:
+            page_summary = build_dm_player_wiki_page_summary(
+                campaign,
+                record,
+                removal_safety=player_wiki_removal_safety.get(record.page_ref),
+            )
+            page_summary["updated_at"] = record.updated_at
+            player_wiki_pages.append(page_summary)
+        player_wiki_pages.sort(
+            key=lambda page: (
+                str(page["title"]).casefold(),
+                str(page["page_ref"]).casefold(),
+            )
+        )
+        player_wiki_pages.sort(
+            key=lambda page: str(page["updated_at"]),
+            reverse=True,
+        )
+        if player_wiki_query:
+            lowered_query = player_wiki_query.lower()
+            player_wiki_pages = [
+                page
+                for page in player_wiki_pages
+                if lowered_query in str(page["search_text"])
+            ]
+        player_wiki_form = build_dm_player_wiki_form(
+            campaign,
+            record=player_wiki_edit_record,
+            form_data=player_wiki_form_data,
+        )
+        player_wiki_editor_open = (
+            player_wiki_edit_record is not None or player_wiki_form_data is not None
+        )
+        advanced_field_values = (
+            str(player_wiki_form.get("subsection") or ""),
+            str(player_wiki_form.get("summary") or ""),
+            str(player_wiki_form.get("aliases") or ""),
+            (
+                str(player_wiki_form.get("reveal_after_session") or "")
+                if str(player_wiki_form.get("reveal_after_session") or "")
+                != str(campaign.current_session)
+                else ""
+            ),
+            (
+                str(player_wiki_form.get("display_order") or "")
+                if str(player_wiki_form.get("display_order") or "") != "10000"
+                else ""
+            ),
+            str(player_wiki_form.get("source_ref") or ""),
+            str(player_wiki_form.get("image") or ""),
+            str(player_wiki_form.get("image_alt") or ""),
+            str(player_wiki_form.get("image_caption") or ""),
+        )
+        player_wiki_advanced_open = player_wiki_form_data is not None or (
+            player_wiki_edit_record is not None
+            and any(advanced_field_values)
+        )
+        image_file = request.files.get("image_file")
+        player_wiki_image_reselection_required = bool(
+            player_wiki_form_data is not None
+            and image_file is not None
+            and str(image_file.filename or "").strip()
+        )
+    staged_article_count = 0
+    staged_articles = []
+    session_article_form_mode = normalize_session_article_form_mode(
+        request.args.get("article_mode", "manual")
+    )
+    active_session = None
+    chat_is_open = False
+    if can_manage_session:
+        if normalized_subpage == "staged-articles":
+            session_context = build_campaign_session_page_context(
+                campaign_slug, session_subpage="dm", panel_scope="dm:staged",
+                include_character_navigation=False,
+            )
+            staged_articles = list(session_context["staged_articles"] or [])
+            staged_article_count = len(staged_articles)
+            session_article_form_mode = str(session_context["session_article_form_mode"] or "manual")
+            active_session = session_context["active_session"]
+            chat_is_open = bool(session_context["chat_is_open"])
+        else:
+            staged_article_count = get_campaign_session_service().count_staged_articles(campaign_slug)
+
+    dm_content_subpages = []
+    for subpage_key, label in DM_CONTENT_SUBPAGE_LABELS.items():
+        if subpage_key == "player-wiki" and not can_manage_content:
+            continue
+        if subpage_key == "systems" and not can_manage_systems:
+            continue
+        if subpage_key == "staged-articles" and not can_manage_session:
+            continue
+        count = 0
+        if subpage_key == "player-wiki":
+            count = player_wiki_page_count
+        elif subpage_key == "systems":
+            count = systems_management_count
+        elif subpage_key == "statblocks":
+            count = statblock_count
+        elif subpage_key == "staged-articles":
+            count = staged_article_count
+        else:
+            count = condition_count
+        dm_content_subpages.append(
+            {
+                "key": subpage_key,
+                "label": label,
+                "count": count,
+                "is_active": subpage_key == normalized_subpage,
+                "href": url_for(
+                    "campaign_dm_content_subpage_view",
+                    campaign_slug=campaign.slug,
+                    dm_content_subpage=subpage_key,
+                ),
+            }
+        )
+
+    return {
+        "campaign": campaign,
+        "dm_content_system_supported": supports_dnd5e_statblock_upload(campaign.system),
+        "dm_statblocks": statblocks,
+        "dm_statblock_top_level": top_level_statblocks,
+        "dm_statblock_subsection_groups": statblock_subsection_groups,
+        "dm_statblock_show_subsections": bool(statblock_subsection_groups),
+        "dm_statblock_form_overrides": dm_statblock_form_overrides or {},
+        "custom_condition_definitions": custom_conditions,
+        "dm_condition_form_overrides": dm_condition_form_overrides or {},
+        "can_manage_dm_content": can_manage_dm_content,
+        "can_manage_content": can_manage_content,
+        "can_manage_session": can_manage_session,
+        "can_manage_systems": can_manage_systems,
+        "dm_content_subpage": normalized_subpage,
+        "dm_content_subpage_label": DM_CONTENT_SUBPAGE_LABELS[normalized_subpage],
+        "dm_content_subpages": dm_content_subpages,
+        "player_wiki_pages": player_wiki_pages,
+        "player_wiki_page_count": player_wiki_page_count,
+        "player_wiki_query": player_wiki_query,
+        "player_wiki_section_choices": list_section_choices(),
+        "player_wiki_form": player_wiki_form
+        if player_wiki_form is not None
+        else build_dm_player_wiki_form(campaign),
+        "player_wiki_edit_record": player_wiki_edit_record,
+        "player_wiki_editor_open": player_wiki_editor_open,
+        "player_wiki_advanced_open": player_wiki_advanced_open,
+        "player_wiki_image_reselection_required": (
+            player_wiki_image_reselection_required
+        ),
+        "staged_articles": staged_articles,
+        "staged_article_count": staged_article_count,
+        "session_article_form_mode": session_article_form_mode,
+        "active_session": active_session,
+        "chat_is_open": chat_is_open,
+        "active_nav": "dm_content",
+        **systems_management_context,
+    }
+
+
+def register_dm_content_page_routes(
+    app,
+    *,
+    build_campaign_dm_content_page_context: Callable[..., Any],
+    create_session_article_from_request: Callable[..., Any],
+    update_session_article_from_request: Callable[..., Any],
+    get_campaign_session_service: Callable[..., Any],
+    redirect_to_campaign_dm_content: Callable[..., Any],
+    normalize_session_article_form_mode: Callable[..., Any],
+) -> None:
+    @app.get("/campaigns/<campaign_slug>/dm-content")
+    @campaign_scope_access_required("dm_content")
+    def campaign_dm_content_view(campaign_slug: str):
+        context = build_campaign_dm_content_page_context(campaign_slug, dm_content_subpage="statblocks")
+        return render_template("dm_content.html", **context)
+
+    @app.get("/campaigns/<campaign_slug>/dm-content/<dm_content_subpage>")
+    @campaign_scope_access_required("dm_content")
+    def campaign_dm_content_subpage_view(campaign_slug: str, dm_content_subpage: str):
+        normalized_subpage = normalize_dm_content_subpage(dm_content_subpage)
+        if not normalized_subpage:
+            abort(404)
+        if normalized_subpage == "systems" and not can_manage_campaign_systems(campaign_slug):
+            abort(403)
+        context = build_campaign_dm_content_page_context(
+            campaign_slug,
+            dm_content_subpage=normalized_subpage,
+        )
+        return render_template("dm_content.html", **context)
+
+    @app.post("/campaigns/<campaign_slug>/dm-content/staged-articles")
+    @campaign_scope_access_required("dm_content")
+    def campaign_dm_content_create_staged_article(campaign_slug: str):
+        if not can_manage_campaign_session(campaign_slug):
+            abort(403)
+
+        user = get_current_user()
+        if user is None:
+            abort(403)
+
+        article_mode = normalize_session_article_form_mode(request.form.get("article_mode", "manual"))
+        source_kind = ""
+        try:
+            _, article_mode, source_kind, legacy_image_omitted = (
+                create_session_article_from_request(
+                    campaign_slug,
+                    created_by_user_id=user.id,
+                )
+            )
+        except CampaignSessionValidationError as exc:
+            flash(str(exc), "error")
+        else:
+            if article_mode == "wiki":
+                if source_kind == SESSION_ARTICLE_SOURCE_KIND_SYSTEMS:
+                    flash("Systems entry added to staged articles.", "success")
+                else:
+                    message = "Published wiki page added to staged articles."
+                    if legacy_image_omitted:
+                        message += f" {LEGACY_WIKI_IMAGE_OMISSION_NOTICE}"
+                    flash(message, "success")
+            else:
+                flash("Staged article added to the session reveal queue.", "success")
+
+        return redirect_to_campaign_dm_content(
+            campaign_slug,
+            article_mode=article_mode,
+            subpage="staged-articles",
+            anchor="dm-content-staged-article-store",
+        )
+
+    @app.post("/campaigns/<campaign_slug>/dm-content/staged-articles/<int:article_id>")
+    @campaign_scope_access_required("dm_content")
+    def campaign_dm_content_update_staged_article(campaign_slug: str, article_id: int):
+        if not can_manage_campaign_session(campaign_slug):
+            abort(403)
+
+        user = get_current_user()
+        if user is None:
+            abort(403)
+
+        try:
+            update_session_article_from_request(
+                campaign_slug,
+                article_id,
+                updated_by_user_id=user.id,
+            )
+        except CampaignSessionValidationError as exc:
+            flash(str(exc), "error")
+            context = build_campaign_dm_content_page_context(campaign_slug, dm_content_subpage="staged-articles")
+            retain_session_article_draft(context, article_id, request.form, str(exc))
+            return render_template("dm_content.html", **context), (409 if isinstance(exc, SessionArticleEditConflictError) else 400)
+        else:
+            flash("Staged article updated.", "success")
+
+        return redirect_to_campaign_dm_content(
+            campaign_slug,
+            subpage="staged-articles",
+            anchor="dm-content-staged-articles-queue",
+        )
+
+    @app.post("/campaigns/<campaign_slug>/dm-content/staged-articles/<int:article_id>/delete")
+    @campaign_scope_access_required("dm_content")
+    def campaign_dm_content_delete_staged_article(campaign_slug: str, article_id: int):
+        if not can_manage_campaign_session(campaign_slug):
+            abort(403)
+
+        user = get_current_user()
+        if user is None:
+            abort(403)
+
+        try:
+            get_campaign_session_service().delete_article(
+                campaign_slug,
+                article_id,
+                expected_article_id=request.form.get("article_id", ""),
+                expected_status="staged" if request.form.get("expected_status") == "staged" else "",
+                base_token=request.form.get("base_token", ""),
+                updated_by_user_id=user.id,
+            )
+        except CampaignSessionValidationError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("Staged article deleted from the session reveal queue.", "success")
+
+        return redirect_to_campaign_dm_content(
+            campaign_slug,
+            subpage="staged-articles",
+            anchor="dm-content-staged-articles-queue",
+        )

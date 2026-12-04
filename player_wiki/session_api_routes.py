@@ -8,7 +8,8 @@ from flask import Blueprint, abort, jsonify, request, send_file
 
 from .auth import campaign_integrity_unavailable_response
 from .campaign_session_service import (
-    CampaignSessionValidationError, SessionArticleEditConflictError, validate_session_article_base_token,
+    CampaignSessionValidationError, SessionArticleEditConflictError, SessionMessageConflictError,
+    validate_session_article_base_token,
 )
 from .committed_publication import CommittedSourceConflict
 from .session_models import (
@@ -345,6 +346,11 @@ def register_session_api_read_routes(
                 code="invalid_json",
             )
 
+        expected_session_id = payload.get("expected_session_id")
+        if "expected_session_id" in payload and type(expected_session_id) is not int:
+            return dependencies.json_error(
+                "Expected Session ID must be a positive integer.", 400, code="validation_error",
+            )
         try:
             message = dependencies.get_session_service().post_message(
                 campaign_slug,
@@ -353,7 +359,10 @@ def register_session_api_read_routes(
                 author_user_id=user.id,
                 recipient_scope=str(payload.get("recipient_scope", "global")),
                 recipient_user_id=payload.get("recipient_user_id"),
+                expected_session_id=expected_session_id,
             )
+        except SessionMessageConflictError as exc:
+            return dependencies.json_error(str(exc), 409, code="session_conflict")
         except CampaignSessionValidationError as exc:
             return dependencies.json_error(
                 str(exc),

@@ -61,6 +61,7 @@ def present_combat_tracker(
     character_records_by_slug: dict[str, CharacterRecord],
     owned_character_slugs: set[str],
     can_manage_combat: bool,
+    character_snapshots: dict[int, tuple[object | None, bool]] | None = None,
     linked_character_observation: tuple[object | None, bool] | None = None,
 ) -> dict[str, object]:
     resource_counters_by_combatant = resource_counters_by_combatant or {}
@@ -93,6 +94,14 @@ def present_combat_tracker(
             # enable vitals editing over a historical row with failed bounds.
             authority, historical_snapshot = linked_character_observation
             movement_safe = hp_safe = not historical_snapshot
+        elif character_snapshots is not None and combatant.is_player_character:
+            authority, historical_snapshot = character_snapshots[combatant.id]
+            movement_safe = hp_safe = not historical_snapshot
+            if historical_snapshot and authority is not None:
+                speed = authority.field_status("stats.speed")
+                maximum = authority.field_status("stats.max_hp")
+                movement_safe = speed.is_effective and MOVEMENT_VALUE_PATTERN.search(str(speed.effective)) is not None
+                hp_safe = maximum.is_effective and type(maximum.effective) is int
         elif (combatant.is_player_character and character_record is not None
                 and is_dnd_5e_system(character_record.definition.system)):
             historical_snapshot = True

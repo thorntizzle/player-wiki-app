@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+from itertools import batched
 import sqlite3
 
 from .auth_store import isoformat, parse_timestamp, utcnow
@@ -20,6 +22,11 @@ class CampaignDMContentConflictError(RuntimeError):
 
 
 class CampaignDMContentStore:
+    def count_statblocks(self, campaign_slug: str) -> int:
+        return int(get_db().execute(
+            "SELECT COUNT(*) FROM campaign_dm_statblocks WHERE campaign_slug = ?", (campaign_slug,),
+        ).fetchone()[0])
+
     def list_statblocks(self, campaign_slug: str) -> list[CampaignDMStatblockRecord]:
         rows = get_db().execute(
             """
@@ -32,6 +39,20 @@ class CampaignDMContentStore:
         ).fetchall()
         return [self._map_statblock(row) for row in rows]
 
+    def list_statblock_summaries(self, campaign_slug: str, *, query: str = "") -> list[dict]:
+        rows = get_db().execute(
+            """
+            SELECT id, title, subsection
+            FROM campaign_dm_statblocks
+            WHERE campaign_slug = ?
+              AND (instr(lower(title), lower(?)) > 0 OR instr(lower(subsection), lower(?)) > 0)
+            ORDER BY title COLLATE NOCASE ASC, id ASC
+            """,
+            (campaign_slug, query, query),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
     def get_statblock(self, campaign_slug: str, statblock_id: int) -> CampaignDMStatblockRecord | None:
         row = get_db().execute(
             """
@@ -42,6 +63,20 @@ class CampaignDMContentStore:
             (campaign_slug, statblock_id),
         ).fetchone()
         return self._map_statblock(row)
+
+    def existing_statblock_ids(self, campaign_slug: str, statblock_ids: set[int]) -> set[int]:
+        existing = set()
+        for batch in batched(sorted(statblock_ids), 128):
+            placeholders = ", ".join("?" for _ in batch)
+            rows = get_db().execute(
+                f"""
+                SELECT id FROM campaign_dm_statblocks
+                WHERE campaign_slug = ? AND id IN ({placeholders})
+                """,
+                (campaign_slug, *batch),
+            ).fetchall()
+            existing.update(row["id"] for row in rows)
+        return existing
 
     def resolve_source_health_statblock_targets(
         self,
@@ -179,6 +214,7 @@ class CampaignDMContentStore:
         movement_total: int,
         initiative_bonus: int,
         updated_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> CampaignDMStatblockRecord:
         connection = get_db()
         now = isoformat(utcnow())
@@ -217,7 +253,8 @@ class CampaignDMContentStore:
             raise CampaignDMContentConflictError(
                 f"Unable to update statblock for {campaign_slug}/{title}."
             ) from exc
-        connection.commit()
+        if commit:
+            connection.commit()
 
         if cursor.rowcount == 0:
             raise CampaignDMContentConflictError(
@@ -248,6 +285,11 @@ class CampaignDMContentStore:
         connection.commit()
         return statblock
 
+    def count_condition_definitions(self, campaign_slug: str) -> int:
+        return int(get_db().execute(
+            "SELECT COUNT(*) FROM campaign_dm_condition_definitions WHERE campaign_slug = ?", (campaign_slug,),
+        ).fetchone()[0])
+
     def list_condition_definitions(self, campaign_slug: str) -> list[CampaignDMConditionDefinitionRecord]:
         rows = get_db().execute(
             """
@@ -259,6 +301,13 @@ class CampaignDMContentStore:
             (campaign_slug,),
         ).fetchall()
         return [self._map_condition_definition(row) for row in rows]
+
+    def list_condition_names(self, campaign_slug: str) -> list[tuple[int, str]]:
+        rows = get_db().execute(
+            "SELECT id, name FROM campaign_dm_condition_definitions WHERE campaign_slug = ?",
+            (campaign_slug,),
+        ).fetchall()
+        return [(int(row["id"]), str(row["name"])) for row in rows]
 
     def get_condition_definition(
         self,
@@ -282,6 +331,7 @@ class CampaignDMContentStore:
         name: str,
         description_markdown: str,
         created_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> CampaignDMConditionDefinitionRecord:
         connection = get_db()
         now = isoformat(utcnow())
@@ -313,7 +363,8 @@ class CampaignDMContentStore:
             raise CampaignDMContentConflictError(
                 f"Unable to create custom condition for {campaign_slug}/{name}."
             ) from exc
-        connection.commit()
+        if commit:
+            connection.commit()
 
         condition_definition = self.get_condition_definition(campaign_slug, int(cursor.lastrowid))
         if condition_definition is None:
@@ -327,10 +378,13 @@ class CampaignDMContentStore:
         *,
         name: str,
         description_markdown: str,
+        previous_updated_at: datetime,
         updated_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> CampaignDMConditionDefinitionRecord:
         connection = get_db()
-        now = isoformat(utcnow())
+        # Every accepted edit advances the saved version, even with a fixed clock.
+        now = max(utcnow(), previous_updated_at + timedelta(microseconds=1)).isoformat(timespec="microseconds")
         try:
             cursor = connection.execute(
                 """
@@ -354,7 +408,8 @@ class CampaignDMContentStore:
             raise CampaignDMContentConflictError(
                 f"Unable to update custom condition for {campaign_slug}/{name}."
             ) from exc
-        connection.commit()
+        if commit:
+            connection.commit()
 
         if cursor.rowcount == 0:
             raise CampaignDMContentConflictError(

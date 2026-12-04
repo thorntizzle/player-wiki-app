@@ -8,11 +8,14 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from .raster_media import CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION, validated_raster_media_type
 from .db import get_db
 
 from .auth import get_auth_store
 from .auth_store import AuthStore
-from .campaign_session_store import CampaignSessionConflictError, CampaignSessionStore
+from .campaign_session_store import (
+    CampaignSessionAlreadyActiveError, CampaignSessionConflictError, CampaignSessionStore,
+)
 from .input_limits import MAX_INGRESS_FILE_BYTES, MAX_MARKDOWN_BYTES, validate_markdown_value
 from .repository import normalize_lookup, parse_frontmatter, title_from_slug
 from .rich_text import sanitize_rich_markdown
@@ -23,7 +26,9 @@ from .session_models import (
     CampaignSessionRecord,
     CampaignSessionReadinessSummary,
     CampaignSessionSummary,
+    SessionArticleImageLabel,
     SessionArticleImageRecord,
+    SessionArticleProvenance,
     SessionArticleRecord,
     SessionMessageRecord,
     SESSION_CLOSEOUT_ITEM_KEYS,
@@ -39,6 +44,10 @@ from .session_models import (
 
 class CampaignSessionValidationError(ValueError):
     pass
+
+
+class SessionMessageConflictError(CampaignSessionValidationError):
+    """The draft's Session can no longer accept the message."""
 
 
 class SessionArticleEditConflictError(CampaignSessionValidationError):
@@ -67,13 +76,7 @@ def _article_transaction():
         raise
 
 
-ALLOWED_SESSION_ARTICLE_IMAGE_EXTENSIONS = {
-    ".gif": "image/gif",
-    ".jpeg": "image/jpeg",
-    ".jpg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-}
+ALLOWED_SESSION_ARTICLE_IMAGE_EXTENSIONS = CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION
 ALLOWED_SESSION_ARTICLE_MARKDOWN_EXTENSIONS = {".markdown", ".md"}
 SESSION_ARTICLE_TITLE_HEADING_PATTERN = re.compile(r"^\s{0,3}#\s+(?P<title>.*?)\s*#*\s*$")
 SESSION_ARTICLE_MARKDOWN_IMAGE_PATTERN = re.compile(
@@ -284,6 +287,15 @@ class CampaignSessionService:
             caption=(caption or "").strip(),
         )
 
+    def _prepare_article_image_for_write(self, image_upload: SessionArticleImageUpload) -> SessionArticleImageUpload:
+        upload = self.prepare_article_image_upload(
+            filename=image_upload.filename, media_type=image_upload.media_type,
+            data_blob=image_upload.data_blob, alt_text=image_upload.alt_text, caption=image_upload.caption,
+        )
+        if validated_raster_media_type(Path(upload.filename).suffix, upload.data_blob) is None:
+            raise CampaignSessionValidationError("Uploaded image files must be valid images matching their extension.")
+        return upload
+
     def get_live_revision(self, campaign_slug: str) -> int:
         return self.store.get_live_revision(campaign_slug)
 
@@ -326,14 +338,26 @@ class CampaignSessionService:
     def list_session_logs(self, campaign_slug: str, *, limit: int = 10) -> list[CampaignSessionSummary]:
         return self.store.list_session_summaries(campaign_slug, statuses=("closed",), limit=limit)
 
+    def count_staged_articles(self, campaign_slug: str) -> int:
+        return self.store.count_staged_articles(campaign_slug)
+
+    def list_article_provenance(self, campaign_slug: str) -> list[SessionArticleProvenance]:
+        return self.store.list_article_provenance(campaign_slug)
+
     def list_articles(
         self,
         campaign_slug: str,
         *,
         statuses: tuple[str, ...] | None = None,
         limit: int | None = None,
+        article_ids: list[int] | None = None,
     ) -> list[SessionArticleRecord]:
-        return self.store.list_articles(campaign_slug, statuses=statuses, limit=limit)
+        if article_ids is None:
+            return self.store.list_articles(campaign_slug, statuses=statuses, limit=limit)
+        return self.store.list_articles(campaign_slug, statuses=statuses, limit=limit, article_ids=article_ids)
+
+    def list_article_image_labels(self, article_ids: list[int]) -> dict[int, SessionArticleImageLabel]:
+        return self.store.list_article_image_labels(article_ids)
 
     def list_article_images(self, article_ids: list[int]) -> dict[int, SessionArticleImageRecord]:
         return self.store.list_article_images(article_ids)
@@ -354,6 +378,15 @@ class CampaignSessionService:
             session_id,
             viewer_user_id=viewer_user_id,
             include_private_messages=can_manage_session,
+        )
+
+    def read_message_page(
+        self, session_id: int, *, viewer_user_id: int | None, can_manage_session: bool,
+        before_message_id: int | None = None,
+    ) -> tuple[list[SessionMessageRecord], bool] | None:
+        return self.store.read_message_page(
+            session_id, viewer_user_id=viewer_user_id,
+            include_private_messages=can_manage_session, before_message_id=before_message_id,
         )
 
     def count_visible_messages(
@@ -409,19 +442,23 @@ class CampaignSessionService:
         *,
         started_by_user_id: int | None = None,
     ) -> CampaignSessionRecord:
+        already_running = "A live session is already running for this campaign."
         if self.store.get_active_session(campaign_slug) is not None:
-            raise CampaignSessionValidationError("A live session is already running for this campaign.")
-        with get_db() as connection:
-            session_record = self.store.create_session(
-                campaign_slug,
-                started_by_user_id=started_by_user_id,
-                commit=False,
-            )
-            self.store.bump_state_revision(
-                campaign_slug,
-                updated_by_user_id=started_by_user_id,
-                commit=False,
-            )
+            raise CampaignSessionValidationError(already_running)
+        try:
+            with get_db():
+                session_record = self.store.create_session(
+                    campaign_slug,
+                    started_by_user_id=started_by_user_id,
+                    commit=False,
+                )
+                self.store.bump_state_revision(
+                    campaign_slug,
+                    updated_by_user_id=started_by_user_id,
+                    commit=False,
+                )
+        except CampaignSessionAlreadyActiveError as exc:
+            raise CampaignSessionValidationError(already_running) from exc
         return session_record
 
     def close_session(
@@ -493,6 +530,24 @@ class CampaignSessionService:
                 "That chat log could not be deleted. Refresh the page and try again."
             ) from exc
 
+    @staticmethod
+    def _current_author_label(user_id: int | None, fallback: str) -> str:
+        if user_id is None:
+            return fallback
+        author = get_auth_store().get_user_by_id(user_id)
+        if author is None or not author.is_active:
+            raise CampaignSessionValidationError("The account can no longer write to Session.")
+        return author.display_name
+
+    @staticmethod
+    def _normalize_message_body(body_text: str) -> str:
+        normalized_body = (body_text or "").strip()
+        if not normalized_body:
+            raise CampaignSessionValidationError("Enter a message before posting it to the chat.")
+        if len(normalized_body) > 4000:
+            raise CampaignSessionValidationError("Session chat messages must stay under 4,000 characters.")
+        return normalized_body
+
     def post_message(
         self,
         campaign_slug: str,
@@ -502,34 +557,40 @@ class CampaignSessionService:
         author_user_id: int | None = None,
         recipient_scope: str = SESSION_MESSAGE_AUDIENCE_SCOPE_GLOBAL,
         recipient_user_id: int | None = None,
+        expected_session_id: int | None = None,
     ) -> SessionMessageRecord:
-        normalized_body = (body_text or "").strip()
-        if not normalized_body:
-            raise CampaignSessionValidationError("Enter a message before posting it to the chat.")
-        if len(normalized_body) > 4000:
-            raise CampaignSessionValidationError("Session chat messages must stay under 4,000 characters.")
-
-        active_session = self.store.get_active_session(campaign_slug)
-        if active_session is None:
-            raise CampaignSessionValidationError("The chat window opens when the DM begins a session.")
-
-        normalized_scope, normalized_recipient_user_id = self.build_session_message_recipient(
-            campaign_slug,
-            recipient_scope=recipient_scope,
-            recipient_user_id=recipient_user_id,
-        )
+        if expected_session_id is None:
+            normalized_body = self._normalize_message_body(body_text)
+            active_session = self.store.get_active_session(campaign_slug)
+            if active_session is None:
+                raise CampaignSessionValidationError("The chat window opens when the DM begins a session.")
+            selected_id = active_session.id
+        else:
+            if type(expected_session_id) is not int or expected_session_id < 1:
+                raise CampaignSessionValidationError("Expected Session ID must be a positive integer.")
+            selected_id = expected_session_id
 
         with get_db() as connection:
             connection.execute("BEGIN IMMEDIATE")
             current_session = self.store.get_active_session(campaign_slug)
-            if current_session is None or current_session.id != active_session.id:
+            if current_session is None or current_session.id != selected_id:
+                if expected_session_id is not None:
+                    raise SessionMessageConflictError(
+                        "The Session for this draft is no longer active. Copy your message, then reopen Session before posting again."
+                    )
                 raise CampaignSessionValidationError("The chat window opens when the DM begins a session.")
+            if expected_session_id is not None:
+                normalized_body = self._normalize_message_body(body_text)
+            current_author_label = self._current_author_label(author_user_id, author_display_name)
+            normalized_scope, normalized_recipient_user_id = self.build_session_message_recipient(
+                campaign_slug, recipient_scope=recipient_scope, recipient_user_id=recipient_user_id,
+            )
             message = self.store.create_message(
-                active_session.id,
+                selected_id,
                 campaign_slug,
                 message_type="chat",
                 body_text=normalized_body,
-                author_display_name=author_display_name,
+                author_display_name=current_author_label,
                 author_user_id=author_user_id,
                 recipient_scope=normalized_scope,
                 recipient_user_id=normalized_recipient_user_id,
@@ -554,10 +615,7 @@ class CampaignSessionService:
         created_by_user_id: int | None = None,
     ) -> SessionArticleRecord:
         if image_upload is not None:
-            image_upload = self.prepare_article_image_upload(
-                filename=image_upload.filename, media_type=image_upload.media_type,
-                data_blob=image_upload.data_blob, alt_text=image_upload.alt_text, caption=image_upload.caption,
-            )
+            image_upload = self._prepare_article_image_for_write(image_upload)
         normalized_title, normalized_body = self._normalize_article_fields(
             title=title,
             body_markdown=body_markdown,
@@ -595,16 +653,12 @@ class CampaignSessionService:
         base_token: str | None = None,
         image_upload: SessionArticleImageUpload | None = None,
         image_metadata: tuple[str, str] | None = None,
-        has_content_image: bool = False,
         updated_by_user_id: int | None = None,
     ) -> SessionArticleRecord:
         validate_session_article_base_token(base_token)
         # Upload decoding/bounds are completed before the owning write lock.
         if image_upload is not None:
-            image_upload = self.prepare_article_image_upload(
-                filename=image_upload.filename, media_type=image_upload.media_type,
-                data_blob=image_upload.data_blob, alt_text=image_upload.alt_text, caption=image_upload.caption,
-            )
+            image_upload = self._prepare_article_image_for_write(image_upload)
         with _article_transaction() as connection:
             connection.execute("BEGIN IMMEDIATE")
             article = self.store.get_article(article_id)
@@ -817,32 +871,6 @@ class CampaignSessionService:
             ) from exc
         return deleted_articles
 
-    def attach_article_image(
-        self, campaign_slug: str, article_id: int, *, filename: str,
-        media_type: str | None, data_blob: bytes, alt_text: str = "", caption: str = "",
-        base_token: str | None = None, updated_by_user_id: int | None = None,
-    ) -> SessionArticleImageRecord:
-        validate_session_article_base_token(base_token)
-        upload = self.prepare_article_image_upload(
-            filename=filename, media_type=media_type, data_blob=data_blob,
-            alt_text=alt_text, caption=caption,
-        )
-        self.update_article(
-            campaign_slug, article_id, base_token=base_token, image_upload=upload,
-            updated_by_user_id=updated_by_user_id,
-        )
-        return self.store.get_article_image(article_id)
-
-    def update_article_image_metadata(
-        self, campaign_slug: str, article_id: int, *, alt_text: str = "", caption: str = "",
-        base_token: str | None = None, updated_by_user_id: int | None = None,
-    ) -> SessionArticleImageRecord:
-        self.update_article(
-            campaign_slug, article_id, base_token=base_token,
-            image_metadata=(alt_text, caption), updated_by_user_id=updated_by_user_id,
-        )
-        return self.store.get_article_image(article_id)
-
     def reveal_article(
         self,
         campaign_slug: str,
@@ -863,12 +891,18 @@ class CampaignSessionService:
 
         try:
             with get_db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                current_session = self.store.get_active_session(campaign_slug)
+                if current_session is None or current_session.id != active_session.id:
+                    raise CampaignSessionValidationError(
+                        "The active session changed. Refresh Session and try the reveal again."
+                    )
                 article_record, message_record = self.store.reveal_article_in_session(
                     article_id,
                     campaign_slug=campaign_slug,
                     session_id=active_session.id,
                     revealed_by_user_id=revealed_by_user_id,
-                    author_display_name=author_display_name,
+                    author_display_name=self._current_author_label(revealed_by_user_id, author_display_name),
                     commit=False,
                 )
                 self.store.bump_state_revision(

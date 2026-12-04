@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 from inspect import signature
 from types import SimpleNamespace
@@ -25,6 +25,8 @@ from .divine_avatar_forms import (
     end_divine_avatar_form_automatically,
     transition_divine_avatar_form,
 )
+from .character_adjustments import effective_recoverable_max_hp
+from .character_currency import CurrencyDelta, DND_CURRENCY_KEYS, parse_currency_intent
 from .character_hit_dice import (
     apply_long_rest_hit_dice_recovery,
     derive_hit_dice_max_pools,
@@ -166,7 +168,18 @@ class CharacterStateService:
         clear_temp_hp: bool = False,
         updated_by_user_id: int | None = None,
         commit: bool = True,
+        refresh_live_views: bool = False,
     ) -> CharacterStateRecord:
+        xianxia = is_xianxia_system(record.definition.system)
+        values = (current_hp, temp_hp, hp_delta, temp_hp_delta)
+        if xianxia:
+            values += (current_stance, temp_stance, current_jing, current_qi,
+                       current_shen, current_yin, current_yang, current_dao)
+        elif hit_dice_current:
+            values += tuple(hit_dice_current.values())
+        if not clear_temp_hp and not any(value is not None and str(value).strip() for value in values):
+            raise ValueError("Supply a Vitals field to edit.")
+
         from .prepared_character_writes import try_write_vitals
         prepared = try_write_vitals(
             self, record, expected_revision=expected_revision,
@@ -177,6 +190,8 @@ class CharacterStateService:
                              current_shen, current_yin, current_yang, current_dao, hit_dice_current),
         )
         if prepared is not None:
+            if refresh_live_views:
+                self._refresh_live_character_views(prepared)
             return prepared
         from .character_request_context import _begin_checked_hp_authority
         hp_observation = _begin_checked_hp_authority(
@@ -203,13 +218,13 @@ class CharacterStateService:
             temp_hp_delta=temp_hp_delta,
             clear_temp_hp=clear_temp_hp,
         )
-        if hit_dice_current is not None and not is_xianxia_system(record.definition.system):
+        if hit_dice_current is not None and not xianxia:
             authority = self.current_authority(record)
             state = (set_hit_dice_current_values(record.definition, state, hit_dice_current)
                      if authority is None else set_verified_hit_dice_current_values(
                          record.definition, state, hit_dice_current,
                          self._verified_hit_die_faces(record.definition, state, authority)))
-        if is_xianxia_system(record.definition.system):
+        if xianxia:
             self._apply_xianxia_stance_update(
                 state,
                 current_stance=current_stance,
@@ -231,12 +246,28 @@ class CharacterStateService:
                 current_dao=current_dao,
             )
         state = self._apply_final_hp_transition(record, state)
-        return self._replace_state(
+        saved = self._replace_state(
             record,
             state,
             expected_revision=expected_revision,
             updated_by_user_id=updated_by_user_id,
-            commit=commit,
+            commit=commit and not refresh_live_views,
+        )
+        if refresh_live_views:
+            self._refresh_live_character_views(saved)
+        return saved
+
+    @staticmethod
+    def _refresh_live_character_views(saved: CharacterStateRecord) -> None:
+        from flask import current_app
+
+        # Both revision changes share the Character writer's reservation.
+        extensions = current_app.extensions
+        extensions["campaign_combat_service"].mark_character_state_changed(
+            saved.campaign_slug, updated_by_user_id=saved.updated_by_user_id, commit=False,
+        )
+        extensions["campaign_session_service"].bump_live_state_revision(
+            saved.campaign_slug, updated_by_user_id=saved.updated_by_user_id, commit=False,
         )
 
     def update_xianxia_dying_rounds(
@@ -331,6 +362,7 @@ class CharacterStateService:
         ] | None = None,
         updated_by_user_id: int | None = None,
         commit: bool = True,
+        refresh_live_views: bool = False,
     ) -> CharacterStateRecord:
         definition = record.definition
         from .committed_publication import active
@@ -350,6 +382,12 @@ class CharacterStateService:
             if not max_hp_status.is_effective:
                 raise ValueError("Character HP needs manager repair before Divine Avatar automation.")
             definition.stats["max_hp"] = max_hp_status.effective
+        elif not activated and is_dnd_5e_system(definition.system):
+            maximum = definition.stats.get("max_hp")
+            if type(maximum) is int:
+                effective = effective_recoverable_max_hp(definition.stats, maximum)
+                if effective != maximum:
+                    definition = replace(definition, stats={**definition.stats, "max_hp": effective})
         if proposed_state_validator_factory is not None or proposed_state_validator is not None:
             factory = (self.divine_avatar_validator_factory if activated
                        else proposed_state_validator_factory)
@@ -378,13 +416,16 @@ class CharacterStateService:
             )
         if proposed_state_validator is not None:
             proposed_state_validator(deepcopy(transition.state))
-        return self._replace_state(
+        saved = self._replace_state(
             record,
             transition.state,
             expected_revision=expected_revision,
             updated_by_user_id=updated_by_user_id,
-            commit=commit,
+            commit=commit and not refresh_live_views,
         )
+        if refresh_live_views:
+            self._refresh_live_character_views(saved)
+        return saved
 
     def update_resource(
         self,
@@ -535,6 +576,7 @@ class CharacterStateService:
         self._apply_spell_slots_update(
             state,
             level,
+            spellcasting=record.definition.spellcasting,
             slot_lane_id=slot_lane_id,
             used=used,
             delta_used=delta_used,
@@ -738,9 +780,19 @@ class CharacterStateService:
                 "ability": values.get("ability"), "ability_modifier": integer(values.get("ability_modifier"), -10, 30),
                 "save_dc": integer(values.get("save_dc"), 0, 99), "attack_bonus": integer(values.get("attack_bonus"), -30, 99)})
         authority = self.current_authority(record)
+        if kind == "observe_external":
+            authority = self._bind_external_spell_observation(record, authority, params)
         state, intent = prepare_operation(record.state_record.state, record.definition, authority, params)
         return self._replace_state(record, state, expected_revision=expected_revision,
             updated_by_user_id=updated_by_user_id, item_spell_intent=intent)
+
+    def _bind_external_spell_observation(self, record, authority, params):
+        from .auth import get_systems_service
+        from .character_item_casting import bind_external_observation
+
+        if not source_writer_reserved(self.state_store_connection()):
+            raise CharacterStateConflictError("Character source writer reservation is unavailable.")
+        return bind_external_observation(authority, record.definition, params, get_systems_service())
 
     def artificer_assignment_action(
         self, record: CharacterRecord, *, expected_revision: int,
@@ -963,10 +1015,16 @@ class CharacterStateService:
         updated_by_user_id: int | None = None,
     ) -> CharacterStateRecord:
         state = deepcopy(record.state_record.state)
-        if is_xianxia_system(record.definition.system):
-            self._apply_xianxia_currency_update(state, values=values, delta=delta)
+        xianxia = is_xianxia_system(record.definition.system)
+        intent = parse_currency_intent(values, delta, denominations=XIANXIA_CURRENCY_KEYS if xianxia else DND_CURRENCY_KEYS)
+        if isinstance(intent, CurrencyDelta):
+            owner = (state.get("xianxia") or {}) if xianxia else state
+            balance = int((owner.get("currency") or {}).get(intent.denomination) or 0)
+            intent = {intent.denomination: max(0, balance + intent.amount)}
+        if xianxia:
+            self._apply_xianxia_currency_update(state, values=intent)
         else:
-            self._apply_currency_update(state, values=values, delta=delta)
+            self._apply_currency_update(state, values=intent)
         return self._replace_state(
             record,
             state,
@@ -1002,11 +1060,13 @@ class CharacterStateService:
         record: CharacterRecord,
         *,
         expected_revision: int,
-        physical_description_markdown: str,
-        background_markdown: str,
+        physical_description_markdown: str | None = None,
+        background_markdown: str | None = None,
         updated_by_user_id: int | None = None,
     ) -> CharacterStateRecord:
         state = deepcopy(record.state_record.state)
+        if physical_description_markdown is None and background_markdown is None:
+            raise CharacterStateValidationError("Supply a Personal field to edit.")
         self._apply_personal_details_update(
             state,
             physical_description_markdown=physical_description_markdown,
@@ -1088,6 +1148,7 @@ class CharacterStateService:
                 self._apply_spell_slots_update(
                     state,
                     int(entry.get("level")),
+                    spellcasting=record.definition.spellcasting,
                     slot_lane_id=str(entry.get("slot_lane_id") or ""),
                     used=entry.get("used"),
                 )
@@ -1342,76 +1403,31 @@ class CharacterStateService:
         state: dict[str, Any],
         level: int,
         *,
+        spellcasting: dict[str, Any],
         slot_lane_id: str = "",
         used: Any | None = None,
         delta_used: Any | None = None,
     ) -> None:
-        slots = list(state.get("spell_slots") or [])
+        from .character_spell_slots import bind_class_slot_observations, spell_slot_lanes_from_spellcasting
+
         clean_lane_id = normalize_spell_slot_lane_id(slot_lane_id)
-        slot = next(
-            (
-                item
-                for item in slots
-                if int(item.get("level") or 0) == int(level)
-                and normalize_spell_slot_lane_id(item.get("slot_lane_id")) == clean_lane_id
-            ),
-            None,
+        lane_map, ambiguous_levels = bind_class_slot_observations(
+            spell_slot_lanes_from_spellcasting(spellcasting), state.get("spell_slots"),
         )
-        if slot is None and clean_lane_id:
-            legacy_slot = next(
-                (
-                    item
-                    for item in slots
-                    if int(item.get("level") or 0) == int(level)
-                    and not normalize_spell_slot_lane_id(item.get("slot_lane_id"))
-                ),
-                None,
-            )
-            if legacy_slot is not None:
-                legacy_slot["slot_lane_id"] = clean_lane_id
-                slot = legacy_slot
+        if int(level) in ambiguous_levels:
+            raise ValueError("Spell-slot ownership needs repair before changing usage.")
+        slot = lane_map.get((clean_lane_id, int(level)))
         if slot is None:
             lane_label = f" in slot lane '{clean_lane_id}'" if clean_lane_id else ""
             raise ValueError(f"Unknown spell slot level: {level}{lane_label}")
+        if clean_lane_id:
+            slot["slot_lane_id"] = clean_lane_id
         next_used = int(slot.get("used") or 0)
         if used is not None and str(used).strip() != "":
             next_used = int(used)
         if delta_used is not None and str(delta_used).strip() != "":
             next_used += int(delta_used)
         slot["used"] = next_used
-
-    def _spell_slot_used_value(
-        self,
-        state: dict[str, Any],
-        level: int,
-        *,
-        slot_lane_id: str = "",
-    ) -> int:
-        slots = list(state.get("spell_slots") or [])
-        clean_lane_id = normalize_spell_slot_lane_id(slot_lane_id)
-        slot = next(
-            (
-                item
-                for item in slots
-                if int(dict(item or {}).get("level") or 0) == int(level)
-                and normalize_spell_slot_lane_id(dict(item or {}).get("slot_lane_id")) == clean_lane_id
-            ),
-            None,
-        )
-        if slot is None and clean_lane_id:
-            slot = next(
-                (
-                    item
-                    for item in slots
-                    if int(dict(item or {}).get("level") or 0) == int(level)
-                    and not normalize_spell_slot_lane_id(dict(item or {}).get("slot_lane_id"))
-                ),
-                None,
-            )
-        if slot is None:
-            lane_label = f" in slot lane '{clean_lane_id}'" if clean_lane_id else ""
-            raise ValueError(f"Unknown spell slot level: {level}{lane_label}")
-        return int(dict(slot or {}).get("used") or 0)
 
     def _apply_inventory_quantity_update(
         self,
@@ -1782,28 +1798,13 @@ class CharacterStateService:
         state: dict[str, Any],
         *,
         values: dict[str, Any],
-        delta: Any | None = None,
     ) -> None:
         currency = dict(state.get("currency") or {})
-        delta_key = ""
-        delta_amount = 0
-        raw_delta = str(delta or "").strip()
-        if raw_delta:
-            try:
-                delta_key, raw_delta_amount = raw_delta.split(":", 1)
-            except ValueError as exc:
-                raise ValueError("Invalid currency adjustment.") from exc
-            delta_key = delta_key.strip().lower()
-            if delta_key not in {"cp", "sp", "ep", "gp", "pp"}:
-                raise ValueError("Invalid currency adjustment.")
-            delta_amount = int(raw_delta_amount)
-        for key in ("cp", "sp", "ep", "gp", "pp"):
+        for key in DND_CURRENCY_KEYS:
             next_value = int(currency.get(key) or 0)
             raw_value = values.get(key)
             if raw_value is not None and str(raw_value).strip() != "":
                 next_value = int(raw_value)
-            if delta_key == key:
-                next_value = max(0, next_value + delta_amount)
             currency[key] = next_value
         state["currency"] = currency
 
@@ -1812,29 +1813,14 @@ class CharacterStateService:
         state: dict[str, Any],
         *,
         values: dict[str, Any],
-        delta: Any | None = None,
     ) -> None:
         xianxia_state = dict(state.get("xianxia") or {})
         currency = dict(xianxia_state.get("currency") or {})
-        delta_key = ""
-        delta_amount = 0
-        raw_delta = str(delta or "").strip()
-        if raw_delta:
-            try:
-                delta_key, raw_delta_amount = raw_delta.split(":", 1)
-            except ValueError as exc:
-                raise ValueError("Invalid currency adjustment.") from exc
-            delta_key = delta_key.strip().lower()
-            if delta_key not in XIANXIA_CURRENCY_KEYS:
-                raise ValueError("Invalid currency adjustment.")
-            delta_amount = int(raw_delta_amount)
         for key in XIANXIA_CURRENCY_KEYS:
             next_value = int(currency.get(key) or 0)
             raw_value = values.get(key)
             if raw_value is not None and str(raw_value).strip() != "":
                 next_value = int(raw_value)
-            if delta_key == key:
-                next_value += delta_amount
             currency[key] = max(0, next_value)
         xianxia_state["currency"] = currency
         state["xianxia"] = xianxia_state
@@ -1873,17 +1859,10 @@ class CharacterStateService:
 
     def _rest_preview_with_state(self, record, normalized_rest, authority):
         """Native preview and its exact modeled state, sharing one evaluation."""
-        state = deepcopy(record.state_record.state)
-        changes = self._collect_rest_changes(
-            state,
-            normalized_rest,
-            definition=record.definition,
-            spellcasting=record.definition.spellcasting,
-            source_authority=authority,
+        state = record.state_record.state
+        modeled_state, changes, skipped = self._evaluate_rest_transition(
+            record.definition, state, normalized_rest, authority,
         )
-        skipped = self._skipped_rest_targets(state, normalized_rest,
-                                             definition=record.definition,
-                                             source_authority=authority)
         hit_die_inputs_available = bool(
             list(dict(state.get("hit_dice") or {}).get("pools") or [])
             and self._verified_hit_die_faces(record.definition, state, authority)
@@ -1891,8 +1870,6 @@ class CharacterStateService:
         can_apply = bool(changes) or authority is None or bool(
             authority.field_status("stats.max_hp").is_effective or hit_die_inputs_available
         )
-        modeled_state = self._modeled_rest_state(state, normalized_rest,
-            definition=record.definition, source_authority=authority)
         return CharacterRestPreview(
             rest_type=normalized_rest,
             label=self._rest_label(normalized_rest),
@@ -1930,12 +1907,8 @@ class CharacterStateService:
             for faces in hit_dice_current:
                 self._require_resource(record, "hit_die", str(faces))
         prior_state = record.state_record.state
-        state = deepcopy(prior_state)
-        state = self._modeled_rest_state(
-            state,
-            normalized_rest,
-            definition=record.definition,
-            source_authority=authority,
+        state, _, skipped = self._evaluate_rest_transition(
+            record.definition, prior_state, normalized_rest, authority, describe=False,
         )
 
         if current_hp is not None and str(current_hp).strip() != "":
@@ -1947,11 +1920,7 @@ class CharacterStateService:
                          self._verified_hit_die_faces(record.definition, state, authority)))
 
         state = self._apply_final_hp_transition(record, state)
-        if (authority is not None and state == prior_state
-                and self._skipped_rest_targets(
-                    prior_state, normalized_rest, definition=record.definition,
-                    source_authority=authority,
-                )):
+        if authority is not None and state == prior_state and skipped:
             raise ValueError("No verified recovery can be applied by this rest.")
         from .character_spell_slots import SLOT_GRANTS_KEY, slot_grant_intent
         intent = (slot_grant_intent(prior_state, state, {"kind": "long_rest"})
@@ -1993,45 +1962,146 @@ class CharacterStateService:
             result.append((item, rule))
         return result
 
-    def _modeled_rest_state(
-        self,
-        state: dict[str, Any],
-        rest_type: str,
-        *,
-        definition: Any,
-        source_authority: Any | None = None,
-    ) -> dict[str, Any]:
-        modeled_state = deepcopy(state)
-        for resource in list(modeled_state.get("resources") or []):
-            status = source_authority.resource_status("resource", str(resource.get("id") or "")) if source_authority is not None else None
-            if status is not None and not status.is_effective:
-                continue
-            effective_resource = dict(resource)
-            if status is not None:
-                effective_resource.update(dict(status.effective or {}))
-            if not self._should_reset_resource(effective_resource, rest_type):
-                continue
-            resource["current"] = self._reset_resource_value(effective_resource)
+    def _evaluate_rest_transition(self, definition, state, rest_type, authority, *, describe=True):
+        # Recovery can replace retained values that have no numeric display.
+        from .character_spell_slots import (
+            SLOT_GRANTS_KEY, bind_class_slot_observations, expire_slot_grants,
+            spell_slot_contributions, spell_slot_lanes_from_spellcasting,
+        )
 
-        for item, rule in self._rest_item_use_rows(definition, modeled_state, source_authority, rest_type):
-            item["charges_current"] = rule["maximum"]
+        spellcasting = definition.spellcasting
+        xianxia = is_xianxia_system(definition.system)
+        changes: list[CharacterRestChange] = []
+        skipped: list[str] = []
+        modeled = deepcopy(state)
+        ambiguous_levels = set()
         if rest_type == "long":
-            from .character_spell_slots import expire_slot_grants
-            modeled_state = expire_slot_grants(modeled_state, source_authority)
-            for slot in list(modeled_state.get("spell_slots") or []):
-                if source_authority is not None and not source_authority.resource_status(
-                    "spell_slot", f"{normalize_spell_slot_lane_id(slot.get('slot_lane_id'))}:{int(slot.get('level') or 0)}"
-                ).is_effective:
-                    continue
-                slot["used"] = 0
-            if is_xianxia_system(getattr(definition, "system", None)):
-                self._apply_xianxia_one_day_rest(modeled_state, definition)
+            _, ambiguous_levels = bind_class_slot_observations(
+                spell_slot_lanes_from_spellcasting(spellcasting), state.get("spell_slots"),
+            )
+            skipped.extend(f"Level {level} spell slots (NEEDS REPAIR)" for level in sorted(ambiguous_levels))
+            if state.get(SLOT_GRANTS_KEY, []) != []:
+                modeled = expire_slot_grants(modeled, authority)
+                remaining = modeled.get(SLOT_GRANTS_KEY, [])
+                removed_grants = describe and remaining != state.get(SLOT_GRANTS_KEY)
+                remaining_ids = {pool["id"] for pool in remaining} if removed_grants else None
+                grant_pools = [
+                    pool for pool in spell_slot_contributions(spellcasting, state, authority)
+                    if pool["source_kind"] != "class"
+                ]
+                for pool in grant_pools:
+                    if remaining_ids is not None and pool["id"] not in remaining_ids and not pool["needs_repair"]:
+                        maximum = sum(slot["max"] for slot in pool["slots"])
+                        if maximum:
+                            available = sum(slot["available"] for slot in pool["slots"])
+                            changes.append(CharacterRestChange(
+                                label=f"{pool['title']} slot capacity expires",
+                                from_value=f"{available} available / {maximum}", to_value="0 available / 0",
+                            ))
             else:
-                modeled_state = self._rest_hit_dice_state(definition, modeled_state, source_authority)
-        elif not is_xianxia_system(getattr(definition, "system", None)):
-            modeled_state = (normalize_hit_dice_state_payload(definition, modeled_state)
-                             if source_authority is None else modeled_state)
-        return modeled_state
+                grant_pools = []
+
+        for resource in modeled.get("resources") or []:
+            status = authority.resource_status("resource", str(resource.get("id") or "")) if authority is not None else None
+            label = str(resource.get("label") or "Resource")
+            if status is not None and not status.is_effective:
+                if self._should_reset_resource(resource, rest_type):
+                    skipped.append(f"{label} (NEEDS REPAIR)")
+                continue
+            effective = {**resource, **dict(status.effective or {})} if status is not None else resource
+            if self._should_reset_resource(effective, rest_type):
+                before = int(resource.get("current") or 0)
+                after = self._reset_resource_value(effective)
+                resource["current"] = after
+                if describe and before != after:
+                    maximum = effective.get("max")
+                    changes.append(CharacterRestChange(
+                        label=label,
+                        from_value=self._resource_value_text(before, maximum),
+                        to_value=self._resource_value_text(after, maximum),
+                    ))
+
+        for item, rule in self._rest_item_use_rows(definition, modeled, authority, rest_type):
+            before, maximum = item["charges_current"], rule["maximum"]
+            item["charges_current"] = maximum
+            if describe and before != maximum:
+                changes.append(CharacterRestChange(
+                    label=f"{rule['name']} uses",
+                    from_value=f"{before} / {maximum}", to_value=f"{maximum} / {maximum}",
+                ))
+
+        if rest_type == "long":
+            if xianxia:
+                if describe:
+                    changes.extend(self._collect_xianxia_one_day_rest_changes(modeled, definition))
+                self._apply_xianxia_one_day_rest(modeled, definition)
+            else:
+                modeled = self._rest_hit_dice_state(definition, modeled, authority)
+                if describe and authority is None:
+                    changes.extend(CharacterRestChange(**change) for change in hit_dice_rest_changes(definition, state, modeled))
+                if authority is not None:
+                    verified_faces = self._verified_hit_die_faces(definition, state, authority)
+                if describe and authority is not None:
+                    before_pools = {pool.get("faces"): pool for pool in dict(state.get("hit_dice") or {}).get("pools") or []
+                                    if isinstance(pool, dict)}
+                    for pool in dict(modeled.get("hit_dice") or {}).get("pools") or []:
+                        if not isinstance(pool, dict) or pool.get("faces") not in verified_faces:
+                            continue
+                        prior = before_pools.get(pool["faces"])
+                        if prior is not None and prior.get("current") != pool.get("current"):
+                            changes.append(CharacterRestChange(
+                                label=f"Hit Dice d{pool['faces']}",
+                                from_value=f"{prior.get('current', 0)}/{prior.get('max', 0)}",
+                                to_value=f"{pool.get('current', 0)}/{pool.get('max', 0)}",
+                            ))
+            lane_titles = spell_slot_lane_title_map(spellcasting) if describe else {}
+            for slot in modeled.get("spell_slots") or []:
+                level = int(slot.get("level") or 0)
+                if level in ambiguous_levels:
+                    continue
+                lane_id = normalize_spell_slot_lane_id(slot.get("slot_lane_id"))
+                if authority is not None and not authority.resource_status("spell_slot", f"{lane_id}:{level}").is_effective:
+                    skipped.append(f"Level {level} spell slots (NEEDS REPAIR)")
+                    continue
+                prior_used = slot.get("used")
+                slot["used"] = 0
+                if not describe:
+                    continue
+                try:
+                    used = int(prior_used or 0)
+                    maximum = int(slot.get("max") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    # There is no numeric before-value to show for this reset.
+                    continue
+                if used > 0:
+                    label = f"{self._spell_level_label(level)} spell slots"
+                    if len(lane_titles) > 1:
+                        lane_title = str(lane_titles.get(lane_id) or "Spell slots").strip()
+                        label = f"{lane_title}: {label}"
+                    changes.append(CharacterRestChange(
+                        label=label, from_value=f"{maximum - used} available / {maximum}",
+                        to_value=f"{maximum} available / {maximum}",
+                    ))
+            if authority is not None:
+                skipped.extend(f"{pool['title']} (NEEDS REPAIR; capacity preserved)"
+                               for pool in grant_pools if pool.get("needs_repair"))
+                if xianxia:
+                    verified_faces = self._verified_hit_die_faces(definition, state, authority)
+                skipped.extend(f"Hit Dice d{pool.get('faces')} (NEEDS REPAIR)"
+                               for pool in dict(state.get("hit_dice") or {}).get("pools") or []
+                               if isinstance(pool, dict) and pool.get("faces") not in verified_faces)
+        elif authority is None and not xianxia:
+            modeled = normalize_hit_dice_state_payload(definition, modeled)
+
+        if authority is not None:
+            for entry in authority.item_capability_entries(definition):
+                counter = entry["capability"].get("counter")
+                if counter is not None and self._should_reset_resource(counter, rest_type) and not authority.resource_status(
+                        "item_charge", entry["physical_id"]).is_effective:
+                    skipped.append(f"{entry['name']} uses (current availability unrecorded or incompatible)")
+            if not authority.field_status("stats.max_hp").is_effective:
+                skipped.append("HP adjustment unavailable (NEEDS REPAIR)")
+        return modeled, changes, skipped
 
     @staticmethod
     def _verified_hit_die_faces(definition: Any, state: dict[str, Any], authority: Any | None) -> set[int]:
@@ -2068,39 +2138,6 @@ class CharacterStateService:
 
     def _require_rest_authority(self, record: CharacterRecord, rest_type: str) -> Any | None:
         return self.current_authority(record)
-
-    def _skipped_rest_targets(
-        self, state: dict[str, Any], rest_type: str, *, definition: Any,
-        source_authority: Any | None,
-    ) -> list[str]:
-        if source_authority is None:
-            return []
-        skipped: list[str] = []
-        for resource in list(state.get("resources") or []):
-            if (self._should_reset_resource(resource, rest_type)
-                    and not source_authority.resource_status("resource", str(resource.get("id") or "")).is_effective):
-                skipped.append(f"{str(resource.get('label') or 'Resource')} (NEEDS REPAIR)")
-        if rest_type == "long":
-            for slot in list(state.get("spell_slots") or []):
-                stable_id = f"{normalize_spell_slot_lane_id(slot.get('slot_lane_id'))}:{int(slot.get('level') or 0)}"
-                if not source_authority.resource_status("spell_slot", stable_id).is_effective:
-                    skipped.append(f"Level {int(slot.get('level') or 0)} spell slots (NEEDS REPAIR)")
-            from .character_spell_slots import spell_slot_contributions
-            for pool in spell_slot_contributions(definition.spellcasting, state, source_authority):
-                if pool["source_kind"] != "class" and pool.get("needs_repair"):
-                    skipped.append(f"{pool['title']} (NEEDS REPAIR; capacity preserved)")
-            for pool in list(dict(state.get("hit_dice") or {}).get("pools") or []):
-                if isinstance(pool, dict) and pool.get("faces") not in self._verified_hit_die_faces(
-                    definition, state, source_authority):
-                    skipped.append(f"Hit Dice d{pool.get('faces')} (NEEDS REPAIR)")
-        for entry in source_authority.item_capability_entries(definition):
-            counter = entry["capability"].get("counter")
-            if counter is not None and self._should_reset_resource(counter, rest_type) and not source_authority.resource_status(
-                    "item_charge", entry["physical_id"]).is_effective:
-                skipped.append(f"{entry['name']} uses (current availability unrecorded or incompatible)")
-        if not source_authority.field_status("stats.max_hp").is_effective:
-            skipped.append("HP adjustment unavailable (NEEDS REPAIR)")
-        return skipped
 
     def _rest_adjustments_from_state(
         self,
@@ -2170,6 +2207,13 @@ class CharacterStateService:
         authority = _consume_checked_hp_authority(self, record, state)
         if authority is None:
             authority = self.current_authority(record)
+        spell_params = None
+        if item_spell_intent is not None:
+            import json
+            spell_params = json.loads(item_spell_intent.params_json)
+        external_observation = spell_params is not None and spell_params["kind"] == "observe_external"
+        if external_observation:
+            authority = self._bind_external_spell_observation(record, authority, spell_params)
         if authority is not None:
             # Validate before the CAS, then re-read current source policy and
             # audit witnesses immediately before the write boundary.
@@ -2179,6 +2223,8 @@ class CharacterStateService:
                 initial_item_charge_id=initial_item_charge_id,
             )
             refreshed = self.current_authority(record)
+            if external_observation:
+                refreshed = self._bind_external_spell_observation(record, refreshed, spell_params)
             if refreshed.identity != authority.identity:
                 raise CharacterStateConflictError("Character source authority changed before saving.")
         write_kwargs: dict[str, Any] = {
@@ -2265,7 +2311,7 @@ class CharacterStateService:
             from .character_item_storage import EVENT, audit_metadata
             validate_transition(record.state_record.state, result.state, record.definition, authority, item_spell_intent)
             metadata = audit_metadata(record.state_record.state, result.state, record.definition, authority,
-                json.loads(item_spell_intent.params_json), expected_revision)
+                spell_params, expected_revision)
             audit = current_app.extensions["auth_store"]
             if audit.sanitize_audit_metadata(metadata) != metadata or len(json.dumps(metadata).encode("utf-8")) > 65536:
                 raise ValueError("The complete item spell action does not fit its audit contract.")
@@ -2296,99 +2342,6 @@ class CharacterStateService:
     def state_store_connection():
         from .db import get_db
         return get_db()
-
-    def _collect_rest_changes(
-        self,
-        state: dict[str, Any],
-        rest_type: str,
-        *,
-        definition: Any,
-        spellcasting: dict[str, Any] | None = None,
-        source_authority: Any | None = None,
-    ) -> list[CharacterRestChange]:
-        changes: list[CharacterRestChange] = []
-        if rest_type == "long":
-            from .character_spell_slots import spell_slot_contributions
-            for pool in spell_slot_contributions(spellcasting, state, source_authority):
-                if (pool["source_kind"] != "class" and pool["lifecycle"] == "expires_long_rest"
-                        and not pool.get("needs_repair")):
-                    maximum = sum(slot["max"] for slot in pool["slots"])
-                    available = sum(slot["available"] for slot in pool["slots"])
-                    if maximum:
-                        changes.append(CharacterRestChange(label=f"{pool['title']} slot capacity expires",
-                            from_value=f"{available} available / {maximum}", to_value="0 available / 0"))
-        for resource in list(state.get("resources") or []):
-            status = source_authority.resource_status("resource", str(resource.get("id") or "")) if source_authority is not None else None
-            if status is not None and not status.is_effective:
-                continue
-            effective_resource = {**resource, **dict(status.effective or {})} if status is not None else resource
-            if not self._should_reset_resource(effective_resource, rest_type):
-                continue
-            next_current = self._reset_resource_value(effective_resource)
-            current = int(resource.get("current") or 0)
-            if current == next_current:
-                continue
-            changes.append(
-                CharacterRestChange(
-                    label=str(resource.get("label") or "Resource"),
-                    from_value=self._resource_value_text(current, effective_resource.get("max")),
-                    to_value=self._resource_value_text(next_current, effective_resource.get("max")),
-                )
-            )
-
-        for item, rule in self._rest_item_use_rows(definition, state, source_authority, rest_type):
-            if item["charges_current"] != rule["maximum"]:
-                changes.append(CharacterRestChange(label=f"{rule['name']} uses",
-                    from_value=f"{item['charges_current']} / {rule['maximum']}",
-                    to_value=f"{rule['maximum']} / {rule['maximum']}"))
-        if rest_type == "long":
-            if is_xianxia_system(getattr(definition, "system", None)):
-                changes.extend(self._collect_xianxia_one_day_rest_changes(state, definition))
-            else:
-                rested_state = self._rest_hit_dice_state(definition, state, source_authority)
-                if source_authority is None:
-                    for change in hit_dice_rest_changes(definition, state, rested_state):
-                        changes.append(CharacterRestChange(**change))
-                else:
-                    before_pools = {pool.get("faces"): pool for pool in list(dict(state.get("hit_dice") or {}).get("pools") or [])
-                                    if isinstance(pool, dict)}
-                    for pool in list(dict(rested_state.get("hit_dice") or {}).get("pools") or []):
-                        if not isinstance(pool, dict) or pool.get("faces") not in self._verified_hit_die_faces(
-                            definition, state, source_authority):
-                            continue
-                        prior = before_pools.get(pool["faces"])
-                        if prior is not None and prior.get("current") != pool.get("current"):
-                            changes.append(CharacterRestChange(
-                                label=f"Hit Dice d{pool['faces']}",
-                                from_value=f"{prior.get('current', 0)}/{prior.get('max', 0)}",
-                                to_value=f"{pool.get('current', 0)}/{pool.get('max', 0)}",
-                            ))
-
-            lane_titles = spell_slot_lane_title_map(spellcasting)
-            total_lanes = len(lane_titles)
-            for slot in list(state.get("spell_slots") or []):
-                lane_id = normalize_spell_slot_lane_id(slot.get("slot_lane_id"))
-                if (source_authority is not None and not source_authority.resource_status(
-                    "spell_slot", f"{lane_id}:{int(slot.get('level') or 0)}"
-                ).is_effective):
-                    continue
-                used = int(slot.get("used") or 0)
-                max_slots = int(slot.get("max") or 0)
-                if used <= 0:
-                    continue
-                lane_title = str(lane_titles.get(lane_id) or "Spell slots").strip()
-                label = f"{self._spell_level_label(int(slot.get('level') or 0))} spell slots"
-                if total_lanes > 1:
-                    label = f"{lane_title}: {label}"
-                changes.append(
-                    CharacterRestChange(
-                        label=label,
-                        from_value=f"{max_slots - used} available / {max_slots}",
-                        to_value=f"{max_slots} available / {max_slots}",
-                    )
-                )
-
-        return changes
 
     def _apply_xianxia_one_day_rest(self, state: dict[str, Any], definition: Any) -> None:
         xianxia_state = dict(state.get("xianxia") or {})
@@ -2542,18 +2495,29 @@ _RESOURCE_AUTHORITY_METHODS = tuple(
 def _committed_state_action(method):
     routine_action = method.__name__ in {
         "update_vitals", "update_currency", "update_player_notes", "update_spell_slots"}
+    normalization = method.__name__ == "normalize_legacy_state"
     # Stale counters must not reconstruct Character authority before rejection.
     # Keep fresh-resource observation/reuse separate from this early guard.
-    early_revision_action = routine_action or method.__name__ in {"update_resource", "normalize_legacy_state", "apply_rest"}
+    early_revision_action = routine_action or normalization or method.__name__ in {"update_resource", "apply_rest"}
     method_signature = signature(method) if early_revision_action else None
 
     @wraps(method)
     def wrapped(self, record: CharacterRecord, *args, **kwargs):
         from .committed_publication import active
+        from .system_policy import require_character_mechanics_write
+
+        require_character_mechanics_write(record.definition.system)
         if not active():
+            if method.__name__ in {"update_vitals", "update_divine_avatar_form"} and kwargs.get("refresh_live_views"):
+                with source_write_transaction(campaign_slug=record.definition.campaign_slug):
+                    return method(self, record, *args, **kwargs)
             return method(self, record, *args, **kwargs)
         from .committed_character_publication import load_for_write
         from .db import get_db
+        if normalization and kwargs.get("apply") is False:
+            from .character_state_normalization import is_read_only_normalization_preview
+            if is_read_only_normalization_preview(get_db()):
+                return method(self, record, *args, **kwargs)
         owns_reservation = not get_db().in_transaction
         native_notes_invocation = False
         native_vitals_invocation = False
@@ -2601,7 +2565,8 @@ def _committed_state_action(method):
             if owns_reservation and native_routine and method.__name__ == "update_vitals":
                 from flask import has_request_context, request
                 absolute_values = (kwargs.get("current_hp"), kwargs.get("temp_hp"))
-                if (has_request_context() and request.endpoint == "character_session_vitals"
+                if (kwargs.get("refresh_live_views") is True
+                        and has_request_context() and request.endpoint == "character_session_vitals"
                         and current.definition.system == "DND-5E" and current.definition.status == "active"
                         and not args and kwargs.get("commit", True) is True
                         and kwargs.get("clear_temp_hp", False) is False
@@ -2810,8 +2775,8 @@ def _committed_state_action(method):
             from flask import g, has_request_context
             if has_request_context():
                 g.character_notes_committed_result = (expected, result)
-        # Vitals has its own narrow invocation proof. The adapter must also
-        # finish its ordinary live notifications before acknowledging this result.
+        # The Vitals receipt follows the owned commit of the sheet and
+        # both live view revisions.
         if (native_vitals_invocation and _native_policies(self)
                 and type(self.state_store) is CharacterStateStore
                 and type(result) is CharacterStateRecord
@@ -2948,7 +2913,7 @@ _NATIVE_CHECKED_REST_METHODS = tuple(
      function.__closure__, tuple((cell, cell.cell_contents) for cell in function.__closure__ or ()))
     for name, declaration in tuple((name, vars(CharacterStateService)[name]) for name in (
         "preview_rest", "_rest_preview_with_state", "apply_rest", "_require_rest_authority",
-        "_modeled_rest_state", "_collect_rest_changes", "_skipped_rest_targets",
+        "_evaluate_rest_transition",
         "_rest_adjustments_from_state", "_rest_hit_dice_state", "_rest_item_use_rows",
         "_qualified_item_hd_bonus", "_verified_hit_die_faces", "_verified_character_level",
         "_hit_dice_authorized", "_should_reset_resource", "_reset_resource_value",

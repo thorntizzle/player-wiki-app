@@ -19,6 +19,8 @@ from typing import Callable, Sequence
 
 from flask import has_request_context, request
 
+from .character_review_receipts import CHARACTER_REVIEW_RECEIPTS_V32_SQL
+from .file_lock import release_posix_file_lock, try_posix_file_lock
 from .sqlite_safety import (
     SQLiteMigrationStorageEvidence,
     SQLiteSnapshotEvidence,
@@ -2053,6 +2055,7 @@ class TransformSpec:
 class MigrationPayload:
     schema_sql: str
     transforms: tuple[TransformSpec, ...]
+    data_backfill: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2730,6 +2733,252 @@ _CAMPAIGN_RULES_SETTINGS_PAYLOAD = MigrationPayload(
 )
 CURRENT_SCHEMA_SQL = _CAMPAIGN_RULES_SETTINGS_PAYLOAD.schema_sql
 
+_NATIVE_EDIT_AUDIT_JOURNAL_TABLE_SQL = _CHARACTER_RECONCILIATION_UPDATE_APPLY_TABLE_SQL.replace(
+    "    ),\n    FOREIGN KEY (audit_actor_user_id)",
+    """        OR (
+            operation_kind = 'interactive_update'
+            AND audit_event_type IS 'character_native_edited'
+            AND (audit_actor_user_id IS NULL OR audit_actor_user_id > 0)
+            AND audit_target_user_id IS NULL
+            AND audit_metadata_json IS '{"source": "native_edit_confirmed"}'
+        )
+    ),
+    FOREIGN KEY (audit_actor_user_id)""",
+)
+_NATIVE_EDIT_AUDIT_JOURNAL_COLUMNS = """
+    operation_id, campaign_slug, character_slug, operation_kind,
+    previous_definition_digest, desired_definition_digest,
+    previous_import_digest, desired_import_digest,
+    previous_state_digest, desired_state_digest,
+    previous_state_revision, desired_state_revision,
+    desired_definition_yaml, desired_import_yaml,
+    previous_asset_ref, desired_asset_ref, previous_asset_digest, desired_asset_digest,
+    desired_asset_bytes, audit_event_type, audit_actor_user_id,
+    audit_target_user_id, audit_metadata_json, state, error_code, created_at, updated_at
+"""
+_NATIVE_EDIT_AUDIT_JOURNAL_PAYLOAD = MigrationPayload(
+    schema_sql=(
+        CURRENT_SCHEMA_SQL.replace(
+            _CHARACTER_RECONCILIATION_UPDATE_APPLY_TABLE_SQL, _NATIVE_EDIT_AUDIT_JOURNAL_TABLE_SQL,
+        )
+        # Version 27 already installed these objects. Keep its frozen payload
+        # intact and make their declarations idempotent for version 28 replay.
+        .replace(
+            CAMPAIGN_RULES_SETTINGS_SCHEMA_SQL,
+            CAMPAIGN_RULES_SETTINGS_SCHEMA_SQL
+            .replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
+            .replace("CREATE TRIGGER ", "CREATE TRIGGER IF NOT EXISTS "),
+        )
+    ),
+    transforms=(
+        TransformSpec(
+            table="character_reconciliation_operations",
+            statements=(
+                "ALTER TABLE character_reconciliation_operations RENAME TO character_reconciliation_operations_v27",
+                _NATIVE_EDIT_AUDIT_JOURNAL_TABLE_SQL,
+                f"""INSERT INTO character_reconciliation_operations ({_NATIVE_EDIT_AUDIT_JOURNAL_COLUMNS})
+                SELECT {_NATIVE_EDIT_AUDIT_JOURNAL_COLUMNS}
+                FROM character_reconciliation_operations_v27""",
+                "DROP TABLE character_reconciliation_operations_v27",
+                *_CHARACTER_RECONCILIATION_UPDATE_INDEX_SQL.strip().rstrip(";").split(";"),
+            ),
+        ),
+    ),
+)
+CURRENT_SCHEMA_SQL = _NATIVE_EDIT_AUDIT_JOURNAL_PAYLOAD.schema_sql
+
+# Migration 28 rebuilds the journal after creating its prepared invalidation
+# triggers. Replaying the current declarations on the rebuilt table restores
+# them with the same definitions used by the prepared compiler's schema proof.
+_PREPARED_CHARACTER_JOURNAL_TRIGGERS_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL,
+    transforms=(),
+)
+
+from .character_operation_holds import CHARACTER_OPERATION_HOLDS_SCHEMA_SQL
+_CHARACTER_OPERATION_HOLDS_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + CHARACTER_OPERATION_HOLDS_SCHEMA_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _CHARACTER_OPERATION_HOLDS_PAYLOAD.schema_sql
+
+# Keep one derived publication per head. The head move and retirement share
+# the publisher's transaction. Live-counter SQL still reads the current head.
+_PREPARED_CHARACTER_RETENTION_SQL = """
+DROP TRIGGER IF EXISTS prepared_character_sections_immutable_delete;
+DROP TRIGGER IF EXISTS prepared_character_versions_immutable_delete;
+CREATE INDEX IF NOT EXISTS prepared_character_heads_version
+    ON prepared_character_heads(version_id);
+CREATE TRIGGER IF NOT EXISTS prepared_character_sections_immutable_delete
+    BEFORE DELETE ON prepared_character_sections
+    WHEN EXISTS(SELECT 1 FROM prepared_character_heads WHERE version_id=OLD.version_id)
+    BEGIN SELECT RAISE(ABORT,'Current prepared artifact versions are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS prepared_character_versions_immutable_delete
+    BEFORE DELETE ON prepared_character_versions
+    WHEN EXISTS(SELECT 1 FROM prepared_character_heads WHERE version_id=OLD.version_id)
+    BEGIN SELECT RAISE(ABORT,'Current prepared artifact versions are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS prepared_character_heads_retire_version
+    AFTER UPDATE OF version_id ON prepared_character_heads
+    WHEN OLD.version_id IS NOT NULL AND OLD.version_id IS NOT NEW.version_id
+        AND NOT EXISTS(SELECT 1 FROM prepared_character_heads WHERE version_id=OLD.version_id)
+    BEGIN
+        DELETE FROM prepared_character_sections WHERE version_id=OLD.version_id;
+        DELETE FROM prepared_character_versions WHERE version_id=OLD.version_id;
+    END;
+"""
+_PREPARED_CHARACTER_RETENTION_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + _PREPARED_CHARACTER_RETENTION_SQL,
+    transforms=(
+        TransformSpec(
+            table=None,
+            statements=(
+                """DELETE FROM prepared_character_sections AS section
+                WHERE NOT EXISTS (SELECT 1 FROM prepared_character_heads AS head
+                                  WHERE head.version_id=section.version_id)""",
+                """DELETE FROM prepared_character_versions AS version
+                WHERE NOT EXISTS (SELECT 1 FROM prepared_character_heads AS head
+                                  WHERE head.version_id=version.version_id)""",
+            ),
+        ),
+    ),
+)
+CURRENT_SCHEMA_SQL = _PREPARED_CHARACTER_RETENTION_PAYLOAD.schema_sql
+
+_CHARACTER_REVIEW_RECEIPTS_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + CHARACTER_REVIEW_RECEIPTS_V32_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _CHARACTER_REVIEW_RECEIPTS_PAYLOAD.schema_sql
+
+
+_RETIRED_ACCOUNT_COLUMN = (
+    "retired_at TEXT CHECK (retired_at IS NULL OR "
+    "(status = 'disabled' AND is_admin = 0 AND password_hash IS NULL))"
+)
+_RETIRED_ACCOUNT_SCHEMA_SQL = CURRENT_SCHEMA_SQL.replace(
+    "    updated_at TEXT NOT NULL\n);\n\nCREATE TABLE IF NOT EXISTS user_preferences (",
+    f"    updated_at TEXT NOT NULL,\n    {_RETIRED_ACCOUNT_COLUMN}\n);\n\n"
+    "CREATE TABLE IF NOT EXISTS user_preferences (",
+    1,
+)
+_RETIRED_ACCOUNT_PAYLOAD = MigrationPayload(
+    schema_sql=_RETIRED_ACCOUNT_SCHEMA_SQL,
+    transforms=(
+        TransformSpec(
+            "users",
+            additions=(ColumnAddition("retired_at", f"ALTER TABLE users ADD COLUMN {_RETIRED_ACCOUNT_COLUMN}"),),
+        ),
+    ),
+)
+CURRENT_SCHEMA_SQL = _RETIRED_ACCOUNT_PAYLOAD.schema_sql
+
+_MIRROR_QUEUE_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS committed_source_outbox_work
+ON committed_source_outbox (state, updated_at, id)
+WHERE (state IN ('pending', 'retry') OR (state = 'conflict' AND object_kind = 'page'));
+CREATE INDEX IF NOT EXISTS committed_source_outbox_campaign_work
+ON committed_source_outbox (campaign_slug, state, updated_at, id)
+WHERE (state IN ('pending', 'retry') OR (state = 'conflict' AND object_kind = 'page'));
+"""
+_MIRROR_QUEUE_INDEX_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + _MIRROR_QUEUE_INDEX_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _MIRROR_QUEUE_INDEX_PAYLOAD.schema_sql
+
+
+def _session_manager_triggers():
+    """Expire the campaign's manager view when a displayed input changes."""
+    sources = {
+        "campaign_sessions": "SELECT {row}.campaign_slug",
+        "campaign_session_articles": "SELECT {row}.campaign_slug",
+        "campaign_session_article_images": (
+            "SELECT campaign_slug FROM campaign_session_articles WHERE id = {row}.article_id"
+        ),
+        # Tools observes the active count separately; only closed messages
+        # feed the retained manager log summaries.
+        "campaign_session_messages": (
+            "SELECT campaign_slug FROM campaign_sessions WHERE id = {row}.session_id AND status = 'closed'"
+        ),
+        "committed_source_current": (
+            "SELECT {row}.campaign_slug WHERE {row}.object_kind IN ('config', 'page')"
+        ),
+        "committed_source_admission": (
+            "SELECT {row}.campaign_slug WHERE {row}.object_kind IN ('config', 'page')"
+        ),
+        "campaign_rules_selections": "SELECT {row}.campaign_slug",
+        "campaign_visibility_settings": "SELECT {row}.campaign_slug",
+    }
+    for table, source in sources.items():
+        for action, rows in (("insert", ("NEW",)), ("update", ("NEW", "OLD")), ("delete", ("OLD",))):
+            name = f"session_manager_revision_{table}_{action}"
+            affected_campaigns = " UNION ".join(source.format(row=row) for row in rows)
+            yield name, f"""CREATE TRIGGER IF NOT EXISTS {name} AFTER {action.upper()} ON {table}
+BEGIN
+    INSERT INTO campaign_session_manager_revisions (campaign_slug, token)
+    SELECT campaign_slug, lower(hex(randomblob(16)))
+    FROM ({affected_campaigns}) AS affected
+    WHERE true
+    ON CONFLICT(campaign_slug) DO UPDATE SET token = excluded.token;
+END;"""
+
+
+SESSION_MANAGER_TRIGGER_NAMES, _session_manager_trigger_sql = zip(*_session_manager_triggers())
+SESSION_MANAGER_REVISION_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS campaign_session_manager_revisions (
+    campaign_slug TEXT PRIMARY KEY,
+    token TEXT NOT NULL
+);
+"""
+_SESSION_MANAGER_REVISION_SQL = SESSION_MANAGER_REVISION_TABLE_SQL + """INSERT OR IGNORE INTO campaign_session_manager_revisions (campaign_slug, token)
+SELECT campaign_slug, lower(hex(randomblob(16)))
+FROM (
+    SELECT campaign_slug FROM campaign_sessions
+    UNION SELECT campaign_slug FROM campaign_session_articles
+);
+""" + "\n".join(_session_manager_trigger_sql)
+_SESSION_MANAGER_REVISION_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + _SESSION_MANAGER_REVISION_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _SESSION_MANAGER_REVISION_PAYLOAD.schema_sql
+
+from .prepared_character_schema import PREPARED_MECHANICS_EPOCH_SCHEMA_SQL
+_PREPARED_MECHANICS_EPOCH_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + PREPARED_MECHANICS_EPOCH_SCHEMA_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _PREPARED_MECHANICS_EPOCH_PAYLOAD.schema_sql
+
+from .character_item_receipts import ITEM_ACTION_RECEIPTS_V37_SQL, MIGRATION_NAME as _ITEM_RECEIPT_MIGRATION_NAME
+_ITEM_RECEIPT_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + ITEM_ACTION_RECEIPTS_V37_SQL,
+    transforms=(),
+    data_backfill=_ITEM_RECEIPT_MIGRATION_NAME,
+)
+CURRENT_SCHEMA_SQL = _ITEM_RECEIPT_PAYLOAD.schema_sql
+
+_ACCOUNT_ATTRIBUTION_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_auth_audit_actor
+ON auth_audit_log(actor_user_id) WHERE actor_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_auth_audit_target
+ON auth_audit_log(target_user_id) WHERE target_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_session_messages_author
+ON campaign_session_messages(author_user_id) WHERE author_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_session_messages_player_recipient
+ON campaign_session_messages(recipient_user_id)
+WHERE recipient_scope = 'player' AND recipient_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_committed_source_generations_actor
+ON committed_source_generations(actor_user_id) WHERE actor_user_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_committed_source_publications_actor
+ON committed_source_publications(actor_user_id) WHERE actor_user_id IS NOT NULL;
+"""
+_ACCOUNT_ATTRIBUTION_INDEX_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + _ACCOUNT_ATTRIBUTION_INDEX_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _ACCOUNT_ATTRIBUTION_INDEX_PAYLOAD.schema_sql
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _BASELINE_NAME, _BASELINE_CHECKSUM, _BASELINE_PAYLOAD),
     Migration(
@@ -2828,6 +3077,53 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(26, "0026_prepared_character_single_walk_duplicate_keys", _PREPARED_DUPLICATE_KEY_CHECKSUM,
               _PREPARED_DUPLICATE_KEY_PAYLOAD),
     Migration(27, "0027_campaign_rules_settings", "3d129155bfe1e9a869e8773ce9a01d40967a1e06b7734b8600a1023ffc3439c7", _CAMPAIGN_RULES_SETTINGS_PAYLOAD),
+    Migration(
+        28, "0028_native_edit_audit_journal",
+        "7e71cf09ca6ef8047dc9f4033ff30002c0aefa6eb5ad28cec90899a321a5471c",
+        _NATIVE_EDIT_AUDIT_JOURNAL_PAYLOAD,
+    ),
+    Migration(
+        29, "0029_prepared_character_journal_triggers",
+        "25aaccdd5741343cc441a8757abb3a62e92e07908dab8c9bf7c9350608631131",
+        _PREPARED_CHARACTER_JOURNAL_TRIGGERS_PAYLOAD,
+    ),
+    Migration(
+        30, "0030_character_operation_holds",
+        "05d2de75bcaf09066b2b8059e9144fd7d677468c5757fa7463180dbd2291e5b8",
+        _CHARACTER_OPERATION_HOLDS_PAYLOAD,
+    ),
+    Migration(
+        31, "0031_prepared_character_retention",
+        "e377e0925abfd197c05d04ce02791c667f7662c3e76f8a470eda112e182e8d6b",
+        _PREPARED_CHARACTER_RETENTION_PAYLOAD,
+    ),
+    Migration(
+        32, "0032_character_review_receipts",
+        "8b822fd572b47c49a5b9572c2d14b01a8ad9ea901bda6741014c5c67f9c35281",
+        _CHARACTER_REVIEW_RECEIPTS_PAYLOAD,
+    ),
+    Migration(33, "0033_retired_account_attribution", "e0ce5d2f0ab9ca77d4d7a6b7b0737eee168ec64403087f00322e106978a24931", _RETIRED_ACCOUNT_PAYLOAD),
+    Migration(
+        34, "0034_committed_mirror_queue_indexes",
+        "2ed824eea701f29db00a2ceeca1c777b5c593bab7e6673efcbb7255ca1e174f0",
+        _MIRROR_QUEUE_INDEX_PAYLOAD,
+    ),
+    Migration(
+        35, "0035_session_manager_revisions",
+        "6ba2f76ba75ae9399b8da23faca6da8ab176691103725c1ad554cb49e36dcd59",
+        _SESSION_MANAGER_REVISION_PAYLOAD,
+    ),
+    Migration(
+        36, "0036_prepared_mechanics_epochs",
+        "f85838534138a3f7b31da2a3d04bf5f94404469e2a2187019a7f911701752d31",
+        _PREPARED_MECHANICS_EPOCH_PAYLOAD,
+    ),
+    Migration(37, _ITEM_RECEIPT_MIGRATION_NAME, "4852ad3e6a367bbcecb7ed8e19dbd914062f61d14bc49179966c563b12311742", _ITEM_RECEIPT_PAYLOAD),
+    Migration(
+        38, "0038_account_attribution_indexes",
+        "b495590f4d639bc49b034f043931b5602a70240ff74701edf4b5904997aedf22",
+        _ACCOUNT_ATTRIBUTION_INDEX_PAYLOAD,
+    ),
 )
 
 
@@ -3061,6 +3357,8 @@ def calculate_migration_checksum(payload: MigrationPayload) -> str:
         "schema_statements": _split_sql_statements(payload.schema_sql),
         "transforms": [asdict(spec) for spec in payload.transforms],
     }
+    if payload.data_backfill is not None:
+        canonical_payload["data_backfill"] = payload.data_backfill
     encoded = json.dumps(
         canonical_payload,
         ensure_ascii=True,
@@ -3117,9 +3415,7 @@ def _try_acquire_file_lock(lock_file) -> None:
         msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
         return
 
-    import fcntl
-
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try_posix_file_lock(lock_file, shared=False)
 
 
 def _release_file_lock(lock_file) -> None:
@@ -3130,9 +3426,7 @@ def _release_file_lock(lock_file) -> None:
         msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
         return
 
-    import fcntl
-
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    release_posix_file_lock(lock_file)
 
 
 def _read_and_validate_ledger(
@@ -3357,6 +3651,11 @@ def _apply_payload(context: MigrationContext, payload: MigrationPayload) -> None
         context.execute(statement)
     for transform in payload.transforms:
         _apply_transform(context, transform)
+    if payload.data_backfill is not None:
+        if payload.data_backfill != _ITEM_RECEIPT_MIGRATION_NAME:
+            raise MigrationError(f"Unknown migration data backfill: {payload.data_backfill}")
+        from .character_item_receipts import backfill_item_receipt_locators_v37
+        backfill_item_receipt_locators_v37(context)
 
 
 def _apply_transform(context: MigrationContext, transform: TransformSpec) -> None:

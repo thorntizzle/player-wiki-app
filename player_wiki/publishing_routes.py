@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from inspect import getattr_static
 from io import BytesIO
-import os
 from pathlib import Path
-import stat
+from types import MethodType
 from typing import Any, Callable
 
-from flask import Blueprint, abort, current_app, flash, g, redirect, render_template, request, send_file, send_from_directory, url_for
+from flask import Blueprint, abort, current_app, flash, g, make_response, redirect, render_template, request, send_file, url_for
 
+from werkzeug.security import safe_join
+
+from .asset_delivery import (
+    open_selected_asset, resolve_campaign_asset_file, send_legacy_campaign_asset, verify_selected_asset,
+)
 from .auth import (
     can_access_campaign_scope,
     can_manage_campaign_content,
@@ -16,17 +21,23 @@ from .auth import (
     campaign_scope_access_required,
     get_auth_store,
     get_current_user,
+    get_repository_store,
 )
 from .campaign_content_service import CampaignContentError, get_campaign_page_file, validated_campaign_asset_media_type
 from .campaign_wiki_safety import build_dm_player_wiki_page_summary
+from .committed_publication import active as committed_publication_active, read_snapshot
+from .committed_publication import revision as committed_source_revision
 from .input_limits import MAX_INGRESS_FILE_BYTES
 from .incident_diagnostics import access_decision
 from .managed_wiki_images import (
+    MANAGED_WIKI_IMAGE_ROOT,
+    committed_wiki_page_image,
     is_managed_wiki_asset_target,
     is_visible_managed_wiki_image,
     managed_wiki_image_path,
 )
-from .models import subsection_sort_key
+from .models import Campaign, subsection_sort_key
+from .player_wiki_reconciliation import PlayerWikiStalePageConflict
 from .publishing_mutations import (
     PlayerWikiFormInput,
     PlayerWikiDeleteInput,
@@ -38,26 +49,14 @@ from .publishing_mutations import (
     update_player_wiki_page,
     unpublish_player_wiki_page,
 )
+from .repository import Repository
+from .repository_store import (
+    RepositoryStore, has_reusable_committed_campaign_facts, public_wiki_read, reuse_committed_campaign_facts,
+)
 from .session_article_publisher import find_published_page_for_session_article
 
 
 publishing = Blueprint("publishing", __name__)
-
-
-def resolve_campaign_asset_file(campaign: Any, asset_path: str) -> Path | None:
-    """Resolve an existing campaign asset without allowing traversal outside its root."""
-
-    normalized_asset_path = asset_path.strip().replace("\\", "/")
-    if not normalized_asset_path:
-        return None
-
-    assets_root = Path(campaign.assets_dir).resolve()
-    candidate = (assets_root / normalized_asset_path).resolve()
-    if assets_root not in candidate.parents and candidate != assets_root:
-        return None
-    if not candidate.is_file():
-        return None
-    return candidate
 
 
 def build_section_view_context(
@@ -116,13 +115,12 @@ def build_page_view_context(
     body_html = repository.get_page_body_html(campaign_slug, page_slug)
     if body_html is None:
         return None
-    body_html = body_html.replace(
-        "/campaigns/{campaign_slug}/",
-        f"/campaigns/{campaign.slug}/",
-    )
 
     page_image_url = None
-    if page.image_path and resolve_campaign_asset_file(campaign, page.image_path) is not None:
+    committed_image, media_type = committed_wiki_page_image(campaign, page)
+    if media_type is not None or (
+        not committed_image and page.image_path and resolve_campaign_asset_file(campaign, page.image_path) is not None
+    ):
         page_image_url = build_asset_url(campaign, page.image_path)
 
     return {
@@ -139,6 +137,31 @@ def _get_repository() -> Any:
     return current_app.extensions["repository_store"].get()
 
 
+_NATIVE_ASSET_REPOSITORY = _get_repository
+_NATIVE_REPOSITORY_GET = RepositoryStore.get
+_NATIVE_REPOSITORY_REFRESH = RepositoryStore.refresh_from_database
+_NATIVE_REPOSITORY_CAMPAIGN = Repository.get_campaign
+
+
+def _native_bound_method(method, owner, implementation) -> bool:
+    return type(method) is MethodType and method.__self__ is owner and method.__func__ is implementation
+
+
+def _native_method_declaration(owner, name: str, implementation) -> bool:
+    return name not in vars(owner) and getattr_static(type(owner), name, None) is implementation
+
+
+def _native_asset_repository(store) -> bool:
+    # Provider discovery must not call a configured descriptor.
+    return (
+        _get_repository is _NATIVE_ASSET_REPOSITORY
+        and type(store) is RepositoryStore
+        and _native_method_declaration(store, "get", _NATIVE_REPOSITORY_GET)
+        and _native_method_declaration(store, "refresh_from_database", _NATIVE_REPOSITORY_REFRESH)
+        and getattr_static(Repository, "get_campaign", None) is _NATIVE_REPOSITORY_CAMPAIGN
+    )
+
+
 def _load_campaign(campaign_slug: str) -> Any:
     campaign = _get_repository().get_campaign(campaign_slug)
     if campaign is None:
@@ -146,7 +169,7 @@ def _load_campaign(campaign_slug: str) -> Any:
     return campaign
 
 
-def _get_page_record(campaign: Any, page_ref: str) -> Any:
+def _get_page_record(campaign: Any, page_ref: str, *, allow_missing: bool = False) -> Any:
     try:
         record = get_campaign_page_file(
             campaign,
@@ -155,8 +178,17 @@ def _get_page_record(campaign: Any, page_ref: str) -> Any:
         )
     except (CampaignContentError, ValueError):
         abort(404)
-    if record is None:
+    if record is None and not allow_missing:
         abort(404)
+    return record
+
+
+@read_snapshot
+def _get_edit_page_record(campaign: Any, page_ref: str, *, allow_missing: bool = False) -> Any:
+    """Read the form data and its committed generation in one SQLite snapshot."""
+    record = _get_page_record(campaign, page_ref, allow_missing=allow_missing)
+    if record is not None:
+        record.committed_revision = committed_source_revision(campaign.slug, "page", record.page_ref)
     return record
 
 
@@ -176,6 +208,7 @@ def _build_dm_content_context(campaign_slug: str, **kwargs: Any) -> dict[str, ob
 
 
 def _parse_player_wiki_form() -> PlayerWikiFormInput:
+    generations = request.form.getlist("expected_generation")
     return PlayerWikiFormInput(
         title=str(request.form.get("title") or ""),
         slug_leaf=str(request.form.get("slug_leaf") or ""),
@@ -193,6 +226,7 @@ def _parse_player_wiki_form() -> PlayerWikiFormInput:
         body_markdown=str(request.form.get("body_markdown") or ""),
         published=str(request.form.get("published") or ""),
         source_session_article_id=str(request.form.get("source_session_article_id") or ""),
+        expected_generation=generations[0] if len(generations) == 1 else "",
     )
 
 
@@ -232,7 +266,26 @@ def _redirect_to_player_wiki(campaign_slug: str, *, anchor: str | None = None):
 
 
 def campaign_asset(campaign_slug: str, asset_path: str):
-    campaign = _get_repository().get_campaign(campaign_slug)
+    if _native_asset_repository(get_repository_store()) and committed_publication_active():
+        response = _read_committed_campaign_asset(campaign_slug, asset_path)
+        if response is not None:
+            return response
+    return _serve_campaign_asset(campaign_slug, asset_path)
+
+
+@read_snapshot
+def _read_committed_campaign_asset(campaign_slug: str, asset_path: str):
+    # The configured root and the access checks must see the same committed campaign.
+    with reuse_committed_campaign_facts(get_repository_store(), campaign_slug) as admitted:
+        if admitted:
+            return _serve_campaign_asset(campaign_slug, asset_path)
+    return None
+
+
+def _serve_campaign_asset(campaign_slug: str, asset_path: str):
+    repository = _get_repository()
+    get_campaign = repository.get_campaign
+    campaign = get_campaign(campaign_slug)
     if asset_path.strip().replace("\\", "/").strip("/").split("/", 1)[0].casefold() == "wiki-managed":
         g.managed_wiki_asset_request = True
     if campaign is None:
@@ -245,12 +298,10 @@ def campaign_asset(campaign_slug: str, asset_path: str):
             access_decision("deny", "hidden", scope="wiki")
             abort(404)
         access_decision("allow", scope="content" if is_content_manager else "wiki")
-        from .committed_publication import active, image_bytes
+        from .committed_publication import active, image_payload
         if active():
-            from io import BytesIO
-            from flask import send_file
-            data = image_bytes(campaign_slug, asset_path, manager=is_content_manager)
-            if data is None:
+            payload = image_payload(campaign_slug, asset_path, manager=is_content_manager)
+            if payload is None:
                 if not is_content_manager:
                     abort(404)
                 try:
@@ -258,9 +309,7 @@ def campaign_asset(campaign_slug: str, asset_path: str):
                 except CampaignContentError:
                     abort(404)
                 return _send_managed_campaign_asset(campaign, asset_path, draft)
-            media = validated_campaign_asset_media_type(Path(asset_path), data_blob=data)
-            if media is None:
-                abort(404)
+            data, media = payload
             response = send_file(BytesIO(data), mimetype=media, download_name=Path(asset_path).name, conditional=False)
             response.headers["Cache-Control"] = "private, no-store"
             return response
@@ -274,33 +323,43 @@ def campaign_asset(campaign_slug: str, asset_path: str):
             abort(404)
         return _send_managed_campaign_asset(campaign, asset_path, asset_file)
 
-    return _legacy_campaign_asset(campaign_slug=campaign_slug, asset_path=asset_path)
+    selected = campaign if (
+        type(repository) is Repository and _native_bound_method(get_campaign, repository, _NATIVE_REPOSITORY_CAMPAIGN)
+    ) else None
+    return _legacy_campaign_asset(campaign_slug=campaign_slug, asset_path=asset_path, campaign=selected)
 
 
 @campaign_scope_access_required("wiki")
-def _legacy_campaign_asset(campaign_slug: str, asset_path: str):
-    campaign = _get_repository().get_campaign(campaign_slug)
+def _legacy_campaign_asset(campaign_slug: str, asset_path: str, campaign: Campaign | None):
+    store = get_repository_store()
+    if (
+        campaign is None
+        or not _native_asset_repository(store)
+        or not has_reusable_committed_campaign_facts(store, campaign_slug)
+    ):
+        campaign = _get_repository().get_campaign(campaign_slug)
     if campaign is None:
         abort(404)
 
-    asset_file = resolve_campaign_asset_file(campaign, asset_path)
-    if asset_file is None:
+    try:
+        assets_root = Path(campaign.assets_dir).resolve()
+        asset_file = resolve_campaign_asset_file(campaign, asset_path, _assets_root=assets_root)
+        if asset_file is None:
+            abort(404)
+        selected = asset_file.relative_to(assets_root)
+        if not selected.parts:
+            abort(404)
+        if selected.parts[0].casefold() == MANAGED_WIKI_IMAGE_ROOT:
+            g.managed_wiki_asset_request = True
+            access_decision("deny", "hidden", scope="wiki")
+            abort(404)
+        # Match the filename supplied by the existing directory sender to Flask's cache hook.
+        cache_filename = safe_join(str(asset_file.parent), asset_file.name)
+        if cache_filename is None:
+            abort(404)
+        return send_legacy_campaign_asset(asset_file, cache_filename=cache_filename)
+    except (OSError, RuntimeError, ValueError):
         abort(404)
-
-    return _send_campaign_asset(asset_file)
-
-
-def _send_campaign_asset(asset_file: Path):
-    media_type = validated_campaign_asset_media_type(asset_file)
-    if media_type is None:
-        g.restrict_campaign_asset_csp = True
-    return send_from_directory(
-        asset_file.parent,
-        asset_file.name,
-        mimetype=media_type or "application/octet-stream",
-        as_attachment=media_type is None,
-        download_name=asset_file.name,
-    )
 
 
 def _send_managed_campaign_asset(campaign: Any, asset_ref: str, selected_path: Path):
@@ -309,34 +368,17 @@ def _send_managed_campaign_asset(campaign: Any, asset_ref: str, selected_path: P
         path = managed_wiki_image_path(campaign.assets_dir, asset_ref)
         if path != selected_path:
             abort(404)
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
-        try:
-            stream = os.fdopen(descriptor, "rb")
-        except BaseException:
-            # The raw descriptor is ours only until fdopen succeeds.
-            try:
-                os.close(descriptor)
-            except OSError:
-                pass
-            raise
+        stream, selected = open_selected_asset(path)
         with stream:
-            before = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(before.st_mode)
-                    or int(getattr(before, "st_file_attributes", 0)) & 0x400
-                    or before.st_size > MAX_INGRESS_FILE_BYTES):
+            if selected.st_size > MAX_INGRESS_FILE_BYTES:
                 abort(404)
             data = stream.read(MAX_INGRESS_FILE_BYTES + 1)
-            after = os.fstat(stream.fileno())
-        managed_wiki_image_path(campaign.assets_dir, asset_ref)
-        named = path.lstat()
-        managed_wiki_image_path(campaign.assets_dir, asset_ref)
-        if (len(data) > MAX_INGRESS_FILE_BYTES
-                or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-                or (after.st_dev, after.st_ino) != (named.st_dev, named.st_ino)):
-            abort(404)
-    except (CampaignContentError, OSError):
+            managed_wiki_image_path(campaign.assets_dir, asset_ref)
+            verify_selected_asset(path, stream, selected)
+            managed_wiki_image_path(campaign.assets_dir, asset_ref)
+            if len(data) != selected.st_size:
+                abort(404)
+    except (CampaignContentError, OSError, RuntimeError):
         abort(404)
     media_type = validated_campaign_asset_media_type(path, data_blob=data)
     if media_type is None:
@@ -349,6 +391,7 @@ def _send_managed_campaign_asset(campaign: Any, asset_ref: str, selected_path: P
     return response
 
 
+@public_wiki_read(lambda: _get_repository is _NATIVE_ASSET_REPOSITORY)
 @campaign_scope_access_required("wiki")
 def section_view(campaign_slug: str, section_slug: str):
     context = build_section_view_context(_get_repository(), campaign_slug, section_slug)
@@ -357,6 +400,7 @@ def section_view(campaign_slug: str, section_slug: str):
     return render_template("section.html", **context)
 
 
+@public_wiki_read(lambda: _get_repository is _NATIVE_ASSET_REPOSITORY)
 @campaign_scope_access_required("wiki")
 def page_view(campaign_slug: str, page_slug: str):
     repository = _get_repository()
@@ -391,7 +435,7 @@ def campaign_dm_content_edit_player_wiki_page(campaign_slug: str, page_ref: str)
     if not can_manage_campaign_content(campaign_slug):
         abort(403)
     campaign = _load_campaign(campaign_slug)
-    record = _get_page_record(campaign, page_ref)
+    record = _get_edit_page_record(campaign, page_ref)
     context = _build_dm_content_context(
         campaign_slug,
         dm_content_subpage="player-wiki",
@@ -482,8 +526,8 @@ def campaign_dm_content_update_player_wiki_page(campaign_slug: str, page_ref: st
     if user is None:
         abort(403)
     campaign = _load_campaign(campaign_slug)
-    existing_record = _get_page_record(campaign, page_ref)
     form_data = _parse_player_wiki_form()
+    existing_record = _get_edit_page_record(campaign, page_ref, allow_missing=True)
     image_upload = _capture_player_wiki_image()
     try:
         result = update_player_wiki_page(
@@ -494,6 +538,16 @@ def campaign_dm_content_update_player_wiki_page(campaign_slug: str, page_ref: st
             image_upload,
             _mutation_dependencies(),
         )
+    except PlayerWikiStalePageConflict as exc:
+        latest = _get_edit_page_record(campaign, page_ref, allow_missing=True)
+        context = _build_dm_content_context(
+            campaign_slug, dm_content_subpage="player-wiki",
+            player_wiki_edit_record=latest, player_wiki_form_data=form_data.as_mapping(),
+        )
+        context["player_wiki_edit_conflict"] = str(exc)
+        response = make_response(render_template("dm_content.html", **context), 409)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
     except (CampaignContentError, ValueError) as exc:
         flash(str(exc), "error")
         context = _build_dm_content_context(

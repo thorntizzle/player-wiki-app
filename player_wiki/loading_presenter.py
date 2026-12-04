@@ -35,31 +35,6 @@ def _selection_day(selection_date: date | None = None) -> str:
     return selected_day.strftime("%Y%m%d")
 
 
-def select_campaign_loading_image_url(
-    campaign: Campaign | None,
-    *,
-    can_access_wiki: bool,
-    build_image_url: ImageUrlBuilder,
-    image_exists: AssetExists,
-    selection_seed: str | None = None,
-    selection_date: date | None = None,
-    max_scanned_pages: int = 200,
-) -> str | None:
-    image_urls = select_campaign_loading_image_urls(
-        campaign,
-        can_access_wiki=can_access_wiki,
-        build_image_url=build_image_url,
-        image_exists=image_exists,
-        selection_seed=selection_seed,
-        selection_date=selection_date,
-        max_scanned_pages=max_scanned_pages,
-        max_loading_images=1,
-    )
-    if not image_urls:
-        return None
-    return image_urls[0]
-
-
 def select_campaign_loading_image_urls(
     campaign: Campaign | None,
     *,

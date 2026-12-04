@@ -80,6 +80,7 @@ def build_dm_player_wiki_removal_safety_index(
     *,
     session_articles: list[object],
     character_records: list[object],
+    retained_index_targets: tuple[str, ...] = (),
 ) -> dict[str, dict[str, object]]:
     page_ref_lookup: defaultdict[str, set[str]] = defaultdict(set)
     link_lookup: defaultdict[str, set[str]] = defaultdict(set)
@@ -108,6 +109,14 @@ def build_dm_player_wiki_removal_safety_index(
                 link_lookup[normalized_key].add(page_ref)
 
     backlinks_by_page_ref: defaultdict[str, list[str]] = defaultdict(list)
+
+    def add_backlinks(source_ref, source_title, targets):
+        for raw_target in targets:
+            normalized_target = normalize_lookup(str(raw_target or ""))
+            for target_ref in sorted(link_lookup.get(normalized_target, set())):
+                if target_ref != source_ref:
+                    backlinks_by_page_ref[target_ref].append(source_title)
+
     for record in page_records:
         source_page = getattr(record, "page", None)
         source_page_ref = str(getattr(record, "page_ref", "") or "").strip()
@@ -115,12 +124,8 @@ def build_dm_player_wiki_removal_safety_index(
             continue
 
         source_title = str(getattr(source_page, "title", "") or source_page_ref).strip()
-        for raw_target in list(getattr(source_page, "raw_link_targets", []) or []):
-            normalized_target = normalize_lookup(str(raw_target or ""))
-            for target_page_ref in sorted(link_lookup.get(normalized_target, set())):
-                if target_page_ref == source_page_ref:
-                    continue
-                backlinks_by_page_ref[target_page_ref].append(source_title)
+        add_backlinks(source_page_ref, source_title, getattr(source_page, "raw_link_targets", []) or [])
+    add_backlinks("index", "the retained legacy index", retained_index_targets)
 
     character_hooks_by_page_ref: defaultdict[str, list[str]] = defaultdict(list)
     for record in page_records:

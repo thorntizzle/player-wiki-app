@@ -10,10 +10,12 @@ from pathlib import Path
 from typing import Any
 
 from .repository import normalize_lookup, slugify
-from .systems_service import SystemsService
+from .systems_service import DND_5E_SOURCE_CATALOG, SystemsService
 from .systems_store import SystemsReplacementOwnershipError, SystemsStore
 from .systems_metadata_repair import add_dnd5e_item_spellcasting_metadata
-from .system_policy import DND_5E_SYSTEM_CODE
+from .system_policy import (
+    DND_5E_SYSTEM_CODE, resolve_systems_library_slug, systems_library_matches_ruleset,
+)
 from .systems_feature_values import (
     FIELD as FEATURE_VALUES_FIELD, TABLE_FIELD as FEATURE_VALUE_TABLE_FIELD,
     SOURCE_TABLE_FIELD as FEATURE_VALUE_SOURCE_TABLE_FIELD,
@@ -461,6 +463,44 @@ class Dnd5eImportResult:
     imported_by_type: dict[str, int]
     source_files: list[str]
 
+    def outcome(self) -> dict[str, Any]:
+        return {"source_id": self.source_id, "status": "completed",
+                "import_run_id": self.import_run_id, "imported_count": self.imported_count}
+
+
+class Dnd5eImportSourceError(ValueError):
+    def __init__(self, source_id: str, status: str, import_run_id: int | None,
+                 reason: str | None = None):
+        self.source_id = source_id
+        self.status = status
+        self.import_run_id = import_run_id
+        self.reason = reason
+        super().__init__(reason or f"{source_id}: {status}.")
+
+    def outcome(self) -> dict[str, Any]:
+        return {"source_id": self.source_id, "status": self.status,
+                "import_run_id": self.import_run_id}
+
+
+class Dnd5eImportBatchError(ValueError):
+    def __init__(self, completed: list[Dnd5eImportResult], failed: Dnd5eImportSourceError,
+                 pending: list[str]):
+        self.outcomes = [
+            *(result.outcome() for result in completed),
+            failed.outcome(),
+            *({"source_id": source_id, "status": "not_attempted", "import_run_id": None}
+              for source_id in pending),
+        ]
+        self.status_code = 503 if failed.status == "unconfirmed" else 409 if completed else 400
+        details = ". ".join(
+            f"{outcome['source_id']}: {outcome['status'].replace('_', ' ')}"
+            + (f" (import run {outcome['import_run_id']})" if outcome["import_run_id"] else "")
+            for outcome in self.outcomes
+        )
+        if failed.reason:
+            details += f". {failed.reason.rstrip('.')}"
+        super().__init__(f"Systems import stopped. {details}. Inspect Import-Run History before starting another import.")
+
 
 DATASETS = (
     DatasetDefinition("spell", "data/spells/spells-{source_slug}.json", "spell", split_by_source=True),
@@ -513,18 +553,26 @@ class Dnd5eSystemsImporter:
         started_by_user_id: int | None = None,
         import_version: str | None = None,
         source_path_label: str | None = None,
+        replacement_confirmation: str | None = None,
     ) -> list[Dnd5eImportResult]:
+        if replacement_confirmation is not None:
+            if not isinstance(replacement_confirmation, str) or not re.fullmatch(r"[0-9a-f]{64}", replacement_confirmation):
+                raise ValueError("Use the confirmation from a Systems replacement preview.")
+            self._require_explicit_replacement_scope(source_ids, entry_types)
+        selected, family_scope = self._prepare_import(source_ids, entry_types, seed=replacement_confirmation is None)
+        if replacement_confirmation is not None:
+            self._require_replaceable_source(selected[0])
         results: list[Dnd5eImportResult] = []
-        for source_id in source_ids:
-            results.append(
-                self.import_source(
-                    source_id,
-                    entry_types=entry_types,
-                    started_by_user_id=started_by_user_id,
-                    import_version=import_version,
-                    source_path_label=source_path_label,
+        for index, source_id in enumerate(selected):
+            try:
+                result = self._import_prepared_source(
+                    source_id, family_scope, started_by_user_id=started_by_user_id,
+                    import_version=import_version, source_path_label=source_path_label,
+                    replacement_confirmation=replacement_confirmation,
                 )
-            )
+            except Dnd5eImportSourceError as exc:
+                raise Dnd5eImportBatchError(results, exc, selected[index + 1:]) from exc
+            results.append(result)
         return results
 
     def import_source(
@@ -536,84 +584,231 @@ class Dnd5eSystemsImporter:
         import_version: str | None = None,
         source_path_label: str | None = None,
     ) -> Dnd5eImportResult:
-        normalized_source_id = source_id.strip().upper()
-        if not normalized_source_id:
-            raise ValueError("Choose a source ID to import.")
-        if not self.data_root.exists():
-            raise FileNotFoundError(f"DND 5E source data root not found: {self.data_root}")
-
-        # Seeding and run creation can commit before replacement begins. Refuse
-        # caller-owned transactions/savepoints before either side effect, outside
-        # the handler that records a failed run with its own standalone commit.
-        self.store.assert_import_ownership()
-        self.systems_service.ensure_builtin_library_seeded(self.library_slug)
-        source_record = self.store.get_source(self.library_slug, normalized_source_id)
-        if source_record is None:
-            raise ValueError(f"Unsupported DND 5E source ID: {normalized_source_id}")
-
-        selected_entry_types = self._normalize_entry_types(entry_types)
-        effective_import_version = str(import_version or self.data_root.name).strip() or self.data_root.name
-        effective_source_path = str(source_path_label or self.data_root).strip() or str(self.data_root)
-        import_run = self.store.create_import_run(
-            library_slug=self.library_slug,
-            source_id=normalized_source_id,
-            import_version=effective_import_version,
-            source_path=effective_source_path,
-            summary={"entry_types": selected_entry_types},
-            started_by_user_id=started_by_user_id,
+        selected, family_scope = self._prepare_import([source_id], entry_types)
+        return self._import_prepared_source(
+            selected[0], family_scope, started_by_user_id=started_by_user_id,
+            import_version=import_version, source_path_label=source_path_label,
         )
 
-        imported_by_type: Counter[str] = Counter()
+    def _prepare_import(self, source_ids, entry_types, *, seed=True):
+        # Admission cannot seed or record over a caller transaction or savepoint.
+        self.store.assert_import_ownership()
+        selected = [source_id.strip().upper() for source_id in source_ids]
+        if not selected or "" in selected:
+            raise ValueError("Choose a source ID to import.")
+        if not self.data_root.exists():
+            raise FileNotFoundError("DND-5E source data root is unavailable.")
+        families = self._normalize_entry_types(entry_types)
+        library = self.store.get_library(self.library_slug)
+        if (resolve_systems_library_slug(DND_5E_SYSTEM_CODE, self.library_slug) != self.library_slug
+                or library is None and (self.library_slug != DND_5E_SYSTEM_CODE or not seed)
+                or library is not None and (
+                    library.status != "active"
+                    or not systems_library_matches_ruleset(DND_5E_SYSTEM_CODE, library.system_code)
+                )):
+            raise ValueError("DND-5E import requires an active DND-5E library.")
+        builtin_ids = {row["source_id"] for row in DND_5E_SOURCE_CATALOG}
+        for source_id in dict.fromkeys(selected):
+            if source_id not in builtin_ids and self.store.get_source(self.library_slug, source_id) is None:
+                raise ValueError(f"Unsupported DND 5E source ID: {source_id}")
+        if seed:
+            self.systems_service.ensure_builtin_library_seeded(self.library_slug)
+        for source_id in dict.fromkeys(selected):
+            if self.store.get_source(self.library_slug, source_id) is None:
+                raise ValueError(f"Unsupported DND 5E source ID: {source_id}")
+        return selected, families
+
+    @staticmethod
+    def _require_explicit_replacement_scope(source_ids, entry_types):
+        if len(source_ids) != 1 or not entry_types:
+            raise ValueError("Systems replacement requires one source and explicit entry families.")
+
+    def _require_replaceable_source(self, source_id):
+        source = self.store.get_source(self.library_slug, source_id)
+        if source is None or source_id == "RULES" or source.license_class == "custom_campaign":
+            raise ValueError("Systems replacement requires a shared imported source.")
+
+    def _import_labels(self, import_version, source_path_label):
+        version = str(import_version or self.data_root.name).strip() or self.data_root.name
+        path_label = str(source_path_label or self.data_root).strip() or str(self.data_root)
+        return version, path_label
+
+    def preview_replacement(
+        self, source_ids: list[str], *, entry_types: list[str] | None = None,
+        started_by_user_id: int | None = None, import_version: str | None = None,
+        source_path_label: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_explicit_replacement_scope(source_ids, entry_types)
+        [source_id], family_scope = self._prepare_import(source_ids, entry_types, seed=False)
+        self._require_replaceable_source(source_id)
         source_files: list[str] = []
+        entries = self.enumerate_source_entries(
+            source_id, entry_types=family_scope, source_files=source_files, imported_by_type=Counter(),
+        )
+        if not entries:
+            raise ValueError(f"No importable entries for {source_id} in the selected entry types.")
+        version, path_label = self._import_labels(import_version, source_path_label)
+        return self.store.preview_source_replacement(
+            self.library_slug, source_id, entries=entries, entry_types=family_scope, source_files=source_files,
+            import_version=version, source_path=path_label, actor_user_id=started_by_user_id,
+        )
+
+    def _import_prepared_source(self, source_id, selected_entry_types, *, started_by_user_id,
+                                import_version, source_path_label, replacement_confirmation=None):
+        version, path_label = self._import_labels(import_version, source_path_label)
         try:
-            entries = self._load_entries_for_source(
-                normalized_source_id,
-                entry_types=selected_entry_types,
-                source_files=source_files,
-                imported_by_type=imported_by_type,
-            )
-            # Store admission locks DND replacement and refuses any selected
-            # curated native_spell_grants container before deletion. Importing
-            # fresh source prose cannot implicitly rebase that approved basis.
-            imported_count = self.store.replace_entries_for_source(
-                self.library_slug,
-                normalized_source_id,
-                entries=entries,
-                entry_types=selected_entry_types,
-                preserve_dnd5e_item_choices="item" in selected_entry_types,
-            )
-            summary = {
-                "entry_types": selected_entry_types,
-                "imported_by_type": dict(imported_by_type),
-                "imported_count": imported_count,
-                "source_files": source_files,
-            }
-            self.store.complete_import_run(import_run.id, summary=summary)
-            return Dnd5eImportResult(
-                source_id=normalized_source_id,
-                import_run_id=import_run.id,
-                import_version=effective_import_version,
-                imported_count=imported_count,
-                imported_by_type=dict(imported_by_type),
-                source_files=source_files,
+            import_run = self.store.create_import_run(
+                library_slug=self.library_slug, source_id=source_id,
+                import_version=version, source_path=path_label,
+                summary={"entry_types": selected_entry_types}, started_by_user_id=started_by_user_id,
             )
         except SystemsReplacementOwnershipError:
-            # Recording failure would commit the unexpected unowned transaction.
-            # Leave its data and this already-started run for explicit resolution.
             raise
         except Exception as exc:
-            self.store.fail_import_run(
-                import_run.id,
-                summary={
+            raise Dnd5eImportSourceError(source_id, "unconfirmed", None) from exc
+
+        try:
+            return self._run_started_import(import_run, selected_entry_types, replacement_confirmation)
+        except (KeyboardInterrupt, SystemExit):
+            try:
+                self.store.record_interrupted_import_run(import_run.id)
+            except BaseException:
+                # Preserve the original interruption. A remaining started
+                # receipt can be reconciled with the runtime stopped.
+                pass
+            raise
+
+    def _run_started_import(self, import_run, selected_entry_types, replacement_confirmation):
+        source_id = import_run.source_id
+        imported_by_type: Counter[str] = Counter()
+        source_files: list[str] = []
+        expected_summary = None
+        try:
+            entries = self.enumerate_source_entries(
+                source_id, entry_types=selected_entry_types, source_files=source_files,
+                imported_by_type=imported_by_type,
+            )
+            covered_entry_types = [kind for kind in selected_entry_types if imported_by_type[kind]]
+            if not covered_entry_types:
+                raise ValueError(f"No importable entries for {source_id} in the selected entry types.")
+            review = None
+            write_scope = covered_entry_types
+            if replacement_confirmation is not None:
+                write_scope = selected_entry_types
+                review = self.store.preview_source_replacement(
+                    self.library_slug, source_id, entries=entries, entry_types=write_scope,
+                    source_files=source_files, import_version=import_run.import_version,
+                    source_path=import_run.source_path, actor_user_id=import_run.started_by_user_id,
+                )
+                if review["confirmation"] != replacement_confirmation:
+                    raise ValueError("The source or catalog changed after review. Preview the replacement again.")
+            summary = {
+                "entry_types": selected_entry_types,
+                "updated_entry_types": covered_entry_types,
+                "replaced_entry_types": write_scope if review is not None else [],
+                "mode": "replace" if review is not None else "update",
+                "imported_by_type": dict(imported_by_type),
+                "source_files": source_files,
+                "removed_entry_count": len(review["removed_entries"]) if review is not None else 0,
+                "removed_link_count": len(review["removed_links"]) if review is not None else 0,
+            }
+            if review is not None:
+                summary["replacement_history"] = review
+            expected_summary = {**summary, "imported_count": len(entries)}
+            self.store.replace_entries_for_source(
+                self.library_slug, source_id, entries=entries, entry_types=write_scope,
+                preserve_dnd5e_item_choices="item" in write_scope,
+                preserve_imported_identities=True, import_run_id=import_run.id, import_summary=summary,
+            )
+        except SystemsReplacementOwnershipError:
+            raise
+        except Exception as exc:
+            if isinstance(exc, json.JSONDecodeError):
+                reason = f"The source dataset contains invalid JSON at line {exc.lineno}, column {exc.colno}."
+            elif isinstance(exc, UnicodeDecodeError):
+                reason = "The source dataset is not valid UTF-8."
+            else:
+                reason = str(exc) if type(exc) is ValueError else None
+            try:
+                # The completed receipt and entries either both committed or
+                # both rolled back. Never replace a completed receipt with failure.
+                if self._confirmed_import(import_run, expected_summary):
+                    return self._import_result(import_run, expected_summary)
+                latest = self.store.get_import_run(import_run.id)
+                if latest is None or latest.status != "started":
+                    raise RuntimeError("The source replacement outcome is unavailable.")
+                failure_summary = {
                     "entry_types": selected_entry_types,
                     "imported_by_type": dict(imported_by_type),
                     "source_files": source_files,
-                    "error": str(exc),
-                },
-            )
-            raise
+                    "error": reason or "Source import failed.",
+                }
+                try:
+                    self.store.fail_import_run(import_run.id, summary=failure_summary)
+                except SystemsReplacementOwnershipError:
+                    raise
+                except Exception:
+                    # The failure write may have committed before acknowledgment.
+                    # Only its exact durable receipt can establish that outcome.
+                    pass
+                failed = self.store.get_import_run(import_run.id)
+                if (not self._terminal_run_matches(import_run, failed, "failed")
+                        or self._canonical_summary(failed.summary) != self._canonical_summary(failure_summary)):
+                    raise RuntimeError("The source failure outcome is unavailable.")
+            except SystemsReplacementOwnershipError:
+                raise
+            except Exception as readback_error:
+                raise Dnd5eImportSourceError(source_id, "unconfirmed", import_run.id) from readback_error
+            raise Dnd5eImportSourceError(source_id, "failed", import_run.id, reason) from exc
+        try:
+            if self._confirmed_import(import_run, expected_summary):
+                return self._import_result(import_run, expected_summary)
+        except Exception as exc:
+            raise Dnd5eImportSourceError(source_id, "unconfirmed", import_run.id) from exc
+        raise Dnd5eImportSourceError(source_id, "unconfirmed", import_run.id)
 
-    def _load_entries_for_source(
+    def _confirmed_import(self, original_run, expected_summary):
+        if expected_summary is None:
+            return False
+        run = self.store.get_import_run(original_run.id)
+        if not self._terminal_run_matches(original_run, run, "completed"):
+            return False
+        saved_summary = dict(run.summary)
+        revision = saved_summary.pop("systems_revision", None)
+        return (type(revision) is str and bool(revision)
+                and self._canonical_summary(saved_summary) == self._canonical_summary(expected_summary))
+
+    @staticmethod
+    def _canonical_summary(summary):
+        return json.dumps(summary, sort_keys=True, allow_nan=False)
+
+    @staticmethod
+    def _terminal_run_matches(original, latest, status):
+        return (latest is not None and latest.status == status and latest.id == original.id
+                and latest.source_id == original.source_id and latest.library_slug == original.library_slug
+                and latest.import_version == original.import_version
+                and latest.started_by_user_id == original.started_by_user_id
+                and latest.source_path == original.source_path and latest.completed_at is not None)
+
+    @staticmethod
+    def _import_result(run, summary):
+        return Dnd5eImportResult(
+            source_id=run.source_id, import_run_id=run.id, import_version=run.import_version,
+            imported_count=summary["imported_count"], imported_by_type=summary["imported_by_type"],
+            source_files=summary["source_files"],
+        )
+
+    def _source_json_exists(self, path: Path) -> bool:
+        return path.exists()
+
+    def _read_source_json(self, path: Path) -> Any:
+        with path.open(encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def _source_candidate_array(self, payload: dict[str, Any], key: str) -> Any:
+        return payload.get(key, [])
+
+    def enumerate_source_entries(
         self,
         source_id: str,
         *,
@@ -621,6 +816,7 @@ class Dnd5eSystemsImporter:
         source_files: list[str],
         imported_by_type: Counter[str],
     ) -> list[dict[str, Any]]:
+        """Enumerate replacement candidates with the production importer. This reads source files only."""
         entries: list[dict[str, Any]] = []
         used_entry_keys: set[str] = set()
         used_slugs: set[str] = set()
@@ -629,10 +825,9 @@ class Dnd5eSystemsImporter:
             if dataset.entry_type not in entry_types:
                 continue
             path = dataset.resolve_path(self.data_root, source_id)
-            if not path.exists():
+            if not self._source_json_exists(path):
                 continue
-            with path.open(encoding="utf-8") as handle:
-                payload = json.load(handle)
+            payload = self._read_source_json(path)
             raw_entries = self._load_dataset_raw_entries(payload, dataset=dataset, source_id=source_id)
             if not isinstance(raw_entries, list):
                 continue
@@ -696,15 +891,15 @@ class Dnd5eSystemsImporter:
         source_id: str,
     ) -> list[dict[str, Any]]:
         if dataset.entry_type == "item" and dataset.json_key == "magicvariant":
-            raw_entries = payload.get(dataset.json_key, [])
+            raw_entries = self._source_candidate_array(payload, dataset.json_key)
             if not isinstance(raw_entries, list):
                 return []
             return self._build_magicvariant_raw_entries(raw_entries, source_id)
         if dataset.entry_type == "background":
-            rows = payload.get(dataset.json_key, [])
+            rows = self._source_candidate_array(payload, dataset.json_key)
             return self._build_background_raw_entries(rows if isinstance(rows, list) else [], source_id)
         if dataset.entry_type != "race":
-            raw_entries = payload.get(dataset.json_key, [])
+            raw_entries = self._source_candidate_array(payload, dataset.json_key)
             return raw_entries if isinstance(raw_entries, list) else []
         return self._build_race_raw_entries(payload, source_id)
 
@@ -854,11 +1049,10 @@ class Dnd5eSystemsImporter:
         if self._base_item_rows_cache is not None:
             return self._base_item_rows_cache
         path = self.data_root / "data/items-base.json"
-        if not path.exists():
+        if not self._source_json_exists(path):
             self._base_item_rows_cache = []
             return self._base_item_rows_cache
-        with path.open(encoding="utf-8") as handle:
-            payload = json.load(handle)
+        payload = self._read_source_json(path)
         raw_entries = payload.get("baseitem", [])
         if not isinstance(raw_entries, list):
             self._base_item_rows_cache = []
@@ -1091,8 +1285,8 @@ class Dnd5eSystemsImporter:
         return copy.deepcopy(value)
 
     def _build_race_raw_entries(self, payload: dict[str, Any], source_id: str) -> list[dict[str, Any]]:
-        race_rows = payload.get("race", [])
-        subrace_rows = payload.get("subrace", [])
+        race_rows = self._source_candidate_array(payload, "race")
+        subrace_rows = self._source_candidate_array(payload, "subrace")
         if not isinstance(race_rows, list):
             race_rows = []
         if not isinstance(subrace_rows, list):
@@ -1210,26 +1404,24 @@ class Dnd5eSystemsImporter:
 
         class_dir = self.data_root / "data/class"
         index_path = class_dir / "index.json"
-        if not index_path.exists():
+        if not self._source_json_exists(index_path):
             return
-        with index_path.open(encoding="utf-8") as handle:
-            index_payload = json.load(handle)
+        index_payload = self._read_source_json(index_path)
         if not isinstance(index_payload, dict):
             return
 
         loaded_any_file = False
         for relative_name in sorted(index_payload.values()):
             path = class_dir / str(relative_name)
-            if not path.exists():
+            if not self._source_json_exists(path):
                 continue
-            with path.open(encoding="utf-8") as handle:
-                payload = json.load(handle)
+            payload = self._read_source_json(path)
             if not isinstance(payload, dict):
                 continue
             relative_source_path = str(path.relative_to(self.data_root)).replace("\\", "/")
             file_loaded = False
             for entry_type, json_key in requested_class_types.items():
-                raw_entries = payload.get(json_key, [])
+                raw_entries = self._source_candidate_array(payload, json_key)
                 if not isinstance(raw_entries, list):
                     continue
                 matching_entries = [
@@ -1302,14 +1494,13 @@ class Dnd5eSystemsImporter:
             return
 
         book_path = self.data_root / BOOK_SOURCE_RELATIVE_PATH_TEMPLATE.format(source_slug=source_id.lower())
-        if not book_path.exists():
+        if not self._source_json_exists(book_path):
             return
 
         book_index_path = self.data_root / BOOK_INDEX_RELATIVE_PATH
         chapter_contents_by_name: dict[str, dict[str, Any]] = {}
-        if book_index_path.exists():
-            with book_index_path.open(encoding="utf-8") as handle:
-                book_index_payload = json.load(handle)
+        if self._source_json_exists(book_index_path):
+            book_index_payload = self._read_source_json(book_index_path)
             chapter_contents_by_name = self._build_book_contents_lookup(book_index_payload, source_id)
             self._append_source_file(
                 str(book_index_path.relative_to(self.data_root)).replace("\\", "/"),
@@ -1317,9 +1508,8 @@ class Dnd5eSystemsImporter:
                 seen_source_files=seen_source_files,
             )
 
-        with book_path.open(encoding="utf-8") as handle:
-            book_payload = json.load(handle)
-        raw_chapters = book_payload.get("data", [])
+        book_payload = self._read_source_json(book_path)
+        raw_chapters = self._source_candidate_array(book_payload, "data")
         if not isinstance(raw_chapters, list):
             return
 
@@ -1384,14 +1574,13 @@ class Dnd5eSystemsImporter:
 
         book_path = self.data_root / BOOK_SOURCE_RELATIVE_PATH_TEMPLATE.format(source_slug=source_id.lower())
         fluff_path = self.data_root / RACE_FLUFF_RELATIVE_PATH
-        if not book_path.exists() or not fluff_path.exists():
+        if not self._source_json_exists(book_path) or not self._source_json_exists(fluff_path):
             return
 
         book_index_path = self.data_root / BOOK_INDEX_RELATIVE_PATH
         chapter_contents_by_name: dict[str, dict[str, Any]] = {}
-        if book_index_path.exists():
-            with book_index_path.open(encoding="utf-8") as handle:
-                book_index_payload = json.load(handle)
+        if self._source_json_exists(book_index_path):
+            book_index_payload = self._read_source_json(book_index_path)
             chapter_contents_by_name = self._build_book_contents_lookup(book_index_payload, source_id)
             self._append_source_file(
                 str(book_index_path.relative_to(self.data_root)).replace("\\", "/"),
@@ -1399,9 +1588,8 @@ class Dnd5eSystemsImporter:
                 seen_source_files=seen_source_files,
             )
 
-        with book_path.open(encoding="utf-8") as handle:
-            book_payload = json.load(handle)
-        raw_chapters = book_payload.get("data", [])
+        book_payload = self._read_source_json(book_path)
+        raw_chapters = self._source_candidate_array(book_payload, "data")
         if not isinstance(raw_chapters, list):
             return
         self._append_source_file(
@@ -1421,8 +1609,7 @@ class Dnd5eSystemsImporter:
         if chapter_index is None:
             return
 
-        with fluff_path.open(encoding="utf-8") as handle:
-            fluff_payload = json.load(handle)
+        fluff_payload = self._read_source_json(fluff_path)
         relative_fluff_path = str(fluff_path.relative_to(self.data_root)).replace("\\", "/")
         self._append_source_file(
             relative_fluff_path,
@@ -1471,11 +1658,10 @@ class Dnd5eSystemsImporter:
         seen_source_files: set[str],
     ) -> dict[str, int]:
         path = self.data_root / "data/races.json"
-        if not path.exists():
+        if not self._source_json_exists(path):
             return {}
 
-        with path.open(encoding="utf-8") as handle:
-            payload = json.load(handle)
+        payload = self._read_source_json(path)
         self._append_source_file(
             str(path.relative_to(self.data_root)).replace("\\", "/"),
             source_files=source_files,
@@ -1784,16 +1970,10 @@ class Dnd5eSystemsImporter:
 
         metadata, body, rendered_html = self._build_entry_content(entry_type, raw_entry)
         identity_seed = self._build_entry_identity_seed(entry_type, raw_entry)
-        entry_key = self._make_unique_identifier(
-            f"{self.library_slug.lower()}|{entry_type}|{source_id.lower()}|{identity_seed}",
-            used=used_entry_keys,
-            page=raw_entry.get("page"),
-        )
-        slug = self._make_unique_identifier(
-            f"{source_id.lower()}-{entry_type}-{identity_seed}",
-            used=used_slugs,
-            page=raw_entry.get("page"),
-        )
+        key_base = f"{self.library_slug.lower()}|{entry_type}|{source_id.lower()}|{identity_seed}"
+        slug_base = f"{source_id.lower()}-{entry_type}-{identity_seed}"
+        entry_key = self._make_unique_identifier(key_base, used=used_entry_keys, page=raw_entry.get("page"))
+        slug = self._make_unique_identifier(slug_base, used=used_slugs, page=raw_entry.get("page"))
         search_chunks = [
             title,
             entry_type,
@@ -1805,6 +1985,7 @@ class Dnd5eSystemsImporter:
             "entry_key": entry_key,
             "entry_type": entry_type,
             "slug": slug,
+            "_import_identity": (key_base, slug_base),
             "title": title,
             "source_page": str(raw_entry.get("page", "") or ""),
             "source_path": source_path,
@@ -2014,7 +2195,7 @@ class Dnd5eSystemsImporter:
         return metadata, body, rendered_html
 
     def _extract_class_spellcasting_progression(self, raw_entry: dict[str, Any]) -> dict[str, Any]:
-        slot_progression = self._extract_class_slot_progression(raw_entry)
+        slot_progression = self._extract_spell_slot_progression(raw_entry, "classTableGroups")
         return {
             "caster_progression": self._clean_data(raw_entry.get("casterProgression")),
             "spellcasting_ability": self._clean_data(raw_entry.get("spellcastingAbility")),
@@ -2024,7 +2205,9 @@ class Dnd5eSystemsImporter:
             "cantrip_progression": self._clean_data(raw_entry.get("cantripProgression")),
             "spells_known_progression": self._clean_data(raw_entry.get("spellsKnownProgression")),
             "spells_known_progression_fixed": self._clean_data(raw_entry.get("spellsKnownProgressionFixed")),
-            "slot_progression": slot_progression,
+            **({"slot_progression": slot_progression, "slot_progression_declared": True}
+               if slot_progression is not None else {}),
+            **({"edition": self._clean_data(raw_entry["edition"])} if "edition" in raw_entry else {}),
         }
 
     def _extract_subclass_spellcasting_progression(self, raw_entry: dict[str, Any]) -> dict[str, Any]:
@@ -2047,17 +2230,16 @@ class Dnd5eSystemsImporter:
             "cantrip_progression": self._clean_data(raw_entry.get("cantripProgression")),
             "spells_known_progression": self._clean_data(raw_entry.get("spellsKnownProgression")),
             "spells_known_progression_fixed": self._clean_data(raw_entry.get("spellsKnownProgressionFixed")),
-            "slot_progression": slot_progression,
+            **({"slot_progression": slot_progression, "slot_progression_declared": True}
+               if slot_progression is not None else {}),
+            **({"edition": self._clean_data(raw_entry["edition"])} if "edition" in raw_entry else {}),
         }
-
-    def _extract_class_slot_progression(self, raw_entry: dict[str, Any]) -> list[list[dict[str, int]]]:
-        return self._extract_spell_slot_progression(raw_entry, "classTableGroups")
 
     def _extract_spell_slot_progression(
         self,
         raw_entry: dict[str, Any],
         *table_group_keys: str,
-    ) -> list[list[dict[str, int]]]:
+    ) -> list[list[dict[str, int]]] | None:
         table_groups: list[Any] = []
         for key in table_group_keys or ("classTableGroups",):
             table_groups = list(raw_entry.get(key) or [])
@@ -2091,13 +2273,13 @@ class Dnd5eSystemsImporter:
             if not isinstance(group, dict):
                 continue
             col_labels = list(group.get("colLabels") or [])
-            rows = list(group.get("rows") or [])
-            if not col_labels or not rows:
+            rows = group.get("rows")
+            if not col_labels or not isinstance(rows, list):
                 continue
             normalized_labels = [normalize_lookup(label) for label in col_labels]
             try:
-                spell_slots_index = normalized_labels.index("spell slots")
-                slot_level_index = normalized_labels.index("slot level")
+                spell_slots_index = normalized_labels.index(normalize_lookup("spell slots"))
+                slot_level_index = normalized_labels.index(normalize_lookup("slot level"))
             except ValueError:
                 continue
             normalized_rows = []
@@ -2113,9 +2295,8 @@ class Dnd5eSystemsImporter:
                     normalized_rows.append([{"level": slot_level, "max_slots": slot_count}])
                 else:
                     normalized_rows.append([])
-            if normalized_rows:
-                return normalized_rows
-        return []
+            return normalized_rows
+        return None
 
     def _extract_spell_slot_level(self, raw_value: Any) -> int:
         if isinstance(raw_value, (int, float)):
@@ -2226,10 +2407,10 @@ class Dnd5eSystemsImporter:
         if self._spell_source_lookup_cache is not None:
             return self._spell_source_lookup_cache
         lookup_path = self.data_root / "data" / "generated" / "gendata-spell-source-lookup.json"
-        if not lookup_path.exists():
+        if not self._source_json_exists(lookup_path):
             self._spell_source_lookup_cache = {}
             return self._spell_source_lookup_cache
-        payload = json.loads(lookup_path.read_text(encoding="utf-8"))
+        payload = self._read_source_json(lookup_path)
         self._spell_source_lookup_cache = payload if isinstance(payload, dict) else {}
         return self._spell_source_lookup_cache
 
@@ -2407,6 +2588,8 @@ class Dnd5eSystemsImporter:
                 ("Level", self._format_compact_value(raw_entry.get("level"))),
             ]
         elif entry_type == "feat":
+            from .character_feat_mechanics import FEAT_STAT_EFFECTS
+
             metadata = {
                 "prerequisite": self._clean_data(raw_entry.get("prerequisite")),
                 "category": self._clean_data(raw_entry.get("category")),
@@ -2424,6 +2607,8 @@ class Dnd5eSystemsImporter:
                 "condition_immune": self._clean_data(raw_entry.get("conditionImmune")),
                 "additional_spells": self._clean_data(raw_entry.get("additionalSpells")),
             }
+            if "featStatEffects" in raw_entry:
+                metadata[FEAT_STAT_EFFECTS] = self._clean_data(raw_entry["featStatEffects"])
             metadata_pairs = [
                 ("Prerequisite", self._format_compact_value(raw_entry.get("prerequisite"))),
                 ("Category", self._format_compact_value(raw_entry.get("category"))),

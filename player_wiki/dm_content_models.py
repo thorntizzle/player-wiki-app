@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
+import json
 
 
 @dataclass(slots=True)
@@ -22,6 +24,13 @@ class CampaignDMStatblockRecord:
     created_by_user_id: int | None
     updated_by_user_id: int | None
 
+    @property
+    def edit_token(self) -> str:
+        content = (self.campaign_slug, self.id, self.title, self.body_markdown,
+                   self.source_filename, self.subsection, self.armor_class, self.max_hp,
+                   self.speed_text, self.movement_total, self.initiative_bonus)
+        return sha256(json.dumps(content, ensure_ascii=False).encode("utf-8")).hexdigest()
+
 
 @dataclass(slots=True)
 class CampaignDMConditionDefinitionRecord:
@@ -33,3 +42,9 @@ class CampaignDMConditionDefinitionRecord:
     updated_at: datetime
     created_by_user_id: int | None
     updated_by_user_id: int | None
+
+    @property
+    def edit_token(self) -> str:
+        content = (self.campaign_slug, self.id, self.name, self.description_markdown,
+                   self.updated_at.isoformat())
+        return sha256(json.dumps(content, ensure_ascii=False).encode("utf-8")).hexdigest()

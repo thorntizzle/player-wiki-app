@@ -48,6 +48,15 @@ def source_digest(value):
                                      separators=(",", ":")).encode()).hexdigest()
 
 
+def matches_pinned_class_table(table, *, version, owner, source_sha256):
+    """Check common provenance fields before a typed cell validator uses rows."""
+    return (type(table) is dict and set(table) == {"version", "owner", "source_path", "source_sha256", "rows"}
+            and type(table.get("version")) is int and table["version"] == version
+            and table.get("owner") == owner and table.get("source_sha256") == source_sha256
+            and isinstance(table.get("source_path"), str)
+            and re.fullmatch(r"classTableGroups\.\d+", table["source_path"]) is not None)
+
+
 def family_spec(entry_key):
     """Exact publication registration, never a display-name equivalence."""
     if not isinstance(entry_key, str):
@@ -193,10 +202,9 @@ def value_for_level(contract, owner_entry, level):
     table_id = contract["table_id"]
     t = tables.get(table_id) if type(tables) is dict else None
     raw = sources.get(table_id) if type(sources) is dict else None
-    if (type(t) is not dict or set(t) != {"version", "owner", "source_path", "source_sha256", "rows"}
-            or type(t.get("version")) is not int or t["version"] != VERSION or t.get("owner") != contract["owner"]
-            or not isinstance(t.get("source_path"), str) or re.fullmatch(r"classTableGroups\.\d+", t["source_path"]) is None
-            or t.get("source_sha256") != _ROGUE_TABLE_DIGEST or source_digest(raw) != _ROGUE_TABLE_DIGEST
+    if (not matches_pinned_class_table(t, version=VERSION, owner=contract["owner"],
+                                       source_sha256=_ROGUE_TABLE_DIGEST)
+            or source_digest(raw) != _ROGUE_TABLE_DIGEST
             or source_digest(t.get("rows")) != source_digest(normalize_sneak_table(raw))):
         raise ValueError("Current owning-class scaling table needs import or repair.")
     return validate_value(t["rows"][level - 1]["value"])

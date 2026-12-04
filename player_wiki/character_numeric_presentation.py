@@ -8,6 +8,54 @@ NATIVE_BASELINE_FIELDS = frozenset({
 })
 
 
+_RESOURCE_STATUS_PREFIXES = ("resource:", "spell_slot:", "hit_die:", "item_charge:")
+
+
+class NumericSheetStatus:
+    """One sheet's ordinary and scoped numeric facts for its renderer."""
+
+    __slots__ = ("_authority", "_display_values", "_display_statuses", "_rows")
+
+    def __init__(self, authority, *, display_values, display_statuses):
+        self._authority = authority
+        self._display_values = display_values
+        self._display_statuses = display_statuses
+        self._rows = {}
+
+    def for_path(self, path, *, resource=False):
+        key = (path, resource)
+        if key not in self._rows:
+            self._rows[key] = self._present(path, resource=resource)
+        return self._rows[key]
+
+    def _present(self, path, *, resource):
+        if self._authority is None:
+            return {"status": "VERIFIED", "effective": None, "raw": None, "needs_repair": False}
+        if resource:
+            kind, stable_id = path.split(":", 1)
+            row = self._authority.resource_status(kind, stable_id)
+        else:
+            row = self._authority.field_status(path)
+            if path in self._display_statuses:
+                return deepcopy(self._display_statuses[path])
+        effective = row.effective
+        if not resource and row.is_effective:
+            effective = self._display_values.get(path, effective)
+        needs_repair = not row.is_effective
+        status = "NEEDS ATTENTION" if row.status == "CONFLICT" else (
+            "NEEDS REPAIR" if needs_repair else row.status
+        )
+        return {"status": status, "raw": row.raw, "effective": deepcopy(effective),
+                "needs_repair": needs_repair}
+
+    def all_rows(self):
+        return {
+            row.path: self.for_path(row.path, resource=row.path.startswith(_RESOURCE_STATUS_PREFIXES))
+            for row in (*getattr(self._authority, "field_statuses", ()),
+                        *getattr(self._authority, "resource_statuses", ()))
+        }
+
+
 def historical_numeric_rows(statuses, retired_tracker_ids=()):
     rows = []
     for path, status in sorted(statuses.items()):

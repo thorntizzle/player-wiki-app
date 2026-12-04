@@ -51,6 +51,7 @@ def build_combat_live_view_token(
     normalize_combat_dm_view: Callable[[str], str] | None = None,
     include_dm_view_part: bool = True,
     normalize_hash_parts: bool = False,
+    combat_source_token: str = "",
 ) -> str:
     token_parts: list[object] = [
         "combat",
@@ -68,6 +69,8 @@ def build_combat_live_view_token(
             *sorted(owned_character_slugs),
         ]
     )
+    if combat_source_token:
+        token_parts.append(combat_source_token)
     return build_live_hash(
         *token_parts,
         normalize_parts=normalize_hash_parts,

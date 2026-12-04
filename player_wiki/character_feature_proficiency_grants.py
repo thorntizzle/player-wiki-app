@@ -27,6 +27,32 @@ def gaming_set_options():
         "diceset", "dragonchessset", "playingcardset", "threedragonanteset"}]
 
 
+def _has_proficiency_label(value, category):
+    if type(value) is not str:
+        return False
+    from .character_builder import _humanize_proficiency_value
+    from .repository import normalize_lookup
+    return bool(normalize_lookup(_humanize_proficiency_value(value, category=category)))
+
+
+def _has_named_expertise_key(value):
+    if type(value) is not str:
+        return False
+    from .character_builder_derivation import (
+        FEATURE_EXPERTISE_TOOL_VALUE_PREFIX,
+        SKILL_LABELS,
+        _clean_embedded_text,
+        _feature_expertise_selected_tool_name,
+    )
+    from .repository import normalize_lookup
+
+    if normalize_lookup(value) in SKILL_LABELS:
+        return True
+    if value.strip().lower().startswith(FEATURE_EXPERTISE_TOOL_VALUE_PREFIX):
+        return bool(normalize_lookup(_feature_expertise_selected_tool_name(value)))
+    return bool(normalize_lookup(_clean_embedded_text(value)))
+
+
 def normalize_metadata(metadata):
     """Validate present mechanics without manufacturing absent declarations."""
     if type(metadata) is not dict:
@@ -39,24 +65,26 @@ def normalize_metadata(metadata):
         if type(blocks) is not list or len(blocks) > 32:
             raise ValueError("Feature proficiency grants need a bounded list.")
         for block in blocks:
-            if type(block) is str and 0 < len(block) <= 160:
+            if type(block) is str:
+                if not _has_proficiency_label(block, category) or len(block) > 160:
+                    raise ValueError("Invalid feature proficiency name.")
                 continue
             if type(block) is not dict or not block or len(block) > 32:
                 raise ValueError("Unsupported feature proficiency grant.")
             for key, value in block.items():
-                if type(key) is not str or not 0 < len(key) <= 160:
+                if not _has_proficiency_label(key, category) or len(key) > 160:
                     raise ValueError("Invalid feature proficiency name.")
                 if key == "ifAlreadyProficient":
                     if (category != "tools" or set(block) != {key} or type(value) is not dict
                             or set(value) != {"proficiency", "replacement"}
-                            or type(value["proficiency"]) is not str or not 0 < len(value["proficiency"]) <= 160
+                            or not _has_proficiency_label(value["proficiency"], category) or len(value["proficiency"]) > 160
                             or value["replacement"] != {"anyArtisansTool": 1}
                             or type(value["replacement"].get("anyArtisansTool")) is not int):
                         raise ValueError("Conditional tool grants require one named proficiency and one artisan replacement.")
                 elif key == "choose":
                     if (type(value) is not dict or set(value) - {"from", "count", "amount"}
                             or type(value.get("from")) is not list or not 1 <= len(value["from"]) <= 128
-                            or any(type(v) is not str or not 0 < len(v) <= 160 for v in value["from"])
+                            or any(not _has_proficiency_label(label, category) or len(label) > 160 for label in value["from"])
                             or type(value.get("count", 1)) is not int or not 1 <= value.get("count", 1) <= 18
                             or type(value.get("amount", 1)) is not int or value.get("amount", 1) != 1):
                         raise ValueError("Feature choice needs a bounded exact domain.")
@@ -86,12 +114,19 @@ def normalize_metadata(metadata):
                 elif key == "anyProficientSkill":
                     if type(value) is not int or not 1 <= value <= 18:
                         raise ValueError("Expertise choices need a bounded count.")
-                elif type(key) is not str or not key or value is not True:
+                elif not _has_named_expertise_key(key) or value is not True:
                     raise ValueError("Unsupported expertise grant.")
     return result
 
 
-def contract(entry, *, item_catalog=None, strict=True):
+def artisan_tool_names(item_catalog, load_artisan_options):
+    if load_artisan_options is not None:
+        return load_artisan_options()
+    from .character_builder import _tool_proficiency_options
+    return [row["value"] for row in _tool_proficiency_options(item_catalog or {}, artisan_only=True)]
+
+
+def contract(entry, *, item_catalog=None, strict=True, load_artisan_options=None):
     from . import character_builder as builder
     from .character_builder_constants import SKILL_LABELS, COMMON_TOOL_PROFICIENCY_OPTIONS, UNRESTRICTED_LANGUAGE_OPTIONS, STANDARD_LANGUAGE_OPTIONS
     fixed = {category: [] for category in FIELDS}
@@ -111,11 +146,11 @@ def contract(entry, *, item_catalog=None, strict=True):
                     condition = None
                     if key == "ifAlreadyProficient":
                         condition = builder._humanize_proficiency_value(value["proficiency"], category="tools")
-                        options, count = [r["value"] for r in builder._tool_proficiency_options(item_catalog or {}, artisan_only=True)], 1
+                        options, count = artisan_tool_names(item_catalog, load_artisan_options), 1
                     elif key == "choose":
                         options, count = value["from"], value.get("count", 1)
                     elif key == "anyArtisansTool":
-                        options, count = [r["value"] for r in builder._tool_proficiency_options(item_catalog or {}, artisan_only=True)], value
+                        options, count = artisan_tool_names(item_catalog, load_artisan_options), value
                     elif key == "anyGamingSet":
                         options, count = gaming_set_options(), value
                     elif key == "anyStandard":
@@ -146,18 +181,36 @@ def automatic(entry):
         return False
 
 
-def choice_fields(selections, values, *, item_catalog=None):
-    from . import character_builder as builder
-    fields = []
+def _native_contracts(selections, **contract_arguments):
+    from .repository import normalize_lookup
+
+    contracts = []
+    fixed_targets = {category: set() for category in FIELDS}
     for selection in selections:
         entry, owner = selection.get("entry"), selection.get("instance_key")
         if entry is None or not owner:
             continue
-        _fixed, slots = contract(entry, item_catalog=item_catalog)
+        fixed, slots = contract(entry, **contract_arguments)
+        contracts.append((entry, owner, fixed, slots))
+        for category, names in fixed.items():
+            fixed_targets[category].update(normalize_lookup(name) for name in names)
+    return contracts, fixed_targets
+
+
+def choice_fields(selections, values, *, item_catalog=None):
+    from . import character_builder as builder
+    from .repository import normalize_lookup
+
+    fields = []
+    contracts, fixed_targets = _native_contracts(selections, item_catalog=item_catalog)
+    for entry, owner, _fixed, slots in contracts:
         for index, slot in enumerate(slots):
             family = f"grant_{slot['category']}_{index}"
             name = builder._feature_field_name(owner, family, 1)
-            options = [{"label": value, "value": value} for value in slot["options"]]
+            options = [
+                {"label": value, "value": value} for value in slot["options"]
+                if normalize_lookup(value) not in fixed_targets[slot["category"]]
+            ]
             if slot.get("condition"):
                 options.insert(0, {"label": "Gain " + slot["condition"] + " (not previously proficient)", "value": "__grant__"})
             fields.append({"name": name, "label": entry.title + " — " + slot["category"],
@@ -168,34 +221,49 @@ def choice_fields(selections, values, *, item_catalog=None):
     return fields
 
 
-def native_grants(selections, choices, *, prior=None, item_catalog=None, strict=True):
+def native_grants(selections, choices, *, prior=None, item_catalog=None, strict=True, load_artisan_options=None):
+    from .character_builder import CharacterBuildError
     from .repository import normalize_lookup
+
     result = {category: [] for category in FIELDS}
-    for selection in selections:
-        entry, owner = selection.get("entry"), selection.get("instance_key")
-        if entry is None or not owner:
-            continue
-        fixed, slots = contract(entry, item_catalog=item_catalog, strict=strict)
-        selected_here = {category: set() for category in FIELDS}
+    selected_targets = {category: set() for category in FIELDS}
+    options = {"load_artisan_options": load_artisan_options} if load_artisan_options is not None else {}
+    contracts, fixed_targets = _native_contracts(selections, item_catalog=item_catalog, strict=strict, **options)
+    for _entry, owner, fixed, slots in contracts:
         for category in FIELDS:
             result[category].extend(fixed[category])
         for index, slot in enumerate(slots):
-            selected = choices.get(f"feature:{owner}:grant_{slot['category']}_{index}", [])
+            category = slot["category"]
+            selected = choices.get(f"feature:{owner}:grant_{category}_{index}", [])
             value = selected[0] if type(selected) is list and len(selected) == 1 else None
             condition = slot.get("condition")
-            previous = {normalize_lookup(v) for v in (prior or {}).get(slot["category"], [])}
-            granted = {normalize_lookup(v) for v in fixed[slot["category"]]} | selected_here[slot["category"]]
-            if (condition and value == "__grant__" and normalize_lookup(condition) not in previous
-                    and normalize_lookup(condition) not in granted):
-                result[slot["category"]].append(condition)
-                selected_here[slot["category"]].add(normalize_lookup(condition))
-            elif (value in slot["options"] and (not condition or normalize_lookup(condition) in previous)
-                  and normalize_lookup(value) not in previous | granted):
-                result[slot["category"]].append(value)
-                selected_here[slot["category"]].add(normalize_lookup(value))
+            previous = {normalize_lookup(v) for v in (prior or {}).get(category, [])}
+            had_condition = condition and normalize_lookup(condition) in previous
+            required_grant = condition and value == "__grant__" and not had_condition
+            if required_grant:
+                target = condition
+            elif value in slot["options"] and (not condition or had_condition):
+                target = value
             elif strict:
-                from .character_builder import CharacterBuildError
                 raise CharacterBuildError("Confirm the exact feature proficiency choice and its prior acquisition condition.")
+            else:
+                continue
+            key = normalize_lookup(target)
+            # The named conditional branch is compelled by the prior basis.
+            # Keep its original per-feature check while bounding the electives
+            # by every fixed grant acquired in this action.
+            reserved = ({normalize_lookup(name) for name in fixed[category]}
+                        if required_grant else fixed_targets[category])
+            if key in previous or key in reserved:
+                if strict:
+                    raise CharacterBuildError("Confirm the exact feature proficiency choice and its prior acquisition condition.")
+                continue
+            if key in selected_targets[category]:
+                if strict:
+                    raise CharacterBuildError("Choose different simultaneous feature proficiencies.")
+                continue
+            result[category].append(target)
+            selected_targets[category].add(key)
     return result
 
 
@@ -499,10 +567,9 @@ def conditional_candidates(prior, candidate, service, *, skip=()):
     from .character_reconstruction_authority import attained_reconstruction_feature_owners
     from .character_armor_models import structural_selectors
     attained = attained_reconstruction_feature_owners(candidate, service, armor_selectors=structural_selectors(candidate, service))
-    from . import character_builder as builder
-    from .character_read_foundation import read_item_catalog_for_definition
-    catalog = read_item_catalog_for_definition(candidate, systems_service=service, campaign_page_records=[])
-    _fixed, slots = grant_contract(candidate, owners, item_catalog=catalog)
+    from .character_read_foundation import read_item_catalog_for_definition, reconstruction_artisan_arguments
+    catalog = reconstruction_artisan_arguments(candidate, service, [], read_item_catalog_for_definition)
+    _fixed, slots = grant_contract(candidate, owners, **catalog)
     choices = candidate.source["native_reconstruction_choices"]["choices"]
     counts, candidates = {}, []
     for slot in slots:
@@ -542,7 +609,7 @@ def conditional_candidates(prior, candidate, service, *, skip=()):
                     and other.get("class_row_id") in (None, "", row_id))
             if not earlier:
                 continue
-            other_fixed, other_slots = grant_contract(candidate, [(owner, source)], item_catalog=catalog)
+            other_fixed, other_slots = grant_contract(candidate, [(owner, source)], **catalog)
             names = list(other_fixed["tools"])
             selected_tools = choices.get(f"reconstruction:{owner}:tools", [])
             tool_slots = [s for s in other_slots if s["category"] == "tools"]
@@ -599,11 +666,10 @@ def validate_conditions(prior, candidate, service=None, *, witnesses=(), draft=F
         attained = attained_reconstruction_feature_owners(candidate, service,
             armor_selectors=structural_selectors(candidate, service))
         owners = dict(current_owners(candidate, service) if owners is None else owners)
-        from . import character_builder as builder
-        from .character_read_foundation import read_item_catalog_for_definition
-        catalog = read_item_catalog_for_definition(candidate, systems_service=service, campaign_page_records=[])
+        from .character_read_foundation import read_item_catalog_for_definition, reconstruction_artisan_arguments
+        catalog = reconstruction_artisan_arguments(candidate, service, [], read_item_catalog_for_definition)
         if slots is None:
-            _fixed, slots = grant_contract(candidate, list(owners.items()), item_catalog=catalog)
+            _fixed, slots = grant_contract(candidate, list(owners.items()), **catalog)
         counts, contracts = {}, {}
         for slot in slots:
             key = slot["owner"], slot["category"]
@@ -619,7 +685,7 @@ def validate_conditions(prior, candidate, service=None, *, witnesses=(), draft=F
                             f"feature:{native[0]['owner_id']}:grant_tools_{slot['feature_index']}") != [selected[position]]:
                         raise SourceRepairError("A resolved conditional tool slot needs its explicit acquisition history.")
                     native_grants([{"entry": owners[slot["owner"]], "instance_key": native[0]["owner_id"]}],
-                        native[0]["choices"], prior=native[0]["prior"], item_catalog=catalog)
+                        native[0]["choices"], prior=native[0]["prior"], **catalog)
         for row in rows:
             entry = owners.get(row["owner_id"])
             slot = contracts.get((row["owner_id"], row["position"]))
@@ -758,54 +824,6 @@ def recovered_native_custody(connection, definition, aliases, audit_row, metadat
     return ()
 
 
-def project_automatic_expertise(authority, definition, service, witnesses, attained):
-    """Derive read-only expertise from a witnessed rule and qualified tools."""
-    from dataclasses import replace
-    from .character_source_authority import EffectiveStatus, VERIFIED
-    from .character_source_repair import SourceRepairError
-    reconstructed = isinstance(definition.source.get("native_reconstruction_choices"), dict)
-    try:
-        records = []
-        if reconstructed:
-            records.extend((row, False) for row in require_automatic_custody(definition, witnesses))
-        # Creation/advancement custody joins the actual generation and prior
-        # acquisition frame. Later tool grants need not recreate that history.
-        acquisition_rows = definition.source.get("native_feature_proficiency_choices", [])
-        recovered = any(w == native_custody(definition, acquisition_rows) for w in witnesses) if acquisition_rows else False
-        if recovered:
-            records.extend((row, True) for row in definition.source.get("native_feature_proficiency_choices", []))
-        owners = []
-        for record, native_record in records:
-            ref = record["systems_ref"]
-            entry = service.get_entry_for_campaign(definition.campaign_slug, ref["entry_key"])
-            matches = [row for row in definition.features if row.get("systems_ref") == ref
-                       and (row.get("id") == record["owner_id"] if not native_record
-                            else row.get("class_row_id") == record["class_row_id"])]
-            if (entry is None or not automatic(entry) or len(matches) != 1
-                    or record["class_row_id"] not in authority.verified_class_rows
-                    or record["class_row_id"] not in attained.get(entry.entry_key, ())
-                    or authority.status_for("feature", matches[0]["id"]) != VERIFIED
-                    or digest({"metadata": entry.metadata, "body": entry.body}) != record["source_digest"]):
-                continue
-            owners.append(record)
-        if not owners:
-            return authority
-    except (SourceRepairError, TypeError, KeyError, ValueError):
-        return authority
-    statuses = {row.path: row for row in authority.field_statuses}
-    observed = definition.proficiencies.get("tool_expertise")
-    raw = {str(value).casefold(): value for value in observed} if type(observed) is list else {}
-    tools = definition.proficiencies.get("tools")
-    for tool in tools if type(tools) is list else []:
-        if type(tool) is not str:
-            continue
-        proficiency = authority.field_status("proficiencies.tools." + tool.casefold())
-        path = "proficiencies.tool_expertise." + tool.casefold()
-        if proficiency.is_effective and not authority.field_status(path).is_effective:
-            statuses[path] = EffectiveStatus(path, VERIFIED, raw.get(tool.casefold()), tool, "automatic_tool_expertise")
-    return replace(authority, field_statuses=tuple(statuses.values()))
-
-
 # Finite ordinary callback surface omitted by invocation-owned current inputs.
 _CURRENT_INPUT_RECIPE = tuple((name, globals()[name]) for name in (
     'gaming_set_options',
@@ -814,5 +832,6 @@ _CURRENT_INPUT_RECIPE = tuple((name, globals()[name]) for name in (
     'automatic_history',
     'conditional_history',
     'native_records_for_owner',
+    'artisan_tool_names',
     'contract',
 ))

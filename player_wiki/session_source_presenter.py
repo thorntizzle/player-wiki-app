@@ -46,7 +46,7 @@ def get_pullable_session_wiki_page_record(
             except ValueError:
                 return None
             if (row is None or not row["published"]
-                    or row["reveal_after_session"] > int(settings["current_session"])):
+                    or row["reveal_after_session"] > int(settings.get("current_session", 0))):
                 return None
             record = page_store._map_record(row, include_body=include_body)
             if record.page.is_deprecated_wiki_overview:

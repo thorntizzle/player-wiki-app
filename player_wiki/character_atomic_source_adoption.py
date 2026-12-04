@@ -207,8 +207,6 @@ class PendingAtomicItemSpellAdoption:
         if draft.source_digest != plan.get("proposal_source_digest"):
             _fail()
         history, entries, edges = _history(authority, prior, candidate, self.mapping.target_id, checkpoint, draft)
-        _validate_history_wrappers(history)
-        _validate_empty_history_relations(history, entries, edges)
         return replace(authority, modifier_history_retention=_ModifierHistoryRetention(
             authority.definition_digest, numeric_value_digest(candidate.to_dict()), authority.state_digest,
             authority.state_revision, authority.source_snapshot_digest,

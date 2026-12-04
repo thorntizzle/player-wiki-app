@@ -1,18 +1,18 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
-
-import markdown
 
 from .character_builder import CharacterBuildError
 from .character_mechanics_projection import build_character_mechanics_projection
 from .models import Campaign
 from .auth import get_auth_store
-from .repository import build_alias_index, render_obsidian_links
+from .repository import build_alias_index, normalize_campaign_markdown_hrefs, wiki_markdown_renderer
 from .rich_text import sanitize_rich_html
 from .session_models import (
     CampaignSessionRecord,
     CampaignSessionSummary,
+    SessionArticleImageLabel,
     SessionArticleImageRecord,
     SessionArticleRecord,
     SessionMessageRecord,
@@ -42,12 +42,8 @@ def retain_session_article_draft(context, article_id: int, submitted, message: s
 
 def render_session_article_html(campaign: Campaign, body_markdown: str) -> str:
     alias_index = build_alias_index(campaign)
-    resolved_links: list[str] = []
-    linked_markdown = render_obsidian_links(body_markdown, alias_index, resolved_links)
-    body_html = markdown.Markdown(extensions=["fenced_code", "tables", "sane_lists"]).convert(linked_markdown)
-    return sanitize_rich_html(
-        body_html.replace("/campaigns/{campaign_slug}/", f"/campaigns/{campaign.slug}/")
-    )
+    body_html = wiki_markdown_renderer(campaign.slug, alias_index).convert(body_markdown)
+    return normalize_campaign_markdown_hrefs(sanitize_rich_html(body_html), campaign.slug)
 
 
 def render_presented_session_article_body(campaign: Campaign, article: SessionArticleRecord) -> str:
@@ -129,7 +125,7 @@ def present_session_messages(
     campaign: Campaign | None,
     messages: list[SessionMessageRecord],
     articles: list[SessionArticleRecord],
-    article_images: dict[int, SessionArticleImageRecord],
+    article_images: Mapping[int, SessionArticleImageRecord | SessionArticleImageLabel],
     *,
     image_url_builder,
     recipient_names: dict[int, str | None] | None = None,
@@ -143,8 +139,7 @@ def present_session_messages(
         recipient_label = ""
         if message.recipient_scope == "player" and message.recipient_user_id:
             if recipient_names is None:
-                recipient_user = get_auth_store().get_user_by_id(message.recipient_user_id)
-                recipient_label = str(recipient_user.display_name or "") if recipient_user is not None else ""
+                recipient_label = get_auth_store().get_user_display_name_for_history(message.recipient_user_id) or ""
             else:
                 recipient_label = str(recipient_names.get(message.recipient_user_id) or "")
         if not recipient_label and message.recipient_user_id:

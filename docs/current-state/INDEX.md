@@ -28,7 +28,8 @@ This directory is the fast reference layer for the current Campaign Player Wiki 
 - [Systems Wiki](systems.md): source policy, shared libraries, imports, RULES/book slices, custom entries, overrides, and search behavior.
 - [Characters Overview](characters-overview.md): shared character storage, route lanes, permissions, mutable state, save/revision rules, and cross-system conventions.
 - [Characters: DND-5E](characters-dnd5e.md): DND-5E native/imported support matrix, authoring lanes, read/session/combat behavior, spellcasting, equipment, and known limits.
-- [Characters: Xianxia](characters-xianxia.md): Xianxia definition/state model, create/import, read/session pages, Cultivation, Realm Ascension, approval records, and deferred automation.
+- [Characters: Xianxia](characters-xianxia.md) documents readable archived
+  sheets, saved definition and state, and paused mechanics.
 
 ## Existing Contract Docs
 

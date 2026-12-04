@@ -21,7 +21,7 @@ from .models import (
     section_sort_key,
     subsection_sort_key,
 )
-from .repository import build_page_from_content
+from .repository import build_page_from_content, extract_obsidian_targets
 from .campaign_page_refresh import (
     CampaignRefreshTransactionError, StaleCampaignRefreshPlan, build_page_payload, capture_source_snapshot,
     discover_source_snapshot, diff_page_payloads, normalize_page_ref,
@@ -183,6 +183,7 @@ class CampaignPageStore:
         reload_enabled: bool = True,
         scan_interval_seconds: int = 0,
     ) -> None:
+        self._combat_page_memo = None
         self.reload_enabled = reload_enabled
         self.scan_interval_seconds = max(scan_interval_seconds, 0)
         self._lock = Lock()
@@ -222,12 +223,20 @@ class CampaignPageStore:
         campaign_slug: str,
         *,
         content_dir: Path | None = None,
+        _wiki_search_text: dict[str, str] | None = None,
     ) -> list[Page]:
-        from .committed_publication import active, current, page_rows, read_snapshot, _mapper_page_rows
+        from flask import request
+        from .committed_publication import active, combat_page_basis, current, page_rows, read_snapshot, _mapper_page_rows
         if active():
             connection = get_db()
             @read_snapshot
             def committed_pages(*, connection):
+                witness = combat_page_basis(campaign_slug, connection) if _native_page_mapping(self) else None
+                if witness is not None:
+                    saved = getattr(request, "_cpw_combat_pages", None) or self._combat_page_memo
+                    if saved is not None and saved[0] is self and saved[1] == witness and active(connection):
+                        request._cpw_combat_pages = saved
+                        return [_copy_page(page) for page in saved[2]]
                 captured = (_mapper_page_rows(campaign_slug, connection=connection)
                             if _native_page_mapping(self) else None)
                 rows, mapper = (captured if captured is not None else
@@ -269,7 +278,14 @@ class CampaignPageStore:
                 pages = [map_batch_page(index, row) for index, row in enumerate(rows)]
                 if mapper is not None and not _native_page_mapping(self):
                     raise ValueError("Committed page mapper changed; reload required.")
-                return sorted(pages, key=page_sort_key)
+                if _wiki_search_text is not None:
+                    _wiki_search_text.update((page.route_slug, row["searchable_text"])
+                                             for page, row in zip(pages, rows))
+                pages.sort(key=page_sort_key)
+                if witness is not None:
+                    saved = (self, witness, tuple(_copy_page(page) for page in pages))
+                    self._combat_page_memo = request._cpw_combat_pages = saved
+                return pages
             return committed_pages(connection=connection)
         if content_dir is not None:
             self._ensure_campaign_pages_current(campaign_slug, content_dir)
@@ -319,7 +335,8 @@ class CampaignPageStore:
                     page_ref,
                     metadata_json,
                     raw_link_targets_json,
-                    updated_at
+                    updated_at,
+                    CASE WHEN instr(body_markdown, '[[') > 0 THEN body_markdown ELSE '' END AS body_markdown
                 FROM campaign_pages
                 WHERE campaign_slug = ?
                 ORDER BY section ASC, subsection ASC, display_order ASC, title ASC, page_ref ASC
@@ -376,7 +393,7 @@ class CampaignPageStore:
                 except ValueError:
                     continue
                 if (proof is not None and proof["published"] == 1 and proof["section"] == "Mechanics"
-                        and proof["reveal_after_session"] <= int(settings["current_session"])):
+                        and proof["reveal_after_session"] <= int(settings.get("current_session", 0))):
                     emitted.append(proof)
         consumers: list[SourceHealthConsumer] = []
         for row in emitted:
@@ -448,7 +465,7 @@ class CampaignPageStore:
                     proof = page_row(campaign_slug, row["page_ref"])
                 except ValueError:
                     continue
-                if proof is not None and proof["reveal_after_session"] <= int(settings["current_session"]):
+                if proof is not None and proof["reveal_after_session"] <= int(settings.get("current_session", 0)):
                     proved.append(proof)
             rows = proved
         by_page_ref = {str(row["page_ref"]): row for row in rows}
@@ -504,7 +521,8 @@ class CampaignPageStore:
                     page_ref,
                     metadata_json,
                     raw_link_targets_json,
-                    updated_at
+                    updated_at,
+                    CASE WHEN instr(body_markdown, '[[') > 0 THEN body_markdown ELSE '' END AS body_markdown
                 FROM campaign_pages
                 WHERE campaign_slug = ? AND page_ref = ?
                 """
@@ -595,7 +613,7 @@ class CampaignPageStore:
                 _, settings = config(campaign_slug)
                 rows = [row for row in page_rows(campaign_slug) if query.strip() and query.strip().lower() in row["searchable_text"]]
                 if current_session is not None:
-                    rows = [row for row in rows if row["published"] and row["reveal_after_session"] <= int(settings["current_session"])
+                    rows = [row for row in rows if row["published"] and row["reveal_after_session"] <= int(settings.get("current_session", 0))
                             and row["section"].strip().lower() not in DEPRECATED_WIKI_SECTIONS and row["page_type"].strip().lower() not in DEPRECATED_WIKI_PAGE_TYPES]
                 return sorted([self._map_record(row, include_body=include_body) for row in rows], key=lambda record: page_sort_key(record.page))[:max(1, limit)]
             return committed_search()
@@ -613,6 +631,8 @@ class CampaignPageStore:
         columns = "campaign_slug, page_ref, metadata_json, raw_link_targets_json, updated_at"
         if include_body:
             columns += ", body_markdown"
+        else:
+            columns += ", CASE WHEN instr(body_markdown, '[[') > 0 THEN body_markdown ELSE '' END AS body_markdown"
         parameters: list[Any] = [campaign_slug, f"%{normalized_query}%"]
         visibility_clause = ""
         if current_session is not None:
@@ -702,9 +722,11 @@ class CampaignPageStore:
             raise ValueError("Campaign page revision must include a timezone.")
         return revision.astimezone(timezone.utc)
 
-    def _advance_page_revision(self, campaign_slug: str, prior_revision: str | None = None) -> str:
+    def _advance_page_revision(
+        self, campaign_slug: str, prior_revision: str | None = None, *, connection=None
+    ) -> str:
         """Allocate and persist one campaign revision inside the writer transaction."""
-        connection = get_db()
+        connection = connection if connection is not None else get_db()
         marker = connection.execute(
             "SELECT seeded_at FROM campaign_page_sync_state WHERE campaign_slug = ?",
             (campaign_slug,),
@@ -730,11 +752,13 @@ class CampaignPageStore:
         )
         return value
 
-    def _persist_page_payload(self, campaign_slug: str, payload: dict[str, Any]) -> None:
+    def _persist_page_payload(
+        self, campaign_slug: str, payload: dict[str, Any], *, connection=None
+    ) -> None:
         """Persist an already normalized payload without parsing or collision queries."""
-        connection = get_db()
+        connection = connection if connection is not None else get_db()
         from .committed_publication import active, _projection_payload, CommittedSourceConflict
-        if active() and (not connection.in_transaction or
+        if active(connection) and (not connection.in_transaction or
                          _projection_payload.get() != (campaign_slug, tuple(sorted(payload.items())))):
             raise CommittedSourceConflict("Page projection requires the committed publication reservation.")
         existing = connection.execute(
@@ -748,6 +772,7 @@ class CampaignPageStore:
         payload["updated_at"] = self._advance_page_revision(
             campaign_slug,
             str(existing["updated_at"]) if existing is not None else None,
+            connection=connection,
         )
         created_at = str(existing["created_at"]) if existing is not None else payload["updated_at"]
 
@@ -1078,7 +1103,9 @@ class CampaignPageStore:
         include_body: bool,
         metadata: dict[str, Any],
     ) -> Page:
-        raw_link_targets = json.loads(str(row["raw_link_targets_json"] or "[]"))
+        # Existing persisted targets are lexical candidates used in the source
+        # proof. Interpret links from the same body on all public read paths.
+        raw_link_targets = extract_obsidian_targets(str(row["body_markdown"] or ""))
         body_markdown = str(row["body_markdown"] or "") if include_body else ""
         return build_page_from_content(
             source_path=f"db://{row['campaign_slug']}/{row['page_ref']}",
@@ -1118,7 +1145,7 @@ _NATIVE_PAGE_MAPPING_PROVIDERS = tuple(
         (_page_mapping_models, ("Page", "page_sort_key", "section_sort_key", "subsection_sort_key")),
         (_page_mapping_repository, ("build_page_from_content", "Page", "Path", "slugify", "title_from_slug",
                                     "extract_obsidian_targets")),
-        (_page_mapping_refresh, ("build_page_from_content", "extract_obsidian_targets", "normalize_page_ref")),
+        (_page_mapping_refresh, ("build_page_from_content", "legacy_obsidian_projection_targets", "normalize_page_ref")),
     ) for name in names
 )
 _NATIVE_PAGE_TYPE = Page
@@ -1148,6 +1175,13 @@ _NATIVE_JSON_DECODER = (tuple(_NATIVE_JSON_INITIAL_STATE.items())
                         and all(type(name) is str for name in _NATIVE_JSON_INITIAL_STATE) else None)
 _NATIVE_BUILD_PAGE = build_page_from_content
 _NATIVE_PAGE_SORT = page_sort_key
+
+
+def _copy_page(page: Page) -> Page:
+    """Detach the mutable links from a private stock, body-free page."""
+    return replace(page, aliases=page.aliases.copy(), redirect_from=page.redirect_from.copy(),
+                   raw_link_targets=page.raw_link_targets.copy(), resolved_links=page.resolved_links.copy(),
+                   backlinks=page.backlinks.copy())
 
 
 def _native_page_mapping(store):

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Mapping
 
-from .repository import build_page_from_content, extract_obsidian_targets, parse_frontmatter
+from .repository import build_page_from_content, legacy_obsidian_projection_targets, parse_frontmatter
 
 
 class StaleCampaignRefreshPlan(RuntimeError):
@@ -21,15 +21,19 @@ class CampaignRefreshTransactionError(RuntimeError):
     """Admission refusal, before this owner has any transaction to clean up."""
 
 
+class CampaignPageReferenceError(ValueError):
+    """A caller-supplied page reference cannot name a supported Markdown page."""
+
+
 def normalize_page_ref(page_ref: str) -> str:
     normalized = str(page_ref or "").strip().replace("\\", "/").strip("/")
     if not normalized:
-        raise ValueError("A relative page reference is required.")
+        raise CampaignPageReferenceError("A relative page reference is required.")
     pure_path = PurePosixPath(normalized)
     if pure_path.is_absolute() or ".." in pure_path.parts:
-        raise ValueError("Relative page references must stay within the campaign content tree.")
+        raise CampaignPageReferenceError("Relative page references must stay within the campaign content tree.")
     if pure_path.suffix and pure_path.suffix.lower() != ".md":
-        raise ValueError("Only .md pages are supported.")
+        raise CampaignPageReferenceError("Only .md pages are supported.")
     if pure_path.suffix.lower() == ".md":
         pure_path = pure_path.with_suffix("")
     return pure_path.as_posix()
@@ -47,7 +51,7 @@ def build_page_payload(campaign_slug: str, page_ref: str, *, metadata: dict[str,
     page = build_page_from_content(
         source_path=f"db://{campaign_slug}/{normalized_page_ref}",
         default_slug=normalized_page_ref, metadata=normalized_metadata,
-        body_markdown=normalized_body, raw_link_targets=extract_obsidian_targets(normalized_body),
+        body_markdown=normalized_body, raw_link_targets=legacy_obsidian_projection_targets(normalized_body),
         content_loaded=True,
     )
     searchable_text = " ".join(part for part in (

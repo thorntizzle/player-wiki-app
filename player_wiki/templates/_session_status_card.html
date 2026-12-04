@@ -5,7 +5,7 @@
 {% if active_session %}
   <p>The session is live for players and the DM.</p>
   <p class="meta">Started {{ active_session.started_at_label }}</p>
-  <p class="meta">{{ active_session.message_count }} chat entr{% if active_session.message_count != 1 %}ies{% else %}y{% endif %}</p>
+  <p class="meta">{% if session_chat_has_older %}Showing the latest {% endif %}{{ active_session.message_count }} chat entr{% if active_session.message_count != 1 %}ies{% else %}y{% endif %}</p>
 {% else %}
   <p>No active session is running right now.</p>
   {% if session_subpage == 'dm' %}

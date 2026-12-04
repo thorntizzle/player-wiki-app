@@ -582,18 +582,35 @@
           (field) => !ignored(field) && dirtyField(field),
         );
       };
+      const submitControls = "button[type=submit], button:not([type]), input[type=submit]";
+      const combatAutosubmit = "[data-combat-inline-autosubmit]";
+      const combatInlineFields = (form) => Array.from(form.querySelectorAll("input[type=number][name], input[type=checkbox][name]"));
       const syncAuthority = (region, html) => {
         const parsed = document.createElement("template");
         parsed.innerHTML = html;
+        const incomingForms = Array.from(parsed.content.querySelectorAll("form"));
         for (const form of region.querySelectorAll("form")) {
-          const incoming = Array.from(parsed.content.querySelectorAll("form")).find(
-            (candidate) => candidate.getAttribute("action") === form.getAttribute("action"),
-          );
-          const unavailable = !incoming || Array.from(incoming.querySelectorAll("button[type=submit], button:not([type]), input[type=submit]"))
-            .every((button) => button.disabled);
-          if (!unavailable) continue;
+          const sameAction = (candidate) => candidate.getAttribute("action") === form.getAttribute("action");
+          const buttons = form.querySelectorAll(submitControls);
+          let available;
+          if (!buttons.length && form.matches(combatAutosubmit)) {
+            // Movement and action toggles share a POST URL. Check the editable
+            // fields so a sibling form cannot stand in for a revoked control.
+            const fields = combatInlineFields(form);
+            available = fields.length > 0 && incomingForms.some((candidate) => {
+              if (!sameAction(candidate) || candidate.method !== form.method || !candidate.matches(combatAutosubmit)) return false;
+              const nextFields = combatInlineFields(candidate);
+              return nextFields.length === fields.length && fields.every((field) => nextFields.some((next) => (
+                next.name === field.name && next.type === field.type && !next.matches(":disabled, [readonly]")
+              )));
+            });
+          } else {
+            const incoming = incomingForms.find(sameAction);
+            available = incoming && Array.from(incoming.querySelectorAll(submitControls)).some((button) => !button.disabled);
+          }
+          if (available) continue;
           form.dataset.liveAuthorityUnavailable = "1";
-          for (const button of form.querySelectorAll("button[type=submit], button:not([type]), input[type=submit]")) button.disabled = true;
+          for (const button of buttons) button.disabled = true;
           if (!form.querySelector("[data-live-draft-authority]")) {
             const message = document.createElement("p");
             message.dataset.liveDraftAuthority = "1";
@@ -603,24 +620,31 @@
           }
         }
       };
+      const disclosureKey = (detail) => {
+        const explicit = detail.getAttribute("data-live-disclosure-key");
+        if (explicit !== null) return explicit ? `key:${explicit}` : null;
+        if (detail.id) return `id:${detail.id}`;
+        const owner = detail.closest("[data-session-article-id], [data-combatant-id]");
+        const ownerKey = owner?.dataset.sessionArticleId || owner?.dataset.combatantId || "";
+        return `summary:${ownerKey}:${owner === detail ? "article" : detail.querySelector("summary")?.textContent}`;
+      };
+      const collectDisclosures = (region, read) => {
+        const records = new Map();
+        for (const detail of region.querySelectorAll("details")) {
+          const key = disclosureKey(detail);
+          // Ambiguous keys cannot transfer state to a record on either side.
+          if (key) records.set(key, records.has(key) ? null : read(detail));
+        }
+        return records;
+      };
       const apply = (region, entry) => {
         const focus = captureFocus(root);
         const anchor = captureViewportAnchor(root, { interaction: interactionViewport });
-        const detailKey = (detail) => {
-          if (detail.id) return detail.id;
-          const owner = detail.closest("[data-session-article-id], [data-combatant-id]");
-          const ownerKey = owner?.dataset.sessionArticleId || owner?.dataset.combatantId || "";
-          return `${ownerKey}:${owner === detail ? "article" : detail.querySelector("summary")?.textContent}`;
-        };
-        const details = Array.from(region.querySelectorAll("details")).map((detail) => ({
-          key: detailKey(detail),
-          open: detail.open,
-        }));
+        const previous = collectDisclosures(region, detail => detail.open);
         const applied = entry.apply() !== false;
-        for (const detail of region.querySelectorAll("details")) {
-          const key = detailKey(detail);
-          const previous = details.find((item) => item.key === key);
-          if (previous) detail.open = previous.open;
+        for (const [key, detail] of collectDisclosures(region, detail => detail)) {
+          const open = previous.get(key);
+          if (detail && typeof open === "boolean") detail.open = open;
         }
         restoreFocus(root, focus);
         restoreViewportAnchor(root, anchor);

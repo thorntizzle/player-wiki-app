@@ -5,6 +5,120 @@ from typing import Any, Callable, Mapping, Sequence
 
 from flask import Blueprint, Flask, abort, flash, jsonify, redirect, render_template, request, url_for
 
+from .auth import clear_campaign_visibility_cache, get_auth_store, load_campaign_management_state
+from .campaign_visibility import (
+    CAMPAIGN_VISIBILITY_SCOPES,
+    CAMPAIGN_VISIBILITY_SCOPE_LABELS,
+    VISIBILITY_LABELS,
+    VISIBILITY_PRIVATE,
+    is_valid_visibility,
+    list_visibility_choices,
+    most_private_visibility,
+    normalize_visibility_choice,
+)
+from .db import get_db
+
+
+class CampaignVisibilityValidationError(ValueError):
+    pass
+
+
+class CampaignVisibilityDenied(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class CampaignVisibilitySave:
+    changed_scopes: list[str]
+    defaults: dict[str, str]
+    configured: dict[str, str]
+    include_private: bool
+    campaign: dict[str, Any] | None
+
+
+def _save_campaign_visibility(
+    campaign_slug: str,
+    actor_user_id: int,
+    values: Mapping[str, object],
+    *,
+    source: str,
+    read_campaign_receipt: Callable[[str], dict[str, Any]] | None = None,
+) -> CampaignVisibilitySave:
+    connection = get_db()
+    if connection.in_transaction:
+        raise RuntimeError("Campaign visibility save requires its own transaction.")
+    store = get_auth_store()
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        state = load_campaign_management_state(campaign_slug, actor_user_id, scope="campaign")
+        if state is None:
+            raise CampaignVisibilityDenied("You do not have permission to manage campaign visibility.")
+        actor, defaults, configured = state
+        changes = {}
+        for scope in CAMPAIGN_VISIBILITY_SCOPES:
+            if scope not in values:
+                continue
+            current = configured.get(scope, defaults[scope])
+            selected = normalize_visibility_choice(str(values[scope] or ""))
+            if not is_valid_visibility(selected):
+                label = CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope]
+                raise CampaignVisibilityValidationError(f"Choose a valid visibility for {label}.")
+            if selected == current:
+                continue
+            if not actor.is_admin and VISIBILITY_PRIVATE in (current, selected):
+                raise CampaignVisibilityValidationError("Only app admins can set or change Private visibility.")
+            changes[scope] = selected
+
+        for scope, visibility in changes.items():
+            store.upsert_campaign_visibility_setting(
+                campaign_slug, scope, visibility=visibility, updated_by_user_id=actor.id, commit=False,
+            )
+            store.insert_audit_event(
+                event_type="campaign_visibility_updated",
+                actor_user_id=actor.id,
+                campaign_slug=campaign_slug,
+                metadata={"scope": scope, "visibility": visibility, "source": source},
+                commit=False,
+            )
+        saved = CampaignVisibilitySave(
+            changed_scopes=[CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope] for scope in changes],
+            defaults=defaults,
+            configured={**configured, **changes},
+            include_private=actor.is_admin,
+            campaign=read_campaign_receipt(campaign_slug) if read_campaign_receipt is not None else None,
+        )
+    clear_campaign_visibility_cache(campaign_slug)
+    return saved
+
+
+def campaign_control_visibility_row(
+    scope: str,
+    configured: str,
+    default: str,
+    effective: str,
+    campaign_floor: str,
+    *,
+    include_private: bool,
+) -> dict[str, Any]:
+    selected = configured or default
+    return {
+        "scope": scope,
+        "label": CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope],
+        "selected_visibility": selected,
+        "selected_visibility_label": VISIBILITY_LABELS.get(selected, selected),
+        "configured_visibility": configured,
+        "configured_visibility_label": VISIBILITY_LABELS.get(configured, "") if configured else "",
+        "default_visibility": default,
+        "default_visibility_label": VISIBILITY_LABELS.get(default, default),
+        "effective_visibility": effective,
+        "effective_visibility_label": VISIBILITY_LABELS[effective],
+        "choices": (
+            [] if selected == VISIBILITY_PRIVATE and not include_private
+            else list_visibility_choices(include_private=include_private)
+        ),
+        "is_overridden_by_campaign": scope != "campaign" and effective != configured and effective == campaign_floor,
+    }
+
 
 @dataclass(frozen=True)
 class CampaignVisibilityBrowserDependencies:
@@ -13,14 +127,7 @@ class CampaignVisibilityBrowserDependencies:
     can_manage_campaign_visibility: Callable[[str], bool]
     build_campaign_visibility_control_context: Callable[[str], dict[str, object]]
     get_current_user: Callable[[], Any | None]
-    get_auth_store: Callable[[], Any]
-    get_campaign_default_scope_visibility: Callable[[str, str], str]
-    normalize_visibility_choice: Callable[[object], str]
-    is_valid_visibility: Callable[[str], bool]
-    clear_campaign_visibility_cache: Callable[[str], None]
     campaign_visibility_scopes: Sequence[str]
-    campaign_visibility_scope_labels: Mapping[str, str]
-    visibility_private: str
 
 
 @dataclass(frozen=True)
@@ -29,18 +136,12 @@ class CampaignVisibilityApiDependencies:
     get_repository: Callable[[], Any]
     get_current_user: Callable[[], Any | None]
     serialize_campaign: Callable[[Any], dict[str, Any]]
+    read_campaign_receipt: Callable[[str], dict[str, Any]]
     serialize_campaign_control_visibility_row: Callable[[str, str], dict[str, Any]]
     flask_campaign_href: Callable[[str, str], str]
     load_json_object: Callable[[], dict[str, Any]]
     json_error: Callable[..., Any]
-    get_auth_store: Callable[[], Any]
-    get_campaign_default_scope_visibility: Callable[[str, str], str]
-    normalize_visibility_choice: Callable[[object], str]
-    is_valid_visibility: Callable[[str], bool]
-    clear_campaign_visibility_cache: Callable[[str], None]
     campaign_visibility_scopes: Sequence[str]
-    campaign_visibility_scope_labels: Mapping[str, str]
-    visibility_private: str
 
 
 def register_campaign_visibility_browser_routes(
@@ -65,59 +166,26 @@ def register_campaign_visibility_browser_routes(
         if user is None:
             abort(403)
 
-        auth_store_instance = dependencies.get_auth_store()
-        changed_scopes: list[str] = []
-        for scope in dependencies.campaign_visibility_scopes:
-            current_visibility = auth_store_instance.get_campaign_visibility_setting(campaign_slug, scope)
-            default_visibility = dependencies.get_campaign_default_scope_visibility(campaign_slug, scope)
-            selected_visibility = dependencies.normalize_visibility_choice(
-                request.form.get(
-                    f"{scope}_visibility",
-                    current_visibility.visibility if current_visibility is not None else default_visibility,
-                )
+        values = {
+            scope: request.form[f"{scope}_visibility"]
+            for scope in dependencies.campaign_visibility_scopes
+            if f"{scope}_visibility" in request.form
+        }
+        try:
+            saved = _save_campaign_visibility(
+                campaign_slug, user.id, values, source="campaign_control_panel",
             )
-            if not dependencies.is_valid_visibility(selected_visibility):
-                flash(
-                    f"Choose a valid visibility for {dependencies.campaign_visibility_scope_labels[scope]}.",
-                    "error",
-                )
-                return render_template(
-                    "campaign_control_panel.html",
-                    **dependencies.build_campaign_visibility_control_context(campaign_slug),
-                ), 400
-            if selected_visibility == dependencies.visibility_private and not user.is_admin:
-                flash("Private visibility is reserved for app admins.", "error")
-                return render_template(
-                    "campaign_control_panel.html",
-                    **dependencies.build_campaign_visibility_control_context(campaign_slug),
-                ), 400
+        except CampaignVisibilityDenied:
+            abort(403)
+        except CampaignVisibilityValidationError as exc:
+            flash(str(exc), "error")
+            return render_template(
+                "campaign_control_panel.html",
+                **dependencies.build_campaign_visibility_control_context(campaign_slug),
+            ), 400
 
-            if current_visibility is not None and current_visibility.visibility == selected_visibility:
-                continue
-            if current_visibility is None and default_visibility == selected_visibility:
-                continue
-
-            auth_store_instance.upsert_campaign_visibility_setting(
-                campaign_slug,
-                scope,
-                visibility=selected_visibility,
-                updated_by_user_id=user.id,
-            )
-            auth_store_instance.write_audit_event(
-                event_type="campaign_visibility_updated",
-                actor_user_id=user.id,
-                campaign_slug=campaign_slug,
-                metadata={
-                    "scope": scope,
-                    "visibility": selected_visibility,
-                    "source": "campaign_control_panel",
-                },
-            )
-            changed_scopes.append(dependencies.campaign_visibility_scope_labels[scope])
-
-        dependencies.clear_campaign_visibility_cache(campaign_slug)
-        if changed_scopes:
-            flash(f"Updated visibility for {', '.join(changed_scopes)}.", "success")
+        if saved.changed_scopes:
+            flash(f"Updated visibility for {', '.join(saved.changed_scopes)}.", "success")
         else:
             flash("Visibility settings already matched those values.", "success")
         return redirect(url_for("campaign_control_panel_view", campaign_slug=campaign_slug))
@@ -169,7 +237,7 @@ def register_campaign_visibility_api_routes(
                 + (
                     []
                     if include_private
-                    else ["Private visibility is reserved for admins even though admins can still access everything."]
+                    else ["Only app admins can set or change Private visibility."]
                 ),
                 "links": {
                     "flask_control_url": url_for(
@@ -199,72 +267,34 @@ def register_campaign_visibility_api_routes(
                 code="validation_error",
             )
 
-        auth_store_instance = dependencies.get_auth_store()
-        changed_scopes: list[str] = []
-        for scope in dependencies.campaign_visibility_scopes:
-            current_visibility = auth_store_instance.get_campaign_visibility_setting(campaign_slug, scope)
-            default_visibility = dependencies.get_campaign_default_scope_visibility(campaign_slug, scope)
-            selected_visibility = dependencies.normalize_visibility_choice(
-                str(
-                    raw_visibility.get(
-                        scope,
-                        current_visibility.visibility if current_visibility is not None else default_visibility,
-                    )
-                    or ""
-                )
+        try:
+            saved = _save_campaign_visibility(
+                campaign_slug, user.id, raw_visibility, source="campaign_control_api",
+                read_campaign_receipt=dependencies.read_campaign_receipt,
             )
-            if not dependencies.is_valid_visibility(selected_visibility):
-                return dependencies.json_error(
-                    f"Choose a valid visibility for {dependencies.campaign_visibility_scope_labels[scope]}.",
-                    400,
-                    code="validation_error",
-                )
-            if selected_visibility == dependencies.visibility_private and not user.is_admin:
-                return dependencies.json_error(
-                    "Private visibility is reserved for app admins.",
-                    400,
-                    code="validation_error",
-                )
+        except CampaignVisibilityDenied as exc:
+            return dependencies.json_error(str(exc), 403, code="forbidden")
+        except CampaignVisibilityValidationError as exc:
+            return dependencies.json_error(str(exc), 400, code="validation_error")
 
-            if current_visibility is not None and current_visibility.visibility == selected_visibility:
-                continue
-            if current_visibility is None and default_visibility == selected_visibility:
-                continue
-
-            auth_store_instance.upsert_campaign_visibility_setting(
-                campaign_slug,
-                scope,
-                visibility=selected_visibility,
-                updated_by_user_id=user.id,
-            )
-            auth_store_instance.write_audit_event(
-                event_type="campaign_visibility_updated",
-                actor_user_id=user.id,
-                campaign_slug=campaign_slug,
-                metadata={
-                    "scope": scope,
-                    "visibility": selected_visibility,
-                    "source": "campaign_control_api",
-                },
-            )
-            changed_scopes.append(dependencies.campaign_visibility_scope_labels[scope])
-
-        dependencies.clear_campaign_visibility_cache(campaign_slug)
-        campaign = dependencies.get_repository().get_campaign(campaign_slug)
-        if campaign is None:
-            abort(404)
+        selected = {**saved.defaults, **saved.configured}
+        campaign_floor = selected["campaign"]
         return jsonify(
             {
                 "ok": True,
-                "campaign": dependencies.serialize_campaign(campaign),
+                "campaign": saved.campaign,
                 "visibility_rows": [
-                    dependencies.serialize_campaign_control_visibility_row(campaign_slug, scope)
+                    campaign_control_visibility_row(
+                        scope, saved.configured.get(scope, ""), saved.defaults[scope],
+                        most_private_visibility(campaign_floor, selected[scope]), campaign_floor,
+                        include_private=saved.include_private,
+                    )
                     for scope in dependencies.campaign_visibility_scopes
                 ],
-                "changed_scopes": changed_scopes,
+                "changed_scopes": saved.changed_scopes,
                 "message": (
-                    f"Updated visibility for {', '.join(changed_scopes)}."
-                    if changed_scopes
+                    f"Updated visibility for {', '.join(saved.changed_scopes)}."
+                    if saved.changed_scopes
                     else "Visibility settings already matched those values."
                 ),
             }

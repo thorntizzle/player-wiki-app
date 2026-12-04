@@ -187,19 +187,38 @@ PREPARED_CHARACTER_SCHEMA_SQL = "\n\n".join(
 ) + "\n"
 
 
-def install_schema(connection):
-    """Standalone installation helper; app startup uses registered migrations.
+def _split_campaign_epoch_schema():
+    """Keep the published migration-19 epoch for the directory and other readers."""
+    statements = [
+        """CREATE TABLE IF NOT EXISTS prepared_character_mechanics_epochs (
+            campaign_slug TEXT PRIMARY KEY NOT NULL,
+            token TEXT NOT NULL CHECK(length(token)=64)
+        )""",
+        """INSERT OR IGNORE INTO prepared_character_mechanics_epochs (campaign_slug,token)
+            SELECT campaign_slug,token FROM prepared_character_campaign_epochs""",
+    ]
+    objects = tuple(table for table in CAMPAIGN_INPUT_TABLES if table.startswith("committed_source_"))
+    campaign_tables = ("campaign_pages", "player_wiki_reconciliation_operations",
+                       "player_wiki_deletion_operations")
+    for table in (*objects, *campaign_tables, "character_operation_holds"):
+        for action, scopes in (("INSERT", ("NEW",)), ("UPDATE", ("OLD", "NEW")), ("DELETE", ("OLD",))):
+            body = []
+            for scope in scopes:
+                if table in objects or table in campaign_tables:
+                    condition = f"{scope}.object_kind<>'character'" if table in objects else "true"
+                    body.append(f"""INSERT INTO prepared_character_mechanics_epochs (campaign_slug,token)
+                        SELECT {scope}.campaign_slug,lower(hex(randomblob(32))) WHERE {condition}
+                        ON CONFLICT(campaign_slug) DO UPDATE SET token=excluded.token;""")
+                if table in objects or table == "character_operation_holds":
+                    character = (f"{scope}.object_ref" if table in objects else f"{scope}.character_slug")
+                    condition = f"{scope}.object_kind='character'" if table in objects else "true"
+                    body.append(f"""INSERT INTO prepared_character_baseline_epochs
+                            (campaign_slug,character_slug,token)
+                        SELECT {scope}.campaign_slug,{character},lower(hex(randomblob(32))) WHERE {condition}
+                        ON CONFLICT(campaign_slug,character_slug) DO UPDATE SET token=excluded.token;""")
+            statements.append(f"""CREATE TRIGGER IF NOT EXISTS prepared_mechanics_{table}_{action.lower()}
+                AFTER {action} ON {table} BEGIN {chr(10).join(body)} END""")
+    return ";\n\n".join(statements) + ";\n"
 
-    The prior normal migrations must have supplied every required source table.
-    This helper owns one transaction, never a GET or a migration transaction.
-    Repeating installation preserves epochs.
-    """
-    with owned_write(connection):
-        from .migrations import SYSTEMS_REVISION_TABLES
 
-        present = {row[0] for row in connection.execute(
-            "SELECT name FROM main.sqlite_schema WHERE type='table'").fetchall()}
-        if not set((*REQUIRED_TABLES, *SYSTEMS_REVISION_TABLES)) <= present:
-            raise RuntimeError("Prepared storage requires the current migrated source schema.")
-        for statement in schema_statements():
-            connection.execute(statement)
+PREPARED_MECHANICS_EPOCH_SCHEMA_SQL = _split_campaign_epoch_schema()

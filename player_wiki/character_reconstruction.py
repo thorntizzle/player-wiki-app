@@ -197,9 +197,10 @@ def reconstruction_context(definition, service, pages, values=None, *, state=Non
             field["options"] = [{"label": "Unresolved retained expertise — no dependent grant issued",
                                   "value": "__unresolved_" + field["name"] + "__"}, *field["options"]]
     from .character_reconstruction_proficiencies import current_owners, choice_fields, weapon_mapping_fields
-    item_catalog = builder._effective_item_catalog_for_definition(
-        definition, systems_service=service, campaign_page_records=pages)
-    fields += choice_fields(definition, current_owners(definition, service), dict(values or {}), item_catalog=item_catalog, service=service)
+    from .character_read_foundation import reconstruction_artisan_arguments
+    catalog = reconstruction_artisan_arguments(
+        definition, service, pages, builder._effective_item_catalog_for_definition)
+    fields += choice_fields(definition, current_owners(definition, service), dict(values or {}), service=service, **catalog)
     fields += weapon_mapping_fields(definition, cls, dict(values or {}))
     from .character_reconstruction_instruments import choice_context
     instrument_fields, instrument_catalog = choice_context(

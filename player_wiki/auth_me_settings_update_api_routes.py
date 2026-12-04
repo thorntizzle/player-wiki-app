@@ -74,26 +74,13 @@ def register_auth_me_settings_update_api_route(
                     code="validation_error",
                 )
 
-        store = dependencies.get_auth_store()
-        current_preferences = store.get_user_preferences(user.id)
-        normalized_theme_key = current_preferences.theme_key
-        normalized_chat_order = current_preferences.session_chat_order
-
-        if has_theme_update:
-            normalized_theme_key = dependencies.get_theme_preset(
-                requested_theme_key
-            ).key
-            if normalized_theme_key != current_preferences.theme_key:
-                store.set_user_theme_key(user.id, normalized_theme_key)
-
-        if has_chat_order_update:
-            normalized_chat_order = dependencies.normalize_session_chat_order(
-                requested_chat_order
-            )
-            if normalized_chat_order != current_preferences.session_chat_order:
-                store.set_user_session_chat_order(user.id, normalized_chat_order)
-
-        updated_preferences = store.get_user_preferences(user.id)
+        updated_preferences = dependencies.get_auth_store().update_user_display_preferences(
+            user.id,
+            theme_key=dependencies.get_theme_preset(requested_theme_key).key if has_theme_update else None,
+            session_chat_order=(
+                dependencies.normalize_session_chat_order(requested_chat_order) if has_chat_order_update else None
+            ),
+        )
 
         return jsonify(
             {

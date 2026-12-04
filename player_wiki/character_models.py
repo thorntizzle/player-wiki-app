@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+import yaml
+
 from .system_policy import DND_5E_SYSTEM_CODE, is_xianxia_system, normalize_system_code
 from .xianxia_character_model import normalize_xianxia_definition_payload
 
@@ -150,6 +152,50 @@ class CharacterImportMetadata:
             import_status=str(payload.get("import_status", "")),
             warnings=list(payload.get("warnings") or []),
         )
+
+
+_IMPORT_OWNER_KEYS = frozenset({"campaign_slug", "character_slug"})
+
+
+def load_character_import_sidecar(value: bytes) -> dict[str, Any] | None:
+    """Decode legacy/admission input with a single explicit ownership pair."""
+    try:
+        loader = yaml.SafeLoader(value.decode("utf-8"))
+        try:
+            root = loader.get_single_node()
+            if not isinstance(root, yaml.MappingNode):
+                return None
+            owners = [key.value for key, _ in root.value
+                      if isinstance(key, yaml.ScalarNode) and key.tag == "tag:yaml.org,2002:str"
+                      and key.value in _IMPORT_OWNER_KEYS]
+            if len(owners) != len(_IMPORT_OWNER_KEYS) or set(owners) != _IMPORT_OWNER_KEYS:
+                return None
+            loader.flatten_mapping(root)
+            # A merge can carry other metadata. It cannot add an owner.
+            all_owner_keys = [key for key, _ in root.value
+                              if isinstance(key, yaml.ScalarNode) and key.value in _IMPORT_OWNER_KEYS]
+            if len(all_owner_keys) != len(owners):
+                return None
+            return loader.construct_document(root)
+        finally:
+            loader.dispose()
+    except (UnicodeError, yaml.YAMLError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+def character_import_identity_matches(
+    imported: CharacterImportMetadata | dict[str, Any],
+    campaign_slug: str,
+    character_slug: str,
+) -> bool:
+    """Check raw source ownership without filling missing identities."""
+    if isinstance(imported, CharacterImportMetadata):
+        owner = imported.campaign_slug, imported.character_slug
+    elif isinstance(imported, dict):
+        owner = imported.get("campaign_slug"), imported.get("character_slug")
+    else:
+        return False
+    return owner == (campaign_slug, character_slug)
 
 
 @dataclass(slots=True)

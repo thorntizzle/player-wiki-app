@@ -323,10 +323,13 @@ def publish_session_article(
         asset_relative_path: str | None = None
         prepared_image: PreparedManagedImage | None = None
         if article_image is not None:
-            image_filename, image_data = prepare_published_article_image(
-                filename=article_image.filename,
-                data_blob=article_image.data_blob,
-            )
+            try:
+                image_filename, image_data = prepare_published_article_image(
+                    filename=article_image.filename,
+                    data_blob=article_image.data_blob,
+                )
+            except ValueError as exc:
+                raise SessionArticlePublishError(str(exc)) from exc
             asset_relative_path, asset_path = allocate_managed_wiki_image_path(
                 campaign.assets_dir, Path(image_filename).suffix
             )

@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 import time
 from typing import Any, Callable, Mapping, Sequence
 import yaml
@@ -29,6 +30,7 @@ from .character_update_planner import (
     SemanticCategory,
     StateImpact,
 )
+from .character_review_receipts import find_character_review_receipts
 from .db import get_db
 
 
@@ -518,6 +520,12 @@ def _validated_desired_state(recompute: CharacterUpdateRecompute) -> dict[str, A
             actual = row.get("current") if family == "resources" else row.get("quantity")
             if isinstance(actual, bool) or not isinstance(actual, int) or actual != expected[identity]:
                 raise ValueError("Character update state reconciliation changed reviewed values.")
+    if expected_by_family["inventory"]:
+        from .character_equipment_activation import activation_marker_matches_inventory_additions
+        if not activation_marker_matches_inventory_additions(baseline, desired, expected_by_family["inventory"]):
+            raise ValueError("Character update state reconciliation changed unreviewed equipment activation identities.")
+        baseline_other.pop("equipment_activation", None)
+        desired_other.pop("equipment_activation", None)
     if not _same(baseline_other, desired_other):
         raise ValueError("Character update state reconciliation changed opaque state.")
     return desired
@@ -608,6 +616,11 @@ class CharacterUpdateApplyEngine:
 
         reviewed_source_proof = None
         try:
+            review_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            # A verified, already-used token cannot benefit from another proof.
+            # The later receipt check still guards fresh work before publication.
+            if self._has_exact_used_receipt(review_digest, reviewed):
+                raise CharacterUpdateStaleError("Reviewed update was already used.")
             current = recompute(reviewed.operations)
             if PlanStatus(current.plan.status) is not PlanStatus.READY:
                 raise CharacterUpdateStaleError("Reviewed plan is no longer ready.")
@@ -620,7 +633,6 @@ class CharacterUpdateApplyEngine:
                 raise CharacterUpdateStaleError("Reviewed inputs changed.")
             desired_definition, desired_state = self._validated_candidate(current, actor_user_id=actor_user_id)
             from .committed_publication import active
-            review_digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
             if self._audit_rows(review_digest):
                 raise CharacterUpdateStaleError("Reviewed update was already used.")
             reviewed_source_proof = (
@@ -804,19 +816,39 @@ class CharacterUpdateApplyEngine:
         _claims_payload(claims)
         return _CurrentEvidence(claims, exact_state)
 
+    def _has_exact_used_receipt(self, review_digest: str, reviewed: CharacterUpdateReviewClaims) -> bool:
+        """Recognize only one exact local receipt before rebuilding the proof."""
+        from .auth_store import serialize_audit_metadata
+
+        try:
+            rows = self._audit_rows(review_digest)
+            if len(rows) != 1:
+                return False
+            row = rows[0]
+            if (row["actor_user_id"] != reviewed.actor_user_id
+                    or row["campaign_slug"] != reviewed.campaign_slug
+                    or row["character_slug"] != reviewed.character_slug):
+                return False
+            raw = row["metadata_json"]
+            metadata = json.loads(raw)
+            return (
+                type(metadata) is dict
+                and metadata.get("source") == "character_update_preview"
+                and metadata.get("review_digest") == review_digest
+                and metadata.get("candidate_digest") == reviewed.candidate_digest
+                and type(metadata.get("planner_version")) is int
+                and metadata["planner_version"] == reviewed.planner_version
+                and metadata.get("state_impact") == reviewed.state_impact
+                and type(metadata.get("operation_count")) is int
+                and metadata["operation_count"] == len(reviewed.operations)
+                and raw == serialize_audit_metadata(metadata, event_type="character_update_applied")
+            )
+        except (SQLiteError, TypeError, ValueError, RecursionError):
+            return False
+
     @staticmethod
     def _audit_rows(review_digest: str) -> list[object]:
-        rows = get_db().execute(
-            """
-            SELECT actor_user_id, campaign_slug, character_slug, metadata_json
-            FROM auth_audit_log
-            WHERE event_type = 'character_update_applied'
-              AND metadata_json LIKE ?
-            ORDER BY id ASC
-            """,
-            (f'%"review_digest": "{review_digest}"%',),
-        ).fetchall()
-        return list(rows)
+        return find_character_review_receipts(get_db(), review_digest)
 
     def _readback_matches(
         self,

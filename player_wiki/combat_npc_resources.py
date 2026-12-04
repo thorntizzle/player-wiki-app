@@ -109,14 +109,6 @@ def build_npc_resource_seeds_from_systems_entry(
     )
 
 
-def build_npc_resource_seeds_from_text_lines(
-    lines: Iterable[str],
-    *,
-    source_label: str,
-) -> tuple[list[NpcResourceCounterSeed], list[NpcResourceNoteSeed]]:
-    return _build_npc_resource_seeds(lines, source_label=source_label)
-
-
 def _build_npc_resource_seeds(
     lines: Iterable[str],
     *,

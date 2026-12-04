@@ -1,32 +1,82 @@
 from __future__ import annotations
 
-from .character_catalog_operations import (catalog_snapshot, catalog_index, catalog_aux,
-    catalog_rows, catalog_field, catalog_record, catalog_is_record)
-
 import re
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Callable
 
-from .character_campaign_options import collect_campaign_option_spell_grants
-from .character_builder_constants import *  # noqa: F403
+from .character_builder_choices import (
+    _coerce_ability_scores,
+    _feat_field_name,
+    _resolve_builder_choices,
+    CharacterBuildError,
+)
+from .character_builder_constants import (
+    ABILITY_LABELS,
+    DEFAULT_ABILITY_SCORE,
+    SPELL_ACCESS_RESET_LABELS,
+    SPELL_ACCESS_TYPE_AT_WILL,
+    SPELL_ACCESS_TYPE_FREE_CAST,
+    SUPPORTED_FREE_CAST_FEAT_SPELLS,
+    SYSTEMS_OPTION_PREFIX,
+)
+from .character_builder_equipment import (
+    _ability_modifier,
+    _dedupe_preserve_order,
+    _humanize_words,
+    _MERGE_NAME_ALIASES,
+    _merge_name_candidates,
+    _normalize_explicit_link_identity,
+    _normalize_page_ref_payload,
+    _systems_ref_from_entry,
+)
 from .character_builder_foundation import (
     _choice_option,
+    _clean_embedded_text,
     _entry_campaign_option,
     _entry_option_slug,
     _entry_option_source_id,
     _entry_page_ref,
     _spellcasting_mode_for_class,
 )
-from .character_models import CharacterDefinition
-from .character_profile import ensure_profile_class_rows
-from .character_spell_grants import GrantContractError, canonical_digest, has_native_grants, publication_identity
+from .character_builder_selected_choices import _selected_campaign_option_payloads
+from .character_builder_spell_rules import (
+    _load_phb_level_one_spell_lists,
+    _prepared_spell_count_for_level,
+    _prepared_spell_formula_ability_key,
+    _spell_list_class_name_for_class,
+    _spell_progression_value,
+    _spell_slot_progression_for_class_level,
+)
+from .character_campaign_options import collect_campaign_option_spell_grants
+from .character_catalog_operations import (
+    catalog_aux,
+    catalog_field,
+    catalog_index,
+    catalog_record,
+    catalog_rows,
+    catalog_snapshot,
+)
 from .character_source_matrix import PHB_SOURCE_ID
+from .character_models import CharacterDefinition
+from .character_spell_grants import (
+    canonical_digest,
+    GrantContractError,
+    has_native_grants,
+    publication_identity,
+)
 from .item_spell_support import parse_item_spell_support
-from .repository import normalize_lookup, slugify
+from .repository import (
+    normalize_lookup,
+    slugify,
+)
 from .systems_models import SystemsEntryRecord
 
 __all__ = [
+    '_build_spell_options_for_class_level',
+    '_spell_entry_matches_class_list',
+    '_build_spell_options_for_class_levels',
+    '_dedupe_campaign_spell_sources',
     "_assign_spell_payload_class_rows",
     "_derive_spell_source_rows",
     "_feat_spell_choice_field_name",
@@ -182,70 +232,132 @@ __all__ = [
 ]
 
 
-def _builder_dependency(name: str):
-    from . import character_builder as character_builder_module
+def _build_spell_options_for_class_level(
+    class_name: str,
+    level_key: str,
+    spell_catalog: dict[str, Any],
+    *,
+    selected_class: SystemsEntryRecord | None = None,
+    selected_subclass: SystemsEntryRecord | None = None,
+    row_level: int = 0,
+    feature_entries: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    try:
+        spell_level = int(str(level_key or "0").strip())
+    except ValueError:
+        spell_level = 0
+    effective_row_level = max(int(row_level or 0), spell_level if spell_level > 0 else 0)
+    spell_list_class_name = _spell_list_class_name_for_class(
+        class_name,
+        selected_class=selected_class,
+        selected_subclass=selected_subclass,
+        row_level=effective_row_level,
+    )
+    field = lambda entry, name: catalog_field(spell_catalog, entry, name)
+    titles: list[str] = []
+    if selected_class is not None:
+        titles.extend(
+            field(entry, "title")
+            for entry in catalog_rows(spell_catalog)
+            if int((field(entry, "metadata") or {}).get("level") if (field(entry, "metadata") or {}).get("level") is not None else -1) == spell_level
+            and _spell_entry_matches_class_list(
+                entry,
+                selected_class,
+                class_list_name=spell_list_class_name,
+                _field=field,
+            )
+        )
+    if not titles:
+        titles.extend(
+            dict(dict(catalog_aux(spell_catalog, "phb_level_one_lists") or {}).get(spell_list_class_name or class_name) or {}).get(
+                str(level_key)
+            )
+            or []
+        )
+    titles.extend(
+        _expanded_spell_titles_for_level(
+            selected_class=selected_class,
+            selected_subclass=selected_subclass,
+            spell_catalog=spell_catalog,
+            spell_level=spell_level,
+            feature_entries=feature_entries,
+        )
+    )
+    return _build_spell_options_from_titles(titles, spell_catalog)
 
-    return getattr(character_builder_module, name)
 
-def _ability_modifier(*args: Any, **kwargs: Any):
-    return _builder_dependency("_ability_modifier")(*args, **kwargs)
+def _spell_entry_matches_class_list(
+    spell_entry: SystemsEntryRecord,
+    selected_class: SystemsEntryRecord,
+    *,
+    class_list_name: str = "",
+    _field=getattr,
+) -> bool:
+    class_lists = dict((_field(spell_entry, "metadata") or {}).get("class_lists") or {})
+    selected_source_id = str(selected_class.source_id or "").strip().upper()
+    selected_title = normalize_lookup(class_list_name or selected_class.title)
+    if selected_source_id:
+        source_titles = [
+            normalize_lookup(title)
+            for title in list(class_lists.get(selected_source_id) or [])
+            if str(title).strip()
+        ]
+        if selected_title and selected_title in source_titles:
+            return True
+    for titles in class_lists.values():
+        normalized_titles = [normalize_lookup(title) for title in list(titles or []) if str(title).strip()]
+        if selected_title and selected_title in normalized_titles:
+            return True
+    return False
 
-def _build_spell_options_for_class_level(*args: Any, **kwargs: Any):
-    return _builder_dependency("_build_spell_options_for_class_level")(*args, **kwargs)
 
-def _build_spell_options_for_class_levels(*args: Any, **kwargs: Any):
-    return _builder_dependency("_build_spell_options_for_class_levels")(*args, **kwargs)
+def _build_spell_options_for_class_levels(
+    class_name: str,
+    level_keys: range | list[int],
+    spell_catalog: dict[str, Any],
+    *,
+    selected_class: SystemsEntryRecord | None = None,
+    selected_subclass: SystemsEntryRecord | None = None,
+    row_level: int = 0,
+    feature_entries: list[dict[str, Any]] | None = None,
+) -> list[dict[str, str]]:
+    options: list[dict[str, str]] = []
+    seen_values: set[str] = set()
+    for level_key in level_keys:
+        for option in _build_spell_options_for_class_level(
+            class_name,
+            str(level_key),
+            spell_catalog,
+            selected_class=selected_class,
+            selected_subclass=selected_subclass,
+            row_level=row_level,
+            feature_entries=feature_entries,
+        ):
+            value = str(option.get("value") or "").strip()
+            if not value or value in seen_values:
+                continue
+            seen_values.add(value)
+            options.append(dict(option))
+    return options
 
-def _clean_embedded_text(*args: Any, **kwargs: Any):
-    return _builder_dependency("_clean_embedded_text")(*args, **kwargs)
 
-def _coerce_ability_scores(*args: Any, **kwargs: Any):
-    return _builder_dependency("_coerce_ability_scores")(*args, **kwargs)
+def _dedupe_campaign_spell_sources(sources: list[Any]) -> list[dict[str, Any]]:
+    deduped: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, bool, bool]] = set()
+    for source in list(sources or []):
+        payload = dict(source or {})
+        marker = (
+            str(payload.get("source_ref") or "").strip(),
+            str(payload.get("mark") or "").strip(),
+            bool(payload.get("always_prepared")),
+            bool(payload.get("ritual")),
+        )
+        if marker in seen:
+            continue
+        seen.add(marker)
+        deduped.append(payload)
+    return deduped
 
-def _dedupe_campaign_spell_sources(*args: Any, **kwargs: Any):
-    return _builder_dependency("_dedupe_campaign_spell_sources")(*args, **kwargs)
-
-def _dedupe_preserve_order(*args: Any, **kwargs: Any):
-    return _builder_dependency("_dedupe_preserve_order")(*args, **kwargs)
-
-def _feat_field_name(*args: Any, **kwargs: Any):
-    return _builder_dependency("_feat_field_name")(*args, **kwargs)
-
-def _humanize_words(*args: Any, **kwargs: Any):
-    return _builder_dependency("_humanize_words")(*args, **kwargs)
-
-def _load_phb_level_one_spell_lists(*args: Any, **kwargs: Any):
-    return _builder_dependency("_load_phb_level_one_spell_lists")(*args, **kwargs)
-
-def _normalize_explicit_link_identity(*args: Any, **kwargs: Any):
-    return _builder_dependency("_normalize_explicit_link_identity")(*args, **kwargs)
-
-def _normalize_page_ref_payload(*args: Any, **kwargs: Any):
-    return _builder_dependency("_normalize_page_ref_payload")(*args, **kwargs)
-
-def _prepared_spell_count_for_level(*args: Any, **kwargs: Any):
-    return _builder_dependency("_prepared_spell_count_for_level")(*args, **kwargs)
-
-def _prepared_spell_formula_ability_key(*args: Any, **kwargs: Any):
-    return _builder_dependency("_prepared_spell_formula_ability_key")(*args, **kwargs)
-
-def _resolve_builder_choices(*args: Any, **kwargs: Any):
-    return _builder_dependency("_resolve_builder_choices")(*args, **kwargs)
-
-def _selected_campaign_option_payloads(*args: Any, **kwargs: Any):
-    return _builder_dependency("_selected_campaign_option_payloads")(*args, **kwargs)
-
-def _spell_list_class_name_for_class(*args: Any, **kwargs: Any):
-    return _builder_dependency("_spell_list_class_name_for_class")(*args, **kwargs)
-
-def _spell_progression_value(*args: Any, **kwargs: Any):
-    return _builder_dependency("_spell_progression_value")(*args, **kwargs)
-
-def _spell_slot_progression_for_class_level(*args: Any, **kwargs: Any):
-    return _builder_dependency("_spell_slot_progression_for_class_level")(*args, **kwargs)
-
-def _systems_ref_from_entry(*args: Any, **kwargs: Any):
-    return _builder_dependency("_systems_ref_from_entry")(*args, **kwargs)
 
 def _assign_spell_payload_class_rows(
     spell_payloads: list[dict[str, Any]],
@@ -892,9 +1004,8 @@ def _build_spell_choice_fields(
         )
         fields.extend(spell_support_fields)
         fields.extend(campaign_spell_manager_fields)
-        level_one_options = [
-            option
-            for option in _build_spell_options_for_class_level(
+        candidates = (
+            _build_spell_options_for_class_level(
                 class_name,
                 "1",
                 spell_catalog,
@@ -903,6 +1014,11 @@ def _build_spell_choice_fields(
                 row_level=1,
                 feature_entries=feature_entries,
             )
+            if slot_progression else []
+        )
+        level_one_options = [
+            option
+            for option in candidates
             if str(option.get("value") or "").strip()
             not in (
                 automatic_known_lookup_keys
@@ -1749,7 +1865,10 @@ def _build_level_up_spell_payloads(
             require_qualified_pool=has_native_grants(current_definition),
         )
         if existing_prepared is None:
-            raise ValueError("Refresh the qualified Wizard preparation ledger before advancing.")
+            raise CharacterBuildError(
+                "The current source could not verify the Wizard's prior preparation. "
+                "Review the Character's spell sources before advancing."
+            )
         new_spellbook_values = list(selected_choices.get("levelup_wizard_spellbook", []))
         new_prepared_values = set(selected_choices.get("levelup_wizard_prepared", []))
         for selected_value in new_spellbook_values:
@@ -6520,40 +6639,6 @@ def _merge_spell_mark(existing_mark: str, new_mark: str) -> str:
             if part and part not in marks:
                 marks.append(part)
     return " + ".join(marks)
-
-
-_MERGE_NAME_ALIASES = {
-    "chain mail": "chain mail armor",
-    "chain mail armor": "chain mail armor",
-    "crossbow, light": "light crossbow",
-    "light crossbow": "light crossbow",
-    "crossbow bolts": "crossbow bolts (20)",
-    "crossbow bolts (20)": "crossbow bolts (20)",
-    "rope, hempen (50 feet)": "hempen rope (50 feet)",
-    "hempen rope (50 feet)": "hempen rope (50 feet)",
-    "rations": "rations (1 day)",
-    "rations (1 day)": "rations (1 day)",
-}
-
-
-def _merge_name_candidates(name: Any) -> list[str]:
-    cleaned_name = str(name or "").strip()
-    if not cleaned_name:
-        return []
-    candidates = [cleaned_name]
-    if "," in cleaned_name:
-        parts = [part.strip() for part in cleaned_name.split(",", 1)]
-        if len(parts) == 2 and all(parts):
-            candidates.append(f"{parts[1]} {parts[0]}")
-    alias_variants = [_MERGE_NAME_ALIASES.get(candidate.lower(), "") for candidate in list(candidates)]
-    candidates.extend(alias for alias in alias_variants if alias)
-
-    normalized_candidates: list[str] = []
-    for candidate in candidates:
-        normalized = normalize_lookup(candidate)
-        if normalized and normalized not in normalized_candidates:
-            normalized_candidates.append(normalized)
-    return normalized_candidates
 
 
 def _normalize_spell_payloads(

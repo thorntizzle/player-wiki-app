@@ -11,11 +11,15 @@ Last updated: 2026-09-28
 - DM Content is a campaign page with default `dm` visibility.
 - Current lanes are `Statblocks`, `Player Wiki`, `Systems`, `Staged Articles`, and `Conditions`.
 - The compatibility `/dm-content` entry still defaults to the statblock lane.
+- Navigation badges count inactive statblocks, Conditions and Staged Articles
+  without loading their Markdown. The active lane reads its own detail rows,
+  and the staged list supplies its own badge count. Player Wiki removal checks
+  use Session article provenance without article bodies.
 - Flask covers ordinary statblock/condition management, staged-article prep, Player Wiki create/search/load/edit/archive/checked-delete, image asset upload, and Systems management lane behavior. DM Content remains the product surface and route-policy/manifest domain for Player Wiki management, while the publishing transport owns its six edit, session-article prefill, create, update, unpublish/archive, and checked-delete handlers. DM Content likewise remains the product and policy domain for statblocks and custom conditions, while `player_wiki/dm_content_routes.py` owns their six upload/create, update, and delete mutation controllers.
 
 ## Lane Contracts
 
-- Statblocks accepts UTF-8 `.md` or `.markdown` uploads and can edit stored source Markdown body/subsection labels. The parser uses frontmatter `title`/`name`, then first non-generic heading, then `Name:`, then filename. The DM Content service and store persist statblock bodies and parsed fields in SQLite only; these routes do not retain the upload or create mirrored Markdown.
+- Statblocks accepts UTF-8 `.md` or `.markdown` uploads and can edit stored source Markdown body/subsection labels. The parser uses frontmatter `title`/`name`, then first non-generic heading, then `Name:`, then filename. The DM Content service and store persist statblock bodies and parsed fields in SQLite only; these routes do not retain the upload or create mirrored Markdown. A subsection change preserves the saved statblock text and parsed values. Replacing the submitted Markdown recalculates combat values from that text and any supplied frontmatter. A stale browser form asks the manager to reload the saved statblock before editing.
 - Player Wiki preserves unknown frontmatter and blocks unsafe hard delete
   through the shared removal-safety rules. Browser create, update, and
   unpublish route sanitized mirrored-Markdown, optional changed-image, SQLite
@@ -91,6 +95,15 @@ Last updated: 2026-09-28
   content, or database write.
 - Player Wiki creation with a nonblank `source_session_article_id` requires Session-manager authority before the source is looked up or any mutation-side-effect code runs. Unauthorized valid and nonexistent source IDs both return the same 403; blank or absent source IDs do not add the Session-manager requirement.
 - Systems separates Source Enablement, Entry Overrides, Custom Entries, Shared Source Imports, and Import-Run History.
+- Staged Articles and Session DM use the same article lookup controller.
+  Changing the query clears and disables the old choice immediately. Only the
+  current request can fill the select. Draft title, body and uploads stay in
+  their own form controls.
+- Staged Articles and Session DM share the staged-article file picker for
+  upload and replacement-image fields. Enter or Space opens the chooser.
+  Dropping files selects the first file and updates its field label. DM
+  Content binds the rendered page once. Session binds newly loaded regions
+  and refreshes the label after a successful Article store form reset.
 - Staged Articles writes directly into the Session DM staged article queue. Editing an unrevealed article requires its original conflict baseline and commits text, image, and metadata together; stale/revealed/deleted edits are refused without replacing the draft. File inputs require reselection after a refusal. Reveal timing and revealed-article management remain on Session DM.
 - Each staged article has a named Delete confirmation showing its title and ID.
   It explains that deletion removes the prep-queue article and stored image
@@ -101,10 +114,19 @@ Last updated: 2026-09-28
   a stale, malformed, missing, revealed, or deleted article refuses without
   deletion or revision change and asks the manager to refresh and compare.
 - Conditions creates, edits, and deletes SQLite-backed custom combat condition definitions, which augment the built-in DND-5E condition list by name. The six statblock/condition mutation routes retain their supported bare Flask endpoint identifiers through an explicit compatibility registration layer, with exactly one registered rule per method/path.
+  Creating or updating a custom condition reads only the campaign's existing Condition IDs and names
+  for the uniqueness check inside the same write transaction. Case, punctuation and spaces use the
+  existing normalized comparison. An API edit that omits a field keeps the value read inside
+  that transaction. Existing catalog rows stay readable, and managers can rename them to an
+  available name or delete them.
+  Browser edits carry the saved Condition version and check it inside the same
+  transaction. A stale edit returns a private 409 with a separate copy of
+  the draft so the manager can compare it with the saved Condition before
+  copying in changes.
 
 ## Cross-Surface Handoffs
 
-- Statblocks populate the DM-side combat NPC picker. Seeding copies the creation-time combat values, resource counters, and statblock source identity into the new combatant; later source edits do not rewrite that snapshot or bump the Combat revision. DM Combat detail reads the current source record dynamically, and a deleted source leaves the copied combatant state intact with the existing unavailable-source fallback.
+- Statblocks populate the DM-side combat NPC picker. Seeding copies the creation-time combat values, resource counters, and statblock source identity into the new combatant. Later source edits leave that snapshot and the Combat revision intact. Play Combat links to the current statblock in Play NPCs and offers Browse NPCs if the statblock is deleted. DM Combat detail resolves the current source and has its own unavailable-source fallback.
 - Custom conditions are name-only suggestions in the Combat picker. Active Combat conditions do not retain a definition identity, so renaming or deleting a definition changes future picker options without rewriting existing active-condition rows or bumping the Combat revision.
 - Staged articles can be edited before reveal or conversion and can open in the Player Wiki editor as unpublished prefills. Direct Session one-shot conversion remains an explicit publishing action with its own reveal timing.
 - New Player Wiki image uploads and copied session-article images use unique immutable campaign asset refs under `wiki-managed/v1/`; previously published `wiki-pages/` refs remain readable under their legacy access rule.

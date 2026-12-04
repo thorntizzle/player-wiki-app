@@ -8,10 +8,12 @@ from copy import deepcopy
 import hashlib
 import json
 import re
+import sys
 from threading import Event, RLock
+from types import ModuleType
 from typing import Any
-from .character_page_companion import blocks_page_companion_heuristics
 
+from .character_adjustments import effective_recoverable_max_hp
 from .divine_avatar_forms import (
     active_divine_avatar_transient_effects,
     present_divine_avatar_forms_state,
@@ -41,6 +43,7 @@ from .character_source_authority import build_source_authority
 from .character_builder_catalogs import (
     _bind_revision_key,
     _cache_key_is_current,
+    _build_authoring_equipment_catalog,
     _build_item_catalog,
     _build_scoped_item_catalog,
     _build_scoped_spell_catalog,
@@ -87,6 +90,9 @@ _PROJECTION_FAILURE_MODULES = frozenset({
     "character_builder_derivation", "character_builder_progression",
     "character_builder_catalogs", "character_builder_equipment",
     "character_builder_features", "character_builder_spells",
+    "character_builder_choices", "character_builder_foundation",
+    "character_builder_progression_state", "character_builder_spell_preparation",
+    "character_builder_spell_rules",
     "character_ability_inputs", "character_source_authority",
     "character_hit_dice", "character_spell_slots", "character_models",
     "character_hp_recipe", "systems_service", "systems_store",
@@ -290,27 +296,16 @@ _NORMALIZED_DEFINITION_FULL_CACHE: OrderedDict[tuple[Any, ...], str] = OrderedDi
 _NORMALIZED_DEFINITION_SCOPED_CACHE: OrderedDict[tuple[Any, ...], str] = OrderedDict()
 _NORMALIZED_DEFINITION_FLIGHTS: dict[tuple[Any, ...], "_NormalizedDefinitionFlight"] = {}
 _NORMALIZED_DEFINITION_CACHE_LOCK = RLock()
-_NORMALIZED_DEFINITION_CACHE_GENERATION = 0
 NORMALIZATION_SYSTEMS_ENTRY_TYPES = tuple(
     sorted(set(BUILDER_STATIC_ENTRY_TYPES) | set(BUILDER_PROGRESS_ENTRY_TYPES))
 )
 
 
 class _NormalizedDefinitionFlight:
-    def __init__(self, generation: int) -> None:
-        self.generation = generation
+    def __init__(self) -> None:
         self.event = Event()
         self.payload_json = ""
         self.error: BaseException | None = None
-
-
-def _clear_normalized_definition_cache() -> None:
-    global _NORMALIZED_DEFINITION_CACHE_GENERATION
-    with _NORMALIZED_DEFINITION_CACHE_LOCK:
-        _NORMALIZED_DEFINITION_CACHE_GENERATION += 1
-        _NORMALIZED_DEFINITION_FULL_CACHE.clear()
-        _NORMALIZED_DEFINITION_SCOPED_CACHE.clear()
-        _NORMALIZED_DEFINITION_FLIGHTS.clear()
 
 
 def _character_definition_digest(definition: CharacterDefinition) -> str:
@@ -408,7 +403,7 @@ def _normalized_definition_from_cache(
             flight = _NORMALIZED_DEFINITION_FLIGHTS.get(cache_key)
             is_builder = flight is None
             if flight is None:
-                flight = _NormalizedDefinitionFlight(_NORMALIZED_DEFINITION_CACHE_GENERATION)
+                flight = _NormalizedDefinitionFlight()
                 _NORMALIZED_DEFINITION_FLIGHTS[cache_key] = flight
 
     if payload_json is not None:
@@ -444,7 +439,6 @@ def _normalized_definition_from_cache(
         flight.payload_json = payload_json
         if (
             _NORMALIZED_DEFINITION_FLIGHTS.get(cache_key) is flight
-            and flight.generation == _NORMALIZED_DEFINITION_CACHE_GENERATION
             and current
         ):
             cache[cache_key] = payload_json
@@ -470,6 +464,7 @@ def build_effective_character_values(
     selected_derivation_components: frozenset[str],
     _failure_diagnostics: _CharacterProjectionDiagnostics | None = None,
     _prepare_avatar: bool = False,
+    _linked_numeric_items: bool = False,
 ) -> dict[str, Any]:
     """Derive read-only effective values from durable inputs and approved sources.
 
@@ -559,8 +554,14 @@ def build_effective_character_values(
         ) or bool(
             selected_components & {"attacks", "attack_reminders", "defensive_rules"}
         )
+        linked_numeric_items = False
+        if (_linked_numeric_items and activated and phase_of(systems_service) is None
+                and is_dnd_5e_system(definition.system)):
+            linked_numeric_items = _ordinary_linked_numeric_catalog(systems_service)
         item_catalog_recipe = (
-            "full"
+            "linked"
+            if linked_numeric_items
+            else "full"
             if "items" in selected_catalogs
             else (
                 "targeted-all"
@@ -584,6 +585,7 @@ def build_effective_character_values(
             selected_components == FULL_CHARACTER_MECHANICS_COMPONENTS
             and selected_catalogs == FULL_CHARACTER_MECHANICS_CATALOGS
             and selected_derivation_components == FULL_DND_DERIVATION_COMPONENTS
+            and not linked_numeric_items
         )
         normalization_revision_entry_types = (
             BUILDER_STATIC_ENTRY_TYPES
@@ -595,7 +597,11 @@ def build_effective_character_values(
             nonlocal scoped_catalogs_ready, scoped_item_catalog, scoped_spell_catalog
             if scoped_catalogs_ready:
                 return
-            if "items" in selected_catalogs:
+            if linked_numeric_items:
+                scoped_item_catalog = _build_authoring_equipment_catalog(
+                    projected_definition, systems_service, normalization_page_records,
+                )
+            elif "items" in selected_catalogs:
                 from .character_read_foundation import build_read_item_catalog
                 scoped_item_catalog = build_read_item_catalog(
                     builder_source_reader(systems_service), campaign.slug, normalization_page_records)
@@ -810,6 +816,12 @@ def build_effective_character_values(
             projected_definition = source_authority.suppress_unknown_numbers(
                 projected_definition, item_catalog=scoped_item_catalog,
             )
+        elif not activated and type(projected_definition.stats.get("max_hp")) is int:
+            maximum = projected_definition.stats["max_hp"]
+            adjusted = effective_recoverable_max_hp(projected_definition.stats, maximum)
+            if adjusted != maximum:
+                projected_definition = deepcopy(projected_definition)
+                projected_definition.stats["max_hp"] = adjusted
         return {
             "definition": projected_definition,
             "state": projected_state,
@@ -846,6 +858,7 @@ def build_character_numeric_projection(
         selected_derivation_components=FULL_DND_DERIVATION_COMPONENTS,
         _failure_diagnostics=_failure_diagnostics,
         _prepare_avatar=_prepare_avatar,
+        _linked_numeric_items=not _prepare_avatar,
     )
 
 
@@ -1038,12 +1051,7 @@ def _finish_character_mechanics_projection(
     )
     is_xianxia_character = is_xianxia_system(projected_definition.system)
     xianxia_projection = (
-        build_xianxia_mechanics_projection(
-            campaign,
-            projected_definition.xianxia,
-            projected_state,
-            systems_service=systems_service,
-        )
+        build_xianxia_mechanics_projection(projected_definition.xianxia)
         if is_xianxia_character and "xianxia" in selected_components
         else {}
     )
@@ -1835,11 +1843,14 @@ def find_item_use_action(
 
 
 def parse_item_action_slot_selection(value: Any) -> tuple[str, int]:
+    from .character_spell_slots import parse_spell_slot_selection
+
     raw_value = str(value or "").strip()
-    if "|" in raw_value:
-        lane_id, level = raw_value.rsplit("|", 1)
-        return normalize_spell_slot_lane_id(lane_id), int(level or 0)
-    return "", int(raw_value or 0)
+    if not raw_value:
+        return "", 0
+    if "|" not in raw_value:
+        raw_value = "|" + raw_value
+    return parse_spell_slot_selection(raw_value)
 
 
 def resolve_attack_linked_item_refs(
@@ -1953,41 +1964,6 @@ def present_arcane_armor_state(
 ) -> dict[str, Any]:
     from .character_armor_models import projection
     return projection(definition, state, source_authority, systems_service, item_catalog)
-
-
-def character_has_feature(definition: Any, feature_name: str) -> bool:
-    target = normalize_feature_name(feature_name)
-    return any(
-        normalize_feature_name(feature.get("name")) == target
-        for feature in list(getattr(definition, "features", []) or [])
-        if isinstance(feature, dict) and not blocks_page_companion_heuristics(feature)
-    )
-
-
-def armorer_thunder_gauntlets_have_free_hands(
-    *,
-    inventory_lookup: dict[str, dict[str, Any]],
-    equipment_catalog_lookup: dict[str, dict[str, Any]],
-) -> bool:
-    for item_ref, inventory_item in inventory_lookup.items():
-        equipment_item = dict(equipment_catalog_lookup.get(item_ref) or {})
-        quantity = int(
-            inventory_item.get("quantity")
-            or equipment_item.get("default_quantity")
-            or 0
-        )
-        if quantity <= 0:
-            continue
-        support_item = {
-            **equipment_item,
-            **dict(inventory_item or {}),
-        }
-        support = describe_equipment_state_support(support_item)
-        if not resolve_item_equipped_state(support_item, support=support):
-            continue
-        if bool(support.get("is_weapon")) or armorer_item_occupies_hand(support_item):
-            return False
-    return True
 
 
 def armorer_item_occupies_hand(item: dict[str, Any]) -> bool:
@@ -2120,47 +2096,29 @@ def normalize_feature_name(value: Any) -> str:
     return str(value or "").strip().lower()
 
 
-def build_xianxia_mechanics_projection(
+def build_xianxia_mechanics_projection(xianxia_definition: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "defense": present_xianxia_defense_derivation(xianxia_definition),
+        "actions": present_xianxia_action_count_derivation(xianxia_definition),
+        "effort_damage": present_xianxia_effort_damage_derivation(xianxia_definition),
+        "check_formula": present_xianxia_check_formula(),
+        "difficulty_states": present_xianxia_difficulty_states(),
+    }
+
+
+def present_xianxia_rule_references(
     campaign: Campaign,
     xianxia_definition: dict[str, Any],
     state: dict[str, Any],
     *,
-    systems_service: Any | None = None,
+    get_rule,
 ) -> dict[str, Any]:
-    defense = present_xianxia_defense_derivation(xianxia_definition)
-    actions = present_xianxia_action_count_derivation(xianxia_definition)
-    effort_damage = present_xianxia_effort_damage_derivation(xianxia_definition)
-    check_formula = present_xianxia_check_formula()
-    difficulty_states = present_xianxia_difficulty_states()
     return {
-        "defense": defense,
-        "actions": actions,
-        "effort_damage": effort_damage,
-        "check_formula": check_formula,
-        "difficulty_states": difficulty_states,
-        "honor_interactions": present_xianxia_honor_interactions(
-            campaign,
-            xianxia_definition,
-            systems_service=systems_service,
-        ),
-        "skill_use_guardrails": present_xianxia_skill_use_guardrails(
-            campaign,
-            systems_service=systems_service,
-        ),
-        "rule_text_references": present_xianxia_rule_text_references(
-            campaign,
-            systems_service=systems_service,
-        ),
-        "active_state_reminders": present_xianxia_active_state_reminders(
-            campaign,
-            state,
-            systems_service=systems_service,
-        ),
-        "stance_break": present_xianxia_stance_break_reference(
-            campaign,
-            state,
-            systems_service=systems_service,
-        ),
+        "honor_interactions": present_xianxia_honor_interactions(campaign, xianxia_definition, get_rule=get_rule),
+        "skill_use_guardrails": present_xianxia_skill_use_guardrails(campaign, get_rule=get_rule),
+        "rule_text_references": present_xianxia_rule_text_references(campaign, get_rule=get_rule),
+        "active_state_reminders": present_xianxia_active_state_reminders(campaign, state, get_rule=get_rule),
+        "stance_break": present_xianxia_stance_break_reference(campaign, state, get_rule=get_rule),
     }
 
 
@@ -2222,18 +2180,11 @@ def present_xianxia_honor_interactions(
     campaign: Campaign,
     xianxia_payload: dict[str, Any],
     *,
-    systems_service: Any | None = None,
+    get_rule,
 ) -> dict[str, Any]:
     payload = dict(xianxia_payload or {})
     presentation = derive_xianxia_honor_interaction_reminders(payload.get("honor"))
-    entry = None
-    if systems_service is not None:
-        entry = systems_service.get_entry_for_campaign(
-            campaign.slug,
-            XIANXIA_HONOR_RULE_ENTRY_KEY,
-        )
-        if entry is None:
-            entry = systems_service.get_entry_by_slug_for_campaign(campaign.slug, "honor")
+    entry = get_rule(XIANXIA_HONOR_RULE_ENTRY_KEY, "honor")
 
     rule_title = str(getattr(entry, "title", "") or "Honor")
     metadata = dict(getattr(entry, "metadata", {}) or {}) if entry is not None else {}
@@ -2245,15 +2196,7 @@ def present_xianxia_honor_interactions(
         {
             "status_label": f"Current Honor: {presentation['honor']}",
             "rule_title": rule_title,
-            "rule_href": build_systems_entry_href(
-                campaign.slug,
-                {
-                    "slug": str(getattr(entry, "slug", "") or "honor"),
-                    "title": rule_title,
-                    "entry_type": "rule",
-                    "source_id": XIANXIA_HOMEBREW_SOURCE_ID,
-                },
-            ),
+            "rule_href": build_systems_entry_href(campaign.slug, {"slug": entry.slug}) if entry else "",
             "support_label": "Reference only" if support_state == "reference_only" else "",
             "reference_lines": (
                 _extract_xianxia_rule_reference_lines(entry, facet_name="quick_reference")
@@ -2268,17 +2211,9 @@ def present_xianxia_honor_interactions(
 def present_xianxia_skill_use_guardrails(
     campaign: Campaign,
     *,
-    systems_service: Any | None = None,
+    get_rule,
 ) -> dict[str, Any] | None:
-    if systems_service is None:
-        return None
-
-    entry = systems_service.get_entry_for_campaign(
-        campaign.slug,
-        XIANXIA_SKILLS_RULE_ENTRY_KEY,
-    )
-    if entry is None:
-        entry = systems_service.get_entry_by_slug_for_campaign(campaign.slug, "skills")
+    entry = get_rule(XIANXIA_SKILLS_RULE_ENTRY_KEY, "skills")
     if entry is None:
         return None
 
@@ -2309,17 +2244,12 @@ def present_xianxia_skill_use_guardrails(
 def present_xianxia_rule_text_references(
     campaign: Campaign,
     *,
-    systems_service: Any | None = None,
+    get_rule,
 ) -> list[dict[str, Any]]:
-    if systems_service is None:
-        return []
-
     references: list[dict[str, Any]] = []
     for default_title, slug in XIANXIA_RULE_TEXT_REFERENCE_SPECS:
         entry_key = f"xianxia|rule|{XIANXIA_HOMEBREW_SOURCE_ID.lower()}|{slug}"
-        entry = systems_service.get_entry_for_campaign(campaign.slug, entry_key)
-        if entry is None:
-            entry = systems_service.get_entry_by_slug_for_campaign(campaign.slug, slug)
+        entry = get_rule(entry_key, slug)
         if entry is None:
             continue
 
@@ -2359,11 +2289,8 @@ def present_xianxia_active_state_reminders(
     campaign: Campaign,
     state: dict[str, Any],
     *,
-    systems_service: Any | None = None,
+    get_rule,
 ) -> list[dict[str, Any]]:
-    if systems_service is None:
-        return []
-
     xianxia_state = dict(state.get("xianxia") or {})
     specs = [
         {
@@ -2381,9 +2308,7 @@ def present_xianxia_active_state_reminders(
     ]
     reminders: list[dict[str, Any]] = []
     for spec in specs:
-        entry = systems_service.get_entry_for_campaign(campaign.slug, spec["entry_key"])
-        if entry is None:
-            entry = systems_service.get_entry_by_slug_for_campaign(campaign.slug, spec["slug"])
+        entry = get_rule(spec["entry_key"], spec["slug"])
         if entry is None:
             continue
 
@@ -2558,7 +2483,7 @@ def present_xianxia_stance_break_reference(
     campaign: Campaign,
     state: dict[str, Any],
     *,
-    systems_service: Any | None = None,
+    get_rule,
 ) -> dict[str, Any] | None:
     xianxia_state = dict(state.get("xianxia") or {})
     xianxia_vitals = dict(xianxia_state.get("vitals") or {})
@@ -2566,14 +2491,7 @@ def present_xianxia_stance_break_reference(
     if current_stance != 0:
         return None
 
-    entry = None
-    if systems_service is not None:
-        entry = systems_service.get_entry_for_campaign(
-            campaign.slug,
-            XIANXIA_STANCE_RULE_ENTRY_KEY,
-        )
-        if entry is None:
-            entry = systems_service.get_entry_by_slug_for_campaign(campaign.slug, "stance")
+    entry = get_rule(XIANXIA_STANCE_RULE_ENTRY_KEY, "stance")
 
     reference_lines: list[str] = []
     recovery_lines: list[str] = []
@@ -2587,19 +2505,13 @@ def present_xianxia_stance_break_reference(
     if not reference_lines:
         reference_lines.append("Current Stance is 0.")
 
-    systems_ref = {
-        "slug": "stance",
-        "title": str(getattr(entry, "title", "") or "Stance"),
-        "entry_type": "rule",
-        "source_id": XIANXIA_HOMEBREW_SOURCE_ID,
-    }
     return {
         "current_stance": current_stance,
         "status_label": status_label,
         "reference_lines": reference_lines,
         "recovery_lines": recovery_lines,
-        "rule_title": systems_ref["title"],
-        "rule_href": build_systems_entry_href(campaign.slug, systems_ref),
+        "rule_title": str(getattr(entry, "title", "") or "Stance"),
+        "rule_href": build_systems_entry_href(campaign.slug, {"slug": entry.slug}) if entry else "",
     }
 
 
@@ -2641,6 +2553,59 @@ def _coerce_int(value: Any, *, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return int(default)
+
+
+# Skipping the full catalog also skips these ordinary providers. A customized
+# provider keeps its complete original input and dispatch.
+from . import character_builder_catalogs as _linked_catalogs
+from . import character_read_foundation as _linked_read_foundation
+from .systems_service import SystemsService, ordinary_reconstruction_systems_service
+from .systems_store import SystemsStore
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+
+_LINKED_NUMERIC_FACADES = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("_build_scoped_item_catalog", "builder_source_reader")
+)
+_LINKED_NUMERIC_MODULES = sys.modules
+_LINKED_NUMERIC_READ_MODULE = _linked_read_foundation.__name__
+_LINKED_NUMERIC_READ_NAMESPACE = vars(_linked_read_foundation)
+_LINKED_NUMERIC_READ_CATALOG = _capture_function_recipe(_LINKED_NUMERIC_READ_NAMESPACE["build_read_item_catalog"])
+_LINKED_NUMERIC_PACKAGE = __package__
+_LINKED_NUMERIC_BUILTINS = build_effective_character_values.__builtins__
+_LINKED_NUMERIC_IMPORTER = _LINKED_NUMERIC_BUILTINS["__import__"]
+_LINKED_NUMERIC_PROVIDERS = tuple(
+    (owner, name, _capture_function_recipe(vars(owner)[name]))
+    for owner, names in (
+        (_linked_read_foundation, ("read_catalog_source",)),
+        (_linked_catalogs, ("_list_campaign_enabled_entries",)),
+        (SystemsService, (
+            "list_enabled_entries_for_campaign", "_list_enabled_entries_for_campaign_library",
+            "_combat_detail_preparation",
+        )),
+        (SystemsStore, ("list_entries_for_campaign", "_sort_entries_for_source_browse")),
+    )
+    for name in names
+)
+
+
+def _ordinary_linked_numeric_catalog(systems_service):
+    # Check stock import bindings without invoking a configured module's
+    # attribute resolver. The full path alone resolves a custom provider.
+    return (ordinary_reconstruction_systems_service(systems_service)
+            and sys.modules is _LINKED_NUMERIC_MODULES
+            and sys.modules.get(_LINKED_NUMERIC_READ_MODULE) is _linked_read_foundation
+            and type(_linked_read_foundation) is ModuleType
+            and vars(_linked_read_foundation) is _LINKED_NUMERIC_READ_NAMESPACE
+            and __package__ == _LINKED_NUMERIC_PACKAGE
+            and build_effective_character_values.__builtins__ is _LINKED_NUMERIC_BUILTINS
+            and _LINKED_NUMERIC_BUILTINS.get("__import__") is _LINKED_NUMERIC_IMPORTER
+            and _function_recipe_matches(_LINKED_NUMERIC_READ_CATALOG,
+                    _LINKED_NUMERIC_READ_NAMESPACE.get("build_read_item_catalog"))
+            and all(_function_recipe_matches(recipe, globals().get(name))
+                    for name, recipe in _LINKED_NUMERIC_FACADES)
+            and all(_function_recipe_matches(recipe, vars(owner).get(name))
+                    for owner, name, recipe in _LINKED_NUMERIC_PROVIDERS))
 
 
 # These are the actual old imported facades, not catalog-module substitutes.

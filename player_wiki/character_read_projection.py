@@ -217,20 +217,6 @@ def build_character_read_projection_cache_key(
     ), systems_revision)
 
 
-def reset_character_read_projection_cache_for_tests() -> None:
-    """Deterministically clear the process cache between isolated tests."""
-
-    global _SYSTEMS_SERVICE_CACHE_TOKEN_COUNTER
-    with _PROJECTION_CACHE_LOCK:
-        if _PROJECTION_FLIGHTS:
-            raise RuntimeError(
-                "Cannot reset the character-read projection cache during an active build."
-            )
-        _PROJECTION_CACHE.clear()
-        _SYSTEMS_SERVICE_CACHE_TOKENS.clear()
-        _SYSTEMS_SERVICE_CACHE_TOKEN_COUNTER = 0
-
-
 def load_cached_character_read_projection(
     cache_key: tuple[Any, ...] | None,
     build_projection: Callable[[], dict[str, Any]],
@@ -413,6 +399,8 @@ def _ordinary_session_equipment_shell_counts(
 from . import character_models as _session_counts_models
 from . import character_request_context as _session_counts_context
 from . import character_presenter as _session_counts_presenter
+from . import character_builder_foundation as _session_counts_builder_foundation
+from . import character_profile as _session_counts_profile
 from . import character_mechanics_projection as _session_counts_mechanics
 from . import character_spell_slots as _session_counts_slots
 from . import character_infusion_recipes as _session_counts_infusions
@@ -421,6 +409,7 @@ from . import character_parent_facets as _session_counts_facets
 from . import character_feature_history as _session_counts_history
 from . import character_feature_capacities as _session_counts_capacities
 from . import character_spell_metrics as _session_counts_metrics
+from . import character_spell_grants as _session_counts_spell_grants
 from .character_request_context import _plain_recipe as _session_counts_plain_recipe
 from ._native_read_policy import _capture_class_recipe, _class_recipe_matches
 from types import FunctionType as _SessionCountsFunction, ModuleType as _SessionCountsModule
@@ -440,9 +429,23 @@ _SESSION_SHELL_COUNTS_FUNCTIONS = tuple(
             "present_dnd_character_section_counts", "_build_dnd_character_section_counts_projection",
             "_dnd_character_section_counts_from_projection", "build_character_mechanics_projection",
             "_count_presented_dnd_spells", "_count_presented_dnd_features", "_count_projected_dnd_item_actions",
+            "_display_class_spell_rows", "_exact_spellcasting_entry", "profile_class_row_by_id",
+            "profile_primary_class_ref", "profile_primary_subclass_ref",
+            "_spellcasting_mode_for_class", "_spellcasting_mode_from_progression",
             "_count_presented_reference_sections", "_campaign_markdown_has_rendered_output",
             "resolve_projected_item_metadata", "resolve_linked_systems_entry", "spell_presentation_level",
             "project_spell_action_state", "is_dnd_5e_system")),
+        (_session_counts_builder_foundation, (
+            "_spellcasting_mode_for_class", "_spellcasting_mode_from_progression",
+            "_effective_spellcasting_profile_for_row", "_class_spell_progression", "_subclass_spell_progression",
+            "_uses_phb_2014_spell_progression", "_overlay_spell_progression", "_legacy_imported_slot_placeholder",
+            "_spellcasting_profile_is_active_at_level", "_spellcasting_profile_start_level",
+            "_normalize_caster_progression", "_native_entry_type", "slugify", "normalize_lookup")),
+        (_session_counts_spell_grants, ("_exact_entry", "publication_identity", "_ref")),
+        (_session_counts_profile, (
+            "profile_class_row_by_id", "profile_primary_class_ref", "profile_primary_subclass_ref",
+            "profile_primary_class_row", "ensure_profile_class_rows", "profile_class_rows",
+            "_copy_ref", "_looks_populated_ref", "_default_class_row_id", "_clean_text", "_coerce_level")),
         (_session_counts_mechanics, (
             "build_character_mechanics_projection", "build_effective_character_values",
             "_finish_character_mechanics_projection", "_build_targeted_item_support_catalog",
@@ -453,7 +456,7 @@ _SESSION_SHELL_COUNTS_FUNCTIONS = tuple(
             "project_spellcasting_item_effects", "present_divine_avatar_forms_state",
             "build_inventory_lookup", "build_equipment_catalog_lookup", "present_arcane_armor_state",
             "project_defensive_rules", "source_active", "builder_source_reader")),
-        (_session_counts_slots, ("spell_slot_lanes_from_spellcasting", "spell_slot_contributions",
+        (_session_counts_slots, ("spell_slot_lanes_from_spellcasting", "bind_class_slot_observations", "spell_slot_contributions",
             "spell_slot_totals", "spell_slot_options_from_contributions")),
         (_session_counts_infusions, ("view",)),
         (_session_counts_features, ("build_feature_value_presentations",)),
@@ -476,6 +479,10 @@ _SESSION_SHELL_COUNTS_CONSTANTS = tuple(
             "_DND_READ_SHELL_DERIVATION_COMPONENTS", "NORMALIZATION_SYSTEMS_ENTRY_TYPES")),
         (_session_counts_models, ("CharacterRecord", "CharacterStateRecord", "CharacterImportMetadata")),
         (_session_counts_context, ("QualifiedCharacterContext",)),
+        (_session_counts_presenter, ("_load_phb_class_progression", "GrantContractError")),
+        (_session_counts_builder_foundation, ("_load_phb_class_progression", "_load_phb_subclass_spell_progression",
+            "NATIVE_SOURCE_MATRIX_SUBCLASS_ENTRY_TYPES", "PHB_SOURCE_ID")),
+        (_session_counts_spell_grants, ("GrantContractError",)),
         (_session_counts_mechanics, ("ITEM_SUPPORT_DERIVATION_COMPONENTS", "FULL_CHARACTER_MECHANICS_COMPONENTS",
             "FULL_CHARACTER_MECHANICS_CATALOGS", "FULL_DND_DERIVATION_COMPONENTS",
             "DND_DERIVATION_COMPONENTS", "NORMALIZATION_SYSTEMS_ENTRY_TYPES", "BUILDER_STATIC_ENTRY_TYPES")),

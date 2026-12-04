@@ -1,0 +1,43 @@
+<section class="card" aria-labelledby="play-npcs-heading">
+  <div class="hero-actions">
+    <h2 id="play-npcs-heading">NPCs</h2>
+    {% if 'combat' in play_allowed %}
+      <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='combat') }}">Back to Combat</a>
+    {% endif %}
+  </div>
+  <form method="get" action="{{ url_for('campaign_play_view', campaign_slug=campaign.slug) }}" class="hero-actions">
+    <input type="hidden" name="view" value="npcs">
+    <label class="field">
+      <span>Find a statblock</span>
+      <input type="search" name="q" value="{{ play_npc_query }}" maxlength="100">
+    </label>
+    <button type="submit">Search</button>
+  </form>
+  {% if play_npc_detail %}
+    <article aria-labelledby="play-npc-detail-title">
+      <h3 id="play-npc-detail-title">{{ play_npc_detail.title }}</h3>
+      {% if play_npc_detail.subtitle %}<p class="meta">{{ play_npc_detail.subtitle }}</p>{% endif %}
+      <div class="article-body">{{ play_npc_detail.body_html | safe_rich_html }}</div>
+    </article>
+  {% endif %}
+  <h3>Campaign statblocks</h3>
+  <ul>
+    {% for row in play_npc_statblocks %}
+      <li><a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='npcs', statblock=row.id, q=play_npc_query or none) }}">{{ row.title }}</a>
+          {% if row.subsection %}<span class="meta">{{ row.subsection }}</span>{% endif %}</li>
+    {% else %}
+      <li>No saved statblocks match.</li>
+    {% endfor %}
+  </ul>
+  {% if play_npc_query %}
+    <h3>Systems monsters</h3>
+    <ul>
+      {% for entry in play_npc_monsters %}
+        <li><a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='npcs', monster=entry.entry_key, q=play_npc_query) }}">{{ entry.title }}</a>
+            <span class="meta">{{ entry.source_id }}</span></li>
+      {% else %}
+        <li>No available monsters match.</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+</section>

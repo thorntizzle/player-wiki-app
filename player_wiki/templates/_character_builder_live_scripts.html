@@ -60,9 +60,9 @@
       return url.toString();
     }
 
-    function hideFallbackButtons(root) {
-      root.querySelectorAll("[data-live-refresh-fallback]").forEach((button) => {
-        button.hidden = true;
+    function showPreviewRecovery(root, visible) {
+      root.querySelectorAll("[data-live-refresh-fallback], [data-live-preview-error]").forEach((element) => {
+        element.hidden = !visible;
       });
     }
 
@@ -85,7 +85,7 @@
         return;
       }
       root.dataset.liveBuilderReady = "true";
-      hideFallbackButtons(root);
+      showPreviewRecovery(root, false);
 
       let refreshTimer = null;
       let pendingRegionIds = [];
@@ -133,23 +133,24 @@
         cancelActivePreview();
         window.clearTimeout(refreshTimer);
         refreshTimer = window.setTimeout(() => {
-          const nextRegionIds = pendingRegionIds.slice();
-          pendingRegionIds = [];
-          refreshPreview({regionIds: nextRegionIds});
+          refreshPreview({regionIds: pendingRegionIds});
         }, delayMs);
       }
 
       async function refreshPreview({
         bypassDebounce = false,
-        queryOverride = null,
         regionIds = null,
       } = {}) {
-        const requestedRegionIds = Array.isArray(regionIds)
-          ? regionIds.slice()
-          : defaultRegionIds(liveRoot);
-        if (!queryOverride && requestedRegionIds.length === 0) {
+        window.clearTimeout(refreshTimer);
+        refreshTimer = null;
+        const requestedRegionIds = mergeRegionIds(
+          pendingRegionIds,
+          Array.isArray(regionIds) ? regionIds : defaultRegionIds(liveRoot),
+        );
+        if (requestedRegionIds.length === 0) {
           return null;
         }
+        pendingRegionIds = requestedRegionIds;
 
         const focusState = uiStateTools ? uiStateTools.captureFocus(liveRoot) : null;
         const viewportAnchor = uiStateTools ? uiStateTools.captureViewportAnchor(liveRoot) : null;
@@ -162,16 +163,18 @@
         activeController = controller;
         setBusy(true);
         try {
-          const previewUrl = typeof queryOverride === "string" && queryOverride
-            ? queryOverride
-            : buildPreviewUrl(form, requestedRegionIds);
+          const previewUrl = buildPreviewUrl(form, requestedRegionIds);
           const requestStartedAt = performance.now();
           const response = await fetch(previewUrl, {
             credentials: "same-origin",
             headers: {"X-Requested-With": "XMLHttpRequest"},
             signal: controller.signal,
           });
-          if (!response.ok || requestId !== activeRequestId) {
+          if (requestId !== activeRequestId || !liveRoot.isConnected) {
+            return null;
+          }
+          if (!response.ok) {
+            showPreviewRecovery(liveRoot, true);
             return null;
           }
           const requestTimeMs = Number.parseFloat(response.headers.get("X-Live-Request-Time-Ms") || "0");
@@ -179,11 +182,19 @@
           const queryTimeMs = Number.parseFloat(response.headers.get("X-Live-Query-Time-Ms") || "0");
           const payloadBytes = Number.parseInt(response.headers.get("X-Live-Payload-Bytes") || "0", 10);
           const responseText = await response.text();
+          if (requestId !== activeRequestId || !liveRoot.isConnected) {
+            return null;
+          }
           const applyStartedAt = performance.now();
           const wrapper = document.createElement("div");
           wrapper.innerHTML = responseText;
           const nextRoot = wrapper.querySelector(rootSelector);
           if (nextRoot) {
+            if (!nextRoot.querySelector(formSelector)) {
+              showPreviewRecovery(liveRoot, true);
+              return null;
+            }
+            pendingRegionIds = [];
             liveRoot.replaceWith(nextRoot);
             liveRoot = nextRoot;
             if (uiStateTools) {
@@ -192,23 +203,25 @@
             }
             initLiveBuilder(liveRoot);
           } else {
-            const nextRegions = Array.from(wrapper.querySelectorAll(regionSelector));
-            if (nextRegions.length === 0) {
-              return null;
-            }
-            nextRegions.forEach((nextRegion) => {
+            const appliedRegionIds = new Set();
+            wrapper.querySelectorAll(regionSelector).forEach((nextRegion) => {
               const regionId = nextRegion.getAttribute("data-live-builder-region");
-              if (!regionId) {
+              if (!regionId || !requestedRegionIds.includes(regionId) || appliedRegionIds.has(regionId)) {
                 return;
               }
               const currentRegion = liveRoot.querySelector(
                 `[data-live-builder-region="${CSS.escape(regionId)}"]`
               );
-              if (!currentRegion) {
-                return;
+              if (currentRegion) {
+                currentRegion.replaceWith(nextRegion);
+                appliedRegionIds.add(regionId);
               }
-              currentRegion.replaceWith(nextRegion);
             });
+            pendingRegionIds = pendingRegionIds.filter((regionId) => !appliedRegionIds.has(regionId));
+            showPreviewRecovery(liveRoot, pendingRegionIds.length > 0 || appliedRegionIds.size === 0);
+            if (appliedRegionIds.size === 0) {
+              return null;
+            }
             if (uiStateTools) {
               uiStateTools.restoreFocus(liveRoot, focusState);
               uiStateTools.restoreViewportAnchor(liveRoot, viewportAnchor);
@@ -228,7 +241,8 @@
             regionIds: requestedRegionIds,
           });
         } catch (error) {
-          if (error?.name !== "AbortError") {
+          if (requestId === activeRequestId && liveRoot.isConnected && error?.name !== "AbortError") {
+            showPreviewRecovery(liveRoot, true);
             console.error("Character builder live preview failed.", error);
           }
           return null;

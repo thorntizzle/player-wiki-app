@@ -15,7 +15,7 @@ from .prepared_character_signing import (producer_identity_available, recipe_ide
                                          summary_signature, verify_summary)
 
 
-RECIPE_VERSION = "prepared-campaign-v2-directory"
+RECIPE_VERSION = "prepared-campaign-v3-directory"
 PREPARED_CAMPAIGN_SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS prepared_campaign_summaries (
     campaign_slug TEXT PRIMARY KEY NOT NULL,
     input_token TEXT NOT NULL,
@@ -25,11 +25,15 @@ PREPARED_CAMPAIGN_SCHEMA_SQL = """CREATE TABLE IF NOT EXISTS prepared_campaign_s
 );
 """
 _MAX_SUMMARY_BYTES = 128 * 1024
-_TOKEN_SQL = """json_array(?,global_epoch.token,campaign_epoch.token,
+_BASE_TOKEN_SQL = """json_array(?,global_epoch.token,mechanics_epoch.token,
     activation.activated,activation.activated_at,activation.coverage_version,activation.schema_version,
     (SELECT schema_version FROM pragma_schema_version),config.revision)"""
+_TOKEN_SQL = f"json_array(json({_BASE_TOKEN_SQL}),campaign_epoch.token)"
+_SIGNED_BASE_SQL = """CASE WHEN json_valid(summary.input_token)
+    THEN json_extract(summary.input_token,'$[0]') END"""
 _CURRENT_FROM = """
     FROM main.prepared_character_campaign_epochs AS campaign_epoch
+    JOIN main.prepared_character_mechanics_epochs AS mechanics_epoch USING(campaign_slug)
     JOIN main.prepared_character_global_epoch AS global_epoch
       ON global_epoch.singleton=1 AND global_epoch.schema_version=1
     JOIN main.committed_source_activation AS activation
@@ -54,24 +58,14 @@ def _missing_schema(exc):
     return "no such table" in str(exc) or "no such column" in str(exc)
 
 
-def install_schema(db):
-    """Standalone helper; application startup uses the registered migration."""
-    with owned_write(db):
-        required = {"prepared_character_global_epoch", "prepared_character_campaign_epochs"}
-        present = {row[0] for row in db.execute(
-            "SELECT name FROM main.sqlite_schema WHERE type='table'").fetchall()}
-        if not required <= present:
-            raise RuntimeError("Install prepared-character storage before campaign summaries.")
-        db.execute(PREPARED_CAMPAIGN_SCHEMA_SQL)
-
-
-def campaign_token(db, campaign) -> str | None:
+def campaign_token(db, campaign, *, include_directory=True) -> str | None:
     """Read only bounded activation/config/epoch metadata from one snapshot."""
     producer = recipe_identity(RECIPE_VERSION)
     if producer is None:
         return None
     try:
-        row = db.execute("SELECT " + _TOKEN_SQL + _CURRENT_FROM + _TARGET,
+        expression = _TOKEN_SQL if include_directory else _BASE_TOKEN_SQL
+        row = db.execute("SELECT " + expression + _CURRENT_FROM + _TARGET,
             (producer, campaign)).fetchone()
     except sqlite3.OperationalError as exc:
         if _missing_schema(exc):
@@ -80,20 +74,22 @@ def campaign_token(db, campaign) -> str | None:
     return str(row[0]) if row is not None else None
 
 
-def read_summary(db, campaign) -> dict | None:
-    """One SQL snapshot, selected JSON only; stale/missing is explicitly None.
+def read_summary(db, campaign, *, include_directory=True) -> dict | None:
+    """Verify a signed summary against the inputs for the requested fields.
 
-    A current summary with exists=False represents the ordinary repository's
-    missing-campaign result. None represents unprepared/unavailable inputs.
+    Campaign-only consumers receive no directory fields. The full stored token
+    and payload remain covered by the signature when the directory is stale.
     """
     producer = recipe_identity(RECIPE_VERSION)
     if producer is None:
         return None
+    token_check = ("summary.input_token=" + _TOKEN_SQL if include_directory
+                   else _SIGNED_BASE_SQL + "=" + _BASE_TOKEN_SQL)
     try:
         row = db.execute("SELECT summary.summary_json,summary.signature,summary.input_token " + _CURRENT_FROM + """
             JOIN main.prepared_campaign_summaries AS summary
               ON summary.campaign_slug=campaign_epoch.campaign_slug
-            """ + _TARGET + " AND summary.input_token=" + _TOKEN_SQL,
+            """ + _TARGET + " AND " + token_check,
             (campaign, producer)).fetchone()
     except sqlite3.OperationalError as exc:
         if _missing_schema(exc):
@@ -103,7 +99,25 @@ def read_summary(db, campaign) -> dict | None:
         return None
     if not verify_summary(campaign, row[2], row[0], row[1]):
         return None
-    return json.loads(row[0])
+    summary = json.loads(row[0])
+    if type(summary) is not dict:
+        return None
+    if not include_directory:
+        summary.pop("directory_schema", None)
+        summary.pop("character_directory", None)
+    return summary
+
+
+def character_directory(app, campaign):
+    """Read the stock identity projection inside the caller's source snapshot."""
+    from .character_repository import CharacterRepository
+    from .character_presenter import present_character_definition_directory
+
+    repository = app.extensions.get("character_repository")
+    if type(repository) is not CharacterRepository:
+        raise ValueError("Character directory requires the native repository.")
+    return present_character_definition_directory(
+        CharacterRepository.list_committed_character_directory(repository, campaign))
 
 
 def _public_summary(campaign_slug, facts, model):
@@ -156,15 +170,8 @@ def prepare_summary(app, campaign) -> bool:
                 model = repository.get().get_campaign(campaign) if facts is not None else None
                 summary = _public_summary(campaign, facts, model)
                 if summary["exists"]:
-                    from .character_repository import CharacterRepository
-                    from .character_presenter import present_character_definition_directory
-                    character_repository = app.extensions.get("character_repository")
-                    if type(character_repository) is not CharacterRepository:
-                        raise ValueError("Character directory requires the native repository.")
-                    definitions = CharacterRepository.list_committed_character_directory(
-                        character_repository, campaign)
                     summary["directory_schema"] = 1
-                    summary["character_directory"] = present_character_definition_directory(definitions)
+                    summary["character_directory"] = character_directory(app, campaign)
                 if db.total_changes != changes:
                     raise RuntimeError("Campaign summary computation performed a database write.")
                 encoded = json.dumps(summary, ensure_ascii=False, allow_nan=False,

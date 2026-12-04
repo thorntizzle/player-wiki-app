@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -15,16 +16,25 @@ def list_campaign_choices(repository: Any) -> list[dict[str, str]]:
     ]
 
 
-def list_character_choices(repository: Any, character_repository: Any) -> list[dict[str, str]]:
+def list_character_choices(
+    repository: Any,
+    character_repository: Any,
+    *,
+    assigned_slugs: Mapping[str, set[str]] | None = None,
+) -> list[dict[str, str]]:
     choices: list[dict[str, str]] = []
     for campaign in sorted(repository.campaigns.values(), key=lambda item: item.title.lower()):
-        for record in character_repository.list_visible_characters(campaign.slug):
+        if assigned_slugs is not None and campaign.slug not in assigned_slugs:
+            continue
+        slugs = assigned_slugs[campaign.slug] if assigned_slugs is not None else None
+        names = character_repository.read_visible_character_names(campaign.slug, character_slugs=slugs)
+        for slug, name in names.items():
             choices.append(
                 {
                     "campaign_slug": campaign.slug,
-                    "character_slug": record.definition.character_slug,
-                    "label": f"{campaign.title} | {record.definition.name}",
-                    "value": f"{campaign.slug}::{record.definition.character_slug}",
+                    "character_slug": slug,
+                    "label": f"{campaign.title} | {name}",
+                    "value": f"{campaign.slug}::{slug}",
                 }
             )
     return choices
@@ -115,8 +125,15 @@ def build_user_reference_payload(
     href: str,
     flask_href: str | None = None,
 ) -> dict[str, str] | None:
-    if user_id is None or email is None:
+    if user_id is None:
         return None
+    if email is None:
+        if display_name is None:
+            return None
+        payload = {"label": display_name, "meta": f"Account ID {user_id}", "href": ""}
+        if flask_href is not None:
+            payload["flask_href"] = ""
+        return payload
 
     label = display_name or email
     payload = {
@@ -132,18 +149,26 @@ def build_user_reference_payload(
 def build_user_card_summaries(
     store: Any,
     users: list[Any],
-    campaign_lookup: dict[str, str],
+    repository: Any,
+    character_repository: Any,
     *,
-    assignment_label_lookup: Mapping[str, str] | None = None,
     build_links: Callable[[Any], Mapping[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
+    memberships_by_user, assignments_by_user = store.list_admin_user_relationships(
+        [user.id for user in users],
+    )
+    assigned_slugs: dict[str, set[str]] = defaultdict(set)
+    for assignments in assignments_by_user.values():
+        for assignment in assignments:
+            assigned_slugs[assignment.campaign_slug].add(assignment.character_slug)
+    assignment_label_lookup = build_character_assignment_label_lookup(
+        list_character_choices(repository, character_repository, assigned_slugs=assigned_slugs),
+    )
+    campaign_lookup = build_campaign_lookup(repository)
     user_cards: list[dict[str, Any]] = []
     for user in users:
-        memberships = store.list_memberships_for_user(
-            user.id,
-            statuses=("active", "invited", "removed"),
-        )
-        assignments = store.list_character_assignments_for_user(user.id)
+        memberships = memberships_by_user.get(user.id, [])
+        assignments = assignments_by_user.get(user.id, [])
         card: dict[str, Any] = {
             "id": user.id,
             "email": user.email,

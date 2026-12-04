@@ -2,14 +2,12 @@
 
 This module never creates/enables a library/source/policy or adopts a Character.
 The selected create has one owner for entry, override and its required audit.
-Ordinary feature edits reuse their transport authorization and retain the
-server-owned metadata under an owned snapshot; their outer audit stays separate.
+Ordinary feature edits use the custom-entry writer, which retains server-owned
+metadata and commits the required HTTP audit with the edit.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
 from hashlib import sha256
 import json
 import re
@@ -23,7 +21,8 @@ from .campaign_visibility import (
 )
 from .db import get_db
 from .rich_text import sanitize_rich_html, sanitize_rich_markdown
-from .system_policy import DND_5E_SYSTEM_CODE, default_systems_library_slug, normalize_system_code
+from .system_policy import DND_5E_SYSTEM_CODE, normalize_system_code, resolve_systems_library_slug
+from .systems_custom_entry_writes import owned_custom_entry_write
 from .systems_mutations import systems_transaction
 from .systems_service import SystemsPolicyValidationError, _systems_service_cache_clear
 
@@ -63,100 +62,10 @@ def registered_feature_effects(selection):
              "form_version": AVATAR_OF_MOURNING_FORM_VERSION}]
 
 
-@dataclass
-class _FeatureWrite:
-    service: object
-    connection: object
-    campaign_slug: str
-    library: object
-    source_id: str
-    entry_key: str
-    slug: str
-    previous: object
-    effects: object
-    retain_visibility: bool = False
-    previous_override: object = None
-    active: bool = True
-
-
-@contextmanager
-def _feature_write(service, campaign_slug, library, source_id, entry_key, slug,
-                   previous=None, effects=None, *, retain_visibility=False,
-                   previous_override=None):
-    connection = get_db()
-    if not connection.in_transaction:
-        raise RuntimeError("Feature save requires its owned transaction.")
-    context = _FeatureWrite(service, connection, campaign_slug, library, source_id,
-                            entry_key, slug, previous, deepcopy(effects),
-                            retain_visibility, previous_override)
-    try:
-        yield context
-    finally:
-        context.active = False
-
-
-def feature_write_library(context, service, campaign_slug, source, entry_key, slug):
-    if (type(context) is not _FeatureWrite or not context.active
-            or context.service is not service or context.connection is not get_db()
-            or not context.connection.in_transaction
-            or context.campaign_slug != campaign_slug
-            or context.library.library_slug != source.library_slug
-            or context.source_id != source.source_id
-            or context.entry_key != entry_key or context.slug != slug):
-        raise RuntimeError("Feature save context is no longer current or owned.")
-    return context.library
-
-
 def structured_feature_metadata(metadata):
     # Unknown server fields survive prose edits and cannot be silently grafted
     # onto another entry type. This does not classify them as positive mechanics.
     return type(metadata) is dict and bool(set(metadata) - _BODY_FIELDS)
-
-
-def save_custom_feature_edit(service, campaign_slug, entry_slug, *, expected_entry=None, **values):
-    """Same existing service/transport permissions; entry+override share ownership.
-
-    The caller's ordinary custom-entry audit remains an independent operation.
-    No new mechanics are accepted here, including through a body-only request.
-    """
-    if re.sub(r"[^a-z0-9_]+", "", str(values.get("entry_type") or "").strip().lower()) != "feature":
-        _fail("The owned feature editor does not prepare another entry type.")
-    with systems_transaction():
-        library_slug = service.get_campaign_library_slug(campaign_slug)
-        library = service.store.get_library(library_slug)
-        previous = service.store.get_entry_by_slug(library_slug, entry_slug)
-        if (library is None or previous is None or previous.entry_type != "feature"
-                or previous.library_slug != library_slug):
-            _fail("That custom feature changed; reload before editing.")
-        identity_fields = ("id", "library_slug", "source_id", "entry_key", "entry_type", "slug")
-        if (expected_entry is None
-                or any(getattr(previous, field) != getattr(expected_entry, field)
-                       for field in identity_fields)):
-            _fail("That custom feature identity changed before the owned edit.")
-        source = service.store.get_source(library_slug, previous.source_id)
-        owner = dict(previous.metadata or {}).get("custom_campaign_slug", "")
-        if (source is None or source.license_class != "custom_campaign"
-                or owner not in ("", campaign_slug)):
-            _fail("Choose a feature owned by this campaign.")
-        override = service.store.get_campaign_entry_override(campaign_slug, previous.entry_key)
-        if override is not None and override.library_slug != library_slug:
-            _fail("That feature override belongs to another Systems library.")
-        retain_visibility = not str(values.get("visibility") or "").strip()
-        if retain_visibility:
-            values["visibility"] = ((override.visibility_override if override is not None else None)
-                                    or ("dm" if previous.dm_heavy else "players"))
-        with _feature_write(service, campaign_slug, library, source.source_id,
-                            previous.entry_key, previous.slug, previous,
-                            retain_visibility=retain_visibility,
-                            previous_override=override) as context:
-            entry = service._save_custom_campaign_entry(
-                campaign_slug, source=source, entry_key=previous.entry_key,
-                slug=previous.slug, is_enabled_override=(
-                    override.is_enabled_override if override is not None else None),
-                _feature_write=context, **values,
-            )
-    _systems_service_cache_clear()
-    return entry
 
 
 def _request_manager(auth_store, campaign_slug, settings):
@@ -251,7 +160,9 @@ def create_registered_campaign_feature(service, auth_store, campaign_slug, paylo
             _fail("Registered features require current committed campaign settings.")
         _config_row, settings = config(campaign_slug, connection=connection)
         actor = _request_manager(auth_store, campaign_slug, settings)
-        library_slug = default_systems_library_slug(settings.get("systems_library") or settings.get("system"))
+        library_slug = resolve_systems_library_slug(settings.get("system"), settings.get("systems_library"))
+        if library_slug is None:
+            _fail("Choose the existing active DND-5E Systems library.")
         library = service.store.get_library(library_slug)
         if (normalize_system_code(settings.get("system")) != DND_5E_SYSTEM_CODE
                 or library is None or library.status != "active"
@@ -291,14 +202,13 @@ def create_registered_campaign_feature(service, auth_store, campaign_slug, paylo
         if created:
             if override is not None:
                 _fail("A conflicting feature override already occupies this identity.")
-            with _feature_write(service, campaign_slug, library, source_id, key, slug,
+            with owned_custom_entry_write(service, campaign_slug, library, source, key, slug,
                                 effects=effects) as context:
                 entry = service._save_custom_campaign_entry(
-                    campaign_slug, source=source, entry_key=key, slug=slug,
+                    campaign_slug, _write=context,
                     title=title, entry_type="feature", provenance=provenance,
                     visibility="dm", search_metadata=search, body_markdown=body,
                     actor_user_id=actor.id, can_set_private=bool(actor.is_admin),
-                    is_enabled_override=None, _feature_write=context,
                 )
             if not _matches(entry, expected):
                 raise RuntimeError("Registered feature readback differs from its exact candidate.")

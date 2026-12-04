@@ -1,7 +1,7 @@
 """Exact proof and a closed-target producer for one deprecated legacy page.
 
 The marker is a sealed custody claim, never an admission or a publication.
-Callers supply a pinned SQLite connection and a scanned file inventory; this
+Callers supply a pinned SQLite connection and an observed source inventory.
 The operator producer is separate from ordinary readers and never admits or
 publishes a page. Its caller owns exclusive target and filesystem access.
 """
@@ -179,6 +179,7 @@ def exclude_legacy_index(
 def proved_exclusions(connection: sqlite3.Connection,
                       files: Mapping[str, tuple[int, str]], *,
                       source_files: Mapping[str, Path] | None = None,
+                      source_contents: Mapping[str, bytes] | None = None,
                       visible_campaigns: set[str] | None = None,
                       ) -> dict[tuple[str, str, str], dict[str, str]]:
     """Return only the unique, exact claim. Invalid claims retain ordinary blockers."""
@@ -253,12 +254,15 @@ def proved_exclusions(connection: sqlite3.Connection,
                 (slug, ref),
             ).fetchone():
                 return {}
-        if source_files is not None:
-            source_path = source_files.get(path)
-            if source_path is None or source_path.is_symlink() or not source_path.is_file():
-                return {}
-            source_bytes = source_path.read_bytes()
-            if (len(source_bytes) != file_record[0]
+        if source_files is not None or source_contents is not None:
+            if source_contents is not None:
+                source_bytes = source_contents.get(path)
+            else:
+                source_path = source_files.get(path)
+                if source_path is None or source_path.is_symlink() or not source_path.is_file():
+                    return {}
+                source_bytes = source_path.read_bytes()
+            if (type(source_bytes) is not bytes or len(source_bytes) != file_record[0]
                     or hashlib.sha256(source_bytes).hexdigest() != file_record[1]):
                 return {}
             metadata, body = parse_frontmatter(source_bytes.decode("utf-8"))

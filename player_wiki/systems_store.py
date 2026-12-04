@@ -3,32 +3,59 @@ from __future__ import annotations
 import json
 import copy
 import re
+from collections import Counter, defaultdict
+from hashlib import sha256
+from itertools import batched
 import sqlite3
 from dataclasses import fields
-from typing import Any
+from typing import Any, Callable
 
 from .auth_store import isoformat, parse_timestamp, utcnow
 from .campaign_visibility import normalize_visibility_choice
 from .db import get_db, _source_read_function_registrar
 from .dnd5e_rules_reference import DND5E_RULES_REFERENCE_SOURCE_ID
 from .rich_text import sanitize_nested_html_fields, sanitize_rich_html
-from .repository import normalize_lookup
+from .repository import normalize_lookup, slugify
 from .system_policy import DND_5E_SYSTEM_CODE
 from .source_health import (
     SourceHealthReference,
     SourceHealthResolution,
     SourceHealthTarget,
 )
+from .systems_custom_entry_writes import campaign_custom_entry_key_owner, is_reserved_custom_source_id
 from .systems_models import (
     CampaignEnabledSourceRecord,
     CampaignEntryOverrideRecord,
     CampaignSystemsPolicyRecord,
+    RulesReferenceEntry,
     SystemsEntryRecord,
     SystemsImportRunRecord,
     SystemsLibraryRecord,
     SystemsSharedEntryEditEventRecord,
     SystemsSourceRecord,
 )
+
+# Match the str.strip() used for retained keys, owner markers and source IDs.
+_ENTRY_IDENTITY_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+_SHARED_MANAGEMENT_ENTRY_FILTER = """
+    substr(trim(entry.entry_key, ?), 1, ?) <> ?
+    AND CASE WHEN json_valid(entry.metadata_json) THEN
+        json_type(entry.metadata_json) = 'object'
+        AND NOT EXISTS (
+            SELECT 1 FROM json_each(entry.metadata_json) AS owner
+            WHERE owner.key = 'custom_campaign_slug'
+        )
+    ELSE 0 END
+"""
+
+
+def _shared_management_entry_parameters(library_slug):
+    prefix = f"{library_slug.lower()}|custom|"
+    return _ENTRY_IDENTITY_WHITESPACE, len(prefix), prefix
 
 
 def _normalize_source_health_rule_key(value: object) -> str:
@@ -39,14 +66,69 @@ def _normalize_source_health_rule_key(value: object) -> str:
     return normalized.strip("-")
 
 
+def _stored_import_identity_bases(library_slug, source_id, entry_type, title, metadata):
+    """Recover the import family from the stored title and typed rule context."""
+    parts = [normalize_lookup(title) or slugify(title) or "entry"]
+    fields = {
+        "subclass": ("class_name", "class_source"),
+        "classfeature": ("class_name", "class_source", "level"),
+        "subclassfeature": ("class_name", "class_source", "subclass_name", "subclass_source", "level"),
+    }.get(entry_type, ())
+    parts.extend(normalize_lookup(str(metadata.get(field) or "")) for field in fields)
+    seed = "-".join(part for part in parts if part)
+    source = source_id.lower()
+    return f"{library_slug.lower()}|{entry_type}|{source}|{seed}", f"{source}-{entry_type}-{seed}"
+
+
 class SystemsReplacementOwnershipError(ValueError):
     """The caller must not commit import bookkeeping over an unowned transaction."""
 
 
+_ENTRY_REPLACEMENT_COLUMNS = (
+    "entry_key, entry_type, slug, title, source_page, source_path, search_text, "
+    "player_safe_default, dm_heavy, metadata_json, body_json, rendered_html"
+)
+
+
+def entry_replacement_fields(entry: dict[str, Any]) -> tuple:
+    return (
+        str(entry["entry_key"]),
+        str(entry["entry_type"]),
+        str(entry["slug"]),
+        str(entry["title"]),
+        str(entry.get("source_page", "") or ""),
+        str(entry.get("source_path", "") or ""),
+        str(entry.get("search_text", "") or ""),
+        int(bool(entry.get("player_safe_default", False))),
+        int(bool(entry.get("dm_heavy", False))),
+        json.dumps(entry.get("metadata", {}), sort_keys=True),
+        json.dumps(
+            sanitize_nested_html_fields(entry.get("body", {})),
+            sort_keys=True,
+        ),
+        sanitize_rich_html(entry.get("rendered_html", "")),
+    )
+
+
+def reference_catalog_identity(source_id: str, rows) -> str:
+    # Retained SQLite rows can hold valid JSON in a BLOB. Keep its storage
+    # identity distinct from TEXT while allowing setup to preserve both.
+    encoded_rows = sorted(
+        json.dumps(
+            row, ensure_ascii=False, separators=(",", ":"),
+            default=lambda blob: {"blob_hex": blob.hex()},
+        )
+        for row in rows
+    )
+    payload = json.dumps((source_id, encoded_rows), ensure_ascii=False, separators=(",", ":"))
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
 class SystemsStore:
-    def assert_import_ownership(self) -> Any:
+    def assert_import_ownership(self, *, connection=None) -> Any:
         """Admit a standalone import step without altering caller-owned work."""
-        connection = get_db()
+        if connection is None:
+            connection = get_db()
         if connection.in_transaction:
             raise SystemsReplacementOwnershipError("Systems import requires no active caller transaction or savepoint.")
         return connection
@@ -123,9 +205,13 @@ class SystemsStore:
         title: str,
         system_code: str,
         status: str = "active",
+        connection=None,
     ) -> SystemsLibraryRecord:
         now = isoformat(utcnow())
-        connection = get_db()
+        owned = connection is None
+        connection = get_db() if owned else connection
+        if not owned and not connection.in_transaction:
+            raise ValueError("Systems setup requires an active writer transaction.")
         connection.execute(
             """
             INSERT INTO systems_libraries (
@@ -145,8 +231,9 @@ class SystemsStore:
             """,
             (library_slug, title, system_code, status, now, now),
         )
-        connection.commit()
-        library = self.get_library(library_slug)
+        if owned:
+            connection.commit()
+        library = self.get_library(library_slug, connection=connection)
         if library is None:
             raise RuntimeError("Failed to persist systems library.")
         return library
@@ -170,9 +257,13 @@ class SystemsStore:
         public_visibility_allowed: bool = False,
         requires_unofficial_notice: bool = True,
         status: str = "active",
+        connection=None,
     ) -> SystemsSourceRecord:
         now = isoformat(utcnow())
-        connection = get_db()
+        owned = connection is None
+        connection = get_db() if owned else connection
+        if not owned and not connection.in_transaction:
+            raise ValueError("Systems setup requires an active writer transaction.")
         connection.execute(
             """
             INSERT INTO systems_sources (
@@ -213,8 +304,9 @@ class SystemsStore:
                 now,
             ),
         )
-        connection.commit()
-        source = self.get_source(library_slug, source_id)
+        if owned:
+            connection.commit()
+        source = self.get_source(library_slug, source_id, connection=connection)
         if source is None:
             raise RuntimeError("Failed to persist systems source.")
         return source
@@ -266,6 +358,8 @@ class SystemsStore:
         commit: bool = True,
     ) -> CampaignSystemsPolicyRecord:
         existing = self.get_campaign_policy(campaign_slug)
+        if existing is not None and existing.library_slug != library_slug:
+            existing = None
         now = isoformat(utcnow())
         connection = get_db()
         connection.execute(
@@ -486,9 +580,35 @@ class SystemsStore:
         ).fetchone()
         return self._map_entry(row)
 
-    def get_entry_seed_metadata(self, library_slug: str, entry_key: str) -> dict[str, str] | None:
+    def monster_reference_candidates(
+        self, campaign_slug: str, library_slug: str, entry_keys: set[str], *, check_slug_access: bool,
+    ):
+        for batch in batched(sorted(entry_keys), 128):
+            placeholders = ", ".join("?" for _ in batch)
+            yield from get_db().execute(
+                f"""
+                SELECT entry.entry_key, entry.source_id, override.library_slug AS override_library,
+                       override.is_enabled_override,
+                       access_entry.source_id AS access_source_id, access_entry.entry_type AS access_entry_type,
+                       access_override.is_enabled_override AS access_enabled,
+                       access_override.visibility_override AS access_visibility
+                FROM systems_entries AS entry
+                LEFT JOIN campaign_entry_overrides AS override
+                  ON override.campaign_slug = ? AND override.entry_key = entry.entry_key
+                LEFT JOIN systems_entries AS access_entry
+                  ON ? AND access_entry.library_slug = entry.library_slug
+                   AND access_entry.slug = trim(entry.slug, ?)
+                LEFT JOIN campaign_entry_overrides AS access_override
+                  ON access_override.campaign_slug = ? AND access_override.entry_key = access_entry.entry_key
+                WHERE entry.library_slug = ? AND entry.entry_type = 'monster'
+                  AND entry.entry_key IN ({placeholders})
+                """,
+                (campaign_slug, check_slug_access, _ENTRY_IDENTITY_WHITESPACE, campaign_slug, library_slug, *batch),
+            ).fetchall()
+
+    def get_entry_seed_metadata(self, library_slug: str, entry_key: str, *, connection=None) -> dict[str, str] | None:
         """Read a seed sentinel without loading or rendering its content."""
-        row = get_db().execute(
+        row = (connection if connection is not None else get_db()).execute(
             """
             SELECT source_id, metadata_json
             FROM systems_entries
@@ -544,6 +664,19 @@ class SystemsStore:
 
         return sha256(payload.encode("utf-8")).hexdigest()
 
+    def mechanics_impact_identity_at_snapshot(
+        self, library_slug: str, row_id: int, snapshot: str,
+    ) -> tuple[str, str] | None:
+        row = get_db().execute(
+            """SELECT e.source_id, e.entry_key, r.token
+               FROM systems_entries AS e CROSS JOIN systems_revision AS r
+               WHERE e.library_slug = ? AND e.id = ? AND r.singleton = 1""",
+            (library_slug, row_id),
+        ).fetchone()
+        if row is None or self._mechanics_impact_snapshot(library_slug, row["token"]) != snapshot:
+            return None
+        return row["source_id"], row["entry_key"]
+
     def scan_mechanics_impact_metadata(
         self,
         library_slug: str,
@@ -558,45 +691,16 @@ class SystemsStore:
             MECHANICS_IMPACT_QUEUE_SCAN_LIMIT,
             MechanicsImpactIdentity,
             MechanicsImpactMetadataRow,
+            mechanics_impact_queue_rank,
         )
 
         page_limit = min(max(int(limit), 1), 50)
         scan_limit = min(page_limit + 1, MECHANICS_IMPACT_QUEUE_SCAN_LIMIT)
-        def normalize_json_value(path: str) -> str:
-            return (
-                "replace(lower(trim(CAST(json_extract(metadata_json, "
-                f"'{path}') AS TEXT))), '-', '_')"
-            )
-
-        normalized_review = (
-            "COALESCE(NULLIF("
-            + normalize_json_value("$.campaign_item_mechanics_review_status")
-            + ", ''), "
-            + normalize_json_value("$.review_status")
-            + ", '')"
-        )
-        normalized_support = (
-            "COALESCE(NULLIF("
-            + normalize_json_value("$.campaign_item_mechanics_support_state")
-            + ", ''), NULLIF("
-            + normalize_json_value("$.support_state")
-            + ", ''), "
-            + normalize_json_value("$.xianxia_support_state")
-            + ", '')"
-        )
-        priority = (
-            f"CASE WHEN {normalized_support} = 'needs_implementation' THEN 0 "
-            f"WHEN {normalized_support} = 'unsupported' THEN 1 "
-            f"WHEN {normalized_review} = 'manual_review' "
-            f"OR {normalized_support} = 'manual_review' THEN 2 "
-            f"WHEN {normalized_review} = 'draft' THEN 3 "
-            f"WHEN {normalized_review} = 'reference_only' "
-            f"OR {normalized_support} = 'reference_only' THEN 4 ELSE 5 END"
-        )
-        queue_filter = (
-            f"({normalized_review} IN ('draft', 'manual_review', 'reference_only') "
-            f"OR {normalized_support} IN "
-            "('manual_review', 'reference_only', 'unsupported', 'needs_implementation'))"
+        connection = get_db()
+        _source_read_function_registrar(connection, "cpw_mechanics_impact_rank", 1, deterministic=True)(
+            "cpw_mechanics_impact_rank", 1,
+            lambda raw: mechanics_impact_queue_rank(self._load_json_object(raw)),
+            deterministic=True,
         )
         parameters: list[object] = [library_slug]
         seek_clause = ""
@@ -623,19 +727,22 @@ class SystemsStore:
                 ]
             )
         parameters.append(scan_limit)
-        rows = get_db().execute(
+        rows = connection.execute(
             f"""
+            WITH ranked AS MATERIALIZED (
+                SELECT id, cpw_mechanics_impact_rank(metadata_json) AS attention_rank
+                FROM systems_entries WHERE library_slug = ?
+            )
             SELECT mechanics_queue.*, revision.token AS revision_token
             FROM systems_revision AS revision
             LEFT JOIN (
             SELECT *
             FROM (
                 SELECT id, library_slug, source_id, entry_key, entry_type, slug,
-                       metadata_json, updated_at, {priority} AS attention_rank
-                FROM systems_entries
-                WHERE library_slug = ? AND {queue_filter}
+                       metadata_json, updated_at, attention_rank
+                FROM ranked JOIN systems_entries USING(id)
             ) AS mechanics_queue
-            WHERE 1 = 1{seek_clause}
+            WHERE attention_rank IS NOT NULL{seek_clause}
             ORDER BY attention_rank ASC,
                      source_id COLLATE BINARY ASC,
                      entry_key COLLATE BINARY ASC,
@@ -659,6 +766,7 @@ class SystemsStore:
             records.append(
                 MechanicsImpactMetadataRow(
                     row_id=int(row["id"]),
+                    attention_rank=int(row["attention_rank"]),
                     identity=MechanicsImpactIdentity(
                         library_slug=str(row["library_slug"]),
                         source_id=str(row["source_id"]),
@@ -953,6 +1061,59 @@ class SystemsStore:
         ).fetchone()
         return dict(row) if row is not None else None
 
+    def get_shared_editor_entry(self, library_slug: str, entry_slug: str):
+        """Map the exact row the shared editor will sign and display."""
+        row = self._get_shared_management_entry_row(library_slug, entry_slug, by_slug=True)
+        if row is None:
+            return None, None
+        preimage = dict(row)
+        preimage.pop("management_license_class")
+        return self._map_entry(preimage), preimage
+
+    def list_item_metadata_backfill_rows(self, source_ids, *, limit, offset, connection):
+        """Validate stored metadata before ordinary entry mapping can lose evidence."""
+        rows = self._list_entry_rows(
+            DND_5E_SYSTEM_CODE, source_ids=source_ids, entry_type="item",
+            limit=limit, offset=offset, connection=connection,
+        )
+
+        def unique_keys(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("Stored item metadata has duplicate keys.")
+            return result
+
+        results = []
+        for row in rows:
+            raw = row["metadata_json"]
+            entry = None
+            if type(raw) is str:
+                try:
+                    metadata = json.loads(raw, object_pairs_hook=unique_keys)
+                    if type(metadata) is dict:
+                        json.dumps(metadata, allow_nan=False)
+                        entry = self._map_entry(row)
+                except (ValueError, TypeError, RecursionError):
+                    pass
+            results.append((row["entry_key"], entry, raw))
+        return results
+
+    def write_item_metadata_backfill(
+        self, entry: SystemsEntryRecord, metadata: dict[str, Any], *, preimage: str, connection,
+    ) -> None:
+        """Update only metadata on the exact item observed by the reserved scan."""
+        if not connection.in_transaction:
+            raise ValueError("DND-5E metadata backfill requires a reserved scan.")
+        row = connection.execute(
+            """UPDATE systems_entries SET metadata_json = ?, updated_at = ?
+               WHERE id = ? AND library_slug = ? AND source_id = ? AND entry_key = ?
+                 AND entry_type = 'item' AND metadata_json = ?""",
+            (json.dumps(metadata, sort_keys=True, allow_nan=False), isoformat(utcnow()), entry.id,
+             DND_5E_SYSTEM_CODE, entry.source_id, entry.entry_key, preimage),
+        )
+        if row.rowcount != 1:
+            raise ValueError("DND-5E item identity changed during metadata backfill.")
+
     def upsert_entry(
         self,
         library_slug: str,
@@ -1109,26 +1270,6 @@ class SystemsStore:
         ).fetchone()
         return self._map_shared_entry_edit_event(row)
 
-    def list_shared_entry_edit_events(
-        self,
-        *,
-        library_slug: str,
-        entry_key: str,
-        limit: int | None = None,
-    ) -> list[SystemsSharedEntryEditEventRecord]:
-        parameters: list[object] = [str(library_slug), str(entry_key)]
-        query = """
-            SELECT *
-            FROM systems_shared_entry_edit_events
-            WHERE library_slug = ? AND entry_key = ?
-            ORDER BY created_at DESC, id DESC
-        """
-        if limit is not None:
-            query += " LIMIT ?"
-            parameters.append(max(1, int(limit)))
-        rows = get_db().execute(query, tuple(parameters)).fetchall()
-        return [event for row in rows if (event := self._map_shared_entry_edit_event(row)) is not None]
-
     def list_entries_for_source(
         self,
         library_slug: str,
@@ -1170,6 +1311,223 @@ class SystemsStore:
             return entries[offset:end]
         return entries
 
+
+    def list_owned_campaign_custom_entries(
+        self, campaign_slug: str, library_slug: str, unambiguous_source_id: str | None,
+        *, entry_slug: str | None = None, entry_key: str | None = None, entry_type: str | None = None,
+    ) -> dict[str, list[SystemsEntryRecord]]:
+        rows = self._owned_campaign_custom_entry_rows(
+            campaign_slug, library_slug, unambiguous_source_id,
+            entry_slug=entry_slug, entry_key=entry_key, entry_type=entry_type,
+        )
+        grouped: dict[str, list[SystemsEntryRecord]] = {}
+        for row in rows:
+            grouped.setdefault(row["source_id"], []).append(self._map_entry(row))
+        return {source_id: self._sort_entries_for_source_browse(entries) for source_id, entries in grouped.items()}
+
+    def count_owned_campaign_custom_entries(
+        self, campaign_slug: str, library_slug: str, unambiguous_source_id: str | None, source_id: str,
+    ) -> int:
+        return sum(1 for _ in self._owned_campaign_custom_entry_rows(
+            campaign_slug, library_slug, unambiguous_source_id, source_id=source_id, identity_only=True,
+        ))
+
+    def _owned_campaign_custom_entry_rows(
+        self, campaign_slug, library_slug, unambiguous_source_id, *,
+        entry_slug=None, entry_key=None, entry_type=None, source_id=None, identity_only=False,
+    ):
+        predicate = ""
+        filters = []
+        for column, value in (("slug", entry_slug), ("entry_key", entry_key), ("entry_type", entry_type),
+                              ("source_id", source_id)):
+            if value is not None:
+                predicate += f" AND entry.{column} = ?"
+                filters.append(value)
+        columns = "entry.library_slug, entry.entry_key" if identity_only else "entry.*"
+        rows = get_db().execute(
+            f"""
+            SELECT {columns}
+            FROM systems_entries AS entry
+            JOIN systems_sources AS source USING (library_slug, source_id)
+            WHERE entry.library_slug = ? AND lower(trim(source.license_class, ?)) = 'custom_campaign'
+            AND CASE WHEN json_valid(entry.metadata_json) THEN
+                json_type(entry.metadata_json) = 'object'
+                AND NOT EXISTS (
+                    SELECT 1 FROM json_each(entry.metadata_json) AS owner
+                    WHERE owner.key = 'custom_campaign_slug' AND (
+                        owner.type NOT IN ('text', 'null') OR
+                        (owner.type = 'text' AND trim(owner.value, ?) NOT IN ('', ?))
+                    )
+                )
+                AND (entry.source_id = ? OR EXISTS (
+                    SELECT 1 FROM json_each(entry.metadata_json) AS owner
+                    WHERE owner.key = 'custom_campaign_slug' AND owner.type = 'text' AND trim(owner.value, ?) = ?
+                ))
+            ELSE 0 END{predicate}
+            ORDER BY entry.title ASC, entry.id ASC
+            """,
+            (library_slug, _ENTRY_IDENTITY_WHITESPACE, _ENTRY_IDENTITY_WHITESPACE, campaign_slug,
+             unambiguous_source_id, _ENTRY_IDENTITY_WHITESPACE, campaign_slug, *filters),
+        ).fetchall()
+        for row in rows:
+            owner = campaign_custom_entry_key_owner(row["library_slug"], row["entry_key"])
+            if owner is None or owner == campaign_slug:
+                yield row
+
+    def get_shared_management_entry(self, library_slug: str, entry_key: str) -> SystemsEntryRecord | None:
+        return self._map_entry(self._get_shared_management_entry_row(library_slug, entry_key))
+
+    def _get_shared_management_entry_row(self, library_slug, identifier, *, by_slug=False):
+        field = "slug" if by_slug else "entry_key"
+        row = get_db().execute(
+            f"""
+            SELECT entry.*, source.license_class AS management_license_class
+            FROM systems_entries AS entry
+            JOIN systems_sources AS source USING (library_slug, source_id)
+            WHERE entry.library_slug = ? AND entry.{field} = ?
+              AND {_SHARED_MANAGEMENT_ENTRY_FILTER}
+            """,
+            (library_slug, identifier, *_shared_management_entry_parameters(library_slug)),
+        ).fetchone()
+        if row is not None and (
+            row["management_license_class"].strip().lower() == "custom_campaign"
+            or is_reserved_custom_source_id(row["source_id"])
+        ):
+            return None
+        return row
+
+    def count_shared_management_entries(self, campaign_slug: str, library_slug: str, source_id: str) -> int:
+        row = get_db().execute(
+            f"""
+            SELECT COUNT(*) AS count
+            FROM systems_entries AS entry
+            LEFT JOIN campaign_entry_overrides AS override
+              ON override.campaign_slug = ?
+             AND override.library_slug = entry.library_slug
+             AND override.entry_key = entry.entry_key
+            WHERE entry.library_slug = ? AND entry.source_id = ?
+              AND COALESCE(override.is_enabled_override, 1) != 0
+              AND {_SHARED_MANAGEMENT_ENTRY_FILTER}
+            """,
+            (campaign_slug, library_slug, source_id, *_shared_management_entry_parameters(library_slug)),
+        ).fetchone()
+        return int(row["count"])
+
+    def get_source_browse_identity_for_slug(self, library_slug: str, slug: str) -> sqlite3.Row | None:
+        return get_db().execute(
+            "SELECT source_id, entry_type, entry_key FROM systems_entries WHERE library_slug=? AND slug=?",
+            (library_slug, slug),
+        ).fetchone()
+
+    def list_campaign_source_browse_rows(
+        self, campaign_slug: str, library_slug: str, source_id: str, *, entry_type: str | None,
+    ) -> list[sqlite3.Row]:
+        """Return entry identities and policy inputs without loading entry content."""
+        parameters = [campaign_slug, library_slug, source_id]
+        entry_type_clause = ""
+        if entry_type is not None:
+            entry_type_clause = " AND entry.entry_type = ?"
+            parameters.append(entry_type)
+        return get_db().execute(
+            f"""
+            SELECT entry.id, entry.slug, entry.entry_key, entry.entry_type,
+                   overrides.library_slug AS override_library,
+                   overrides.is_enabled_override, overrides.visibility_override
+            FROM systems_entries AS entry
+            LEFT JOIN campaign_entry_overrides AS overrides
+              ON overrides.campaign_slug = ?
+             AND overrides.entry_key = entry.entry_key
+            WHERE entry.library_slug = ? AND entry.source_id = ?{entry_type_clause}
+              AND COALESCE(CASE WHEN overrides.library_slug = entry.library_slug
+                                THEN overrides.is_enabled_override END, 1) != 0
+            """,
+            parameters,
+        ).fetchall()
+
+    def _campaign_source_entry_selection(
+        self, campaign_slug: str, library_slug: str, source_id: str, *,
+        entry_type: str | None, query: str, entry_ids: list[int] | None,
+    ) -> tuple[str, tuple[Any, ...]]:
+        normalized_query = query.strip().lower()
+        parameters: list[Any] = [campaign_slug, library_slug, source_id]
+        entry_type_clause = ""
+        if entry_type:
+            entry_type_clause = " AND systems_entries.entry_type = ?"
+            parameters.append(entry_type)
+        selection_clause = ""
+        if entry_ids is not None:
+            if not entry_ids:
+                return "", ()
+            selection_clause = " AND systems_entries.id IN (SELECT value FROM json_each(?))"
+            parameters.append(json.dumps(entry_ids))
+        query_clause, query_parameters = self._build_entry_search_clause(
+            normalized_query,
+            include_source_id=False,
+        )
+        parameters.extend(query_parameters)
+        return f"""
+            FROM systems_entries
+            LEFT JOIN campaign_entry_overrides
+              ON campaign_entry_overrides.campaign_slug = ?
+             AND campaign_entry_overrides.library_slug = systems_entries.library_slug
+             AND campaign_entry_overrides.entry_key = systems_entries.entry_key
+            WHERE systems_entries.library_slug = ?
+              AND systems_entries.source_id = ?{entry_type_clause}{selection_clause}{query_clause}
+              AND COALESCE(campaign_entry_overrides.is_enabled_override, 1) != 0
+        """, tuple(parameters)
+
+    def list_source_category_entry_ids(
+        self, campaign_slug: str, library_slug: str, source_id: str, *,
+        entry_type: str, query: str, entry_ids: list[int],
+        book_sort_key: Callable[[dict[str, Any], str, str, int], tuple[int, int, int, int, str, int]],
+    ) -> list[int]:
+        """Order the visible matches without loading full entry bodies."""
+        selection, parameters = self._campaign_source_entry_selection(
+            campaign_slug, library_slug, source_id, entry_type=entry_type, query=query, entry_ids=entry_ids,
+        )
+        if not selection:
+            return []
+        fields = "systems_entries.id"
+        if entry_type == "book":
+            fields += ", systems_entries.title, systems_entries.source_page, systems_entries.metadata_json"
+        rows = get_db().execute(
+            f"SELECT {fields} {selection} ORDER BY systems_entries.title ASC, systems_entries.id ASC",
+            parameters,
+        ).fetchall()
+        if entry_type == "book":
+            rows.sort(key=lambda row: book_sort_key(
+                self._load_json_object(row["metadata_json"]), str(row["source_page"] or ""),
+                str(row["title"]), int(row["id"]),
+            ))
+        return [int(row["id"]) for row in rows]
+
+    def list_source_reference_entries(
+        self, campaign_slug: str, library_slug: str, source_id: str, *, entry_ids: list[int],
+    ) -> list[RulesReferenceEntry]:
+        """Read search and result-card metadata for the caller's selected IDs."""
+        selection, parameters = self._campaign_source_entry_selection(
+            campaign_slug, library_slug, source_id, entry_type=None, query="", entry_ids=entry_ids,
+        )
+        if not selection:
+            return []
+        rows = get_db().execute(
+            f"""
+            SELECT systems_entries.id, systems_entries.source_id, systems_entries.entry_type,
+                   systems_entries.slug, systems_entries.title, systems_entries.source_page,
+                   systems_entries.metadata_json
+            {selection}
+            """,
+            parameters,
+        ).fetchall()
+        return [
+            RulesReferenceEntry(
+                id=int(row["id"]), source_id=str(row["source_id"]), entry_type=str(row["entry_type"]),
+                slug=str(row["slug"]), title=str(row["title"]), source_page=str(row["source_page"] or ""),
+                metadata=self._load_json_object(row["metadata_json"]),
+            )
+            for row in rows
+        ]
+
     def list_entries_for_campaign_source(
         self,
         campaign_slug: str,
@@ -1179,38 +1537,26 @@ class SystemsStore:
         entry_type: str | None = None,
         query: str = "",
         limit: int | None = None,
-        offset: int = 0, connection=None,) -> list[SystemsEntryRecord]:
-        normalized_query = query.strip().lower()
-        parameters: list[Any] = [campaign_slug, library_slug, source_id]
-        apply_post_sort_limit = entry_type == "book" and (limit is not None or offset != 0)
-        entry_type_clause = ""
-        if entry_type:
-            entry_type_clause = " AND systems_entries.entry_type = ?"
-            parameters.append(entry_type)
-        query_clause, query_parameters = self._build_entry_search_clause(
-            normalized_query,
-            include_source_id=False,
+        offset: int = 0, connection=None,
+        entry_ids: list[int] | None = None,
+    ) -> list[SystemsEntryRecord]:
+        selection, parameters = self._campaign_source_entry_selection(
+            campaign_slug, library_slug, source_id, entry_type=entry_type, query=query, entry_ids=entry_ids,
         )
-        parameters.extend(query_parameters)
+        if not selection:
+            return []
+        apply_post_sort_limit = entry_type == "book" and (limit is not None or offset != 0)
         limit_clause = ""
         if limit is not None and not apply_post_sort_limit:
             limit_clause = " LIMIT ? OFFSET ?"
-            parameters.extend([limit, offset])
+            parameters = (*parameters, limit, offset)
         rows = (connection if connection is not None else get_db()).execute(
             f"""
-            SELECT systems_entries.*
-            FROM systems_entries
-            LEFT JOIN campaign_entry_overrides
-              ON campaign_entry_overrides.campaign_slug = ?
-             AND campaign_entry_overrides.library_slug = systems_entries.library_slug
-             AND campaign_entry_overrides.entry_key = systems_entries.entry_key
-            WHERE systems_entries.library_slug = ?
-              AND systems_entries.source_id = ?{entry_type_clause}{query_clause}
-              AND COALESCE(campaign_entry_overrides.is_enabled_override, 1) != 0
+            SELECT systems_entries.* {selection}
             ORDER BY systems_entries.title ASC, systems_entries.id ASC
             {limit_clause}
             """,
-            tuple(parameters),
+            parameters,
         ).fetchall()
         entries = self._sort_entries_for_source_browse([self._map_entry(row) for row in rows])
         if apply_post_sort_limit:
@@ -1232,6 +1578,45 @@ class SystemsStore:
             end = None if limit is None else offset + limit
             return entries[offset:end]
         return entries
+
+    def select_entries_for_campaign(
+        self,
+        campaign_slug: str,
+        library_slug: str,
+        source_ids: list[str],
+        *,
+        entry_type: str,
+        select_entry_ids: Callable[[list[tuple]], set[int]],
+        include_slug: bool = False,
+        include_metadata: bool = False,
+    ) -> list[SystemsEntryRecord]:
+        """Materialize only the eligible rows selected by the caller."""
+        from .committed_publication import read_snapshot
+
+        @read_snapshot
+        def load():
+            connection = get_db()
+            metadata_options = {"include_metadata": True} if include_metadata else {}
+            identities = self._entry_rows_for_campaign(
+                campaign_slug, library_slug, source_ids, entry_type=entry_type,
+                identity_only=True, connection=connection, **metadata_options,
+            )
+            # Use the same retained-text coercion as _entry_fields.
+            selected_ids = select_entry_ids([
+                (int(row["id"]), str(row["entry_key"]), str(row["title"]))
+                + ((str(row["slug"]),) if include_slug else ())
+                + ((self._load_json_object(row["metadata_json"]),) if include_metadata else ())
+                for row in identities or ()
+            ])
+            if not selected_ids:
+                return []
+            rows = self._entry_rows_for_campaign(
+                campaign_slug, library_slug, source_ids, entry_type=entry_type,
+                entry_ids=selected_ids, connection=connection,
+            )
+            return self._sort_entries_for_source_browse([self._map_entry(row) for row in rows or ()])
+
+        return load()
 
     def _feature_catalog_facts(self, *args, **kwargs):
         """Exact interpreted record signature, without an intermediate record list."""
@@ -1255,7 +1640,12 @@ class SystemsStore:
         entry_type: str | None = None,
         query: str = "",
         limit: int | None = None,
-        offset: int = 0, connection=None,) -> list | None:
+        offset: int = 0,
+        connection=None,
+        identity_only: bool = False,
+        include_metadata: bool = False,
+        entry_ids: set[int] | None = None,
+    ) -> list | None:
         normalized_source_ids = [
             str(source_id or "").strip()
             for source_id in list(source_ids or [])
@@ -1279,20 +1669,30 @@ class SystemsStore:
                 include_source_id=False,
             )
             parameters.extend(query_parameters)
+        identity_clause = ""
+        if entry_ids is not None:
+            identity_clause = " AND systems_entries.id IN (SELECT value FROM json_each(?))"
+            parameters.append(json.dumps(sorted(entry_ids)))
+        columns = (
+            "systems_entries.id, systems_entries.entry_key, systems_entries.title, systems_entries.slug"
+            if identity_only else "systems_entries.*"
+        )
+        if identity_only and include_metadata:
+            columns += ", systems_entries.metadata_json"
         limit_clause = ""
         if limit is not None and not apply_post_sort_limit:
             limit_clause = " LIMIT ? OFFSET ?"
             parameters.extend([limit, offset])
         rows = (connection if connection is not None else get_db()).execute(
             f"""
-            SELECT systems_entries.*
+            SELECT {columns}
             FROM systems_entries
             LEFT JOIN campaign_entry_overrides
               ON campaign_entry_overrides.campaign_slug = ?
              AND campaign_entry_overrides.library_slug = systems_entries.library_slug
              AND campaign_entry_overrides.entry_key = systems_entries.entry_key
             WHERE systems_entries.library_slug = ?
-              AND systems_entries.source_id IN ({placeholders}){entry_type_clause}{query_clause}
+              AND systems_entries.source_id IN ({placeholders}){entry_type_clause}{query_clause}{identity_clause}
               AND COALESCE(campaign_entry_overrides.is_enabled_override, 1) != 0
             ORDER BY systems_entries.title ASC, systems_entries.id ASC
             {limit_clause}
@@ -1310,7 +1710,10 @@ class SystemsStore:
         entry_type: str,
         entry_keys: list[str] | None = None,
         entry_slugs: list[str] | None = None,
-        exact_titles: list[str] | None = None, connection=None,) -> list[SystemsEntryRecord]:
+        exact_titles: list[str] | None = None,
+        raw_entry_key: str | None = None,
+        connection=None,
+    ) -> list[SystemsEntryRecord]:
         """Return policy-enabled exact identity candidates in one bounded query."""
         normalized_source_ids = sorted(
             {
@@ -1342,12 +1745,15 @@ class SystemsStore:
         )
         if not normalized_source_ids or not str(entry_type or "").strip():
             return []
-        if not (normalized_entry_keys or normalized_entry_slugs or normalized_exact_titles):
+        if raw_entry_key is None and not (normalized_entry_keys or normalized_entry_slugs or normalized_exact_titles):
             return []
 
         source_placeholders = ", ".join("?" for _ in normalized_source_ids)
         identity_clauses: list[str] = []
         identity_parameters: list[Any] = []
+        if raw_entry_key is not None:
+            identity_clauses.append("systems_entries.entry_key = ?")
+            identity_parameters.append(raw_entry_key)
         if normalized_entry_keys:
             placeholders = ", ".join("?" for _ in normalized_entry_keys)
             identity_clauses.append(f"systems_entries.entry_key IN ({placeholders})")
@@ -1364,12 +1770,13 @@ class SystemsStore:
             identity_parameters.extend(normalized_exact_titles)
 
         connection = (connection if connection is not None else get_db())
-        _source_read_function_registrar(connection, "cpw_normalize_lookup", 1, deterministic=True)(
-            "cpw_normalize_lookup",
-            1,
-            lambda value: normalize_lookup(str(value or "")),
-            deterministic=True,
-        )
+        if raw_entry_key is None or normalized_exact_titles:
+            _source_read_function_registrar(connection, "cpw_normalize_lookup", 1, deterministic=True)(
+                "cpw_normalize_lookup",
+                1,
+                lambda value: normalize_lookup(str(value or "")),
+                deterministic=True,
+            )
         rows = connection.execute(
             f"""
             SELECT systems_entries.*
@@ -1407,6 +1814,14 @@ class SystemsStore:
         limit: int = 1000,
         offset: int = 0,
     ) -> list[SystemsEntryRecord]:
+        rows = self._list_entry_rows(
+            library_slug, source_ids=source_ids, entry_type=entry_type,
+            limit=limit, offset=offset, connection=get_db(),
+        )
+        return [self._map_entry(row) for row in rows]
+
+    @staticmethod
+    def _list_entry_rows(library_slug, *, source_ids, entry_type, limit, offset, connection):
         filters = ["library_slug = ?"]
         parameters: list[Any] = [library_slug]
         if source_ids:
@@ -1417,7 +1832,7 @@ class SystemsStore:
             filters.append("entry_type = ?")
             parameters.append(entry_type)
         parameters.extend([limit, offset])
-        rows = get_db().execute(
+        return connection.execute(
             f"""
             SELECT *
             FROM systems_entries
@@ -1427,7 +1842,6 @@ class SystemsStore:
             """,
             tuple(parameters),
         ).fetchall()
-        return [self._map_entry(row) for row in rows]
 
     def search_entries(
         self,
@@ -1545,8 +1959,20 @@ class SystemsStore:
         ).fetchall()
         return [self._map_entry(row) for row in rows]
 
-    def count_entries_for_source(self, library_slug: str, source_id: str) -> int:
-        row = get_db().execute(
+    def get_reference_catalog_identity(self, library_slug: str, source_id: str, *, connection) -> str:
+        rows = connection.execute(
+            """
+            SELECT entry_key, entry_type, slug, title, source_page, source_path,
+                   search_text, player_safe_default, dm_heavy, metadata_json, body_json, rendered_html
+            FROM systems_entries
+            WHERE library_slug = ? AND source_id = ?
+            """,
+            (library_slug, source_id),
+        ).fetchall()
+        return reference_catalog_identity(source_id, (tuple(row) for row in rows))
+
+    def count_entries_for_source(self, library_slug: str, source_id: str, *, connection=None) -> int:
+        row = (connection if connection is not None else get_db()).execute(
             """
             SELECT COUNT(*) AS count
             FROM systems_entries
@@ -1612,82 +2038,6 @@ class SystemsStore:
             for row in rows
         ]
 
-    def get_campaign_entries_revision(
-        self,
-        campaign_slug: str,
-        library_slug: str,
-        source_ids: list[str],
-        entry_types: list[str],
-    ) -> tuple[tuple[str, int, str], ...]:
-        normalized_source_ids = [
-            str(source_id or "").strip()
-            for source_id in list(source_ids or [])
-            if str(source_id or "").strip()
-        ]
-        normalized_entry_types = [
-            str(entry_type or "").strip()
-            for entry_type in list(entry_types or [])
-            if str(entry_type or "").strip()
-        ]
-        if not normalized_source_ids or not normalized_entry_types:
-            return ()
-
-        source_placeholders = ", ".join("?" for _ in normalized_source_ids)
-        entry_type_placeholders = ", ".join("?" for _ in normalized_entry_types)
-        rows = get_db().execute(
-            f"""
-            SELECT
-                systems_entries.entry_type AS entry_type,
-                COUNT(*) AS count,
-                COALESCE(MAX(systems_entries.updated_at), '') AS updated_at
-            FROM systems_entries
-            LEFT JOIN campaign_entry_overrides
-              ON campaign_entry_overrides.campaign_slug = ?
-             AND campaign_entry_overrides.library_slug = systems_entries.library_slug
-             AND campaign_entry_overrides.entry_key = systems_entries.entry_key
-            WHERE systems_entries.library_slug = ?
-              AND systems_entries.source_id IN ({source_placeholders})
-              AND systems_entries.entry_type IN ({entry_type_placeholders})
-              AND COALESCE(campaign_entry_overrides.is_enabled_override, 1) != 0
-            GROUP BY systems_entries.entry_type
-            ORDER BY systems_entries.entry_type ASC
-            """,
-            (
-                campaign_slug,
-                library_slug,
-                *normalized_source_ids,
-                *normalized_entry_types,
-            ),
-        ).fetchall()
-        return tuple(
-            (
-                str(row["entry_type"]),
-                int(row["count"]),
-                str(row["updated_at"] or ""),
-            )
-            for row in rows
-        )
-
-    def get_campaign_entry_overrides_revision(
-        self,
-        campaign_slug: str,
-        library_slug: str,
-    ) -> tuple[int, str]:
-        row = get_db().execute(
-            """
-            SELECT
-                COUNT(*) AS count,
-                COALESCE(MAX(updated_at), '') AS updated_at
-            FROM campaign_entry_overrides
-            WHERE campaign_slug = ?
-              AND library_slug = ?
-            """,
-            (campaign_slug, library_slug),
-        ).fetchone()
-        if row is None:
-            return (0, "")
-        return (int(row["count"]), str(row["updated_at"] or ""))
-
     def replace_entries_for_source(
         self,
         library_slug: str,
@@ -1696,13 +2046,19 @@ class SystemsStore:
         entries: list[dict[str, Any]],
         entry_types: list[str] | None = None,
         preserve_dnd5e_item_choices: bool = False,
+        preserve_imported_identities: bool = False,
+        import_run_id: int | None = None,
+        import_summary: dict[str, Any] | None = None,
     ) -> int:
+        if (import_run_id is None) != (import_summary is None):
+            raise ValueError("An import result needs both its run and summary.")
         # Every DND source replacement shares this admission point. Even an
         # import omitting item preservation must not race a feature curator and
         # delete its authenticated grant contract after an unlocked read.
         protect_native_grants = (library_slug == DND_5E_SYSTEM_CODE
                                  and source_id != DND5E_RULES_REFERENCE_SOURCE_ID)
-        if preserve_dnd5e_item_choices is False and not protect_native_grants:
+        if (preserve_dnd5e_item_choices is False and not protect_native_grants
+                and not preserve_imported_identities and import_run_id is None):
             return self._replace_entries_for_source(
                 library_slug, source_id, entries=entries, entry_types=entry_types,
             )
@@ -1710,18 +2066,46 @@ class SystemsStore:
                 (preserve_dnd5e_item_choices is not True or library_slug != DND_5E_SYSTEM_CODE
                  or (entry_types and "item" not in entry_types))):
             raise ValueError("Item choice preservation requires a DND-5E item import.")
-        connection = get_db()
-        if connection.in_transaction:
-            raise SystemsReplacementOwnershipError("Source choice preservation requires its own replacement transaction.")
+        connection = self.assert_import_ownership()
         connection.execute("BEGIN IMMEDIATE")
         try:
-            if protect_native_grants:
-                self._refuse_native_grant_replacement(library_slug, source_id, entry_types)
-            merged = (self._preserve_dnd5e_item_choices(library_slug, source_id, entries)
-                      if preserve_dnd5e_item_choices is True else entries)
-            return self._replace_entries_for_source(
-                library_slug, source_id, entries=merged, entry_types=entry_types,
+            run = None
+            if import_run_id is not None:
+                run = self.get_import_run(import_run_id)
+                if (run is None or run.library_slug != library_slug
+                        or run.source_id != source_id or run.status != "started"):
+                    raise ValueError("The replacement import run does not match the selected source.")
+            review = import_summary.get("replacement_history") if import_summary is not None else None
+            if review is not None and not preserve_imported_identities:
+                raise ValueError("Reviewed replacement requires exact imported identities.")
+            merge_import = run is not None and review is None
+            merged = self._prepare_source_import_entries(
+                connection, library_slug, source_id, entries, entry_types,
+                preserve_imported_identities=preserve_imported_identities,
+                preserve_dnd5e_item_choices=preserve_dnd5e_item_choices,
+                protect_native_grants=protect_native_grants, merge_import=merge_import,
+                reviewed_replacement=review is not None,
             )
+            if review is not None:
+                current_review = self._source_replacement_review(
+                    connection, library_slug, source_id, merged, entry_types,
+                    source_files=import_summary["source_files"], import_version=run.import_version,
+                    source_path=run.source_path, actor_user_id=run.started_by_user_id,
+                )
+                if review != current_review:
+                    raise ValueError("The source or catalog changed after review. Preview the replacement again.")
+            imported_count = self._replace_entries_for_source(
+                library_slug, source_id, entries=merged, entry_types=entry_types,
+                retain_existing_links=preserve_imported_identities, connection=connection,
+                merge_import=merge_import,
+            )
+            if run is not None:
+                self._set_import_run_status(connection, import_run_id, "completed", {
+                    **import_summary, "imported_count": imported_count,
+                    "systems_revision": self.get_durable_revision(connection=connection),
+                })
+            connection.commit()
+            return imported_count
         except BaseException:
             # Import failure bookkeeping commits separately. Never let it commit
             # a partial replacement left pending by a failed merge/serialization.
@@ -1734,8 +2118,282 @@ class SystemsStore:
                 raise
             raise
 
+    def _prepare_source_import_entries(
+        self, connection, library_slug, source_id, entries, entry_types, *,
+        preserve_imported_identities, preserve_dnd5e_item_choices, protect_native_grants, merge_import=False,
+        reviewed_replacement=False,
+    ):
+        assigned = (self._preserve_imported_entry_identities(
+            connection, library_slug, source_id, entries, entry_types, merge_import=merge_import,
+            reviewed_replacement=reviewed_replacement,
+        ) if preserve_imported_identities else entries)
+        if protect_native_grants:
+            keys = {entry["entry_key"] for entry in assigned} if merge_import else None
+            self._refuse_native_grant_replacement(library_slug, source_id, entry_types, updating_keys=keys)
+        if preserve_dnd5e_item_choices:
+            return self._preserve_dnd5e_item_choices(library_slug, source_id, assigned, merge_import=merge_import)
+        return assigned
+
+    def preview_source_replacement(
+        self, library_slug, source_id, *, entries, entry_types, source_files,
+        import_version, source_path, actor_user_id,
+    ) -> dict[str, Any]:
+        connection = self.assert_import_ownership()
+        connection.execute("BEGIN")
+        try:
+            merged = self._prepare_source_import_entries(
+                connection, library_slug, source_id, entries, entry_types,
+                preserve_imported_identities=True, preserve_dnd5e_item_choices="item" in entry_types,
+                protect_native_grants=True, reviewed_replacement=True,
+            )
+            return self._source_replacement_review(
+                connection, library_slug, source_id, merged, entry_types,
+                source_files=source_files, import_version=import_version,
+                source_path=source_path, actor_user_id=actor_user_id,
+            )
+        finally:
+            connection.rollback()
+
+    def _source_replacement_review(
+        self, connection, library_slug, source_id, entries, entry_types, *,
+        source_files, import_version, source_path, actor_user_id,
+    ) -> dict[str, Any]:
+        if not entry_types:
+            raise ValueError("Choose the entry families to replace.")
+        identity_columns = "library_slug, source_id, entry_key, entry_type, slug, title, source_page, source_path"
+        incoming_keys = {entry["entry_key"] for entry in entries}
+        removed_entries = [
+            dict(row) for row in connection.execute(
+                f"""SELECT {identity_columns} FROM systems_entries
+                    WHERE library_slug=? AND source_id=?
+                      AND entry_type IN (SELECT value FROM json_each(?)) ORDER BY entry_key""",
+                (library_slug, source_id, json.dumps(entry_types)),
+            ).fetchall()
+            if row["entry_key"] not in incoming_keys
+        ]
+        removed_keys = json.dumps([entry["entry_key"] for entry in removed_entries])
+        removed_links = [dict(row) for row in connection.execute(
+            """WITH removed AS (SELECT value FROM json_each(?))
+               SELECT * FROM systems_entry_links WHERE library_slug=?
+               AND (from_entry_key IN removed OR to_entry_key IN removed) ORDER BY id""",
+            (removed_keys, library_slug),
+        ).fetchall()]
+        endpoint_keys = sorted({row[field] for row in removed_links for field in ("from_entry_key", "to_entry_key")})
+        endpoint_identities = dict.fromkeys(endpoint_keys)
+        for row in connection.execute(
+            f"""SELECT {identity_columns} FROM systems_entries WHERE library_slug=?
+                AND entry_key IN (SELECT value FROM json_each(?))""",
+            (library_slug, json.dumps(endpoint_keys)),
+        ).fetchall():
+            endpoint_identities[row["entry_key"]] = dict(row)
+        review = {
+            "library_slug": library_slug, "source_id": source_id, "entry_types": entry_types,
+            "source_files": source_files,
+            "removed_entries": removed_entries, "removed_links": removed_links,
+            "endpoint_identities": endpoint_identities,
+        }
+        binding = {
+            "review": review, "revision": self.get_durable_revision(connection=connection),
+            "incoming": sorted(entry_replacement_fields(entry) for entry in entries),
+            "import_version": import_version, "source_path": source_path, "actor_user_id": actor_user_id,
+        }
+        confirmation = sha256(json.dumps(binding, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
+        return {**review, "confirmation": confirmation}
+
+    @staticmethod
+    def _preserve_imported_entry_identities(
+        connection, library_slug, source_id, entries, entry_types, *, merge_import=False, reviewed_replacement=False,
+    ):
+        """Bind collisions under the same lock that owns source replacement."""
+        groups = defaultdict(list)
+        for index, entry in enumerate(entries):
+            groups[entry["_import_identity"]].append((index, entry))
+
+        def address(row):
+            return row["source_path"], row["source_page"]
+
+        def canonical(value):
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+        def imported_content(entry):
+            return canonical((entry["metadata"], sanitize_nested_html_fields(entry["body"])))
+
+        def saved_content(row):
+            return canonical((json.loads(row["metadata_json"]), json.loads(row["body_json"])))
+
+        def possible_families(row):
+            key, slug = row["entry_key"], row["slug"]
+            kind, source = row["entry_type"], source_id.lower()
+            key_prefix, slug_prefix = f"{library_slug.lower()}|{kind}|{source}|", f"{source}-{kind}-"
+            if (not key.startswith(key_prefix) or not slug.startswith(slug_prefix)
+                    or key[len(key_prefix):] != slug[len(slug_prefix):]):
+                return {}
+            candidates = {(key, slug): ""}
+            suffix = re.search(r"(?:-ref-[0-9a-f]{24}|-p[0-9]+|-(?:[2-9]|[1-9][0-9]+))$", key)
+            page_labels = {row["source_page"], *prior_page_labels(key, slug, kind)}
+            suffixes = {f"-p{label or '0'}" for label in page_labels}
+            if suffix:
+                suffixes.add(suffix[0])
+            for part in suffixes:
+                if part and key.endswith(part):
+                    candidates[(key[:-len(part)], slug[:-len(part)])] = part
+            return candidates
+
+        kinds = sorted(set(entry_types or (entry["entry_type"] for entry in entries)))
+        if not kinds:
+            return entries
+        placeholders = ",".join("?" for _ in kinds)
+        retained_rows = connection.execute(
+            f"""SELECT entry_key, slug, title, entry_type, source_path, source_page, metadata_json, body_json
+                FROM systems_entries WHERE library_slug=? AND source_id=? AND entry_type IN ({placeholders})""",
+            (library_slug, source_id, *kinds),
+        ).fetchall()
+        edit_history = None
+
+        def edits_for(key):
+            nonlocal edit_history
+            if edit_history is None:
+                rows = connection.execute(
+                    """SELECT entry_key, edited_fields_json, original_source_identity_json
+                       FROM systems_shared_entry_edit_events WHERE library_slug=? AND source_id=?""",
+                    (library_slug, source_id),
+                ).fetchall()
+                edit_history = defaultdict(list)
+                for row in rows:
+                    fields = json.loads(row["edited_fields_json"])
+                    if not isinstance(fields, list) or any(not isinstance(name, str) for name in fields):
+                        raise ValueError("Stored import edit history is not readable.")
+                    edit_history[row["entry_key"]].append((set(fields), row["original_source_identity_json"]))
+            return edit_history[key]
+
+        def edited_fields(key):
+            return set().union(*(fields for fields, _ in edits_for(key)))
+
+        def prior_page_labels(key, slug, kind):
+            for fields, state in edits_for(key):
+                if "source_page" not in fields:
+                    continue
+                original = json.loads(state)
+                if (not isinstance(original, dict) or original.get("entry_key") != key
+                        or original.get("entry_slug") != slug or original.get("entry_type") != kind
+                        or original.get("library_slug") != library_slug or original.get("source_id") != source_id
+                        or not isinstance(original.get("source_page"), str)):
+                    raise ValueError("Stored import address history is not readable.")
+                yield original["source_page"]
+
+        retained_groups = defaultdict(list)
+        unproved_addresses = set()
+        for row in retained_rows:
+            candidates = possible_families(row)
+            incoming = candidates.keys() & groups.keys()
+            if not incoming and (merge_import or reviewed_replacement):
+                # An omitted row supplies no identity to the incoming archive.
+                # Its removal is decided by the explicit review, if any.
+                continue
+            if len(candidates) > 1:
+                key = row["entry_key"]
+                metadata = json.loads(row["metadata_json"])
+                stored = _stored_import_identity_bases(
+                    library_slug, source_id, row["entry_type"], row["title"], metadata,
+                )
+                identity_edits = {"title", "metadata"} & edited_fields(key)
+                typed = row["entry_type"] in {"subclass", "classfeature", "subclassfeature"}
+                if typed and identity_edits and (len(incoming) > 1 or any(candidates[base] for base in incoming)):
+                    raise ValueError("A retained import identity has edited rules selectors. Reconcile its references.")
+                if stored in candidates:
+                    # A real level or other typed selector can look like an
+                    # old positional suffix. The stored family owns that key.
+                    if stored in incoming:
+                        incoming = {stored}
+                    elif incoming or (candidates[stored] and not merge_import):
+                        raise ValueError("A retained import identity changed or disappeared. Reconcile its references.")
+                elif not incoming and not merge_import:
+                    raise ValueError("A retained import identity disappeared. Reconcile its references.")
+            if len(incoming) > 1:
+                raise ValueError("A retained import identity has multiple possible owners. Reconcile its references.")
+            if incoming:
+                family = incoming.pop()
+                suffix = candidates[family]
+                if suffix.startswith("-p") and suffix != f"-p{row['source_page'] or '0'}":
+                    unproved_addresses.add(row["entry_key"])
+                retained_groups[family].append(row)
+
+        assigned = list(entries)
+        occupied_keys = {row["entry_key"] for row in retained_rows}
+        occupied_slugs = {row["slug"] for row in retained_rows}
+        retired_keys = defaultdict(set)
+        if retained_groups:
+            for record in connection.execute(
+                """SELECT removal.value FROM systems_import_runs AS run
+                   JOIN json_each(
+                       CASE WHEN json_valid(run.summary_json) THEN run.summary_json ELSE '{}' END,
+                       '$.replacement_history.removed_entries'
+                   ) AS removal
+                   WHERE run.library_slug=? AND run.source_id=? AND run.status='completed'""",
+                (library_slug, source_id),
+            ).fetchall():
+                retired = json.loads(record["value"])
+                for family in possible_families(retired):
+                    retired_keys[family, address(retired)].add(retired["entry_key"])
+        for (key_base, slug_base), group in groups.items():
+            retained = retained_groups[(key_base, slug_base)]
+            if not retained and len(group) == 1 and key_base not in occupied_keys and slug_base not in occupied_slugs:
+                index, entry = group[0]
+                assigned[index] = {**entry, "entry_key": key_base, "slug": slug_base}
+                continue
+            if any(row["entry_key"] in unproved_addresses
+                   or {"source_page", "source_path"} & edited_fields(row["entry_key"])
+                   for row in retained):
+                raise ValueError("A retained import identity has an edited source address. Reconcile its references.")
+            retained_addresses = Counter(address(row) for row in retained)
+            incoming_addresses = Counter(address(entry) for _, entry in group)
+            by_address = defaultdict(list)
+            for row in retained:
+                by_address[address(row)].append(row)
+            matched = set()
+            unmatched_addresses = set()
+            for index, entry in group:
+                location = address(entry)
+                matches = by_address[location]
+                needs_content_match = retained_addresses[location] > 1 or incoming_addresses[location] > 1
+                if not needs_content_match and matches:
+                    [saved] = matches
+                    saved_key = saved["entry_key"]
+                    location_hash = sha256(canonical(location).encode("utf-8")).hexdigest()[:24]
+                    source_address_key = f"{key_base}-ref-{location_hash}"
+                    known_content_key = saved_key.startswith(f"{key_base}-ref-") and saved_key != source_address_key
+                    other_retired_keys = retired_keys[(key_base, slug_base), location] - {saved_key}
+                    needs_content_match = known_content_key or bool(other_retired_keys)
+                if needs_content_match:
+                    matches = [row for row in matches if saved_content(row) == imported_content(entry)]
+                if len(matches) > 1 or (matches and matches[0]["entry_key"] in matched):
+                    raise ValueError("Imported entry identity is ambiguous. Reconcile the retained references.")
+                if matches:
+                    chosen = matches[0]
+                    matched.add(chosen["entry_key"])
+                    entry_key, slug = chosen["entry_key"], chosen["slug"]
+                else:
+                    unmatched_addresses.add(location)
+                    selector = (location, imported_content(entry)) if needs_content_match else location
+                    fingerprint = sha256(canonical(selector).encode("utf-8")).hexdigest()[:24]
+                    entry_key, slug = f"{key_base}-ref-{fingerprint}", f"{slug_base}-ref-{fingerprint}"
+                    if entry_key in occupied_keys or slug in occupied_slugs:
+                        raise ValueError("A new import identity overlaps a retained row. Reconcile its references.")
+                assigned[index] = {**entry, "entry_key": entry_key, "slug": slug}
+            if len(matched) != len(retained) and not merge_import:
+                omitted = [row for row in retained if row["entry_key"] not in matched]
+                if not (reviewed_replacement and all(
+                    row["source_path"] and address(row) not in unmatched_addresses for row in omitted
+                )):
+                    raise ValueError("A retained import identity changed or disappeared. Reconcile its references.")
+
+        if (len({entry["entry_key"] for entry in assigned}) != len(assigned)
+                or len({entry["slug"] for entry in assigned}) != len(assigned)):
+            raise ValueError("Imported entries do not have distinct identities.")
+        return assigned
+
     def _refuse_native_grant_replacement(
-        self, library_slug: str, source_id: str, entry_types: list[str] | None,
+        self, library_slug: str, source_id: str, entry_types: list[str] | None, *, updating_keys: set[str] | None = None,
     ) -> None:
         """Retain curated native grants by refusing replacement under its lock.
 
@@ -1763,10 +2421,12 @@ class SystemsStore:
             clause = " AND entry_type IN (" + ",".join("?" for _ in entry_types) + ")"
             parameters.extend(str(kind) for kind in entry_types)
         rows = connection.execute(
-            "SELECT metadata_json FROM systems_entries WHERE library_slug=? AND source_id=?" + clause,
+            "SELECT entry_key, metadata_json FROM systems_entries WHERE library_slug=? AND source_id=?" + clause,
             parameters,
         ).fetchall()
         for row in rows:
+            if updating_keys is not None and row["entry_key"] not in updating_keys:
+                continue
             if type(row["metadata_json"]) is not str:
                 raise ValueError("Stored source metadata is unreadable.")
             metadata = json.loads(row["metadata_json"], object_pairs_hook=unique_object,
@@ -1777,7 +2437,7 @@ class SystemsStore:
                 raise ValueError("Curated native spell grants require explicit source reconciliation before import.")
 
     def _preserve_dnd5e_item_choices(
-        self, library_slug: str, source_id: str, entries: list[dict[str, Any]],
+        self, library_slug: str, source_id: str, entries: list[dict[str, Any]], *, merge_import: bool = False,
     ) -> list[dict[str, Any]]:
         """Merge only exact existing item choices while the replacement lock is held."""
         protected = ("spellcasting_modifiers", "native_spellcasting_modifiers", "spell_property_modifiers", "native_spell_property_modifiers")
@@ -1826,6 +2486,7 @@ class SystemsStore:
         ).fetchall()
         retained = []
         old_titles: dict[str, int] = {}
+        omitted_titles: Counter[str] = Counter()
         for row in rows:
             if any(type(row[key]) is not str for key in ("library_slug", "source_id", *identity_fields, "metadata_json")):
                 raise ValueError("Stored item identity or metadata is unreadable.")
@@ -1835,13 +2496,18 @@ class SystemsStore:
             canonical(metadata)
             title = normalize_lookup(row["title"])
             old_titles[title] = old_titles.get(title, 0) + 1
+            if merge_import and row["entry_key"] not in by_key:
+                omitted_titles[title] += 1
             if any(field in metadata for field in protected):
                 retained.append((row, metadata))
         replacements: dict[str, dict[str, Any]] = {}
         for row, metadata in retained:
             incoming = by_key.get(row["entry_key"])
             title = normalize_lookup(row["title"])
-            if (incoming is None or old_titles[title] != 1 or item_titles.get(title) != 1
+            if merge_import and incoming is None and title not in item_titles:
+                continue
+            final_title_count = item_titles.get(title, 0) + omitted_titles[title]
+            if (incoming is None or old_titles[title] != 1 or final_title_count != 1
                     or any(incoming[key] != row[key] for key in identity_fields)):
                 raise ValueError("Protected item identity changed, disappeared or became ambiguous; reconcile it before import.")
             merged = dict(incoming["metadata"])
@@ -1883,6 +2549,34 @@ class SystemsStore:
             replacements[row["entry_key"]] = {**incoming, "metadata": merged}
         return [replacements.get(entry["entry_key"], entry) for entry in entries]
 
+    def bootstrap_reference_entries(
+        self, library_slug: str, source_id: str, *, sentinel_key: str, entries: list[dict[str, Any]],
+    ) -> None:
+        """Fill a managed catalog only inside a standalone writer reservation."""
+        connection = get_db()
+        if connection.in_transaction:
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if (self.count_entries_for_source(library_slug, source_id, connection=connection)
+                    or self.get_entry_seed_metadata(library_slug, sentinel_key, connection=connection) is not None):
+                return
+            self._replace_entries_for_source(library_slug, source_id, entries=entries, connection=connection)
+
+    @staticmethod
+    def _unchanged_import_entry_keys(connection, scope, parameters, fields) -> set[str]:
+        """Retain only unique incoming rows whose persisted fields match exactly."""
+        counts = Counter(row[0] for row in fields)
+        incoming = {row[0]: row for row in fields if counts[row[0]] == 1}
+        if not incoming:
+            return set()
+        rows = connection.execute(
+            f"""SELECT {_ENTRY_REPLACEMENT_COLUMNS} FROM systems_entries
+                WHERE {scope} AND entry_key IN (SELECT value FROM json_each(?))""",
+            (*parameters, json.dumps(list(incoming))),
+        ).fetchall()
+        return {row["entry_key"] for row in rows if tuple(row) == incoming[row["entry_key"]]}
+
     def _replace_entries_for_source(
         self,
         library_slug: str,
@@ -1890,99 +2584,88 @@ class SystemsStore:
         *,
         entries: list[dict[str, Any]],
         entry_types: list[str] | None = None,
+        connection=None,
+        retain_existing_links: bool = False,
+        merge_import: bool = False,
     ) -> int:
         now = isoformat(utcnow())
-        connection = get_db()
+        owned = connection is None
+        connection = get_db() if owned else connection
+        if not owned and not connection.in_transaction:
+            raise ValueError("Systems setup requires an active writer transaction.")
         entry_type_clause = ""
         entry_type_parameters: list[str] = []
         if entry_types:
             placeholders = ", ".join("?" for _ in entry_types)
             entry_type_clause = f" AND entry_type IN ({placeholders})"
             entry_type_parameters = [str(entry_type) for entry_type in entry_types]
-        existing_keys = [
+        scope = f"library_slug = ? AND source_id = ?{entry_type_clause}"
+        parameters = (library_slug, source_id, *entry_type_parameters)
+        fields = [entry_replacement_fields(entry) for entry in entries]
+        unchanged_keys = (
+            self._unchanged_import_entry_keys(connection, scope, parameters, fields)
+            if retain_existing_links and fields else set()
+        )
+        writes = [
+            (entry, row) for entry, row in zip(entries, fields, strict=True) if row[0] not in unchanged_keys
+        ]
+        existing_keys = [] if merge_import else [
             str(row["entry_key"])
             for row in connection.execute(
                 f"""
                 SELECT entry_key
                 FROM systems_entries
-                WHERE library_slug = ? AND source_id = ?{entry_type_clause}
+                WHERE {scope}
                 """,
-                (library_slug, source_id, *entry_type_parameters),
+                parameters,
             ).fetchall()
         ]
+        if retain_existing_links:
+            surviving_keys = {entry["entry_key"] for entry in entries}
+            existing_keys = [key for key in existing_keys if key not in surviving_keys]
         if existing_keys:
-            placeholders = ", ".join("?" for _ in existing_keys)
             connection.execute(
-                f"""
+                """
+                WITH removed AS (SELECT value FROM json_each(?))
                 DELETE FROM systems_entry_links
                 WHERE library_slug = ?
                   AND (
-                    from_entry_key IN ({placeholders})
-                    OR to_entry_key IN ({placeholders})
+                    from_entry_key IN removed
+                    OR to_entry_key IN removed
                   )
                 """,
-                (library_slug, *existing_keys, *existing_keys),
+                (json.dumps(existing_keys), library_slug),
             )
 
-        connection.execute(
-            f"""
-            DELETE FROM systems_entries
-            WHERE library_slug = ? AND source_id = ?{entry_type_clause}
-            """,
-            (library_slug, source_id, *entry_type_parameters),
-        )
-
-        if entries:
-            rows = [
-                (
-                    library_slug,
-                    source_id,
-                    str(entry["entry_key"]),
-                    str(entry["entry_type"]),
-                    str(entry["slug"]),
-                    str(entry["title"]),
-                    str(entry.get("source_page", "") or ""),
-                    str(entry.get("source_path", "") or ""),
-                    str(entry.get("search_text", "") or ""),
-                    int(bool(entry.get("player_safe_default", False))),
-                    int(bool(entry.get("dm_heavy", False))),
-                    json.dumps(entry.get("metadata", {}), sort_keys=True),
-                    json.dumps(
-                        sanitize_nested_html_fields(entry.get("body", {})),
-                        sort_keys=True,
-                    ),
-                    sanitize_rich_html(entry.get("rendered_html", "")),
-                    now,
-                    now,
+        if merge_import:
+            if writes:
+                connection.executemany(
+                    f"DELETE FROM systems_entries WHERE {scope} AND entry_key=?",
+                    [(*parameters, entry["entry_key"]) for entry, _ in writes],
                 )
-                for entry in entries
-            ]
+        elif existing_keys or writes:
+            if unchanged_keys:
+                scope += " AND entry_key NOT IN (SELECT value FROM json_each(?))"
+                parameters = (*parameters, json.dumps(sorted(unchanged_keys)))
+            connection.execute(f"DELETE FROM systems_entries WHERE {scope}", parameters)
+
+        if writes:
             connection.executemany(
-                """
+                f"""
                 INSERT INTO systems_entries (
                     library_slug,
                     source_id,
-                    entry_key,
-                    entry_type,
-                    slug,
-                    title,
-                    source_page,
-                    source_path,
-                    search_text,
-                    player_safe_default,
-                    dm_heavy,
-                    metadata_json,
-                    body_json,
-                    rendered_html,
+                    {_ENTRY_REPLACEMENT_COLUMNS},
                     created_at,
                     updated_at
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                rows,
+                [(library_slug, source_id, *row, now, now) for _, row in writes],
             )
 
-        connection.commit()
+        if owned:
+            connection.commit()
         return len(entries)
 
     def create_import_run(
@@ -2034,8 +2717,10 @@ class SystemsStore:
             raise RuntimeError("Failed to create import run.")
         return self._map_import_run(row)
 
-    def get_import_run(self, import_run_id: int) -> SystemsImportRunRecord | None:
-        row = get_db().execute(
+    def get_import_run(self, import_run_id: int, *, connection=None) -> SystemsImportRunRecord | None:
+        if connection is None:
+            connection = get_db()
+        row = connection.execute(
             "SELECT * FROM systems_import_runs WHERE id = ?",
             (import_run_id,),
         ).fetchone()
@@ -2046,6 +2731,7 @@ class SystemsStore:
         *,
         library_slug: str | None = None,
         source_id: str | None = None,
+        source_ids: list[str] | None = None,
         limit: int | None = 20,
     ) -> list[SystemsImportRunRecord]:
         clauses: list[str] = []
@@ -2056,6 +2742,11 @@ class SystemsStore:
         if source_id:
             clauses.append("source_id = ?")
             parameters.append(str(source_id).strip().upper())
+        if source_ids is not None:
+            if not source_ids:
+                return []
+            clauses.append(f"source_id IN ({','.join('?' for _ in source_ids)})")
+            parameters.extend(source_ids)
 
         query = "SELECT * FROM systems_import_runs"
         if clauses:
@@ -2068,30 +2759,57 @@ class SystemsStore:
         rows = get_db().execute(query, tuple(parameters)).fetchall()
         return [record for row in rows if (record := self._map_import_run(row)) is not None]
 
-    def complete_import_run(self, import_run_id: int, *, summary: dict[str, Any] | None = None) -> None:
-        self._update_import_run_status(import_run_id, "completed", summary)
-
     def fail_import_run(self, import_run_id: int, *, summary: dict[str, Any] | None = None) -> None:
-        self._update_import_run_status(import_run_id, "failed", summary)
-
-    def _update_import_run_status(self, import_run_id: int, status: str, summary: dict[str, Any] | None) -> None:
         connection = self.assert_import_ownership()
-        now = isoformat(utcnow())
         try:
-            connection.execute(
-                """
-                UPDATE systems_import_runs
-                SET status = ?,
-                    summary_json = ?,
-                    completed_at = ?
-                WHERE id = ?
-                """,
-                (status, json.dumps(summary or {}, sort_keys=True), now, import_run_id),
-            )
+            self._set_import_run_status(connection, import_run_id, "failed", summary or {})
             connection.commit()
         except BaseException:
             self._rollback_owned_import_write(connection)
             raise
+
+    def record_interrupted_import_run(self, import_run_id: int, *, connection=None) -> SystemsImportRunRecord:
+        """Finalize a receipt after its caller has established that the attempt ended."""
+        connection = self.assert_import_ownership(connection=connection)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM systems_import_runs WHERE id = ? AND library_slug = ?",
+                (import_run_id, DND_5E_SYSTEM_CODE),
+            ).fetchone()
+            run = self._map_import_run(row)
+            if run is None:
+                raise ValueError("That DND-5E Systems import run was not found.")
+            if run.status != "started":
+                connection.rollback()
+                return run
+            summary = json.loads(row["summary_json"])
+            if not isinstance(summary, dict):
+                raise ValueError("The started import run has an invalid receipt summary.")
+            summary["failure_kind"] = "interrupted"
+            summary.setdefault("error", "Import interrupted before it recorded a completed receipt.")
+            self._set_import_run_status(connection, import_run_id, "failed", summary)
+            result = self.get_import_run(import_run_id, connection=connection)
+            if result is None:
+                raise RuntimeError("The interrupted Systems import receipt is unavailable.")
+            connection.commit()
+            return result
+        except BaseException:
+            self._rollback_owned_import_write(connection)
+            raise
+
+    @staticmethod
+    def _set_import_run_status(connection, import_run_id: int, status: str, summary: dict[str, Any]) -> None:
+        cursor = connection.execute(
+            """
+            UPDATE systems_import_runs
+            SET status = ?, summary_json = ?, completed_at = ?
+            WHERE id = ? AND status = 'started'
+            """,
+            (status, json.dumps(summary, sort_keys=True), isoformat(utcnow()), import_run_id),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError("The Systems import run no longer accepts a terminal outcome.")
 
     def _map_library(self, row: sqlite3.Row | None) -> SystemsLibraryRecord | None:
         if row is None:
@@ -2139,12 +2857,12 @@ class SystemsStore:
             started_by_user_id=int(row["started_by_user_id"]) if row["started_by_user_id"] is not None else None,
         )
 
-    def _map_entry(self, row: sqlite3.Row | None) -> SystemsEntryRecord | None:
+    def _map_entry(self, row: sqlite3.Row | dict[str, Any] | None) -> SystemsEntryRecord | None:
         if row is None:
             return None
         return SystemsEntryRecord(**self._entry_fields(row))
 
-    def _entry_fields(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _entry_fields(self, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         return dict(
             id=int(row["id"]),
             library_slug=str(row["library_slug"]),

@@ -19,19 +19,24 @@
         </form>
       {% endif %}
     {% endfor %}
-    {% if item_uses_editable | default(false) and storage.known and storage.occupied < storage.capacity and storage.choices and storage.slot_options %}
-      <form class="session-inline-form" method="post" action="{{ url_for('character_session_inventory', campaign_slug=campaign.slug, character_slug=character.slug, item_id=item.id) }}">
-        {{ csrf_input() }}
-        <input type="hidden" name="expected_revision" value="{{ character.state_revision }}">
-        <input type="hidden" name="operation" value="storage_store">
-        <input type="hidden" name="mode" value="{{ session_character_form_mode | default('read') }}">
-        <input type="hidden" name="page" value="{{ session_character_form_page | default(character_subpage, true) }}">
-        {% if session_return_view | default('') %}<input type="hidden" name="return_view" value="{{ session_return_view }}">{% endif %}
-        <label>Spell<select name="choice_id" required>{% for choice in storage.choices %}<option value="{{ choice.id }}">{{ choice.label }}</option>{% endfor %}</select></label>
-        <label>Slot to spend<select name="slot_selection" required>{% for option in storage.slot_options %}<option value="{{ option.selection }}">{{ option.label }} ({{ option.available }} available)</option>{% endfor %}</select></label>
-        <p class="meta">Store a currently castable spell using its qualified caster values. Normal components and touching the item are required. The spell has no other effect.</p>
-        <button type="submit" class="ghost-button">Spend slot and store spell</button>
-      </form>
+    {% if item_uses_editable | default(false) and storage.store_choices %}
+      <p class="meta">Store a currently castable spell using its qualified caster values. Normal components and touching the item are required. The spell has no other effect.</p>
+      {% for choice in storage.store_choices %}
+        <details name="storage-spell-{{ item.id }}">
+          <summary>{{ choice.label }}</summary>
+          <form class="session-inline-form" method="post" action="{{ url_for('character_session_inventory', campaign_slug=campaign.slug, character_slug=character.slug, item_id=item.id) }}">
+            {{ csrf_input() }}
+            <input type="hidden" name="expected_revision" value="{{ character.state_revision }}">
+            <input type="hidden" name="operation" value="storage_store">
+            <input type="hidden" name="choice_id" value="{{ choice.id }}">
+            <input type="hidden" name="mode" value="{{ session_character_form_mode | default('read') }}">
+            <input type="hidden" name="page" value="{{ session_character_form_page | default(character_subpage, true) }}">
+            {% if session_return_view | default('') %}<input type="hidden" name="return_view" value="{{ session_return_view }}">{% endif %}
+            <label>Slot to spend<select name="slot_selection" required>{% for option in choice.slot_options %}<option value="{{ option.selection }}">{{ option.label }} ({{ option.available }} available)</option>{% endfor %}</select></label>
+            <button type="submit" class="ghost-button">Spend slot and store spell</button>
+          </form>
+        </details>
+      {% endfor %}
     {% endif %}
     {% if item_uses_editable | default(false) and can_repair_equipment_activation | default(false) %}
       {% if storage.can_initialize %}

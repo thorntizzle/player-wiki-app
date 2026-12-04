@@ -2224,7 +2224,7 @@ def _expected_revision_triggers() -> dict[str, dict[str, str]]:
 def _expected_schema_contract() -> dict[str, dict[str, Any]]:
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.row_factory = sqlite3.Row
-        connection.executescript(CURRENT_SCHEMA_SQL)
+        connection.executescript(_trusted_schema_sql(18))
         connection.execute(_SCHEMA_MIGRATIONS_SQL)
         return {
             table_name: _table_schema_contract(connection, table_name)

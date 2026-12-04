@@ -111,6 +111,11 @@ def _retained_whole_gain(gain: Any, *, reference_modifier: int, modifier: int,
     return minimum
 
 
+def _require_retained_history(recipe: dict[str, Any], history: Any) -> None:
+    if not isinstance(history, list) or not recipe["retained_history_end"] <= len(history) <= 512:
+        raise HitPointRecipeError("The HP recipe's retained history is unavailable.")
+
+
 def evaluate_recipe(value: Any, history: Any, *, level: int, constitution: int,
                     faces: int | None = None) -> int:
     """Evaluate physical contributions and current CON exactly once.
@@ -120,10 +125,14 @@ def evaluate_recipe(value: Any, history: Any, *, level: int, constitution: int,
     Only real subsequent level-up events occur after history_start.
     """
     recipe = canonical_recipe(value, faces=faces)
+    return _evaluate_recipe(recipe, history, level=level, constitution=constitution, faces=faces)
+
+
+def _evaluate_recipe(recipe: dict[str, Any], history: Any, *, level: int,
+                     constitution: int, faces: int | None) -> int:
     _integer(level, recipe["boundary_level"], 20)
     _integer(constitution, 0, 100)
-    if not isinstance(history, list) or len(history) > 512 or len(history) < recipe["history_start"]:
-        raise HitPointRecipeError("The HP recipe's retained history is unavailable.")
+    _require_retained_history(recipe, history)
     current = recipe["boundary_level"]
     modifier = (constitution - 10) // 2
     total = Fraction()
@@ -148,9 +157,9 @@ def evaluate_recipe(value: Any, history: Any, *, level: int, constitution: int,
             raise HitPointRecipeError("The HP continuation event is malformed.")
         if event.get("kind") != "level_up":
             continue
-        if (event.get("from_level") != current or event.get("to_level") != current + 1
-                or event.get("target_level") != current + 1):
-            raise HitPointRecipeError("The HP continuation is not sequential.")
+        levels = (event.get("from_level"), event.get("to_level"), event.get("target_level"))
+        if any(type(value) is not int for value in levels) or levels != (current, current + 1, current + 1):
+            raise HitPointRecipeError("The HP continuation must have sequential whole-number levels.")
         if index < recipe["retained_history_end"]:
             if recipe["continuing_effects"]:
                 raise HitPointRecipeError(
@@ -175,13 +184,13 @@ def next_level_maximum(value: Any, history: Any, *, level: int, constitution: in
     _integer(faces, 1, 100)
     _integer(physical_hp_gain, 1, faces)
     _integer(level, 2, 20)
-    if not isinstance(history, list):
-        raise HitPointRecipeError("The HP recipe's retained history is unavailable.")
-    events = deepcopy(history)
-    events.append({"kind": "level_up", "from_level": level - 1,
-                   "to_level": level, "target_level": level,
-                   "physical_hp_gain": physical_hp_gain})
-    return evaluate_recipe(value, events, level=level, constitution=constitution, faces=faces)
+    recipe = canonical_recipe(value, faces=faces)
+    # Prove retained custody before the prospective event can contribute to length.
+    _require_retained_history(recipe, history)
+    events = [*history, {"kind": "level_up", "from_level": level - 1,
+                         "to_level": level, "target_level": level,
+                         "physical_hp_gain": physical_hp_gain}]
+    return _evaluate_recipe(recipe, events, level=level, constitution=constitution, faces=faces)
 
 
 def recorded_level_maximum(value: Any, history: Any, *, level: int, constitution: int,
@@ -202,12 +211,11 @@ def recorded_level_maximum(value: Any, history: Any, *, level: int, constitution
             "This recorded gain needs unchanged Constitution, no continuing HP effects, "
             "and a complete retained history without later physical events.")
     # Prove that the old recipe reaches precisely the preceding level first.
-    evaluate_recipe(recipe, history, level=level - 1, constitution=constitution, faces=faces)
-    events = deepcopy(history)
-    events.append({"kind": "level_up", "from_level": level - 1,
-                   "to_level": level, "target_level": level, "max_hp_delta": whole_hp_gain})
+    _evaluate_recipe(recipe, history, level=level - 1, constitution=constitution, faces=faces)
+    events = [*history, {"kind": "level_up", "from_level": level - 1,
+                         "to_level": level, "target_level": level, "max_hp_delta": whole_hp_gain}]
     recipe["retained_history_end"] = len(events)
-    return evaluate_recipe(recipe, events, level=level, constitution=constitution, faces=faces), recipe
+    return _evaluate_recipe(recipe, events, level=level, constitution=constitution, faces=faces), recipe
 
 
 def recipe_for_source(source: Mapping[str, Any] | None) -> dict[str, Any] | None:

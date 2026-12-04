@@ -4,13 +4,17 @@ from copy import deepcopy
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
+import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Callable, Mapping
 
 import yaml
 
-from .character_models import CharacterDefinition, CharacterImportMetadata, CharacterRecord
+from .character_models import (
+    CharacterDefinition, CharacterImportMetadata, CharacterRecord,
+    character_import_identity_matches, load_character_import_sidecar,
+)
 from .character_path_safety import (
     CharacterPathSafetyError,
     resolve_character_definition_import_paths,
@@ -80,31 +84,11 @@ class _CampaignCharacterConfigCacheRecord:
     config: CampaignCharacterConfig
 
 
-@dataclass(frozen=True, slots=True)
-class CharacterSnapshotFileSignature:
-    character_slug: str
-    definition_path: Path
-    definition_signature: tuple[int, int, str]
-    import_path: Path
-    import_signature: tuple[int, int, str]
-
-
-@dataclass(frozen=True, slots=True)
-class CharacterSnapshotSourceFileToken:
-    campaign_config_path: Path
-    campaign_config_signature: tuple[int, int, str]
-    configured_campaign_slug: str
-    system: str
-    characters_dir: Path
-    character_files: tuple[CharacterSnapshotFileSignature, ...]
-
-
-def _campaign_character_config_from_bytes(
+def campaign_character_config_from_settings(
     config_path: Path,
     campaign_slug: str,
-    payload: bytes,
+    raw_config: Mapping[str, Any],
 ) -> CampaignCharacterConfig:
-    raw_config = yaml.safe_load(payload.decode("utf-8")) or {}
     campaign_dir = config_path.parent
     characters_dir = campaign_dir / raw_config.get("character_dir", "characters")
     source_root = Path(raw_config.get("character_source_root", ""))
@@ -119,12 +103,29 @@ def _campaign_character_config_from_bytes(
     )
 
 
-def load_campaign_character_config(campaigns_dir: Path, campaign_slug: str) -> CampaignCharacterConfig:
-    config_path = campaigns_dir / campaign_slug / "campaign.yaml"
+def _campaign_character_config_from_bytes(
+    config_path: Path,
+    campaign_slug: str,
+    payload: bytes,
+) -> CampaignCharacterConfig:
+    return campaign_character_config_from_settings(
+        config_path, campaign_slug, yaml.safe_load(payload.decode("utf-8")) or {},
+    )
+
+
+def load_campaign_character_config(
+    campaigns_dir: Path, campaign_slug: str, *, connection=None,
+) -> CampaignCharacterConfig:
     from .committed_publication import active, config
-    if active():
-        row, _ = config(campaign_slug)
+    if active(connection):
+        config_path = campaigns_dir / campaign_slug / "campaign.yaml"
+        row, _ = config(campaign_slug, connection=connection)
         return _campaign_character_config_from_bytes(config_path, campaign_slug, row["primary_bytes"])
+    return load_campaign_character_file_config(campaigns_dir, campaign_slug)
+
+
+def load_campaign_character_file_config(campaigns_dir: Path, campaign_slug: str) -> CampaignCharacterConfig:
+    config_path = campaigns_dir / campaign_slug / "campaign.yaml"
     if not config_path.exists():
         raise FileNotFoundError(f"Campaign config not found: {config_path}")
     return _campaign_character_config_from_bytes(
@@ -414,7 +415,7 @@ class CharacterRepository:
         ] = {}
 
     @contextmanager
-    def _committed_character_snapshot(self, campaign_slug: str):
+    def _committed_character_snapshot(self, campaign_slug: str, *, character_slugs: tuple[str, ...] | None = None):
         """Bind config, pointer membership and exact pairs to one SQLite read view."""
         from .committed_publication import CommittedSourceConflict, active, config
         from .db import get_db
@@ -427,11 +428,13 @@ class CharacterRepository:
             if not active(connection):
                 raise CommittedSourceConflict("Committed Character proof needs repair.")
             config_row, settings = config(campaign_slug, connection=connection)
-            rows = connection.execute(
-                "SELECT object_ref, revision FROM committed_source_current "
-                "WHERE campaign_slug=? AND object_kind='character'",
-                (campaign_slug,),
-            ).fetchall()
+            query = ("SELECT object_ref, revision FROM committed_source_current "
+                     "WHERE campaign_slug=? AND object_kind='character'")
+            parameters = (campaign_slug,)
+            if character_slugs is not None:
+                query += " AND object_ref IN (SELECT value FROM json_each(?))"
+                parameters += (json.dumps(character_slugs),)
+            rows = connection.execute(query, parameters).fetchall()
             pointers = {}
             for pointer in rows:
                 slug = pointer["object_ref"]
@@ -467,14 +470,11 @@ class CharacterRepository:
     @staticmethod
     def _committed_import(campaign_slug, slug, source):
         from .committed_publication import CommittedSourceConflict
+        from .committed_source_store import _load_committed_yaml
 
         try:
-            from .pure_observations import load_yaml_text
-            parse = yaml.safe_load
-            imported = load_yaml_text(source["secondary_bytes"].decode("utf-8"), parse=parse)
-            if (not isinstance(imported, dict)
-                    or imported.get("campaign_slug") != campaign_slug
-                    or imported.get("character_slug") != slug):
+            imported = _load_committed_yaml(source["secondary_bytes"], character_import=True)
+            if not character_import_identity_matches(imported, campaign_slug, slug):
                 raise ValueError("Invalid Character import identity.")
             return imported
         except (UnicodeError, yaml.YAMLError, ValueError, TypeError) as exc:
@@ -490,6 +490,14 @@ class CharacterRepository:
         if source is None or source["revision"] != revision:
             raise CommittedSourceConflict("Committed Character proof needs repair.")
         return source
+
+    def _committed_roster_source(self, campaign_slug, slug, revision, connection):
+        from .committed_character_publication import CharacterImportOwnershipConflict, CharacterOperationHeld
+
+        try:
+            return self._committed_source(campaign_slug, slug, revision, connection)
+        except (CharacterImportOwnershipConflict, CharacterOperationHeld):
+            return None
 
     @staticmethod
     def _committed_inventory_digest(config_row, pointers, connection, campaign_slug):
@@ -516,15 +524,13 @@ class CharacterRepository:
                 (
                     "reconciliation",
                     "SELECT character_slug, operation_id, state "
-                    "FROM character_reconciliation_operations WHERE campaign_slug=? "
-                    "AND state IN ('prepared','repository_pending','conflict') "
+                    "FROM character_operation_holds WHERE campaign_slug=? AND kind='reconciliation' "
                     "ORDER BY character_slug, operation_id, state",
                 ),
                 (
                     "deletion",
                     "SELECT character_slug, operation_id, state "
-                    "FROM character_deletion_operations WHERE campaign_slug=? "
-                    "AND state IN ('prepared','repository_pending','conflict') "
+                    "FROM character_operation_holds WHERE campaign_slug=? AND kind='deletion' "
                     "ORDER BY character_slug, operation_id, state",
                 ),
                 (
@@ -661,94 +667,6 @@ class CharacterRepository:
         )
         return config
 
-    def get_snapshot_source_file_token(
-        self,
-        campaign_slug: str,
-        character_slugs: list[str] | tuple[str, ...],
-        *,
-        previous: CharacterSnapshotSourceFileToken | None = None,
-    ) -> CharacterSnapshotSourceFileToken | None:
-        try:
-            campaigns_root = self.campaigns_dir.resolve()
-            campaign_config_path = campaigns_root / campaign_slug / "campaign.yaml"
-            resolved_campaign_config_path = campaign_config_path.resolve()
-            if (
-                campaigns_root not in resolved_campaign_config_path.parents
-                or resolved_campaign_config_path != campaign_config_path
-            ):
-                return None
-            campaign_config_stat_signature = self._validated_file_signature(
-                resolved_campaign_config_path
-            )
-            if campaign_config_stat_signature is None:
-                return None
-            campaign_config_payload = resolved_campaign_config_path.read_bytes()
-            campaign_config_signature = (
-                campaign_config_stat_signature[0],
-                campaign_config_stat_signature[1],
-                sha256(campaign_config_payload).hexdigest(),
-            )
-
-            config = self._get_campaign_character_config(
-                campaign_slug,
-                resolved_config_path=resolved_campaign_config_path,
-                config_payload=campaign_config_payload,
-                config_signature=campaign_config_signature,
-            )
-            configured_campaign_slug = config.campaign_slug
-            system = config.system
-            characters_dir = config.characters_dir.resolve()
-
-            character_files: list[CharacterSnapshotFileSignature] = []
-            for character_slug in sorted(set(character_slugs)):
-                definition_path, import_path = (
-                    resolve_character_definition_import_paths(
-                        characters_dir,
-                        character_slug,
-                    )
-                )
-                definition_stat_signature = self._validated_file_signature(
-                    definition_path
-                )
-                import_stat_signature = self._validated_file_signature(import_path)
-                if (
-                    definition_stat_signature is None
-                    or import_stat_signature is None
-                ):
-                    return None
-                definition_payload = definition_path.read_bytes()
-                import_payload = import_path.read_bytes()
-                definition_signature = (
-                    definition_stat_signature[0],
-                    definition_stat_signature[1],
-                    sha256(definition_payload).hexdigest(),
-                )
-                import_signature = (
-                    import_stat_signature[0],
-                    import_stat_signature[1],
-                    sha256(import_payload).hexdigest(),
-                )
-                character_files.append(
-                    CharacterSnapshotFileSignature(
-                        character_slug=character_slug,
-                        definition_path=definition_path,
-                        definition_signature=definition_signature,
-                        import_path=import_path,
-                        import_signature=import_signature,
-                    )
-                )
-        except (CharacterPathSafetyError, OSError, TypeError, ValueError, yaml.YAMLError):
-            return None
-
-        return CharacterSnapshotSourceFileToken(
-            campaign_config_path=resolved_campaign_config_path,
-            campaign_config_signature=campaign_config_signature,
-            configured_campaign_slug=configured_campaign_slug,
-            system=system,
-            characters_dir=characters_dir,
-            character_files=tuple(character_files),
-        )
-
     def _validated_file_signature(self, path: Path) -> tuple[int, int] | None:
         signature = self._file_signature(path)
         if any(type(value) is not int or value < 0 for value in signature):
@@ -786,7 +704,7 @@ class CharacterRepository:
             definition_path,
             definition_bytes,
         )
-        import_payload = self._load_yaml_payload(import_path, import_bytes)
+        import_payload = load_character_import_sidecar(import_bytes)
         self._character_payload_cache[cache_key] = _CharacterPayloadCacheRecord(
             definition_path=definition_path,
             definition_signature=definition_signature,
@@ -814,16 +732,29 @@ class CharacterRepository:
     def invalidate_character(self, campaign_slug: str, character_slug: str) -> None:
         self._character_payload_cache.pop((campaign_slug, character_slug), None)
 
-    def list_characters(self, campaign_slug: str) -> list[CharacterRecord]:
+    def list_characters(
+        self, campaign_slug: str, *, omit_held: bool = False,
+        character_slugs: set[str] | None = None,
+        _matches_definition: Callable[[CharacterDefinition], bool] | None = None,
+    ) -> list[CharacterRecord]:
         from .committed_publication import active, CommittedSourceConflict
+
+        if character_slugs is not None and not character_slugs:
+            return []
         if active():
-            with self._committed_character_snapshot(campaign_slug) as (connection, _, settings, pointers):
+            read_source = self._committed_roster_source if omit_held else self._committed_source
+            selected = tuple(character_slugs) if character_slugs is not None else None
+            with self._committed_character_snapshot(campaign_slug, character_slugs=selected) as (
+                connection, _, settings, pointers,
+            ):
                 records = []
                 for slug in sorted(pointers):
-                    source = self._committed_source(campaign_slug, slug, pointers[slug], connection)
-                    if source["tombstone"]:
+                    source = read_source(campaign_slug, slug, pointers[slug], connection)
+                    if source is None or source["tombstone"]:
                         continue
-                    self._committed_definition(campaign_slug, slug, source, settings)
+                    definition = self._committed_definition(campaign_slug, slug, source, settings)
+                    if _matches_definition is not None and not _matches_definition(CharacterDefinition.from_dict(definition)):
+                        continue
                     record = self._load_character(
                         campaign_slug, slug, allow_reconciliation=False,
                         initialize_missing_state=False,
@@ -839,21 +770,140 @@ class CharacterRepository:
         records: list[CharacterRecord] = []
         for definition_path in sorted(config.characters_dir.glob("*/definition.yaml")):
             character_slug = definition_path.parent.name
-            if self._is_reconciliation_protected(campaign_slug, character_slug):
+            if character_slugs is not None and character_slug not in character_slugs:
                 continue
-            record = self._load_character(
-                campaign_slug,
-                character_slug,
-                allow_reconciliation=False,
-                initialize_missing_state=True,
-                campaign_config=config,
-            )
+            if _matches_definition is None:
+                if self._is_reconciliation_protected(campaign_slug, character_slug):
+                    continue
+                record = self._load_character(
+                    campaign_slug,
+                    character_slug,
+                    allow_reconciliation=False,
+                    initialize_missing_state=True,
+                    campaign_config=config,
+                )
+            else:
+                source = self._load_legacy_character_source(
+                    campaign_slug, character_slug, allow_reconciliation=False, campaign_config=config,
+                )
+                if source is None or not _matches_definition(source[0]):
+                    continue
+                record = self._load_legacy_character_record(*source, initialize_missing_state=True)
             if record is not None:
                 records.append(record)
         return records
 
-    def list_visible_characters(self, campaign_slug: str) -> list[CharacterRecord]:
-        return [record for record in self.list_characters(campaign_slug) if self.is_character_visible(record)]
+    def list_character_page_reference_records(self, campaign_slug: str) -> list[object]:
+        """Read source definitions needed for Wiki removal checks."""
+        from .committed_character_publication import _reject_journals
+        from .committed_publication import active, committed_character_page_reference_records
+
+        if not active():
+            return self.list_characters(campaign_slug)
+        with self._committed_character_snapshot(campaign_slug) as (connection, _, _, pointers):
+            for slug in pointers:
+                _reject_journals(connection, campaign_slug, slug)
+            return committed_character_page_reference_records(campaign_slug, connection=connection)
+
+    def list_visible_characters(
+        self, campaign_slug: str, *, omit_held: bool = False,
+        character_slugs: set[str] | None = None, query: str = "",
+    ) -> list[CharacterRecord]:
+        """Filter verified identity fields before hydrating matching records."""
+        if not query and character_slugs is None:
+            return [record for record in self.list_characters(campaign_slug, omit_held=omit_held)
+                    if self.is_character_visible(record)]
+        matches = None
+        if query:
+            from .character_presenter import character_roster_search_text
+
+            normalized_query = query.lower()
+
+            def matches(definition):
+                return definition.status == "active" and normalized_query in character_roster_search_text(definition)
+
+        return [
+            record for record in self.list_characters(
+                campaign_slug, omit_held=omit_held, character_slugs=character_slugs, _matches_definition=matches,
+            ) if self.is_character_visible(record)
+        ]
+
+    def read_visible_character_names(
+        self, campaign_slug: str, *, character_slugs: set[str] | None = None,
+    ) -> dict[str, str]:
+        """Read active Character names for a campaign or a selected set of slugs."""
+        from .committed_character_publication import (
+            CharacterImportOwnershipConflict, CharacterOperationHeld, _verified_character_pair,
+        )
+        from .committed_publication import CommittedSourceConflict, active
+        from .character_store import CharacterStateUnavailableError
+        from .db import get_db
+
+        selected = None
+        if character_slugs is not None:
+            valid_slugs = []
+            for slug in sorted(character_slugs):
+                try:
+                    validate_character_slug(slug)
+                except CharacterPathSafetyError:
+                    continue
+                valid_slugs.append(slug)
+            if not valid_slugs:
+                return {}
+            selected = tuple(valid_slugs)
+
+        def has_state(connection, slug):
+            return connection.execute(
+                "SELECT 1 FROM character_state WHERE campaign_slug=? AND character_slug=?",
+                (campaign_slug, slug),
+            ).fetchone() is not None
+
+        names = {}
+        if active():
+            with self._committed_character_snapshot(campaign_slug, character_slugs=selected) as (
+                connection, _, settings, pointers,
+            ):
+                system = normalize_system_code(settings.get("system"))
+                for slug in sorted(pointers):
+                    try:
+                        source, definition, _ = _verified_character_pair(
+                            connection, campaign_slug, slug, allow_tombstone=True,
+                        )
+                    except (CharacterImportOwnershipConflict, CharacterOperationHeld):
+                        continue
+                    if source is None or source["revision"] != pointers[slug]:
+                        raise CommittedSourceConflict("Committed Character proof needs repair.")
+                    if source["tombstone"]:
+                        continue
+                    if source["system_code"] != system:
+                        raise CommittedSourceConflict("Character system and committed campaign settings differ.")
+                    if not has_state(connection, slug):
+                        raise CharacterStateUnavailableError("Committed Character has no mutable state; manager repair required.")
+                    if definition["status"] == "active":
+                        names[slug] = definition["name"]
+            return names
+
+        config = self._get_campaign_character_config(campaign_slug)
+        if selected is None:
+            selected = tuple(path.parent.name for path in sorted(config.characters_dir.glob("*/definition.yaml")))
+        for slug in selected:
+            source = self._load_legacy_character_payloads(
+                campaign_slug, slug, allow_reconciliation=False, campaign_config=config,
+            )
+            if source is None:
+                continue
+            definition, _ = source
+            missing = [field for field in ("name", "status") if not definition.get(field)]
+            if missing:
+                raise ValueError(f"Character definition is missing required fields: {', '.join(missing)}")
+            system = normalize_system_code(
+                definition.get("system") or definition.get("system_code") or DND_5E_SYSTEM_CODE,
+            ) or DND_5E_SYSTEM_CODE
+            if str(definition["status"]) == "active" and (
+                system != DND_5E_SYSTEM_CODE or has_state(get_db(), slug)
+            ):
+                names[slug] = str(definition["name"])
+        return names
 
     def list_committed_character_directory(self, campaign_slug: str) -> list[CharacterDefinition]:
         """Worker identity input from real committed definitions, without state."""
@@ -866,8 +916,8 @@ class CharacterRepository:
                 raise ValueError("Character directory definitions exceed their cap.")
             definition_bytes = 0
             for slug in sorted(pointers):
-                source = self._committed_source(campaign_slug, slug, pointers[slug], connection)
-                if source["tombstone"]:
+                source = self._committed_roster_source(campaign_slug, slug, pointers[slug], connection)
+                if source is None or source["tombstone"]:
                     continue
                 payload = source["primary_bytes"]
                 if (len(payload) > SOURCE_HEALTH_DEFINITION_FILE_MAX_BYTES
@@ -903,8 +953,8 @@ class CharacterRepository:
                 available_slugs = []
                 definition_bytes = 0
                 for slug in sorted(pointers):
-                    source = self._committed_source(campaign_slug, slug, pointers[slug], connection)
-                    if source["tombstone"]:
+                    source = self._committed_roster_source(campaign_slug, slug, pointers[slug], connection)
+                    if source is None or source["tombstone"]:
                         continue
                     payload = source["primary_bytes"]
                     if (len(payload) > SOURCE_HEALTH_DEFINITION_FILE_MAX_BYTES
@@ -1503,17 +1553,10 @@ class CharacterRepository:
                 continue
             import_file_count += 1
             import_bytes += len(payload_bytes)
-            try:
-                raw_import = yaml.safe_load(payload_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, yaml.YAMLError) as exc:
-                raise ValueError("Invalid Character import metadata.") from exc
-            if not isinstance(raw_import, dict):
+            raw_import = load_character_import_sidecar(payload_bytes)
+            if raw_import is None:
                 raise ValueError("Invalid Character import metadata.")
-            if (
-                str(raw_import.get("campaign_slug") or "").strip() != campaign_slug
-                or str(raw_import.get("character_slug") or "").strip()
-                != character_slug
-            ):
+            if not character_import_identity_matches(raw_import, campaign_slug, character_slug):
                 for reference in matching_references:
                     overlaid[reference] = SourceHealthResolution()
                 continue
@@ -1558,12 +1601,16 @@ class CharacterRepository:
             import_bytes=import_bytes,
         )
 
-    def get_character(self, campaign_slug: str, character_slug: str) -> CharacterRecord | None:
+    def get_character(
+        self, campaign_slug: str, character_slug: str, *, commit_initial_state: bool = True,
+        initialize_missing_state: bool = True,
+    ) -> CharacterRecord | None:
         return self._load_character(
             campaign_slug,
             character_slug,
             allow_reconciliation=False,
-            initialize_missing_state=True,
+            initialize_missing_state=initialize_missing_state,
+            commit_initial_state=commit_initial_state,
         )
 
     def get_combat_seed_character(
@@ -1632,6 +1679,7 @@ class CharacterRepository:
         allow_reconciliation: bool,
         initialize_missing_state: bool,
         campaign_config: CampaignCharacterConfig | None = None,
+        commit_initial_state: bool = True,
     ) -> CharacterRecord | None:
         try:
             validate_character_slug(character_slug)
@@ -1641,6 +1689,62 @@ class CharacterRepository:
         if active():
             from .committed_character_publication import load_for_write
             return load_for_write(self, campaign_slug, character_slug)
+        source = self._load_legacy_character_source(
+            campaign_slug, character_slug,
+            allow_reconciliation=allow_reconciliation,
+            campaign_config=campaign_config,
+        )
+        if source is None:
+            return None
+        return self._load_legacy_character_record(
+            *source, initialize_missing_state=initialize_missing_state, commit_initial_state=commit_initial_state,
+        )
+
+    def _load_legacy_character_record(
+        self, definition: CharacterDefinition, import_payload: dict[str, Any], *,
+        initialize_missing_state: bool, commit_initial_state: bool = True,
+    ) -> CharacterRecord | None:
+        state_record = self.state_store.get_state(definition.campaign_slug, definition.character_slug)
+        if (state_record is None and initialize_missing_state
+                and normalize_system_code(definition.system) != DND_5E_SYSTEM_CODE):
+            state_record = self.state_store.initialize_state_if_missing(
+                definition,
+                build_initial_state(definition),
+                commit=commit_initial_state,
+            ).record
+        if state_record is None:
+            return None
+        return CharacterRecord(
+            definition=definition,
+            import_metadata=CharacterImportMetadata.from_dict(import_payload),
+            state_record=state_record,
+        )
+
+    def _load_legacy_character_source(
+        self,
+        campaign_slug: str,
+        character_slug: str,
+        *,
+        allow_reconciliation: bool,
+        campaign_config: CampaignCharacterConfig | None,
+    ) -> tuple[CharacterDefinition, dict[str, Any]] | None:
+        source = self._load_legacy_character_payloads(
+            campaign_slug, character_slug,
+            allow_reconciliation=allow_reconciliation, campaign_config=campaign_config,
+        )
+        if source is None:
+            return None
+        definition, import_payload = source
+        return CharacterDefinition.from_dict(definition), import_payload
+
+    def _load_legacy_character_payloads(
+        self,
+        campaign_slug: str,
+        character_slug: str,
+        *,
+        allow_reconciliation: bool,
+        campaign_config: CampaignCharacterConfig | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         if (
             not allow_reconciliation
             and self._is_reconciliation_protected(campaign_slug, character_slug)
@@ -1673,27 +1777,66 @@ class CharacterRepository:
         if (
             str(definition_payload.get("campaign_slug") or "") != campaign_slug
             or str(definition_payload.get("character_slug") or "") != character_slug
+            or not character_import_identity_matches(import_payload, campaign_slug, character_slug)
         ):
             return None
         definition_payload.setdefault("system", config.system)
-        definition = CharacterDefinition.from_dict(definition_payload)
-        state_record = self.state_store.get_state(campaign_slug, character_slug)
-        if (state_record is None and initialize_missing_state
-                and normalize_system_code(definition.system) != DND_5E_SYSTEM_CODE):
-            state_record = self.state_store.initialize_state_if_missing(
-                definition,
-                build_initial_state(definition),
-            ).record
-        if state_record is None:
-            return None
-        return CharacterRecord(
-            definition=definition,
-            import_metadata=CharacterImportMetadata.from_dict(import_payload),
-            state_record=state_record,
-        )
+        return definition_payload, import_payload
 
-    def get_visible_character(self, campaign_slug: str, character_slug: str) -> CharacterRecord | None:
-        record = self.get_character(campaign_slug, character_slug)
+    def load_visible_legacy_character_for_assignment(
+        self, campaign_config: CampaignCharacterConfig, character_slug: str,
+    ) -> CharacterRecord | None:
+        try:
+            record = self._load_character(
+                campaign_config.campaign_slug,
+                character_slug,
+                allow_reconciliation=False,
+                initialize_missing_state=True,
+                campaign_config=campaign_config,
+                commit_initial_state=False,
+            )
+        except FileNotFoundError:
+            return None
+        return record if record is not None and self.is_character_visible(record) else None
+
+    def has_visible_character_for_assignment(self, campaign_slug: str, character_slug: str) -> bool:
+        """Validate the selection without initializing legacy state or refreshing the wiki."""
+        from .committed_character_publication import CharacterOperationHeld, load_for_write
+        from .committed_publication import active
+
+        try:
+            validate_character_slug(character_slug)
+        except CharacterPathSafetyError:
+            return False
+        if active():
+            try:
+                record = load_for_write(self, campaign_slug, character_slug)
+            except CharacterOperationHeld:
+                return False
+            return record is not None and self.is_character_visible(record)
+
+        source = self._load_legacy_character_source(
+            campaign_slug, character_slug, allow_reconciliation=False, campaign_config=None,
+        )
+        if source is None:
+            return False
+        definition, import_payload = source
+        if self.state_store.get_state(campaign_slug, character_slug) is None:
+            if normalize_system_code(definition.system) == DND_5E_SYSTEM_CODE:
+                return False
+            self.state_store.prepare_initial_state(definition, build_initial_state(definition))
+        CharacterImportMetadata.from_dict(import_payload)
+        return definition.status == "active"
+
+    def get_visible_character(
+        self, campaign_slug: str, character_slug: str, *, commit_initial_state: bool = True,
+    ) -> CharacterRecord | None:
+        from .committed_character_publication import CharacterOperationHeld
+
+        try:
+            record = self.get_character(campaign_slug, character_slug, commit_initial_state=commit_initial_state)
+        except CharacterOperationHeld:
+            return None
         if record is None or not self.is_character_visible(record):
             return None
         return record

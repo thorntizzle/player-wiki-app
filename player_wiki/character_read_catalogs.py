@@ -323,7 +323,7 @@ def read_catalog_source(service, campaign_slug, page_records=None):
     """Positive default read capability; no optional __getattr__ probes."""
     from .character_source_reads import (BuilderPhaseReader, _NATIVE_BUILDER_READ_RECIPE,
         _NATIVE_BUILDER_READ_CLASS, _NATIVE_BUILDER_READ_MISSING, _NATIVE_BUILDER_READ_BASES)
-    from .systems_service import PhaseCharacterReadSystemsService
+    from .systems_service import PhaseCharacterReadSystemsService, ordinary_systems_catalog_selection
     if BuilderPhaseReader is not _NATIVE_BUILDER_READ_CLASS:
         return None
     namespace = vars(BuilderPhaseReader)
@@ -354,7 +354,7 @@ def read_catalog_source(service, campaign_slug, page_records=None):
             or not (ordinary_state_read or ordinary_owned_read)
             or not view._ordinary_feature_source or not view.store._supports_feature_facts()):
         return None
-    if not _ordinary_provider_policy():
+    if not _ordinary_provider_policy() or not ordinary_systems_catalog_selection():
         return None
     if page_records is not None and not (type(page_records) is list or type(page_records) is tuple):
         return None

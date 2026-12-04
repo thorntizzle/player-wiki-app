@@ -7,12 +7,16 @@ bound to the ordinary prepared baseline token.
 """
 from __future__ import annotations
 
-from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from ._native_read_policy import (
+    _capture_class_recipe, _class_recipe_matches, _capture_function_recipe, _function_recipe_matches,
+)
+from ._prepared_character_stock_recipes import INVENTORY_DISPLAY_RECIPES
 from .prepared_character_live import (
     LiveOverlayUnavailable, _plain, _same, _slot_state, _spellcasting,
     overlay_section, recognized_avatar_counter_kind,
 )
 from . import character_presenter as _presenter
+from . import character_numeric_presentation as _numeric
 from . import character_item_casting as _casting
 from . import character_item_capabilities as _capabilities
 from . import character_item_actions as _actions
@@ -96,7 +100,7 @@ def _mode_reason(plan, options):
             "No qualified available spell slot." if plan["slot_cost"] and not options else "")
 
 
-def _reduce(presentation, plans, slot_presentation):
+def _reduce(presentation, plans, slot_presentation, *, include_store_choices=False):
     _require(len(presentation["inventory"]) == len(plans))
     for row, plan in zip(presentation["inventory"], plans):
         _require(row["id"] == plan["id"] and row["item_ref"] == plan["item_ref"]
@@ -113,6 +117,10 @@ def _reduce(presentation, plans, slot_presentation):
         _require((storage is None) == (rule is None))
         if rule is not None:
             storage["slot_options"] = _options(slot_presentation, rule["minimum"], rule["maximum"])
+            if include_store_choices:
+                storage["store_choices"] = _storage.present_store_choices(
+                    storage, slot_presentation["slot_pools"], minimum=rule["minimum"], maximum=rule["maximum"],
+                )
         ammunition = plan["ammunition"]
         if ammunition is not None:
             dto = row["prepared_ammunition"]
@@ -239,7 +247,15 @@ def check_section(section):
                      and type(storage["slot_options"]) is list)
             _text(storage["reason"])
             minimum = _integer(rule["minimum"], 1, 9)
-            _integer(rule["maximum"], minimum, 9)
+            maximum = _integer(rule["maximum"], minimum, 9)
+            _integer(storage["capacity"], 1)
+            if storage["known"]:
+                _integer(storage["occupied"], 0, storage["capacity"])
+            for choice in storage["choices"]:
+                _require(type(choice) is dict and type(choice.get("spell_ref")) is dict)
+                for field in ("id", "label", "class_row_id"):
+                    _text(choice.get(field), nonempty=True)
+                _integer(choice["spell_ref"].get("level"), minimum, maximum)
         ammo = plan["ammunition"]
         if ammo is not None:
             _require(type(ammo) is dict and set(ammo) == {"known_empty", "owner", "load_active"}
@@ -292,6 +308,10 @@ def build_section(record, projection, presentation):
     facts = _casting.context(authority)
     plans = []
     for row in selected["inventory"]:
+        if row["spell_storage"] is not None:
+            # Pair slots at delivery after the live counters have been read.
+            # Keep the signed baseline compatible with existing prepared rows.
+            row["spell_storage"].pop("store_choices", None)
         entry = lookup.get(row["id"])
         modes, storage, ammunition = [], None, None
         if entry is not None:
@@ -342,7 +362,7 @@ def overlay(section, metadata):
     result = overlay_section(envelope["presentation"], context)
     rows, pools = _slot_state(state)
     _spellcasting(envelope["slot_presentation"], rows, pools)
-    _reduce(result, envelope["rows"], envelope["slot_presentation"])
+    _reduce(result, envelope["rows"], envelope["slot_presentation"], include_store_choices=True)
     # resource:* numeric statuses describe source templates, including their
     # historical initial_current; they are not live state.resources counters.
     # Keep those native declarations intact. The shared resource overlay owns
@@ -353,7 +373,15 @@ def overlay(section, metadata):
 # App imports this module during stock bootstrap, before extensions can replace
 # helpers. Keep module aliases AND callable recipes: local imports in native
 # producers must not accidentally admit an altered helper on the fast path.
+_NUMERIC_STATUS_CLASS = _numeric.NumericSheetStatus
+_NUMERIC_STATUS_FUNCTIONS = ("__init__", "for_path", "_present", "all_rows")
+_NUMERIC_STATUS_RECIPE = _capture_class_recipe(
+    _NUMERIC_STATUS_CLASS, functions=_NUMERIC_STATUS_FUNCTIONS,
+    inherited=("__new__", "__getattribute__", "__setattr__"),
+    absent=("__getattr__", "__dict__"), slots=True,
+)
 _RECIPE_NAMES = (
+    (_NUMERIC_STATUS_CLASS, _NUMERIC_STATUS_FUNCTIONS),
     (_live, ("_plain", "_same", "_integer", "_require", "_lane", "_slot_state", "_counter",
         "_numeric_usage", "_usage_copy", "_common", "_spellcasting", "overlay_section",
         "recognized_avatar_counter_kind", "_avatar_root", "_closed")),
@@ -364,31 +392,33 @@ _RECIPE_NAMES = (
         "item_armor_profile", "item_armor_class_label", "item_armor_dex_label", "_item_optional_int",
         "item_weapon_profile", "item_weapon_type_label", "item_damage_label", "item_properties_label",
         "render_campaign_markdown", "_render_campaign_markdown_html")),
-    (_casting, ("context", "bind_context", "modes_for_item", "slot_options", "normalize_capabilities",
+    (_casting, ("modes_for_item", "normalize_capabilities",
         "validate_mode_sources", "validate_legacy_spell_support", "text", "integer")),
     (_capabilities, ("normalize_item_capabilities", "qualified_item_capabilities", "_physical_rows",
         "_qualified_capability_physical_row", "active_clause", "known_counter")),
     (_actions, ("presentation", "conditional_notes", "normalize_capabilities")),
-    (_storage, ("present_storage", "qualified_ledger", "_valid_ledger", "_valid_metrics", "load_checkpoints")),
     (_ammunition, ("presentation", "qualified_ledger", "_valid_payload", "owner_available", "context",
         "bind_context", "_bearer_save_dc", "load_checkpoints")),
-    (_slots, ("spell_slot_contributions", "spell_slot_options_from_contributions", "spell_slot_totals",
+    (_slots, ("bind_class_slot_observations", "spell_slot_contributions",
+        "spell_slot_options_from_contributions", "spell_slot_totals",
         "spell_slot_lanes_from_spellcasting", "normalize_spell_slot_lane_id", "normalize_spell_slot_progression",
         "slot_pool_identity_conflicts", "qualified_slot_grants", "_grant_context", "_valid_grant")),
-    (_activation, ("effective_inventory_rows", "activation_marker_kind")),
     (_authority, ("_current_systems_entry", "_source_identity")),
     (_metrics, ("_metric",)),
     (_profile, ("profile_class_rows",)),
     (_projection, ("project_spell_action_state",)),
     (_builder_spells, ("_resolve_item_spell_selector",)),
     (_spell_support, ("parse_item_spell_support",)),
+    (_authority, ("_authority_rows_index", "_build_authority_row_index")),
     (_authority.SourceAuthority, ("item_capability_entries", "resource_status", "field_status",
         "approved_payload", "status_for", "annotate_spellcasting", "_manual_row_authorized")),
 )
-_RECIPES = tuple((owner, name, _capture_function_recipe(vars(owner).get(name)))
-                 for owner, names in _RECIPE_NAMES for name in names)
+_RECIPES = INVENTORY_DISPLAY_RECIPES + tuple(
+    (owner, name, _capture_function_recipe(vars(owner).get(name)))
+    for owner, names in _RECIPE_NAMES for name in names
+)
 _MODULES = tuple((name, globals()[name]) for name in (
-    "_presenter", "_casting", "_capabilities", "_actions", "_storage", "_ammunition",
+    "_presenter", "_numeric", "_casting", "_capabilities", "_actions", "_storage", "_ammunition",
     "_slots", "_activation", "_authority", "_metrics", "_profile", "_projection",
     "_builder_spells", "_spell_support", "_live"))
 _LIVE_ALIASES = tuple((name, globals()[name]) for name in (
@@ -410,5 +440,8 @@ def native_policy():
         and _DEPENDENCY_MANIFEST.get("inventory") is _DEPENDENCY
         and (_DEPENDENCY.output_fields, _DEPENDENCY.mechanics_components,
              _DEPENDENCY.catalog_components, _DEPENDENCY.derivation_components) == _DEPENDENCY_VALUES
+        and vars(_presenter).get("_numeric_presentation") is _numeric
+        and vars(_numeric).get("NumericSheetStatus") is _NUMERIC_STATUS_CLASS
+        and _class_recipe_matches(_NUMERIC_STATUS_RECIPE)
         and all(_function_recipe_matches(recipe, vars(owner).get(name))
                 for owner, name, recipe in _RECIPES))

@@ -1,6 +1,6 @@
 """Bounded, payload-free evidence for a committed-source SQLite snapshot.
 
-All SQL reads use the caller's already pinned snapshot.  File records are
+All SQL reads use one pinned snapshot.  File records are
 relative paths, byte counts and digests captured by the caller; this module
 never reads a live campaign tree or treats a mirror as source authority.
 """
@@ -11,11 +11,12 @@ import json
 import sqlite3
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 import yaml
 
 from .character_assets import validate_character_portrait_asset_ref
+from .character_operation_holds import SCHEMA_VERSION as CHARACTER_HOLD_SCHEMA_VERSION, matches_legacy_journals
 from .committed_source_store import (
     _decode_mapping, _page_parity, _validate_config_payload, _validated_character_dir,
     _character_system_code,
@@ -62,6 +63,23 @@ def _check_digest(value: object, digest: object, label: str) -> None:
         raise SnapshotCoherenceError(f"{label} bytes do not match their digest.")
 
 
+class GenerationEvidence(NamedTuple):
+    tombstone: int
+    primary_sha256: str | None
+    secondary_sha256: str | None
+
+
+def _source_bytes(connection, obj, revision):
+    row = connection.execute(
+        "SELECT primary_bytes, secondary_bytes FROM committed_source_generations "
+        "WHERE campaign_slug=? AND object_kind=? AND object_ref=? AND revision=?",
+        (*obj, revision),
+    ).fetchone()
+    if row is None:
+        raise SnapshotCoherenceError("A current generation disappeared from the snapshot.")
+    return row[0], row[1]
+
+
 def inspect_snapshot_coherence(
     connection: sqlite3.Connection,
     *,
@@ -74,6 +92,20 @@ def inspect_snapshot_coherence(
     The returned evidence contains hashes, revisions and status only.  It can
     therefore be placed in an unsealed manifest without disclosing draft data.
     """
+    previous_factory = connection.row_factory
+    owned = not connection.in_transaction
+    if owned:
+        connection.execute("BEGIN")
+    try:
+        connection.row_factory = sqlite3.Row
+        return _inspect_snapshot(connection, files, require_current, visible_campaigns)
+    finally:
+        connection.row_factory = previous_factory
+        if owned and connection.in_transaction:
+            connection.execute("ROLLBACK")
+
+
+def _inspect_snapshot(connection, files, require_current, visible_campaigns):
     version_row = connection.execute("SELECT max(version) FROM schema_migrations").fetchone()
     version = int(version_row[0] or 0) if version_row else 0
     if version < COMMITTED_SCHEMA_MIN:
@@ -84,12 +116,14 @@ def inspect_snapshot_coherence(
                 "canonical_sha256": _json_sha([])}
     if version > COMMITTED_SCHEMA_MAX:
         raise SnapshotCoherenceError("The snapshot schema is newer than this reader.")
+    if (version >= CHARACTER_HOLD_SCHEMA_VERSION
+            and not matches_legacy_journals(connection, schema_version=version)):
+        raise SnapshotCoherenceError("Character operation holds differ from the retained journals.")
     from .committed_publication import active, CommittedSourceConflict
     try:
         trusted_active = active(connection)
     except CommittedSourceConflict as exc:
         raise SnapshotCoherenceError("The activation schema is untrusted.") from exc
-    connection.row_factory = sqlite3.Row
     file_map: dict[str, tuple[int, str]] = {}
     for path, size, digest in files:
         path = _safe_path(path)
@@ -122,14 +156,18 @@ def inspect_snapshot_coherence(
         raise SnapshotCoherenceError("The activation marker has an invalid state.")
     if bool(marker["activated"]) != trusted_active:
         raise SnapshotCoherenceError("The activation marker differs from trusted authority.")
-    generations: dict[tuple[str, str, str, int], sqlite3.Row] = {}
+    generations: dict[tuple[str, str, str, int], GenerationEvidence] = {}
+    earliest_basis: dict[tuple[str, str, str, str | None, str | None], int] = {}
     max_revision: dict[tuple[str, str, str], int] = {}
-    for row in connection.execute("SELECT * FROM committed_source_generations ORDER BY campaign_slug,object_kind,object_ref,revision"):
+    for row in connection.execute(
+        "SELECT campaign_slug,object_kind,object_ref,revision,tombstone,"
+        "primary_bytes,secondary_bytes,primary_sha256,secondary_sha256 "
+        "FROM committed_source_generations ORDER BY campaign_slug,object_kind,object_ref,revision"
+    ):
         key = (row["campaign_slug"], row["object_kind"], row["object_ref"], row["revision"])
         obj = key[:3]
         if key in generations or row["revision"] < 1:
             raise SnapshotCoherenceError("The generation identity is ambiguous.")
-        generations[key] = row
         max_revision[obj] = max(max_revision.get(obj, 0), row["revision"])
         tombstone = row["tombstone"] == 1
         for part in ("primary", "secondary"):
@@ -142,21 +180,33 @@ def inspect_snapshot_coherence(
             (row["object_kind"] == "character") != (row["secondary_bytes"] is not None)
         ):
             raise SnapshotCoherenceError("A generation has incomplete source bytes.")
+        evidence = GenerationEvidence(row["tombstone"], row["primary_sha256"], row["secondary_sha256"])
+        generations[key] = evidence
+        basis = (evidence.primary_sha256, evidence.secondary_sha256)
+        if basis != (None, None):
+            earliest_basis.setdefault((*obj, *basis), row["revision"])
 
     current: dict[tuple[str, str, str], sqlite3.Row] = {}
-    for row in connection.execute("SELECT * FROM committed_source_current ORDER BY campaign_slug,object_kind,object_ref"):
+    for row in connection.execute(
+        "SELECT c.campaign_slug,c.object_kind,c.object_ref,c.revision,"
+        "g.tombstone,g.primary_sha256,g.secondary_sha256,g.system_code,"
+        "length(g.primary_bytes) AS primary_size,length(g.secondary_bytes) AS secondary_size "
+        "FROM committed_source_current c LEFT JOIN committed_source_generations g "
+        "USING(campaign_slug,object_kind,object_ref,revision) "
+        "ORDER BY c.campaign_slug,c.object_kind,c.object_ref"
+    ):
         obj = (row["campaign_slug"], row["object_kind"], row["object_ref"])
         key = (*obj, row["revision"])
         if obj in current or key not in generations or max_revision[obj] != row["revision"]:
             raise SnapshotCoherenceError("A current pointer is missing, stale or ambiguous.")
-        current[obj] = generations[key]
+        current[obj] = row
     if set(max_revision) != set(current):
         raise SnapshotCoherenceError("A generation has no current pointer.")
     generation_proofs = [
         {"campaign_slug": key[0], "object_kind": key[1], "object_ref": key[2],
-         "revision": key[3], "tombstone": bool(row["tombstone"]),
-         "primary_sha256": row["primary_sha256"],
-         "secondary_sha256": row["secondary_sha256"]}
+         "revision": key[3], "tombstone": bool(row.tombstone),
+         "primary_sha256": row.primary_sha256,
+         "secondary_sha256": row.secondary_sha256}
         for key, row in sorted(generations.items())
         if visible_campaigns is None or key[0] in visible_campaigns
     ]
@@ -170,7 +220,7 @@ def inspect_snapshot_coherence(
             obj_kind = "page" if ref_field == "page_ref" else "character"
             key = (row["campaign_slug"], obj_kind, row[ref_field], row["revision"])
             _check_digest(row["image_bytes"], row["sha256"], table)
-            if key not in generations or generations[key]["tombstone"]:
+            if key not in generations or generations[key].tombstone:
                 raise SnapshotCoherenceError("An image binds a missing or deleted generation.")
             blob_bindings.append({"table": table, "campaign_slug": row["campaign_slug"],
                                   "object_ref": row[ref_field], "revision": row["revision"],
@@ -210,18 +260,18 @@ def inspect_snapshot_coherence(
                      if obj in admissions and admissions[obj]["status"] == "admitted"
                      and admissions[obj]["revision"] == source["revision"]
                      and not source["tombstone"]}
-        if any(len(source["primary_bytes"]) > 2 * 1024 * 1024 or
-               (source["secondary_bytes"] is not None and
-                len(source["secondary_bytes"]) > 2 * 1024 * 1024)
+        if any(source["primary_size"] > 2 * 1024 * 1024 or
+               (source["secondary_size"] is not None and source["secondary_size"] > 2 * 1024 * 1024)
                for source in effective.values()):
             raise SnapshotCoherenceError("Effective source exceeds runtime limits.")
         configs = {}
         for (slug, kind, ref), source in effective.items():
             if kind != "config":
                 continue
-            if ref or source["secondary_bytes"] is not None:
+            if ref or source["secondary_size"] is not None:
                 raise SnapshotCoherenceError("Effective config identity is invalid.")
-            parsed = _decode_mapping(source["primary_bytes"])
+            primary, _ = _source_bytes(connection, (slug, kind, ref), source["revision"])
+            parsed = _decode_mapping(primary)
             reason, config = _validate_config_payload(parsed, slug)
             if reason or config is None or normalize_system_code(source["system_code"]) != config.system_code:
                 raise SnapshotCoherenceError("Effective config semantics are invalid.")
@@ -232,8 +282,9 @@ def inspect_snapshot_coherence(
             config = configs.get(slug)
             if config is None or normalize_system_code(source["system_code"]) != config.system_code:
                 raise SnapshotCoherenceError("Effective source and config systems differ.")
+            primary, secondary = _source_bytes(connection, (slug, kind, ref), source["revision"])
             if kind == "page":
-                if _page_parity(connection, slug, ref, source["primary_bytes"],
+                if _page_parity(connection, slug, ref, primary,
                                 config.current_session):
                     raise SnapshotCoherenceError("Effective page projection is invalid.")
                 page = connection.execute(
@@ -256,8 +307,8 @@ def inspect_snapshot_coherence(
                     ) is None:
                         raise SnapshotCoherenceError("Effective page image bytes are invalid.")
             elif kind == "character":
-                definition = _decode_mapping(source["primary_bytes"])
-                imported = _decode_mapping(source["secondary_bytes"])
+                definition = _decode_mapping(primary)
+                imported = _decode_mapping(secondary)
                 if (definition is None or imported is None or
                         definition.get("campaign_slug") != slug or
                         definition.get("character_slug") != ref or
@@ -312,19 +363,14 @@ def inspect_snapshot_coherence(
             generation = generations.get((*obj, row["mirrored_revision"]))
             if generation is None or (
                 row["expected_primary_sha256"], row["expected_secondary_sha256"]
-            ) != (generation["primary_sha256"], generation["secondary_sha256"]):
+            ) != (generation.primary_sha256, generation.secondary_sha256):
                 raise SnapshotCoherenceError("A matching mirror has stale source evidence.")
     for row in connection.execute("SELECT * FROM committed_source_outbox"):
         key = (row["campaign_slug"], row["object_kind"], row["object_ref"], row["revision"])
         if key not in generations:
             raise SnapshotCoherenceError("An outbox entry has no generation.")
         basis = (row["expected_primary_sha256"], row["expected_secondary_sha256"])
-        earlier = {
-            (generation["primary_sha256"], generation["secondary_sha256"])
-            for identity, generation in generations.items()
-            if identity[:3] == key[:3] and identity[3] < key[3]
-        }
-        if basis not in earlier | {(None, None)}:
+        if basis != (None, None) and earliest_basis.get((*key[:3], *basis), key[3]) >= key[3]:
             raise SnapshotCoherenceError("An outbox entry has no prior mirror basis.")
 
     operation_journals: dict[str, dict[str, int]] = {}
@@ -366,7 +412,8 @@ def inspect_snapshot_coherence(
             path = f"{root}/campaign.yaml"
             expected[path] = (*obj, revision, row["primary_sha256"])
             try:
-                parsed = yaml.safe_load(_blob(row["primary_bytes"], "config").decode("utf-8"))
+                primary, _ = _source_bytes(connection, obj, revision)
+                parsed = yaml.safe_load(_blob(primary, "config").decode("utf-8"))
             except (UnicodeError, yaml.YAMLError, ValueError) as exc:
                 raise SnapshotCoherenceError("Committed config cannot locate mirrors.") from exc
             if not isinstance(parsed, dict):
@@ -379,7 +426,8 @@ def inspect_snapshot_coherence(
             config = current.get((slug, "config", ""))
             settings = settings_by_slug.get(slug)
             if settings is None and config is not None and not config["tombstone"]:
-                settings = _decode_mapping(_blob(config["primary_bytes"], "config"))
+                primary, _ = _source_bytes(connection, (slug, "config", ""), config["revision"])
+                settings = _decode_mapping(_blob(primary, "config"))
             character_dir = _validated_character_dir(
                 settings.get("character_dir", "characters") if settings is not None else "characters"
             )
@@ -396,7 +444,8 @@ def inspect_snapshot_coherence(
             settings = settings_by_slug.get(slug)
             if settings is None:
                 try:
-                    settings = yaml.safe_load(_blob(config["primary_bytes"], "config").decode("utf-8"))
+                    primary, _ = _source_bytes(connection, (slug, "config", ""), config["revision"])
+                    settings = yaml.safe_load(_blob(primary, "config").decode("utf-8"))
                 except (UnicodeError, yaml.YAMLError, ValueError) as exc:
                     raise SnapshotCoherenceError("Committed config cannot locate page mirrors.") from exc
             if not isinstance(settings, dict) or not isinstance(settings.get("player_content_dir", "content"), str):

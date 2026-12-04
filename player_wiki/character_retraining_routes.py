@@ -6,13 +6,11 @@ from typing import Any, Callable
 from flask import abort, current_app, flash, redirect, request, url_for
 
 from .auth import campaign_scope_access_required
-from .character_editor import CharacterEditValidationError
+from .character_editor import CharacterEditValidationError, load_native_edit_catalogs
+from .character_retraining import RetrainingSaveOperations, save_native_retraining
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError, CharacterStateUnavailableError
 from .character_reconciliation import CharacterPublicationConflict
-from .character_page_records import list_visible_character_page_records
-from .character_source_repair import load_verified_manual_actions, load_verified_numeric_actions
-from .character_source_authority import build_reconciled_source_authority
 
 
 @dataclass(frozen=True)
@@ -92,30 +90,13 @@ def register_character_retraining_route(
                     character_slug=character_slug,
                 )
             )
-        campaign_page_records = list_visible_character_page_records(
-            dependencies.get_campaign_page_store(),
-            campaign_slug,
-            campaign,
-            include_body=False,
-            excluded_sections={"Sessions"},
+        campaign_page_records, optionalfeature_catalog, spell_catalog, item_catalog = load_native_edit_catalogs(
+            campaign_slug, campaign, page_store=dependencies.get_campaign_page_store(),
+            get_systems_service=lambda: current_app.extensions["systems_service"],
+            list_enabled_entries=dependencies._list_campaign_enabled_entries,
+            build_spell_catalog=dependencies._build_spell_catalog,
+            build_item_catalog=dependencies.build_character_item_catalog,
         )
-        spell_catalog = dependencies._build_spell_catalog(
-            dependencies._list_campaign_enabled_entries(
-                current_app.extensions["systems_service"],
-                campaign_slug,
-                "spell",
-            )
-        )
-        optionalfeature_catalog = {
-            str(entry.slug or "").strip(): entry
-            for entry in dependencies._list_campaign_enabled_entries(
-                current_app.extensions["systems_service"],
-                campaign_slug,
-                "optionalfeature",
-            )
-            if str(entry.slug or "").strip()
-        }
-        item_catalog = dependencies.build_character_item_catalog(campaign_slug)
         form_values = dict(
             request.form if request.method == "POST" else request.args
         )
@@ -173,69 +154,27 @@ def register_character_retraining_route(
 
         try:
             expected_revision = dependencies.parse_expected_revision()
-            definition, import_metadata, inventory_quantity_overrides = (
-                dependencies.apply_native_character_retraining(
-                    campaign_slug,
-                    record.definition,
-                    record.import_metadata,
-                    campaign_page_records=campaign_page_records,
-                    form_values=form_values,
-                    optionalfeature_catalog=optionalfeature_catalog,
-                    spell_catalog=spell_catalog,
+            def load_saved_context():
+                return dependencies.build_native_character_retraining_context(
+                    record.definition, campaign_page_records=campaign_page_records,
+                    optionalfeature_catalog=optionalfeature_catalog, spell_catalog=spell_catalog,
                     item_catalog=item_catalog,
-                    systems_service=current_app.extensions["systems_service"],
-                    state=record.state_record.state or {},
-                    state_revision=record.state_record.revision,
-                    verified_manual_actions=load_verified_manual_actions(campaign_slug, character_slug),
-                    verified_numeric_actions=load_verified_numeric_actions(campaign_slug, character_slug),
                 )
-            )
-            definition = dependencies.finalize_character_definition_for_write(
-                campaign_slug,
-                definition,
-                campaign=campaign,
-            )
-            from .committed_publication import active
-            prospective_authority = None
-            if active():
-                prospective_authority = build_reconciled_source_authority(
-                    definition=definition, state=record.state_record.state or {},
-                    state_revision=record.state_record.revision,
-                    systems_service=current_app.extensions["systems_service"],
-                    campaign_page_records=campaign_page_records,
-                    verified_manual_actions=load_verified_manual_actions(campaign_slug, character_slug),
-                    verified_numeric_actions=load_verified_numeric_actions(campaign_slug, character_slug),
-                )
-            removed_resource_ids: set[str] = set()
-            source_type = str(
-                (record.definition.source or {}).get("source_type") or ""
-            ).strip()
-            if source_type and source_type != "native_character_builder":
-                previous_resource_ids = {
-                    str(template.get("id") or "").strip()
-                    for template in list(record.definition.resource_templates or [])
-                    if str(template.get("id") or "").strip()
-                }
-                current_resource_ids = {
-                    str(template.get("id") or "").strip()
-                    for template in list(definition.resource_templates or [])
-                    if str(template.get("id") or "").strip()
-                }
-                removed_resource_ids = previous_resource_ids - current_resource_ids
-            merged_state = dependencies.merge_state_with_definition(
-                definition,
-                record.state_record.state,
-                source_authority=prospective_authority,
-                inventory_quantity_overrides=inventory_quantity_overrides,
-                removed_resource_ids=removed_resource_ids,
-            )
-            dependencies.character_publication_coordinator.update(
-                record,
-                definition,
-                import_metadata,
-                merged_state,
-                expected_revision=expected_revision,
-                updated_by_user_id=user.id,
+
+            save_native_retraining(
+                campaign_slug, character_slug, record, form_values, retraining_context,
+                campaign_page_records, optionalfeature_catalog, spell_catalog, item_catalog,
+                expected_revision=expected_revision, actor_id=user.id,
+                load_saved_context=load_saved_context,
+                operations=RetrainingSaveOperations(
+                    apply_retraining=dependencies.apply_native_character_retraining,
+                    finalize_definition=lambda definition: dependencies.finalize_character_definition_for_write(
+                        campaign_slug, definition, campaign=campaign,
+                    ),
+                    merge_state=dependencies.merge_state_with_definition,
+                    get_systems_service=lambda: current_app.extensions["systems_service"],
+                    publisher=dependencies.character_publication_coordinator,
+                ),
             )
         except CharacterPublicationConflict:
             return protected_recovery(

@@ -40,13 +40,13 @@ class LinkedCombatQuick:
 
 
 def has_native_rules_basis(connection, campaign_slug):
-    """Exclude every selected Rules generation until it has a bound witness."""
+    """Admit native facts only when the observed selection has no active override."""
     return (
         connection.execute(
             "SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='campaign_rules_selections'"
         ).fetchone() is not None
         and connection.execute(
-            "SELECT 1 FROM main.campaign_rules_selections WHERE campaign_slug=?",
+            "SELECT 1 FROM main.campaign_rules_selections WHERE campaign_slug=? AND enabled<>0",
             (campaign_slug,),
         ).fetchone() is None
     )
@@ -60,8 +60,7 @@ def build_sections(connection, record, numeric, constraints):
     if (definition.system != "DND-5E" or definition.status != "active"
             or type(authority) is not SourceAuthority or authority.state_revision != state.revision
             or type(record.committed_revision) is not int or record.committed_revision < 1
-            or constraints is None or constraints["avatar_proof"] is not None
-            or not has_native_rules_basis(connection, definition.campaign_slug)):
+            or constraints is None or constraints["avatar_proof"] is not None):
         return {}
     live = store.current_live_state(connection, definition.campaign_slug, definition.character_slug, strict=True)
     if (live is None or live["revision"] != state.revision
@@ -89,6 +88,8 @@ def build_sections(connection, record, numeric, constraints):
             return {}
         pool["can_edit"] = True
 
+    if not has_native_rules_basis(connection, definition.campaign_slug):
+        return {store.COMBAT_RULES_DEFERRED: True}
     return {
         ORDER_SECTION: {
             "schema": _VERSION,

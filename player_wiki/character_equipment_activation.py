@@ -38,6 +38,20 @@ def activation_marker_kind(state: dict[str, Any]) -> str:
     return "present_invalid"
 
 
+def activation_marker_matches_inventory_additions(before, after, added_ids):
+    """Match the exact v1 marker transition for separately validated appends."""
+    if "equipment_activation" not in before and "equipment_activation" not in after:
+        return True
+    if activation_marker_kind(before) != "valid_v1" or activation_marker_kind(after) != "valid_v1":
+        return False
+    prior = before["equipment_activation"]
+    existing_ids = set(prior["known_definition_ids"])
+    if existing_ids.intersection(added_ids):
+        return False
+    expected = {**prior, "known_definition_ids": sorted(existing_ids.union(added_ids))}
+    return activation_frame_digest(expected) == activation_frame_digest(after["equipment_activation"])
+
+
 def activation_value_issue(item: dict[str, Any]) -> str:
     """Classify explicit observations without coercing or repairing their values."""
     for field in ("is_equipped", "is_attuned", "unlinked_activation_discarded"):
@@ -388,6 +402,11 @@ def analyze_activation(definition: Any, state: dict[str, Any]) -> dict[str, Any]
             "marker_kind": marker_kind}
 
 
+def inventory_row_has_item(row: dict[str, Any]) -> bool:
+    quantity = row.get("quantity")
+    return type(quantity) is int and quantity > 0
+
+
 def effective_definition(definition: Any, state: dict[str, Any]) -> tuple[Any, list[dict[str, str]]]:
     """Overlay only unambiguous SQLite activation on an unsaved definition copy."""
     from .character_models import CharacterDefinition
@@ -403,8 +422,9 @@ def effective_definition(definition: Any, state: dict[str, Any]) -> tuple[Any, l
             continue
         item_ref = str(item.get("id") or "").strip()
         state_item = exact.get(item_ref)
-        if state_item is None:
-            # An unresolved source cannot retain automatic YAML activation.
+        if state_item is None or not inventory_row_has_item(state_item):
+            # Only an exact inventory row with a physical unit can activate
+            # equipment in this unsaved projection.
             item["is_equipped"] = False
             item["is_attuned"] = False
             item.pop("weapon_wield_mode", None)

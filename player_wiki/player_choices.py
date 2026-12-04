@@ -2,10 +2,38 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .auth_store import AuthStore
+from .committed_publication import read_snapshot
 
+if TYPE_CHECKING:
+    from .character_repository import CharacterRepository
+
+
+@read_snapshot
+def build_session_message_recipient_player_choices(
+    campaign_slug: str,
+    store: AuthStore,
+    character_repository: CharacterRepository,
+) -> list[dict[str, object]]:
+    rows = store.list_session_recipient_assignments(campaign_slug)
+    names = character_repository.read_visible_character_names(
+        campaign_slug, character_slugs={slug for _, _, slug in rows if slug is not None},
+    )
+    players: dict[int, tuple[str, list[str]]] = {}
+    for user_id, display_name, slug in rows:
+        _, character_names = players.setdefault(user_id, (display_name, []))
+        if slug is not None:
+            label = names.get(slug, slug).strip()
+            if label:
+                character_names.append(label)
+    choices = [
+        {"user_id": user_id, "label": _session_recipient_label(user_id, display_name, character_names)}
+        for user_id, (display_name, character_names) in players.items()
+    ]
+    _disambiguate_recipient_labels(choices)
+    return choices
 
 def _session_recipient_label(user_id: int, display_name: str, character_names: list[str]) -> str:
     username = display_name.strip() or f"User {user_id}"
@@ -16,6 +44,13 @@ def _session_recipient_label(user_id: int, display_name: str, character_names: l
     if len(character_names) > 1:
         primary_character = f"{primary_character} + {len(character_names) - 1}"
     return f"{primary_character} ({username})"
+
+
+def _disambiguate_recipient_labels(choices: list[dict[str, Any]]) -> None:
+    label_counts = Counter(str(choice["label"]) for choice in choices)
+    for choice in choices:
+        if label_counts[str(choice["label"])] > 1:
+            choice["label"] = f"{choice['label']} [User {choice['user_id']}]"
 
 
 def build_active_player_choices(
@@ -56,8 +91,5 @@ def build_active_player_choices(
         choices.append(choice)
 
     if label_mode == "character_with_display_name":
-        label_counts = Counter(str(choice["label"]) for choice in choices)
-        for choice in choices:
-            if label_counts[str(choice["label"])] > 1:
-                choice["label"] = f"{choice['label']} [User {choice['user_id']}]"
+        _disambiguate_recipient_labels(choices)
     return choices

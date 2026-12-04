@@ -27,14 +27,15 @@ def _stock_provider(service, *, page_store=None):
 
 @contextmanager
 def selected_character_read_context(record, *, campaign, systems_service, page_store,
-                                    enabled):
+                                    enabled, can_open=None):
     """Choose fallback before entry; never replay a completed producer."""
     from .committed_publication import active
     from .db import get_db
     from .character_source_reads import SourceReadOwner, native_source_phase
     if (not enabled or get_db().in_transaction
             or not _stock_provider(systems_service, page_store=page_store)
-            or not active()):
+            or not active()
+            or (can_open is not None and not can_open())):
         yield systems_service, page_store
         return
     owner = SourceReadOwner.owned(get_db(), campaign.slug, record.definition.character_slug)
@@ -182,12 +183,14 @@ def _capture_qualification_bodies():
     from . import character_ability_inputs as abilities, character_profile as profile
     from . import character_source_authority as authority, character_builder_equipment as equipment
     from . import character_read_foundation as foundation, character_feature_proficiency_grants as grants
+    from . import character_current_proficiencies as current_proficiencies
+    from . import character_authority_projection as authority_projection
     from . import character_skill_adoptions as skills, character_language_electives as languages
     from . import character_mechanics_projection as projection, character_source_repair as history
     rows = []
     for module, recipe_name in tuple((module, "_CURRENT_INPUT_RECIPE") for module in (
             builder, reconstruction, proficiencies, instruments, abilities, profile, authority,
-            equipment, foundation, grants, skills, languages)) + (
+            equipment, foundation, grants, skills, languages, current_proficiencies, authority_projection)) + (
             (projection, "_QUALIFIED_PREFIX_RECIPE"), (history, None)):
         recipe = (tuple((name, vars(history)[name]) for name in (
             "load_verified_manual_actions", "load_verified_numeric_actions"))

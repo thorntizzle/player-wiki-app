@@ -6,6 +6,8 @@ from typing import Callable
 
 from flask import Flask, current_app, flash, redirect, render_template, request, url_for
 
+from .auth_store import CredentialIssueConflict
+
 
 @dataclass(frozen=True)
 class AuthSignInRouteDependencies:
@@ -77,8 +79,13 @@ def register_auth_sign_in_routes(
                 expires_in=timedelta(hours=current_app.config["SESSION_TTL_HOURS"]),
                 user_agent=request.user_agent.string or None,
                 ip_address=request.remote_addr,
+                expected_auth_version=user.auth_version,
             )
             dependencies.begin_browser_session(raw_token)
+        except CredentialIssueConflict:
+            throttle.cancel(attempt)
+            flash(dependencies.sign_in_failure_message(), "error")
+            return render_template("sign_in.html", email=email, next_url=next_url), 400
         except Exception:
             throttle.cancel(attempt)
             raise

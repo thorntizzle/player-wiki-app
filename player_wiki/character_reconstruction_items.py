@@ -9,6 +9,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 
+from .character_read_foundation import ordinary_reconstruction_catalog
 from .character_source_repair import SourceRepairError
 
 
@@ -158,8 +159,15 @@ def _candidates(definition, item, service, records):
         entries = range(len(observation.records))
         entry_field = observation.field
     else:
-        entries = (loader(definition.campaign_slug, entry_type="item")
-                   if source is None else observation)
+        if source is not None:
+            entries = observation
+        elif ordinary_reconstruction_catalog(service):
+            entries = service.select_enabled_entries_for_campaign(
+                definition.campaign_slug, entry_type="item", include_metadata=True,
+                select_entry_ids=lambda rows: {row[0] for row in rows if relation(row[3])},
+            )
+        else:
+            entries = loader(definition.campaign_slug, entry_type="item")
         entry_field = getattr
     for entry in entries:
         # Preserve the complete source observation and exact reload of every

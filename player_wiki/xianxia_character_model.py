@@ -214,20 +214,6 @@ XIANXIA_DEFINITION_FIELD_KEYS = (
     "advancement_history",
 )
 
-XIANXIA_STATE_FIELD_KEYS = (
-    "schema_version",
-    "dying_rounds_remaining",
-    "vitals",
-    "energies",
-    "yin_yang",
-    "dao",
-    "active_stance",
-    "active_aura",
-    "currency",
-    "inventory",
-    "notes",
-)
-
 _XIANXIA_CURRENCY_KEY_ALIASES = {
     "coin": "coin",
     "coins": "coin",

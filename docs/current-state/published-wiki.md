@@ -12,15 +12,22 @@ Last updated: 2026-10-05
 - New browser wiki pages and Session-article editor prefills start unpublished. Content managers can find and edit drafts in DM Content; players cannot discover drafts in section lists or search, and direct player detail reads do not expose them. A manager can explicitly publish a saved draft later.
 - Campaign Home is the player-facing landing view for a campaign. It shows the latest visible published session summary as a news-style card above the section list, while section and article pages use section navigation and backlinks.
 - Campaign Home section cards, wiki section navigation, page cards, backlinks, and rendered internal article-body links use ordinary Flask `href` values. Internal links resolve an exact visible canonical path first, then a unique visible normalized fallback. Ambiguous or hidden targets remain broken and produce no backlink; rendered links and backlink discovery use the same resolution.
+- With committed sources, the stock Campaign Home and Wiki section, article, and API reads build the requested campaign once inside a checked read snapshot. Access, redirects, links, and navigation use that campaign view. Wiki search filters the same proved page collection while retaining the unfiltered visible navigation. Configured repository providers and legacy databases retain their existing read path.
+- Wiki, Session and Character Markdown share Obsidian link parsing. Code examples and escaped brackets stay literal. Text in raw HTML comments, attributes and existing anchors adds no Wiki reference. Page links and public backlinks use the same parsed target, including escaped delimiters in an alias. Removal checks still consider genuine references from hidden pages and every candidate for an ambiguous alias. Existing page generations keep their saved projection proof, and readers derive link targets from the proved Markdown.
 - The shared global search row is the ordinary ad hoc lookup path for visible wiki pages and accessible Systems entries. Eligibility is applied before the existing result cap and hydration, so hidden early matches cannot crowd out visible later matches. Wiki precedence and ordering, Systems ordering, source/entry overrides, and View As rules remain in force; the assigned Character option has its own separate scope. Flask Campaign Home no longer owns a visible page-local search form, though old `?q=` URLs remain compatible.
 - Page detail views lead with article title and optional summary. They can render an optional image between summary and body.
 - Article images are campaign-owned protected assets, not public static files. PNG/JPG image uploads are converted to WebP by the shared image-publishing helper, while GIF/WebP uploads pass through validation; character portrait uploads reuse that same conversion rule.
-- Protected campaign assets follow Wiki-scope access. Existing legacy assets remain readable within that scope even when no visible published page links to them; path traversal outside the campaign asset root remains denied. Newly uploaded browser Wiki images, copied Session-prefill images, and direct one-shot conversion copies use unique immutable refs under `wiki-managed/v1/`. A content manager can GET/HEAD a canonical managed image for draft preview even without Wiki-scope access; other viewers need Wiki-scope access, an exact currently published, nondeprecated, reveal-eligible page in that campaign referencing it, and no active publication/deletion reconciliation journal owning the page or image. Denied reads return 404; authorized and denied managed responses use `private, no-store`, including Range and conditional responses. Symlinked or noncanonical aliases cannot bypass the managed boundary. The generic content asset API cannot PUT or DELETE this reserved namespace, though authorized managers can still read it. The generic content asset API accepts only byte-validated PNG, JPEG, GIF, and WebP images whose bytes match the asset reference suffix (case-insensitively, with `.jpg` and `.jpeg` both JPEG). Validation is limited to 8 MiB of file bytes, 16 million pixels per frame, 64 million decoded pixels total, and 256 frames. GIF validation also allows at most 65,536 encoded extension bytes total, counting each extension introducer, label, sub-block length, payload, and zero terminator; image data is excluded. It preserves accepted bytes, including animation, without conversion. Raster assets within those limits display inline; unsupported, unknown, invalid, or over-budget legacy assets download as `application/octet-stream` attachments with `nosniff` and a restrictive document CSP. Character portraits use the same safe serving rule under Characters-scope access.
+- Protected campaign assets follow Wiki-scope access. Existing legacy assets remain readable within that scope even when no visible published page links to them; path traversal outside the campaign asset root remains denied. Newly uploaded browser Wiki images, copied Session-prefill images, and direct one-shot conversion copies use unique immutable refs under `wiki-managed/v1/`. A content manager can GET/HEAD a canonical managed image for draft preview even without Wiki-scope access; other viewers need Wiki-scope access, an exact currently published, nondeprecated, reveal-eligible page in that campaign referencing it, and no active publication/deletion reconciliation journal owning the page or image. Denied reads return 404; authorized and denied managed responses use `private, no-store`, including Range and conditional responses. Symlinked or noncanonical aliases cannot bypass the managed boundary. The generic content asset API cannot PUT or DELETE this reserved namespace, though authorized managers can still read it. The generic content asset API accepts only byte-validated PNG, JPEG, GIF, and WebP images whose bytes match the asset reference suffix (case-insensitively, with `.jpg` and `.jpeg` both JPEG). Validation is limited to 8 MiB of file bytes, 16 million pixels per frame, 64 million decoded pixels total, and 256 frames. GIF validation also allows at most 65,536 encoded extension bytes total, counting each extension introducer, label, sub-block length, payload, and zero terminator; image data is excluded. It preserves accepted bytes, including animation, without conversion. Raster assets within those limits display inline; unsupported, unknown, invalid, or over-budget legacy assets download as `application/octet-stream` attachments with `nosniff` and a restrictive document CSP. Character portraits use the same safe serving rule under Characters-scope access. New Wiki and Session article uploads, Session-to-Wiki copies, and Character portrait uploads share the raster limits before conversion or storage. Approved PNG and JPEG sources still convert to WebP where the Wiki or portrait workflow owns conversion. GIF and WebP keep their accepted bytes. Legacy inline delivery uses the validated byte snapshot. Larger retained files remain available as attachments and authorized manager API detail keeps the complete base64 payload using bounded server chunks.
 - A legacy page image remains readable under Wiki scope, but activated Wiki-to-Session pull omits its mutable bytes. The manager receives an omission notice when committed page text is staged; an image-only legacy page needs conversion to a managed page image or a separate manual Session article image upload. Managed page images used in activated pulls must match the selected committed revision's proved BLOB.
-- In activated committed-source mode, managed page-image files are recoverable mirrors of committed BLOBs. Replay checks the original campaign-to-image path for linked or non-directory ancestors, compares every current managed file with its committed bytes, creates a missing file without replacement, and retains a differing or unsafe file in place as a draft conflict. The manager-only page list reports a bounded page repair reason for a missing, differing, or unsafe image even when an earlier outbox entry was complete. After an operator corrects the file to the committed bytes, restarting the app retries current conflict entries; player image delivery and Session pulls continue to read the committed BLOB.
+- In activated committed-source mode, managed page-image files are recoverable mirrors of committed BLOBs. Replay checks the original campaign-to-image path for linked or non-directory ancestors, compares every current managed file with its committed bytes, creates a missing file without replacement, and retains a differing or unsafe file in place as a draft conflict. The manager-only page list reports a bounded page repair reason for a missing, differing, or unsafe image even when an earlier outbox entry was complete. After an operator corrects the file to the committed bytes, restarting the app gives current page conflicts a one-time retry during eligible requests. Player image delivery and Session pulls continue to read the committed BLOB.
+- Wiki page detail and its JSON equivalent prove the selected page and campaign settings revisions and check publication, reveal, and Wiki access each time. Stock reads pinned to the same SQLite database version and decoder registry can reuse the media type established by verifying that page generation's exact immutable image bytes. Discovery uses the ordinary image payload path until that proof exists and whenever an image proof provider or decoder is configured. The link and media type remain available if the mirror is missing or differs. A failed image proof omits the image from page detail. Asset delivery and Session pulls verify the BLOB for every read. Legacy nonmanaged image discovery uses protected asset files.
 - Config/page primary mirror replay observes the final safe path after file publication and image checks before recording its hash. A final primary mismatch is a conflict; successful creation/replacement or tombstoned absence records the current observation, preserving no-replace publication and retained prior files. This does not replay already completed outbox entries or alter committed page authority.
 - Previously published `wiki-pages/`, `session-articles/`, and generic asset refs retain their established access behavior. Their image bytes may remain reachable after a page becomes a draft, is archived, or is deleted; this accepted legacy privacy residual is not retroactively migrated by the managed namespace.
 - The publishing transport owns the protected asset, section, and page reads. Their bare Flask endpoint identifiers (`campaign_asset`, `section_view`, and `page_view`) are supported compatibility surfaces, with exactly one registered rule per path.
+- Native retained asset reads resolve the configured directory and evaluate
+  Wiki access in one committed read snapshot when the campaign proof can be
+  reused. Other requests refresh the directory after the Wiki access check.
+  Managed image reads also prove the selected page and its image bytes.
 - Pushed `main` commit
   `b18bc6e9b85946844487b060309f4a834b10c2ea` adds legacy page-route
   redirects through `redirect_from` frontmatter: when the legacy slug no
@@ -97,6 +104,11 @@ Last updated: 2026-10-05
   display ordering, provenance, and image fields remain under `Advanced
   publishing fields`. Direct GETs, editor anchors, native no-JavaScript forms,
   and the staged Session handoff remain available.
+- An existing page's browser editor submits the committed generation it
+  loaded. The publication writer checks that generation before applying the
+  entire edit, including publication and reveal settings. A stale save returns
+  a private 409 with the submitted draft and a link to the latest editor when
+  the page still exists. Open the latest editor to review and copy in changes.
 - Static guidance tells an operator who cannot confirm a result to refresh or
   search the current page list before repeating the action. It remains visible
   beside known validation feedback but does not claim success, failure,
@@ -114,7 +126,8 @@ Last updated: 2026-10-05
   `published: false`; omission on update preserves the page's current state.
   The omitted-field path guards its observed page snapshot and returns
   `409 page_conflict` before reconciliation side effects if the page changed.
-  Explicit publication values continue to work.
+  A supplied `metadata.published` must be a JSON boolean. Other values return
+  `400 validation_error` before page preparation or publication.
 - The coordinator keeps the exact sanitized rendered Markdown in a private,
   transient recovery BLOB while an operation is prepared. The payload must be
   nonempty and no larger than 96 MiB; it is not a read authority and is never
@@ -189,10 +202,10 @@ Last updated: 2026-10-05
   `abandon-precommit`, `resume-forward`, and `retry-refresh-cleanup`, requires
   explicit `--yes`, and can accept an optional backup directory. It refuses
   manual-conflict and manual-attention cases rather than inferring a repair.
-- Apply refuses active restore recovery, holds the exclusive runtime lease,
-  requires stable current-version-9 exact inspection evidence, creates a
-  verified-v2 safety backup, revalidates the same operation and recommendation,
-  delegates mutation to the existing coordinator, and proves terminal journal
+- The retained schema-14 apply operation refuses active restore recovery,
+  holds the exclusive runtime lease, and requires stable schema-14 inspection.
+  It creates a verified v2 safety backup and revalidates the same operation
+  and recommendation. It delegates mutation to the existing coordinator and proves terminal journal
   deletion. Repeating a completed request reports `no_active_operation`.
   Failure output is redacted; success may retain and report the verified backup
   path and bounded evidence. This adds no browser or API repair path, live or
@@ -231,6 +244,11 @@ Last updated: 2026-10-05
   `force`. The blocker graph, API and transport behavior, durable deletion
   mechanics, asset-retention policy, authorization, status behavior, and audit
   behavior are unchanged.
+- The management list shows references from admitted records. Committed hard
+  deletion also verifies any retained legacy index exclusion under the writer
+  reservation. The checker includes proved outgoing links and names their
+  source with a generic retained-index label if they block the submitted delete.
+  Missing, changed, or ambiguous exclusion evidence continues to block deletion.
 - Session-only articles enter player wiki lists and search only after an explicit
   publication action (direct one-shot conversion or publishing a saved editor
   page) and only when `current_session` reaches the page's

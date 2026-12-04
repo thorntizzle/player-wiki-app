@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+
+{% block title %}Rules Settings | {{ campaign.title }}{% endblock %}
+
+{% block content %}
+  <section class="hero compact">
+    <h1>Rules Settings</h1>
+    <p><strong>{{ rules.label }}</strong></p>
+    {% if rules.detail %}<p class="lede">{{ rules.detail }}</p>{% endif %}
+  </section>
+
+  {% if rules.can_prepare %}
+    <form method="post" class="action-group">
+      {{ csrf_input() }}
+      <button type="submit" name="action" value="prepare">Prepare current settings</button>
+    </form>
+  {% endif %}
+
+  {% if rules.choices %}
+    <section class="card" aria-labelledby="rules-preparations-heading">
+      <h2 id="rules-preparations-heading">Saved preparations</h2>
+      <ul class="plain-list">
+        {% for item in rules.choices %}
+          {% set selected = rules.selected and rules.selected.enabled and rules.selected.preparation_id == item.id %}
+          <li>
+            <span><time datetime="{{ item.created_at }}">{{ item.created_at }}</time>{% if selected %} · Selected{% endif %}</span>
+            {% if not selected and not item.compatible %}<span class="meta">Unavailable for current settings</span>{% endif %}
+            {% if selected or (rules.can_prepare and item.compatible) %}
+              <form method="post" class="action-group">
+                {{ csrf_input() }}
+                <input type="hidden" name="preparation_id" value="{{ item.id }}">
+                <input type="hidden" name="expected_serial" value="{{ rules.selected.serial if rules.selected else 0 }}">
+                {% if selected %}
+                  <button type="submit" name="action" value="deactivate">Deactivate</button>
+                {% else %}
+                  <button type="submit" name="action" value="activate">Activate</button>
+                {% endif %}
+              </form>
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </section>
+  {% endif %}
+{% endblock %}

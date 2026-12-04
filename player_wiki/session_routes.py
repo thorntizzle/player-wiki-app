@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from io import BytesIO
+import re
 import time
 from typing import Any, Callable
 
@@ -11,6 +13,7 @@ from flask import (
     current_app,
     flash,
     jsonify,
+    make_response,
     redirect,
     render_template,
     request,
@@ -27,17 +30,25 @@ from .auth import (
     can_post_campaign_session_messages,
     campaign_scope_access_required,
     campaign_systems_search_visibilities,
+    clear_campaign_visibility_cache,
     get_current_auth_source,
     get_current_user,
+    get_current_user_preferences,
     get_campaign_role,
     get_auth_store,
+    has_current_request_read_identity,
 )
 from .live_presenter import (
     build_unchanged_live_payload,
     normalize_session_subpage,
     should_short_circuit_live_response,
 )
-from .campaign_session_service import CampaignSessionValidationError, SessionArticleEditConflictError
+from .campaign_session_service import (
+    CampaignSessionValidationError,
+    SessionArticleEditConflictError,
+    SessionMessageConflictError,
+)
+from .committed_publication import read_snapshot
 from .session_article_publisher import SessionArticlePublishError
 from .session_models import SESSION_ARTICLE_SOURCE_KIND_SYSTEMS
 from .session_source_presenter import (
@@ -45,8 +56,10 @@ from .session_source_presenter import (
     build_session_article_source_search_results,
 )
 from .session_closeout_presenter import present_session_log_closeout_action
-from .session_chat_read import read_chat_state
-from .session_presenter import present_session_messages, present_session_record, retain_session_article_draft
+from .session_chat_read import is_session_chat_history_request, read_chat_state
+from .session_manager_poll import MANAGER_STATE_HEADER, bind_manager_poll_dependencies, read_manager_poll
+from .session_presenter import present_session_record, retain_session_article_draft
+from .session_projection import present_session_chat_page
 
 
 session = Blueprint("session", __name__)
@@ -110,6 +123,9 @@ def _play_allowed_views(campaign):
         allowed.add("combat")
         if "combatant" in request.args and can_manage_campaign_combat(campaign_slug):
             allowed.add("character")
+    from .play_npcs import can_open_play_npcs
+    if can_open_play_npcs(campaign):
+        allowed.add("npcs")
     return allowed
 
 
@@ -149,29 +165,19 @@ def _render_campaign_play(campaign_slug: str, *, read_linked_character=None):
         if get_current_user() is None:
             return redirect(url_for("sign_in", next=request.full_path if request.query_string else request.path))
         abort(404)
-    pane = request.args.get("view") or ("session" if "session" in allowed else "character" if "character" in allowed else "combat")
+    pane = request.args.get("view") or next(key for key in ("session", "character", "combat", "npcs") if key in allowed)
     if pane not in allowed:
         abort(404)
     combat_character = pane == "character" and "combatant" in request.args
     if read_linked_character is not None and not combat_character:
         # An implicit selector may still choose the ordinary Session/Combat pane.
         return None
-    if pane == "character" and not combat_character:
-        from .character_routes import _require_session_character_access
-        admitted = _require_session_character_access(campaign_slug)
-        if admitted is not None:
-            return admitted
+    if pane == "character":
+        return _render_play_character(campaign_slug, allowed, combat_character, read_linked_character)
     context = {"campaign": campaign}
-    if combat_character and read_linked_character is not None:
-        character = _dependencies().build_committed_play_combat_character_context(
-            campaign_slug, read_character=read_linked_character,
-        )
-        context = _dependencies().build_campaign_session_shell_context(
-            campaign_slug, active_pane="character", character_context=character,
-            panel_scope="session_fragment",
-        )
-    elif combat_character:
-        context = _dependencies().build_play_combat_character_context(campaign_slug)
+    if pane == "npcs":
+        from .play_npcs import build_play_npc_context
+        context.update(build_play_npc_context(campaign))
     elif pane != "combat":
         context = _dependencies().build_campaign_session_shell_context(
             campaign_slug, active_pane=pane,
@@ -180,16 +186,63 @@ def _render_campaign_play(campaign_slug: str, *, read_linked_character=None):
     else:
         from .combat_routes import build_play_combat_reference
         context.update(build_play_combat_reference(campaign_slug))
-    if pane == "character" and request.args.get("fragment") == "1":
-        from .character_read_diagnostics import measure_character_read_component
-        with measure_character_read_component("template"):
-            return render_template("_play_character_panel.html", **context,
-                                   session_character_fragment=True)
-    return render_template("play.html", **play_shell_context(context, pane=pane, allowed=allowed))
+    document = render_template("play.html", **play_shell_context(context, pane=pane, allowed=allowed))
+    if pane != "npcs":
+        return document
+    from flask import make_response
+    response = make_response(document)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _render_play_character(campaign_slug, allowed, combat_character, read_linked_character):
+    from .character_read_diagnostics import measure_character_read_component
+    from .character_routes import _require_session_character_access, admit_character_read
+
+    if not combat_character:
+        denied = _require_session_character_access(campaign_slug)
+        if denied is not None:
+            return denied
+        target = request.args.get("character", "").strip()
+        if target and not can_manage_campaign_session(campaign_slug):
+            actor = get_current_user()
+            assignment = get_auth_store().get_character_assignment(campaign_slug, target)
+            if actor is None or assignment is None or assignment.user_id != actor.id:
+                abort(403)
+
+    dependencies = _dependencies()
+    with ExitStack() as render_scope:
+        def admit_read():
+            render_scope.enter_context(admit_character_read())
+
+        if not combat_character:
+            admit_read()
+            context = dependencies.build_campaign_session_shell_context(
+                campaign_slug, active_pane="character", panel_scope="session_fragment",
+            )
+        elif read_linked_character is None:
+            context = dependencies.build_play_combat_character_context(campaign_slug, admit_read=admit_read)
+        else:
+            character = dependencies.build_committed_play_combat_character_context(
+                campaign_slug, read_character=read_linked_character, admit_read=admit_read,
+            )
+            context = dependencies.build_campaign_session_shell_context(
+                campaign_slug, active_pane="character", character_context=character,
+                panel_scope="session_fragment",
+            )
+
+        if request.args.get("fragment") == "1":
+            with measure_character_read_component("template"):
+                return render_template("_play_character_panel.html", **context,
+                                       session_character_fragment=True)
+        return render_template("play.html", **play_shell_context(context, pane="character", allowed=allowed))
 
 
 @campaign_scope_access_required("session")
 def campaign_session_view(campaign_slug: str):
+    if is_session_chat_history_request():
+        return render_active_session_chat_history(campaign_slug)
+
     is_player_fragment = bool(
         request.args.get("fragment") == "1"
         and request.headers.get("X-Requested-With") == "XMLHttpRequest"
@@ -202,6 +255,50 @@ def campaign_session_view(campaign_slug: str):
     if is_player_fragment:
         return render_template("_session_player_panel.html", **context)
     return render_template("session.html", **context)
+
+
+@read_snapshot
+def render_active_session_chat_history(campaign_slug: str):
+    # Recheck current access in the read that selects the Session and history
+    # page. Stored anchors can never change the message audience.
+    if not has_current_request_read_identity():
+        abort(404)
+    clear_campaign_visibility_cache(campaign_slug)
+    if not can_access_campaign_scope(campaign_slug, "session"):
+        abort(404)
+    viewer = get_current_user()
+    manager = can_manage_campaign_session(campaign_slug)
+
+    dependencies = _dependencies()
+    service = dependencies.get_campaign_session_service()
+    active_session = service.get_active_session(campaign_slug)
+    if active_session is None or request.args.getlist("history") != [str(active_session.id)]:
+        abort(404)
+    before_id = None
+    if "before" in request.args:
+        before_id = request.args.get("before", type=int)
+        if len(request.args.getlist("before")) != 1 or before_id is None or not 0 < before_id <= 2**63 - 1:
+            abort(404)
+    page = service.read_message_page(
+        active_session.id, viewer_user_id=viewer.id if viewer is not None else None,
+        can_manage_session=manager, before_message_id=before_id,
+    )
+    if page is None:
+        abort(404)
+    messages, has_older = page
+    campaign = dependencies.load_campaign_context(campaign_slug)
+    presented = present_session_chat_page(
+        campaign, messages, session_service=service,
+        image_url_builder=lambda article_id: url_for(
+            "campaign_session_article_image", campaign_slug=campaign_slug, article_id=article_id,
+        ),
+    )
+    return render_template(
+        "session_chat_history.html", campaign=campaign, session_messages=presented,
+        session_feed_reverse=get_current_user_preferences().session_chat_order == "newest_first",
+        active_session_id=active_session.id, before_id=before_id,
+        oldest_message_id=messages[0].id if has_older else None, active_nav="session",
+    )
 
 
 @campaign_scope_access_required("session")
@@ -246,10 +343,20 @@ def campaign_session_live_state(campaign_slug: str):
     session_subpage = normalize_session_subpage(request.args.get("view", "session"))
     if session_subpage == "dm" and not can_manage_campaign_session(campaign_slug):
         abort(403)
+    negotiated = session_subpage == "dm" and MANAGER_STATE_HEADER in request.headers
+    if negotiated:
+        observed = read_manager_poll(campaign_slug, dependencies)
+        if observed is not None:
+            payload, state_check_ms, render_ms = observed
+            return dependencies.build_live_json_response(
+                payload, view_name="session-dm" if payload["changed"] else "session",
+                changed=payload["changed"], live_revision=payload["live_revision"],
+                state_check_ms=state_check_ms, render_ms=render_ms,
+            )
     state_check_started_at = time.perf_counter()
     live_metadata = dependencies.build_session_live_metadata(campaign_slug, session_subpage)
     state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
-    if should_short_circuit_live_response(
+    if not negotiated and should_short_circuit_live_response(
         request.headers,
         live_revision=int(live_metadata["live_revision"] or 0),
         live_view_token=str(live_metadata["live_view_token"] or ""),
@@ -273,6 +380,8 @@ def campaign_session_live_state(campaign_slug: str):
         live_revision=int(live_metadata["live_revision"] or 0),
         live_view_token=str(live_metadata["live_view_token"] or ""),
     )
+    if negotiated:
+        payload["manager_projection_token"] = ""
     render_ms = (time.perf_counter() - render_started_at) * 1000
     return dependencies.build_live_json_response(
         payload,
@@ -629,8 +738,6 @@ def render_campaign_session_log_detail(
         abort(404)
 
     session_service = dependencies.get_campaign_session_service()
-    all_articles = session_service.list_articles(campaign_slug)
-    article_images = session_service.list_article_images([article.id for article in all_articles])
     messages = session_service.list_messages(
         session_record.id,
         viewer_user_id=int(get_current_user().id) if get_current_user() else None,
@@ -659,11 +766,8 @@ def render_campaign_session_log_detail(
             "session_log.html",
             campaign=campaign,
             session_log=present_session_record(session_record, message_count=len(messages)),
-            session_messages=present_session_messages(
-                campaign,
-                messages,
-                all_articles,
-                article_images,
+            session_messages=present_session_chat_page(
+                campaign, messages, session_service=session_service,
                 image_url_builder=lambda article_id: url_for(
                     "campaign_session_article_image",
                     campaign_slug=campaign.slug,
@@ -811,17 +915,43 @@ def campaign_session_post_message(campaign_slug: str):
 
     dependencies = _dependencies()
     mutation_succeeded = False
+    draft = request.form.get("body", "")
+    recipient_scope = request.form.get("recipient_scope", "global").strip().lower()
+    recipient_user_id = request.form.get("recipient_user_id") or None
     try:
-        recipient_scope = request.form.get("recipient_scope", "global")
-        recipient_user_id = request.form.get("recipient_user_id") or None
+        expected_values = request.form.getlist("expected_session_id")
+        if len(expected_values) != 1 or re.fullmatch(r"[1-9][0-9]{0,18}", expected_values[0]) is None:
+            raise SessionMessageConflictError(
+                "This draft has no valid Session identity. Copy your message, then reopen Session before posting again."
+            )
         dependencies.get_campaign_session_service().post_message(
             campaign_slug,
-            body_text=request.form.get("body", ""),
+            body_text=draft,
             author_display_name=user.display_name,
             author_user_id=user.id,
-            recipient_scope=str(recipient_scope or "").strip().lower(),
+            recipient_scope=recipient_scope,
             recipient_user_id=recipient_user_id,
+            expected_session_id=int(expected_values[0]),
         )
+    except SessionMessageConflictError as exc:
+        if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+            flash(str(exc), "error")
+            return dependencies.respond_to_campaign_session_mutation(
+                campaign_slug, mutation_succeeded=False, anchor="session-chat-compose",
+            ), 409
+        context = dependencies.build_campaign_session_shell_context(campaign_slug, active_pane="session")
+        audience = {"global": "Global", "dm_only": "DM only", "player": "Specific player"}.get(
+            recipient_scope, "Review audience",
+        )
+        if recipient_scope == "player":
+            for choice in context.get("session_message_recipient_player_choices", ()):
+                if str(choice["user_id"]) == recipient_user_id:
+                    audience = choice["label"]
+                    break
+        context["session_message_recovery"] = {"body": draft, "audience": audience, "message": str(exc)}
+        response = make_response(render_template("session.html", **context), 409)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
     except CampaignSessionValidationError as exc:
         flash(str(exc), "error")
     else:
@@ -1116,4 +1246,5 @@ def register_session_routes(
         respond_to_campaign_session_mutation=respond_to_campaign_session_mutation,
         redirect_to_campaign_session_dm=redirect_to_campaign_session_dm,
     )
+    bind_manager_poll_dependencies(app, app.extensions["session_route_dependencies"])
     app.register_blueprint(session)

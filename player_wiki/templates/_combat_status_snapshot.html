@@ -216,6 +216,7 @@
               type="number"
               name="movement_remaining"
               value="{{ selected_combatant.movement_remaining or 0 }}"
+              {% if not selected_combatant.character_slug %}min="0" max="{{ selected_combatant.movement_total }}"{% endif %}
               aria-label="Remaining movement for {{ selected_combatant.name }}"
             >
             <span class="combat-inline-divider">/</span>
@@ -355,7 +356,7 @@
       <div class="section-heading">
         <h3>Conditions</h3>
         {% if show_status_editing %}
-          <details class="combat-condition-editor combat-condition-editor--add">
+          <details class="combat-condition-editor combat-condition-editor--add" id="combat-status-add-condition-{{ selected_combatant.id }}">
             <summary>Add condition</summary>
             <form
               method="post"
@@ -391,7 +392,7 @@
               </div>
               {% if show_status_editing %}
                 <div class="combat-condition-actions">
-                  <details class="combat-condition-editor">
+                  <details class="combat-condition-editor" id="combat-status-condition-{{ condition.id }}">
                     <summary>Edit</summary>
                     <form
                       method="post"

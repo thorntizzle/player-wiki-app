@@ -11,17 +11,20 @@ from pathlib import Path
 from threading import Lock, RLock
 from typing import Any, Callable
 
-from flask import has_app_context
+from flask import has_app_context, has_request_context
 import yaml
 
 from .auth_store import AuthStore, isoformat, serialize_audit_metadata, utcnow
-from .character_importer import render_character_yaml
+from .character_importer import PdfImportSourceBasis, render_character_yaml, require_current_pdf_import_sources
 from .character_assets import (
     CHARACTER_PORTRAIT_ASSET_EXTENSIONS,
     CHARACTER_PORTRAIT_MAX_BYTES,
     resolve_character_portrait_asset_path,
 )
-from .character_models import CharacterDefinition, CharacterImportMetadata, CharacterRecord, CharacterStateRecord
+from .character_models import (
+    CharacterDefinition, CharacterImportMetadata, CharacterRecord, CharacterStateRecord,
+    character_import_identity_matches, load_character_import_sidecar,
+)
 from .character_path_safety import (
     CharacterPathSafetyError,
     resolve_character_path,
@@ -104,6 +107,11 @@ class CharacterDeletionError(RuntimeError):
 
 class CharacterDeletionConflict(CharacterDeletionError):
     pass
+
+
+def _require_offline_character_operation(error_type) -> None:
+    if has_request_context():
+        raise error_type("Prepare the stopped installation before changing Character data.")
 
 
 class _AuthorityConflict(RuntimeError):
@@ -1320,38 +1328,8 @@ def is_character_reconciliation_protected(
 ) -> bool:
     if not has_app_context():
         return False
-    try:
-        row = get_db().execute(
-            """
-            SELECT 1 FROM (
-                SELECT campaign_slug, character_slug, state
-                FROM character_reconciliation_operations
-                UNION ALL
-                SELECT campaign_slug, character_slug, state
-                FROM character_deletion_operations
-            ) AS active_character_operations
-            WHERE campaign_slug = ? AND character_slug = ?
-              AND state IN ('prepared', 'repository_pending', 'conflict')
-            LIMIT 1
-            """,
-            (campaign_slug, character_slug),
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if "no such table: character_deletion_operations" in str(exc).lower():
-            row = get_db().execute(
-                """
-                SELECT 1 FROM character_reconciliation_operations
-                WHERE campaign_slug = ? AND character_slug = ?
-                  AND state IN ('prepared', 'repository_pending', 'conflict')
-                LIMIT 1
-                """,
-                (campaign_slug, character_slug),
-            ).fetchone()
-            return row is not None
-        if "no such table" in str(exc).lower():
-            return False
-        raise
-    return row is not None
+    from .character_operation_holds import has_character_operation_hold
+    return has_character_operation_hold(get_db(), campaign_slug, character_slug)
 
 
 def _character_process_lock(key: tuple[str, str]) -> RLock:
@@ -1444,13 +1422,16 @@ class CharacterPublicationCoordinator:
         *,
         operation_kind: str,
         updated_by_user_id: int | None = None,
+        pdf_source_basis: PdfImportSourceBasis | None = None,
     ) -> CharacterRecord:
         from .committed_publication import active
         if active():
             from .committed_character_publication import publish_create
             return publish_create(self, definition, import_metadata, initial_state,
                                   operation_kind=operation_kind,
-                                  updated_by_user_id=updated_by_user_id)
+                                  updated_by_user_id=updated_by_user_id,
+                                  pdf_source_basis=pdf_source_basis)
+        _require_offline_character_operation(CharacterPublicationConflict)
         self._validate_create_input(definition, import_metadata, operation_kind)
         from .character_equipment_activation import analyze_activation
         from .system_policy import is_dnd_5e_system
@@ -1467,6 +1448,7 @@ class CharacterPublicationCoordinator:
                     initial_state,
                     operation_kind=operation_kind,
                     updated_by_user_id=updated_by_user_id,
+                    pdf_source_basis=pdf_source_basis,
                 )
                 self._event("after_commit", operation.operation_id)
                 return self._continue_operation(operation.operation_id)
@@ -1918,6 +1900,9 @@ class CharacterPublicationCoordinator:
         reconcile_reimport_state: bool = False,
         reimport_source_authority: Any | None = None,
         activation_repair_intent: tuple[Any, ...] | None = None,
+        ritual_retraining_proof=None,
+        pdf_source_basis: PdfImportSourceBasis | None = None,
+        require_structured_editor_access: bool = False,
     ) -> CharacterRecord:
         native_lifetime = False
         try:
@@ -1960,7 +1945,13 @@ class CharacterPublicationCoordinator:
                     reconcile_reimport_state=reconcile_reimport_state,
                     reimport_source_authority=reimport_source_authority,
                     activation_repair_intent=activation_repair_intent,
+                    ritual_retraining_proof=ritual_retraining_proof,
+                    pdf_source_basis=pdf_source_basis,
+                    require_structured_editor_access=require_structured_editor_access,
                 )
+            if ritual_retraining_proof is not None:
+                raise CharacterStateConflictError("Ritual Retraining needs committed publication.")
+            _require_offline_character_operation(CharacterPublicationConflict)
             key = (definition.campaign_slug, definition.character_slug)
             with acquire_runtime_state_lease(self.database_path, timeout_seconds=30.0):
                 with self._character_lock(key):
@@ -1978,6 +1969,7 @@ class CharacterPublicationCoordinator:
                         audit_metadata=audit_metadata,
                         pending_numeric_authority=pending_numeric_authority,
                         trusted_spell_choice_authoring=trusted_spell_choice_authoring,
+                        pdf_source_basis=pdf_source_basis,
                     )
                     self._event("after_commit", operation.operation_id)
                     return self._continue_operation(operation.operation_id)
@@ -2042,6 +2034,7 @@ class CharacterPublicationCoordinator:
                 )
                 return result
 
+        _require_offline_character_operation(CharacterPublicationConflict)
         key = (prior_record.definition.campaign_slug, prior_record.definition.character_slug)
         try:
             with acquire_runtime_state_lease(self.database_path, timeout_seconds=30.0):
@@ -2120,6 +2113,7 @@ class CharacterPublicationCoordinator:
                     desired_asset_bytes=desired_asset_bytes,
                     reviewed_source_proof=reviewed_source_proof,
                 )
+            _require_offline_character_operation(CharacterPublicationConflict)
             key = (definition.campaign_slug, definition.character_slug)
             with acquire_runtime_state_lease(self.database_path, timeout_seconds=30.0):
                 with self._character_lock(key):
@@ -2147,6 +2141,7 @@ class CharacterPublicationCoordinator:
             from .committed_publication import replay_mirrors
             replay_mirrors(self.campaigns_dir, campaign_slug=campaign_slug)
             return False
+        _require_offline_character_operation(CharacterPublicationConflict)
         key = (campaign_slug, character_slug)
         with acquire_runtime_state_lease(self.database_path, timeout_seconds=30.0):
             with self._character_lock(key):
@@ -2165,10 +2160,8 @@ class CharacterPublicationCoordinator:
     ) -> dict[str, int]:
         from .committed_publication import active
         if active():
-            from .committed_publication import replay_mirrors
-            result = replay_mirrors(self.campaigns_dir, limit=limit)
-            return {"recovered": result["recovered"], "conflict": result["conflict"],
-                    "pending": result["pending"]}
+            return {"recovered": 0, "conflict": 0, "pending": 0}
+        _require_offline_character_operation(CharacterPublicationConflict)
         if (
             retained_runtime_state_lease is not None
             and runtime_state_lease_provider is not None
@@ -2220,6 +2213,9 @@ class CharacterPublicationCoordinator:
         import_metadata: CharacterImportMetadata,
         operation_kind: str,
     ) -> None:
+        from .system_policy import require_character_mechanics_write
+
+        require_character_mechanics_write(definition.system)
         if operation_kind not in CREATE_OPERATION_KINDS:
             raise CharacterPublicationError("Unsupported character publication operation.")
         if (definition.source.get("native_reconstruction") is not None
@@ -2244,10 +2240,7 @@ class CharacterPublicationCoordinator:
             or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789-" for character in campaign_slug)
         ):
             raise CharacterPublicationError("Campaign slug is invalid for durable character publication.")
-        if (
-            import_metadata.campaign_slug != campaign_slug
-            or import_metadata.character_slug != definition.character_slug
-        ):
+        if not character_import_identity_matches(import_metadata, campaign_slug, definition.character_slug):
             raise CharacterPublicationError("Character definition and import metadata identities differ.")
 
     def _validate_update_input(
@@ -2259,14 +2252,19 @@ class CharacterPublicationCoordinator:
         expected_revision: int,
         operation_kind: str,
     ) -> None:
+        from .system_policy import require_character_mechanics_write
+
+        require_character_mechanics_write(prior_record.definition.system)
+        require_character_mechanics_write(definition.system)
         self._validate_identity(definition, import_metadata)
         if operation_kind not in UPDATE_OPERATION_KINDS:
             raise CharacterPublicationError("Unsupported character update operation.")
         if (
             prior_record.definition.campaign_slug != definition.campaign_slug
             or prior_record.definition.character_slug != definition.character_slug
-            or prior_record.import_metadata.campaign_slug != definition.campaign_slug
-            or prior_record.import_metadata.character_slug != definition.character_slug
+            or not character_import_identity_matches(
+                prior_record.import_metadata, definition.campaign_slug, definition.character_slug
+            )
             or prior_record.state_record.campaign_slug != definition.campaign_slug
             or prior_record.state_record.character_slug != definition.character_slug
         ):
@@ -2280,6 +2278,14 @@ class CharacterPublicationCoordinator:
                 f"State update conflict for {definition.campaign_slug}/{definition.character_slug}"
             )
 
+    def _require_matching_legacy_ruleset(self, definition: CharacterDefinition) -> None:
+        from .system_policy import require_character_mechanics_write
+
+        config = load_campaign_character_config(self.campaigns_dir, definition.campaign_slug)
+        require_character_mechanics_write(config.system)
+        if config.system != definition.system:
+            raise CharacterPublicationError("Character ruleset must match its campaign.")
+
     def _prepare_operation(
         self,
         definition: CharacterDefinition,
@@ -2288,7 +2294,9 @@ class CharacterPublicationCoordinator:
         *,
         operation_kind: str,
         updated_by_user_id: int | None,
+        pdf_source_basis: PdfImportSourceBasis | None = None,
     ) -> CharacterReconciliationOperation:
+        self._require_matching_legacy_ruleset(definition)
         definition_yaml = render_character_yaml(
             "definition.yaml",
             definition.to_dict(),
@@ -2338,6 +2346,7 @@ class CharacterPublicationCoordinator:
         self._event("before_prepare", operation.operation_id)
         try:
             connection.execute("BEGIN IMMEDIATE")
+            require_current_pdf_import_sources(operation_kind, definition.campaign_slug, pdf_source_basis, connection)
             existing_state = connection.execute(
                 """
                 SELECT 1 FROM character_state
@@ -2406,6 +2415,8 @@ class CharacterPublicationCoordinator:
                 ),
             )
             self._event("before_commit", operation.operation_id)
+            # The Classic campaign file can change independently of this SQLite writer.
+            require_current_pdf_import_sources(operation_kind, definition.campaign_slug, pdf_source_basis, connection)
             connection.commit()
         except CharacterPublicationExistsError:
             connection.rollback()
@@ -2533,7 +2544,9 @@ class CharacterPublicationCoordinator:
         audit_metadata: dict[str, Any] | None = None,
         pending_numeric_authority: Any | None = None,
         trusted_spell_choice_authoring: bool = False,
+        pdf_source_basis: PdfImportSourceBasis | None = None,
     ) -> CharacterReconciliationOperation:
+        self._require_matching_legacy_ruleset(definition)
         definition_yaml = render_character_yaml(
             "definition.yaml",
             definition.to_dict(),
@@ -2661,6 +2674,7 @@ class CharacterPublicationCoordinator:
         self._event("before_prepare", operation.operation_id)
         try:
             connection.execute("BEGIN IMMEDIATE")
+            require_current_pdf_import_sources(operation_kind, definition.campaign_slug, pdf_source_basis, connection)
             active_operation = connection.execute(
                 """
                 SELECT 1 FROM character_reconciliation_operations
@@ -2779,12 +2793,16 @@ class CharacterPublicationCoordinator:
                 ),
             )
             self._event("before_commit", operation.operation_id)
+            # The Classic campaign file can change independently of this SQLite writer.
+            require_current_pdf_import_sources(operation_kind, definition.campaign_slug, pdf_source_basis, connection)
             connection.commit()
         except CharacterStateConflictError:
             connection.rollback()
             raise
         except sqlite3.IntegrityError as exc:
             connection.rollback()
+            if exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_CHECK:
+                raise CharacterPublicationError("Character update failed its publication checks.") from exc
             raise CharacterStateConflictError(
                 f"State update conflict for {operation.campaign_slug}/{operation.character_slug}"
             ) from exc
@@ -3444,14 +3462,19 @@ class CharacterPublicationCoordinator:
     ) -> bytes:
         try:
             payload_bytes = path.read_bytes()
-            payload = yaml.safe_load(payload_bytes.decode("utf-8")) or {}
-            if not isinstance(payload, dict):
-                raise ValueError("Character YAML must be a mapping.")
             if label == "definition":
+                payload = yaml.safe_load(payload_bytes.decode("utf-8")) or {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Character YAML must be a mapping.")
                 payload.setdefault("system", prior_record.definition.system)
                 normalized = CharacterDefinition.from_dict(payload).to_dict()
                 expected = prior_record.definition.to_dict()
             else:
+                payload = load_character_import_sidecar(payload_bytes)
+                if payload is None or not character_import_identity_matches(
+                    payload, prior_record.definition.campaign_slug, prior_record.definition.character_slug
+                ):
+                    raise ValueError("Character import identity changed.")
                 normalized = CharacterImportMetadata.from_dict(payload).to_dict()
                 expected = prior_record.import_metadata.to_dict()
             if normalized != expected:
@@ -3580,6 +3603,7 @@ class CharacterDeletionCoordinator:
                                   audit_source=audit_source,
                                   expected_definition_revision=expected_definition_revision,
                                   expected_state_revision=expected_state_revision)
+        _require_offline_character_operation(CharacterDeletionConflict)
         key = (campaign_slug, character_slug)
         with acquire_runtime_state_lease(self.database_path, timeout_seconds=30.0):
             with _character_process_lock(key):
@@ -3602,6 +3626,7 @@ class CharacterDeletionCoordinator:
             # A preactivation journal is not a committed deletion. Leave it
             # intact for manager comparison; replay cannot infer a tombstone.
             return False
+        _require_offline_character_operation(CharacterDeletionConflict)
         key = (campaign_slug, character_slug)
         with acquire_runtime_state_lease(self.database_path, timeout_seconds=30.0):
             with _character_process_lock(key):
@@ -3618,6 +3643,7 @@ class CharacterDeletionCoordinator:
         retained_runtime_state_lease: object | None = None,
         runtime_state_lease_provider: Callable[[], object | None] | None = None,
     ) -> dict[str, int]:
+        _require_offline_character_operation(CharacterDeletionConflict)
         from .committed_publication import active
         if active():
             rows = get_db().execute(
@@ -3683,7 +3709,12 @@ class CharacterDeletionCoordinator:
         actor_user_id: int | None,
         audit_source: str | None,
     ) -> CharacterDeletionOperation | None:
+        from .system_policy import XIANXIA_MECHANICS_PAUSED_MESSAGE, character_mechanics_paused
+
         self._reject_activated_legacy_recovery()
+        config = load_campaign_character_config(self.campaigns_dir, campaign_slug)
+        if character_mechanics_paused(config.system):
+            raise CharacterDeletionConflict(XIANXIA_MECHANICS_PAUSED_MESSAGE)
         definition_path, import_path = self._paths(campaign_slug, character_slug)
         operation_id = secrets.token_hex(16)
         connection = get_db()
@@ -4107,7 +4138,12 @@ class CharacterDeletionCoordinator:
             raise CharacterDeletionError("Character deletion has not reached its commit point.")
         self.repository.invalidate_character(operation.campaign_slug, operation.character_slug)
         self._event("before_refresh", operation.operation_id)
-        if self.repository.get_character(operation.campaign_slug, operation.character_slug) is not None:
+        # The pending journal masks normal reads. The reserved cleanup below
+        # separately proves the database rows and file tombstones.
+        visible = self.repository.get_character(
+            operation.campaign_slug, operation.character_slug, initialize_missing_state=False,
+        )
+        if visible is not None:
             self._raise_conflict(operation.operation_id, "repository_refresh_conflict")
         self._event("after_refresh", operation.operation_id)
         connection = get_db()

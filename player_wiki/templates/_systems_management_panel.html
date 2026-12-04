@@ -46,6 +46,7 @@
 
   <form method="post" action="{{ url_for('campaign_systems_control_panel_update_sources', campaign_slug=campaign.slug) }}" class="stack-form">
     {{ csrf_input() }}
+    {% if source_policy_library %}<input type="hidden" name="source_policy_library" value="{{ source_policy_library }}">{% endif %}
     {% if systems_management_return_to %}
       <input type="hidden" name="return_to" value="{{ systems_management_return_to }}">
     {% endif %}
@@ -414,7 +415,9 @@
         </div>
         <p class="meta">Leave entry families unchecked to import every supported family for the selected source.</p>
       </div>
-      <button type="submit">Import selected sources</button>
+      <button type="submit" name="import_action" value="update">Import selected sources</button>
+      <button type="submit" name="import_action" value="preview">Preview replacement</button>
+      <p class="meta">Imports keep omitted entries. To preview removal, choose one source and its replacement families.</p>
     </form>
   {% else %}
     <p class="meta">Shared-source ZIP imports are limited to app admins. Campaign DMs can still review import runs and manage campaign policy here.</p>
@@ -457,6 +460,9 @@
           {% endif %}
           {% if run.error %}
             <p class="meta">Error: {{ run.error }}</p>
+          {% endif %}
+          {% if can_import_shared_systems and run.status == "completed" %}
+            <a href="{{ url_for('api.systems_import_run_detail', import_run_id=run.id) }}">Open import receipt</a>
           {% endif %}
           {% if run.source_files %}
             <details class="feature-detail">

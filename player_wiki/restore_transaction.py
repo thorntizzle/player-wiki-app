@@ -8,7 +8,7 @@ import sqlite3
 import stat
 import unicodedata
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -19,12 +19,15 @@ from .backup_archive import (
     BackupArchiveEvidence,
     BackupArchiveError,
     BackupArchiveLimits,
+    VERIFIED_FORMAT_VERSION,
     CampaignFileEvidence,
     MigrationEvidence,
+    StagedBackupArchive,
     canonical_json_bytes,
-    create_backup_archive_v2,
+    write_backup_archive,
     stage_backup_archive,
 )
+from .committed_publication import CommittedSourceConflict, active
 from .migrations import MigrationError, inspect_migration_ledger
 from .runtime_lease import (
     RuntimeStateBusyError,
@@ -78,6 +81,13 @@ class DatabaseRestoreEvidence:
     integrity_check: tuple[str, ...]
     foreign_key_violations: tuple[tuple[object, ...], ...]
     migration: MigrationEvidence
+    committed_authority_active: bool
+
+    @property
+    def runtime_status(self) -> str:
+        if not self.migration.is_current:
+            return "migration_required" if self.committed_authority_active else "migration_and_preparation_required"
+        return "ready" if self.committed_authority_active else "preparation_required"
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +120,7 @@ class RecoveryResult:
     action: str
     outcome: str
     recovery_state: str
+    runtime_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,13 +132,22 @@ class RecoveryStatus:
     recovery_state: str
 
 
+@dataclass(frozen=True, slots=True)
+class _RollbackPlan:
+    observed_paths: tuple[Path, ...]
+    present: frozenset[Path]
+    removals: tuple[Path, ...]
+    replacements: tuple[tuple[Path, Path], ...]
+    allow_partial_removal: bool
+
+
 def inspect_restore_recovery(*, db_path: Path) -> RecoveryStatus:
     """Inspect durable restore state without invoking the startup lease guard."""
 
     database = _safe_target_path(db_path)
     journal = active_restore_journal_path(database)
     with acquire_state_lease(database, mode="shared"):
-        if not os.path.lexists(journal):
+        if not _artifact_present(journal):
             return RecoveryStatus(None, None, None, "none", "clean")
 
         state = _read_journal(journal)
@@ -135,29 +155,32 @@ def inspect_restore_recovery(*, db_path: Path) -> RecoveryStatus:
         phase = str(state["phase"])
         origin_value = state.get("recovery_from_phase")
         recovery_origin = str(origin_value) if origin_value is not None else None
-        effective_phase = recovery_origin if phase == "recovery_required" else phase
-        if effective_phase == "rolled_back":
+        effective_phase = _effective_phase(state)
+        if effective_phase in ("cleanup_intent", "committed"):
+            _validate_source_evidence(state)
+            _validate_cleanup_artifacts(state, committed=effective_phase == "committed")
+            _verify_published(state)
+        elif effective_phase == "rolled_back":
             _validate_source_evidence(state)
             _validate_cleaned_rollback(state)
+        elif effective_phase == "rollback_intent":
+            _validate_source_evidence(state)
+            _prepare_rollback(state, allow_partial_removal=True)
         else:
             _validate_artifact_evidence(state)
-            if effective_phase != "rollback_intent":
-                _validate_resumable_targets(state)
-        if effective_phase == "cleanup_intent":
-            _verify_published(state)
-        elif effective_phase == "committed":
-            _validate_cleaned_publication(state)
+            _validate_resumable_targets(state)
 
         if effective_phase in ("rollback_intent", "rolled_back"):
             recommendation = "rollback"
         elif effective_phase in ("cleanup_intent", "committed"):
             recommendation = "resume"
         else:
-            recommendation = (
-                "resume_or_rollback"
-                if _rollback_evidence_available(state)
-                else "resume"
-            )
+            try:
+                _prepare_rollback(state)
+            except RestoreTransactionError:
+                recommendation = "resume"
+            else:
+                recommendation = "resume_or_rollback"
 
         return RecoveryStatus(
             transaction_id=str(state["transaction_id"]),
@@ -168,21 +191,29 @@ def inspect_restore_recovery(*, db_path: Path) -> RecoveryStatus:
         )
 
 
-def _validate_cleaned_publication(state: dict[str, object]) -> None:
-    for group in ("staging", "rollback"):
+def _validate_cleanup_artifacts(
+    state: dict[str, object], *, committed: bool,
+) -> tuple[Path, ...]:
+    _validate_transaction_sidecars(state)
+    # Both staged paths were consumed by publication before cleanup began.
+    for group in (("staging", "rollback") if committed else ("staging",)):
         for value in _mapping(state, group).values():
-            if isinstance(value, str) and os.path.lexists(Path(value)):
-                raise RestoreTamperError(
-                    "A cleaned restore retained a transaction artifact."
-                )
-    _verify_published(state)
+            if isinstance(value, str) and _artifact_present(Path(value)):
+                raise RestoreTamperError("A published restore retained an unexpected transaction artifact.")
+    if committed:
+        return ()
+    return _validate_retained_rollback_evidence(state, allow_partial_cleanup=True)
 
 
 def _validate_resumable_targets(state: dict[str, object]) -> None:
     targets = _mapping(state, "targets")
     staging = _mapping(state, "staging")
     expected = _mapping(state, "expected")
-    if not Path(_string(staging, "database")).exists():
+    phase = PHASES.index(_effective_phase(state))
+    if _artifact_present(Path(_string(staging, "database"))):
+        if phase >= PHASES.index("db_published"):
+            raise RestoreTamperError("The published database retained its staging file.")
+    else:
         actual = _safe_file_record(Path(_string(targets, "database")))
         expected_database = _mapping(expected, "database")
         if (
@@ -192,7 +223,10 @@ def _validate_resumable_targets(state: dict[str, object]) -> None:
             raise RestoreTamperError(
                 "The published database no longer matches evidence."
             )
-    if not Path(_string(staging, "campaigns")).exists():
+    if _artifact_present(Path(_string(staging, "campaigns"))):
+        if phase >= PHASES.index("campaigns_published"):
+            raise RestoreTamperError("The published campaign tree retained its staging path.")
+    else:
         expected_campaigns = _campaign_evidence_from_records(
             _list(expected, "campaigns")
         )
@@ -203,24 +237,18 @@ def _validate_resumable_targets(state: dict[str, object]) -> None:
 
 
 def _validate_cleaned_rollback(state: dict[str, object]) -> None:
+    _validate_transaction_sidecars(state)
     for group in ("staging", "rollback"):
         for value in _mapping(state, group).values():
-            if isinstance(value, str) and os.path.lexists(Path(value)):
+            if isinstance(value, str) and _artifact_present(Path(value)):
                 raise RestoreTamperError(
                     "A completed rollback retained a transaction artifact."
                 )
     targets = _mapping(state, "targets")
-    rollback = _mapping(state, "rollback")
-    _validate_original_database_location(
-        state,
-        Path(_string(targets, "database")),
-        Path(_string(rollback, "database")),
-    )
-    _validate_original_campaign_location(
-        state,
-        Path(_string(targets, "campaigns")),
-        Path(_string(rollback, "campaigns")),
-    )
+    database = Path(_string(targets, "database"))
+    campaigns = Path(_string(targets, "campaigns"))
+    _verify_original_database(state, database, database if _artifact_present(database) else None)
+    _verify_original_campaigns(state, campaigns if _artifact_present(campaigns) else None)
 
 
 def restore_backup_archive_atomic(
@@ -232,23 +260,45 @@ def restore_backup_archive_atomic(
     limits: BackupArchiveLimits = DEFAULT_LIMITS,
     hooks: RestoreHooks | None = None,
 ) -> RestoreResult:
-    hooks = hooks or RestoreHooks()
-    try:
-        archive = _canonical_regular_file(archive_path, require_single_link=True)
-        initial_archive = _file_record(archive)
-        with stage_backup_archive(archive, limits=limits) as inspected:
-            if inspected.evidence.format_version != 3:
+    with ExitStack() as staging:
+        try:
+            archive = _canonical_regular_file(archive_path, require_single_link=True)
+            staged = staging.enter_context(stage_backup_archive(archive, limits=limits, copy_source=True))
+            if staged.evidence.format_version != VERIFIED_FORMAT_VERSION:
                 raise RestoreTransactionError(
                     "Pre-rework archives are inspectable only. Open one in a separate "
                     "compatible old-app copy, then use reviewed import into the upgraded app."
                 )
-    except FileNotFoundError:
-        raise FileNotFoundError("Backup archive not found.") from None
-    except (BackupArchiveError, RestoreTransactionError):
-        raise
-    except (OSError, RuntimeError):
-        raise RestoreTransactionError("The restore archive is unavailable.") from None
+            if staged.source_identity is None:
+                raise RestoreTransactionError("The staged archive lacks source identity.")
+            size, digest = staged.source_identity
+            initial_archive = {"path": str(archive), "byte_count": size, "sha256": digest}
+        except FileNotFoundError:
+            raise FileNotFoundError("Backup archive not found.") from None
+        except (BackupArchiveError, RestoreTransactionError):
+            raise
+        except (OSError, RuntimeError):
+            raise RestoreTransactionError("The restore archive is unavailable.") from None
+        return _restore_staged_backup_archive(
+            archive, staged, initial_archive, db_path=db_path, campaigns_dir=campaigns_dir,
+            source_size=size, release_source=staging.close,
+            backup_root=backup_root, limits=limits, hooks=hooks or RestoreHooks(),
+        )
 
+
+def _restore_staged_backup_archive(
+    archive: Path,
+    staged: StagedBackupArchive,
+    initial_archive: dict[str, object],
+    *,
+    source_size: int,
+    release_source: Callable[[], None],
+    db_path: Path,
+    campaigns_dir: Path,
+    backup_root: Path | None,
+    limits: BackupArchiveLimits,
+    hooks: RestoreHooks,
+) -> RestoreResult:
     database = _safe_target_path(db_path)
     campaigns = _safe_target_path(campaigns_dir)
     for parent in {database.parent, campaigns.parent}:
@@ -266,11 +316,11 @@ def restore_backup_archive_atomic(
 
     try:
         with acquire_exclusive_state_lease(database):
-            if os.path.lexists(journal):
+            if _artifact_present(journal):
                 raise RestoreRecoveryRequiredError(
                     "An unfinished restore requires explicit resume or rollback."
                 )
-            if _file_record(archive) != initial_archive:
+            if _file_record(archive, expected_size=source_size) != initial_archive:
                 raise RestoreTamperError("The restore archive changed during validation.")
             _validate_restore_boundaries(
                 archive=archive,
@@ -280,186 +330,180 @@ def restore_backup_archive_atomic(
                 journal=journal,
             )
 
-            with stage_backup_archive(archive, limits=limits) as staged:
-                if staged.evidence.format_version != 3:
-                    raise RestoreTransactionError("Direct restore requires a verified v3 archive.")
-                transaction_id = uuid.uuid4().hex
-                artifact_paths = _restore_artifact_paths(database, campaigns, transaction_id)
-                stage_db = artifact_paths["stage_database"]
-                stage_campaigns = artifact_paths["stage_campaigns"]
-                old_db = artifact_paths["old_database"]
-                old_campaigns = artifact_paths["old_campaigns"]
-                for candidate in (stage_db, stage_campaigns, old_db, old_campaigns):
-                    if os.path.lexists(candidate):
-                        raise RestoreTransactionError("A restore staging name is unavailable.")
-                    prepared_paths.append(candidate)
+            transaction_id = uuid.uuid4().hex
+            artifact_paths = _restore_artifact_paths(database, campaigns, transaction_id)
+            stage_db = artifact_paths["stage_database"]
+            stage_campaigns = artifact_paths["stage_campaigns"]
+            old_db = artifact_paths["old_database"]
+            old_campaigns = artifact_paths["old_campaigns"]
+            for candidate in (stage_db, stage_campaigns, old_db, old_campaigns):
+                if _artifact_present(candidate):
+                    raise RestoreTransactionError("A restore staging name is unavailable.")
+                prepared_paths.append(candidate)
 
-                _event(hooks, "before_stage_database")
-                shutil.copy2(staged.database_path, stage_db)
-                _sync_file(stage_db)
-                _event(hooks, "after_stage_database")
-                _copy_campaign_tree(staged.campaigns_dir, stage_campaigns)
-                _sync_tree(stage_campaigns)
-                _sync_directory(stage_campaigns.parent)
-                _event(hooks, "after_stage_campaigns")
-                staged_database = _database_evidence(stage_db)
-                if (
-                    staged_database.byte_count != staged.evidence.database_byte_count
-                    or staged_database.sha256 != staged.evidence.database_sha256
-                    or staged_database.migration != staged.evidence.migration
-                ):
-                    raise RestoreTamperError("The staged database evidence does not match.")
-                staged_campaigns_evidence = _verify_campaign_tree(
-                    stage_campaigns,
-                    staged.campaign_files,
+            _event(hooks, "before_stage_database")
+            shutil.copy2(staged.database_path, stage_db)
+            _sync_file(stage_db)
+            _event(hooks, "after_stage_database")
+            _copy_campaign_tree(staged.campaigns_dir, stage_campaigns)
+            _sync_tree(stage_campaigns)
+            _sync_directory(stage_campaigns.parent)
+            _event(hooks, "after_stage_campaigns")
+            staged_database = _database_evidence(stage_db)
+            if (
+                staged_database.byte_count != staged.evidence.database_byte_count
+                or staged_database.sha256 != staged.evidence.database_sha256
+                or staged_database.migration != staged.evidence.migration
+            ):
+                raise RestoreTamperError("The staged database evidence does not match.")
+            staged_campaigns_evidence = _verify_campaign_tree(
+                stage_campaigns,
+                staged.campaign_files,
+            )
+            _verify_committed_bundle(stage_db, staged.campaign_files)
+            release_source()
+
+            target_campaign_files = _scan_regular_tree(campaigns) if _artifact_present(campaigns) else ()
+            target_nonempty = _artifact_present(database) or bool(target_campaign_files)
+            if not _artifact_present(database) and target_campaign_files:
+                raise RestoreTransactionError("The active restore targets are inconsistent.")
+            if _artifact_present(database):
+                try:
+                    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as target_db:
+                        target_version = inspect_migration_ledger(target_db).applied_version
+                        target_active = active(target_db)
+                    if target_version >= 18 and staged.evidence.migration.applied_version < 18:
+                        raise RestoreTransactionError(
+                            "An older archive cannot restore over upgraded authority."
+                        )
+                    if target_active:
+                        with closing(sqlite3.connect(stage_db.as_uri() + "?mode=ro", uri=True)) as staged_db:
+                            if not active(staged_db):
+                                raise RestoreTransactionError(
+                                    "Restore cannot deactivate committed authority."
+                                )
+                except CommittedSourceConflict as exc:
+                    raise RestoreTransactionError("Restore target activation proof is unavailable.") from exc
+
+            prebackup: BackupArchiveEvidence | None = None
+            if target_nonempty:
+                destination = (
+                    Path(backup_root).expanduser().resolve(strict=False)
+                    if backup_root is not None
+                    else archive.parent
                 )
-                _verify_committed_bundle(stage_db, staged.campaign_files)
-
-                target_campaign_files = _scan_regular_tree(campaigns) if campaigns.exists() else ()
-                target_nonempty = database.exists() or bool(target_campaign_files)
-                if not database.exists() and target_campaign_files:
-                    raise RestoreTransactionError("The active restore targets are inconsistent.")
-                if database.exists():
-                    from .committed_publication import active, CommittedSourceConflict
-                    try:
-                        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as target_db:
-                            target_version = inspect_migration_ledger(target_db).applied_version
-                            target_active = active(target_db)
-                        if target_version >= 18 and staged.evidence.migration.applied_version < 18:
-                            raise RestoreTransactionError(
-                                "An older archive cannot restore over upgraded authority."
-                            )
-                        if target_active:
-                            with closing(sqlite3.connect(stage_db.as_uri() + "?mode=ro", uri=True)) as staged_db:
-                                if not active(staged_db):
-                                    raise RestoreTransactionError(
-                                        "Restore cannot deactivate committed authority."
-                                    )
-                    except CommittedSourceConflict as exc:
-                        raise RestoreTransactionError("Restore target activation proof is unavailable.") from exc
-
-                prebackup: BackupArchiveEvidence | None = None
-                if target_nonempty:
-                    destination = (
-                        Path(backup_root).expanduser().resolve(strict=False)
-                        if backup_root is not None
-                        else archive.parent
-                    )
-                    _event(hooks, "before_prebackup")
-                    prebackup = _create_prebackup(
+                _event(hooks, "before_prebackup")
+                prebackup = _create_prebackup(
+                    database=database,
+                    campaigns=campaigns,
+                    backup_root=destination,
+                    transaction_id=transaction_id,
+                    limits=limits,
+                )
+                precheck = (
+                    database.parent
+                    / f".{database.name}.restore-{transaction_id}.precheck"
+                )
+                prepared_paths.append(precheck)
+                with stage_backup_archive(
+                    prebackup.archive_path, limits=limits
+                ) as staged_prebackup:
+                    _event(hooks, "after_prebackup")
+                    backup_digest = _database_logical_sha256(staged_prebackup.database_path)
+                    if (
+                        backup_digest != _database_logical_sha256(stage_db)
+                        or staged_prebackup.campaign_files != staged.campaign_files
+                    ):
+                        raise RestoreTransactionError(
+                            "The target differs from the archive. Resolve later committed "
+                            "edits and file-only drafts through reviewed admission/import."
+                        )
+                    _quiesce_database(database)
+                    _verify_prebackup_matches_targets(
                         database=database,
                         campaigns=campaigns,
-                        backup_root=destination,
-                        transaction_id=transaction_id,
-                        limits=limits,
+                        backup_digest=backup_digest,
+                        staged_campaign_files=staged_prebackup.campaign_files,
+                        snapshot_path=precheck,
                     )
-                    precheck = (
-                        database.parent
-                        / f".{database.name}.restore-{transaction_id}.precheck"
-                    )
-                    prepared_paths.append(precheck)
-                    with stage_backup_archive(
-                        prebackup.archive_path, limits=limits
-                    ) as staged_prebackup:
-                        _event(hooks, "after_prebackup")
-                        _quiesce_database(database)
-                        _verify_prebackup_matches_targets(
-                            database=database,
-                            campaigns=campaigns,
-                            staged_database=staged_prebackup.database_path,
-                            staged_campaign_files=staged_prebackup.campaign_files,
-                            snapshot_path=precheck,
-                        )
-                        if (
-                            _database_logical_sha256(staged_prebackup.database_path)
-                            != _database_logical_sha256(stage_db)
-                            or staged_prebackup.campaign_files != staged.campaign_files
-                        ):
-                            raise RestoreTransactionError(
-                                "The target differs from the archive. Resolve later committed "
-                                "edits and file-only drafts through reviewed admission/import."
-                            )
-                    _remove_path(precheck)
-                    target_campaign_files = (
-                        _scan_regular_tree(campaigns) if campaigns.exists() else ()
-                    )
-                else:
-                    _quiesce_database(database)
-                from .campaign_rules_settings import reset_restored_selections
-                reset_restored_selections(stage_db)
-                _quiesce_database(stage_db)
-                staged_database = _database_evidence(stage_db)
-                original_db_bundle = _db_bundle_records(database)
-                original_campaigns = (
-                    _campaign_records(target_campaign_files) if campaigns.exists() else []
+                _remove_path(precheck)
+                target_campaign_files = (
+                    _scan_regular_tree(campaigns) if _artifact_present(campaigns) else ()
                 )
-                state = {
-                    "journal_version": JOURNAL_VERSION,
-                    "transaction_id": transaction_id,
-                    "phase": "prepared",
-                    "archive": initial_archive,
-                    "prebackup": _evidence_record(prebackup) if prebackup else None,
-                    "targets": {
-                        "database": str(database),
-                        "campaigns": str(campaigns),
-                        "database_existed": database.exists(),
-                        "campaigns_existed": campaigns.exists(),
-                    },
-                    "staging": {
-                        "database": str(stage_db),
-                        "campaigns": str(stage_campaigns),
-                    },
-                    "rollback": {
-                        "database": str(old_db),
-                        "campaigns": str(old_campaigns),
-                    },
-                    "expected": {
-                        "database": _database_record(staged_database),
-                        "campaigns": _campaign_records(staged.campaign_files),
-                    },
-                    "original": {
-                        "database_bundle": original_db_bundle,
-                        "campaigns": original_campaigns,
-                    },
-                }
-                _write_journal(journal, state, hooks)
+            else:
+                _quiesce_database(database)
+            original_db_bundle = _db_bundle_records(database)
+            original_campaigns = (
+                _campaign_records(target_campaign_files) if _artifact_present(campaigns) else []
+            )
+            state = {
+                "journal_version": JOURNAL_VERSION,
+                "transaction_id": transaction_id,
+                "phase": "prepared",
+                "archive": initial_archive,
+                "prebackup": _evidence_record(prebackup) if prebackup else None,
+                "targets": {
+                    "database": str(database),
+                    "campaigns": str(campaigns),
+                    "database_existed": _artifact_present(database),
+                    "campaigns_existed": _artifact_present(campaigns),
+                },
+                "staging": {
+                    "database": str(stage_db),
+                    "campaigns": str(stage_campaigns),
+                },
+                "rollback": {
+                    "database": str(old_db),
+                    "campaigns": str(old_campaigns),
+                },
+                "expected": {
+                    "database": _database_record(staged_database),
+                    "campaigns": _campaign_records(staged.campaign_files),
+                },
+                "original": {
+                    "database_bundle": original_db_bundle,
+                    "campaigns": original_campaigns,
+                },
+            }
+            _write_journal(journal, state, hooks)
 
+            try:
+                result = _resume_locked(state, journal, hooks)
+            except BaseException:
+                if state.get("phase") in ("cleanup_intent", "committed"):
+                    _mark_recovery_required(state, journal)
+                    raise RestoreRecoveryRequiredError(
+                        "Restore cleanup failed and explicit recovery is required."
+                    ) from None
                 try:
-                    result = _resume_locked(state, journal, hooks)
+                    plan = _prepare_rollback(state)
+                    _rollback_locked(state, journal, hooks, plan)
                 except BaseException:
-                    if state.get("phase") in ("cleanup_intent", "committed"):
-                        _mark_recovery_required(state, journal)
-                        raise RestoreRecoveryRequiredError(
-                            "Restore cleanup failed and explicit recovery is required."
-                        ) from None
-                    try:
-                        _rollback_locked(state, journal, hooks)
-                    except BaseException:
-                        _mark_recovery_required(state, journal)
-                        raise RestoreRecoveryRequiredError(
-                            "Restore failed and explicit recovery is required."
-                        ) from None
-                    raise
-                return RestoreResult(
-                    archive_path=archive,
-                    restored_campaign_files=staged_campaigns_evidence.file_count,
-                    database_path=database,
-                    evidence=staged.evidence,
-                    transaction_id=transaction_id,
-                    action="restore",
-                    outcome="committed",
-                    recovery_state="clean",
-                    prebackup_evidence=prebackup,
-                    database_verification=result[0],
-                    campaign_verification=result[1],
-                    migration_required=not staged.evidence.migration.is_current,
-                )
+                    _mark_recovery_required(state, journal)
+                    raise RestoreRecoveryRequiredError(
+                        "Restore failed and explicit recovery is required."
+                    ) from None
+                raise
+            return RestoreResult(
+                archive_path=archive,
+                restored_campaign_files=staged_campaigns_evidence.file_count,
+                database_path=database,
+                evidence=staged.evidence,
+                transaction_id=transaction_id,
+                action="restore",
+                outcome="committed",
+                recovery_state="clean",
+                prebackup_evidence=prebackup,
+                database_verification=result[0],
+                campaign_verification=result[1],
+                migration_required=not staged.evidence.migration.is_current,
+            )
     except (BackupArchiveError, FileNotFoundError, RuntimeStateBusyError, RestoreTransactionError):
         raise
     except BaseException:
         raise RestoreTransactionError("The restore transaction failed safely.") from None
     finally:
-        if state is None or not os.path.lexists(journal):
+        if state is None or not _artifact_present(journal):
             _cleanup_prepared_paths(prepared_paths)
 
 
@@ -472,13 +516,13 @@ def resume_restore(
     database = _safe_target_path(db_path)
     journal = active_restore_journal_path(database)
     with acquire_exclusive_state_lease(database):
-        if not os.path.lexists(journal):
+        if not _artifact_present(journal):
             return RecoveryResult(None, "resume", "no_active_transaction", "clean")
         state = _read_journal(journal)
         _validate_recovery_state(state, database)
         transaction_id = str(state["transaction_id"])
         try:
-            _resume_locked(state, journal, hooks)
+            verified_database, _ = _resume_locked(state, journal, hooks)
         except RestoreTransactionError:
             raise
         except BaseException:
@@ -486,7 +530,7 @@ def resume_restore(
             raise RestoreRecoveryRequiredError(
                 "Resume failed and explicit recovery is still required."
             ) from None
-        return RecoveryResult(transaction_id, "resume", "committed", "clean")
+        return RecoveryResult(transaction_id, "resume", "committed", "clean", verified_database.runtime_status)
 
 
 def rollback_restore(
@@ -498,14 +542,15 @@ def rollback_restore(
     database = _safe_target_path(db_path)
     journal = active_restore_journal_path(database)
     with acquire_exclusive_state_lease(database):
-        if not os.path.lexists(journal):
+        if not _artifact_present(journal):
             return RecoveryResult(None, "rollback", "no_active_transaction", "clean")
         state = _read_journal(journal)
         _validate_recovery_state(state, database)
-        if state["phase"] == "committed":
+        phase = _effective_phase(state)
+        if phase == "committed":
             raise RestoreTransactionError("A committed restore cannot be rolled back.")
         transaction_id = str(state["transaction_id"])
-        if state["phase"] == "rolled_back":
+        if phase == "rolled_back":
             try:
                 _finish_rolled_back(state, journal)
             except RestoreTransactionError:
@@ -516,13 +561,9 @@ def rollback_restore(
                     "Rollback finalization failed and explicit recovery is still required."
                 ) from None
             return RecoveryResult(transaction_id, "rollback", "rolled_back", "clean")
-        _validate_recovery_removal_artifacts(state)
-        if not _rollback_evidence_available(state):
-            raise RestoreTransactionError(
-                "Rollback evidence was already cleaned; resume the restore instead."
-            )
+        plan = _prepare_rollback(state, allow_partial_removal=phase == "rollback_intent")
         try:
-            _rollback_locked(state, journal, hooks)
+            _rollback_locked(state, journal, hooks, plan)
         except BaseException:
             _mark_recovery_required(state, journal)
             raise RestoreRecoveryRequiredError(
@@ -536,83 +577,85 @@ def _resume_locked(
     journal: Path,
     hooks: RestoreHooks,
 ) -> tuple[DatabaseRestoreEvidence, CampaignRestoreEvidence]:
-    _validate_artifact_evidence(state)
-    _set_phase(state, journal, "db_swap_intent", hooks)
-    _publish_database(state, hooks)
-    _set_phase(state, journal, "db_published", hooks)
-    _set_phase(state, journal, "campaign_swap_intent", hooks)
-    _publish_campaigns(state, hooks)
-    _set_phase(state, journal, "campaigns_published", hooks)
-    _set_phase(state, journal, "verifying", hooks)
-    _event(hooks, "before_verify")
-    database, campaigns = _verify_published(state)
-    _event(hooks, "after_verify")
-    _set_phase(state, journal, "verified", hooks)
-    _set_phase(state, journal, "cleanup_intent", hooks)
-    _event(hooks, "before_cleanup")
-    _cleanup_transaction_artifacts(state)
-    _event(hooks, "after_cleanup")
-    _set_phase(state, journal, "committed", hooks)
-    _remove_journal(journal)
-    return database, campaigns
+    phase = _effective_phase(state)
+    if phase in ("rollback_intent", "rolled_back"):
+        raise RestoreTransactionError("Rollback has started; continue rollback instead.")
+    if phase in ("cleanup_intent", "committed"):
+        _validate_source_evidence(state)
+        evidence = _verify_published(state)
+    else:
+        _validate_artifact_evidence(state)
+        _validate_resumable_targets(state)
+        if phase in ("prepared", "db_swap_intent"):
+            if phase == "prepared":
+                _set_phase(state, journal, "db_swap_intent", hooks)
+            _publish_database(state, hooks)
+            _set_phase(state, journal, "db_published", hooks)
+            phase = "db_published"
+        if phase in ("db_published", "campaign_swap_intent"):
+            if phase == "db_published":
+                _set_phase(state, journal, "campaign_swap_intent", hooks)
+            _publish_campaigns(state, hooks)
+            _set_phase(state, journal, "campaigns_published", hooks)
+            phase = "campaigns_published"
+        if phase == "campaigns_published":
+            _set_phase(state, journal, "verifying", hooks)
+        _event(hooks, "before_verify")
+        evidence = _verify_published(state)
+        _event(hooks, "after_verify")
+        if phase != "verified":
+            _set_phase(state, journal, "verified", hooks)
+        _set_phase(state, journal, "cleanup_intent", hooks)
+
+    needs_cleanup = phase != "committed"
+    if needs_cleanup:
+        _event(hooks, "before_cleanup")
+        _cleanup_transaction_artifacts(state)
+        _event(hooks, "after_cleanup")
+    _validate_cleanup_artifacts(state, committed=True)
+    if needs_cleanup:
+        _set_phase(state, journal, "committed", hooks)
+        _validate_cleanup_artifacts(state, committed=True)
+    _remove_journal(journal, state)
+    return evidence
 
 
 def _rollback_locked(
     state: dict[str, object],
     journal: Path,
     hooks: RestoreHooks,
+    plan: _RollbackPlan,
 ) -> None:
-    _set_phase(state, journal, "rollback_intent", hooks)
-    targets = _mapping(state, "targets")
-    staging = _mapping(state, "staging")
-    rollback = _mapping(state, "rollback")
-    database = Path(_string(targets, "database"))
-    campaigns = Path(_string(targets, "campaigns"))
-    old_db = Path(_string(rollback, "database"))
-    old_campaigns = Path(_string(rollback, "campaigns"))
-    affected_parents: set[Path] = set()
+    if _effective_phase(state) != "rollback_intent":
+        _set_phase(state, journal, "rollback_intent", hooks)
+    # The intent is durable. Recheck the same plan before moving or removing anything.
+    if _prepare_rollback(state, allow_partial_removal=plan.allow_partial_removal) != plan:
+        raise RestoreTamperError("The rollback artifact layout changed before execution.")
 
-    if old_campaigns.exists():
-        _remove_path_and_track_parent(campaigns, affected_parents)
-        os.replace(old_campaigns, campaigns)
-        affected_parents.add(campaigns.parent)
-    elif not bool(targets["campaigns_existed"]):
-        _remove_path_and_track_parent(campaigns, affected_parents)
-
-    if old_db.exists():
-        for active in (database, Path(f"{database}-wal"), Path(f"{database}-shm")):
-            _remove_path_and_track_parent(active, affected_parents)
-        os.replace(old_db, database)
-        affected_parents.add(database.parent)
-    elif not bool(targets["database_existed"]):
-        for active in (database, Path(f"{database}-wal"), Path(f"{database}-shm")):
-            _remove_path_and_track_parent(active, affected_parents)
-
-    _remove_path_and_track_parent(
-        Path(_string(staging, "database")), affected_parents
-    )
-    _remove_path_and_track_parent(
-        Path(_string(staging, "campaigns")), affected_parents
-    )
-    _sync_affected_parents(affected_parents)
+    replacements = dict(plan.replacements)
+    active_paths = plan.observed_paths[:2]
+    for target in active_paths:
+        if target in plan.removals:
+            _remove_path(target)
+        if target in replacements:
+            os.replace(replacements[target], target)
+    for path in plan.removals:
+        if path not in active_paths:
+            _remove_path(path)
+    _sync_affected_parents({path.parent for path in plan.observed_paths})
+    _validate_cleaned_rollback(state)
     _set_phase(state, journal, "rolled_back", hooks)
-    _remove_journal(journal)
+    _validate_cleaned_rollback(state)
+    _remove_journal(journal, state)
 
 
 def _finish_rolled_back(
     state: dict[str, object],
     journal: Path,
 ) -> None:
-    targets = _mapping(state, "targets")
-    rollback = _mapping(state, "rollback")
-    database = Path(_string(targets, "database"))
-    campaigns = Path(_string(targets, "campaigns"))
-    old_database = Path(_string(rollback, "database"))
-    old_campaigns = Path(_string(rollback, "campaigns"))
-    _validate_original_database_location(state, database, old_database)
-    _validate_original_campaign_location(state, campaigns, old_campaigns)
-    _cleanup_transaction_artifacts(state)
-    _remove_journal(journal)
+    _validate_source_evidence(state)
+    _validate_cleaned_rollback(state)
+    _remove_journal(journal, state)
 
 
 def _publish_database(state: dict[str, object], hooks: RestoreHooks) -> None:
@@ -624,18 +667,19 @@ def _publish_database(state: dict[str, object], hooks: RestoreHooks) -> None:
     old = Path(_string(rollback, "database"))
     expected = _mapping(_mapping(state, "expected"), "database")
 
-    if stage.exists():
+    if _artifact_present(stage):
         _validate_original_database_location(state, database, old)
-        if database.exists():
-            if old.exists():
+        if _artifact_present(database):
+            if _artifact_present(old):
                 raise RestoreTamperError("The database rollback bundle is ambiguous.")
             _event(hooks, f"before_rename_old_{database.name}")
+            _validate_transaction_sidecars(state)
             os.replace(database, old)
             _event(hooks, f"after_rename_old_{database.name}")
         _event(hooks, "before_publish_database")
+        _validate_transaction_sidecars(state)
         os.replace(stage, database)
         _event(hooks, "after_publish_database")
-        _sync_directory(database.parent)
     else:
         try:
             record = _file_record(database)
@@ -649,6 +693,7 @@ def _publish_database(state: dict[str, object], hooks: RestoreHooks) -> None:
             "sha256": str(expected["sha256"]),
         }:
             raise RestoreTamperError("The published database does not match evidence.")
+    _sync_directory(database.parent)
 
 
 def _publish_campaigns(state: dict[str, object], hooks: RestoreHooks) -> None:
@@ -658,23 +703,25 @@ def _publish_campaigns(state: dict[str, object], hooks: RestoreHooks) -> None:
     campaigns = Path(_string(targets, "campaigns"))
     stage = Path(_string(staging, "campaigns"))
     old = Path(_string(rollback, "campaigns"))
-    if stage.exists():
+    if _artifact_present(stage):
         _validate_original_campaign_location(state, campaigns, old)
-        if campaigns.exists():
-            if old.exists():
+        if _artifact_present(campaigns):
+            if _artifact_present(old):
                 raise RestoreTamperError("The campaign rollback target is ambiguous.")
             _event(hooks, "before_rename_old_campaigns")
+            _validate_transaction_sidecars(state)
             os.replace(campaigns, old)
             _event(hooks, "after_rename_old_campaigns")
         _event(hooks, "before_publish_campaigns")
+        _validate_transaction_sidecars(state)
         os.replace(stage, campaigns)
         _event(hooks, "after_publish_campaigns")
-        _sync_directory(campaigns.parent)
     else:
         expected = _campaign_evidence_from_records(
             _list(_mapping(state, "expected"), "campaigns")
         )
         _verify_campaign_tree(campaigns, expected.files)
+    _sync_directory(campaigns.parent)
 
 
 def _verify_published(
@@ -683,12 +730,17 @@ def _verify_published(
     targets = _mapping(state, "targets")
     expected = _mapping(state, "expected")
     database_path = Path(_string(targets, "database"))
+    campaigns_path = Path(_string(targets, "campaigns"))
+    _validate_transaction_sidecars(state)
+    try:
+        _validate_regular(database_path, single_link=True)
+        _validate_directory(campaigns_path)
+    except (OSError, RestoreTransactionError):
+        raise RestoreTamperError("A published restore target is unavailable or unsafe.") from None
     database = _database_evidence(database_path)
     expected_database = _mapping(expected, "database")
     if _database_record(database) != expected_database:
         raise RestoreTamperError("The restored database failed verification.")
-    if Path(f"{database_path}-wal").exists() or Path(f"{database_path}-shm").exists():
-        raise RestoreTamperError("The restored database has stale sidecars.")
     campaign_files = tuple(
         CampaignFileEvidence(
             _string(item, "relative_path"),
@@ -698,10 +750,7 @@ def _verify_published(
         for item in _list(expected, "campaigns")
         if isinstance(item, dict)
     )
-    campaigns = _verify_campaign_tree(
-        Path(_string(targets, "campaigns")),
-        campaign_files,
-    )
+    campaigns = _verify_campaign_tree(campaigns_path, campaign_files)
     _verify_committed_bundle(database_path, campaign_files)
     return database, campaigns
 
@@ -722,19 +771,20 @@ def _verify_committed_bundle(
 
 def _validate_artifact_evidence(state: dict[str, object]) -> None:
     _validate_source_evidence(state)
+    _validate_transaction_sidecars(state)
     staging = _mapping(state, "staging")
     expected = _mapping(state, "expected")
     stage_db = Path(_string(staging, "database"))
     target_db = Path(_string(_mapping(state, "targets"), "database"))
-    if stage_db.exists():
+    if _artifact_present(stage_db):
         expected_db = _mapping(expected, "database")
         record = _safe_file_record(stage_db)
         if record["byte_count"] != expected_db["byte_count"] or record["sha256"] != expected_db["sha256"]:
             raise RestoreTamperError("The staged database no longer matches evidence.")
-    elif not target_db.exists():
+    elif not _artifact_present(target_db):
         raise RestoreTamperError("The staged or published database is missing.")
     stage_campaigns = Path(_string(staging, "campaigns"))
-    if stage_campaigns.exists():
+    if _artifact_present(stage_campaigns):
         expected_campaigns = _campaign_evidence_from_records(
             _list(expected, "campaigns")
         )
@@ -754,7 +804,9 @@ def _validate_source_evidence(state: dict[str, object]) -> None:
             raise RestoreTamperError("The pre-restore backup no longer matches evidence.")
 
 
-def _validate_retained_rollback_evidence(state: dict[str, object]) -> None:
+def _validate_retained_rollback_evidence(
+    state: dict[str, object], *, allow_partial_cleanup: bool = False,
+) -> tuple[Path, ...]:
     rollback = _mapping(state, "rollback")
     original = _mapping(state, "original")
     staging = _mapping(state, "staging")
@@ -762,7 +814,9 @@ def _validate_retained_rollback_evidence(state: dict[str, object]) -> None:
     old_database = Path(_string(rollback, "database"))
     old_campaigns = Path(_string(rollback, "campaigns"))
     database_records = _list(original, "database_bundle")
-    if old_database.exists():
+    retained: list[Path] = []
+    cleanup_started = _effective_phase(state) in ("cleanup_intent", "committed")
+    if _artifact_present(old_database):
         if len(database_records) != 1 or not isinstance(database_records[0], dict):
             raise RestoreTamperError("The database rollback evidence is invalid.")
         actual = _safe_file_record(old_database)
@@ -772,22 +826,27 @@ def _validate_retained_rollback_evidence(state: dict[str, object]) -> None:
             or actual["sha256"] != expected.get("sha256")
         ):
             raise RestoreTamperError("The database rollback evidence changed.")
+        retained.append(old_database)
     elif (
         bool(targets["database_existed"])
-        and not Path(_string(staging, "database")).exists()
-        and not _cleanup_was_started(state)
+        and not _artifact_present(Path(_string(staging, "database")))
+        and not cleanup_started
     ):
         if _rollback_retry_uses_active_originals(state):
             _validate_original_database_location(state, Path(_string(targets, "database")), old_database)
         else:
             raise RestoreTamperError("The database rollback evidence is missing.")
-    if old_campaigns.exists():
+    if _artifact_present(old_campaigns):
+        if not bool(targets["campaigns_existed"]):
+            raise RestoreTamperError("The campaign rollback directory was not present originally.")
         campaigns = _campaign_evidence_from_records(_list(original, "campaigns"))
-        _verify_campaign_tree(old_campaigns, campaigns.files)
+        # A stopped tree removal can leave a subset of the old campaign files.
+        _verify_campaign_tree(old_campaigns, campaigns.files, allow_missing=allow_partial_cleanup)
+        retained.append(old_campaigns)
     elif (
         bool(targets["campaigns_existed"])
-        and not Path(_string(staging, "campaigns")).exists()
-        and not _cleanup_was_started(state)
+        and not _artifact_present(Path(_string(staging, "campaigns")))
+        and not cleanup_started
     ):
         if _rollback_retry_uses_active_originals(state):
             _validate_original_campaign_location(
@@ -797,59 +856,132 @@ def _validate_retained_rollback_evidence(state: dict[str, object]) -> None:
             )
         else:
             raise RestoreTamperError("The campaign rollback evidence is missing.")
+    return tuple(retained)
 
 
-def _validate_recovery_removal_artifacts(state: dict[str, object]) -> None:
-    _validate_retained_rollback_evidence(state)
-    staging = _mapping(state, "staging")
-    expected = _mapping(state, "expected")
-    stage_database = Path(_string(staging, "database"))
-    if stage_database.exists():
-        record = _safe_file_record(stage_database)
-        expected_database = _mapping(expected, "database")
-        if (
-            record["byte_count"] != expected_database.get("byte_count")
-            or record["sha256"] != expected_database.get("sha256")
-        ):
-            raise RestoreTamperError("The staged database no longer matches evidence.")
-    stage_campaigns = Path(_string(staging, "campaigns"))
-    if stage_campaigns.exists():
-        campaigns = _campaign_evidence_from_records(_list(expected, "campaigns"))
-        _verify_campaign_tree(stage_campaigns, campaigns.files)
-
-
-def _rollback_evidence_available(state: dict[str, object]) -> bool:
+def _prepare_rollback(
+    state: dict[str, object], *, allow_partial_removal: bool = False,
+) -> _RollbackPlan:
     targets = _mapping(state, "targets")
+    staging = _mapping(state, "staging")
     rollback = _mapping(state, "rollback")
-    if bool(targets["database_existed"]) and not Path(
-        _string(rollback, "database")
-    ).exists():
-        database = Path(_string(targets, "database"))
-        original_records = _list(_mapping(state, "original"), "database_bundle")
-        if not original_records or not isinstance(original_records[0], dict):
-            return False
-        try:
-            active = _safe_file_record(database)
-        except RestoreTamperError:
-            return False
-        original = original_records[0]
-        if (
-            active["byte_count"] != original.get("byte_count")
-            or active["sha256"] != original.get("sha256")
-        ):
-            return False
-    if bool(targets["campaigns_existed"]) and not Path(
-        _string(rollback, "campaigns")
-    ).exists():
-        campaigns_path = Path(_string(targets, "campaigns"))
-        original_campaigns = _campaign_evidence_from_records(
-            _list(_mapping(state, "original"), "campaigns")
-        )
-        try:
-            _verify_campaign_tree(campaigns_path, original_campaigns.files)
-        except RestoreTransactionError:
-            return False
-    return True
+    expected = _mapping(state, "expected")
+    database = Path(_string(targets, "database"))
+    campaigns = Path(_string(targets, "campaigns"))
+    old_database = Path(_string(rollback, "database"))
+    old_campaigns = Path(_string(rollback, "campaigns"))
+    stage_database = Path(_string(staging, "database"))
+    stage_campaigns = Path(_string(staging, "campaigns"))
+    observed_paths = (campaigns, database, old_campaigns, old_database, stage_campaigns, stage_database)
+    present = frozenset(path for path in observed_paths if _artifact_present(path))
+    _validate_transaction_sidecars(state)
+
+    def original_path(active: Path, retained: Path) -> Path | None:
+        if retained in present:
+            return retained
+        return active if active in present else None
+
+    campaign_original = original_path(campaigns, old_campaigns) if (
+        old_campaigns in present or bool(targets["campaigns_existed"])
+    ) else None
+    database_original = original_path(database, old_database) if (
+        old_database in present or bool(targets["database_existed"])
+    ) else None
+
+    try:
+        _verify_original_campaigns(state, campaign_original)
+    except RestoreTamperError:
+        if _effective_phase(state) == "cleanup_intent" and old_campaigns not in present:
+            raise RestoreTransactionError(
+                "Rollback evidence was already cleaned; resume the restore instead."
+            ) from None
+        raise
+    try:
+        _verify_original_database(state, database, database_original)
+    except RestoreTamperError:
+        if _effective_phase(state) == "cleanup_intent" and old_database not in present:
+            raise RestoreTransactionError(
+                "Rollback evidence was already cleaned; resume the restore instead."
+            ) from None
+        raise
+
+    removable = tuple(
+        path for path in (campaigns, database, stage_campaigns, stage_database)
+        if path in present and path not in (campaign_original, database_original)
+    )
+    for path in removable:
+        if path in (campaigns, stage_campaigns):
+            evidence = _campaign_evidence_from_records(_list(expected, "campaigns"))
+            _verify_campaign_tree(path, evidence.files, allow_missing=allow_partial_removal)
+        else:
+            message = (
+                "The staged database no longer matches evidence."
+                if path == stage_database else "The published database no longer matches evidence."
+            )
+            _verify_database_file(path, _mapping(expected, "database"), message)
+
+    # An absence at the first probe cannot authorize acting on a path that reappears.
+    if frozenset(path for path in observed_paths if _artifact_present(path)) != present:
+        raise RestoreTamperError("The rollback artifact layout changed during verification.")
+    _validate_transaction_sidecars(state)
+
+    replacements = tuple(
+        (active, old) for active, old in ((campaigns, old_campaigns), (database, old_database))
+        if old in present
+    )
+    return _RollbackPlan(observed_paths, present, removable, replacements, allow_partial_removal)
+
+
+def _validate_transaction_sidecars(state: dict[str, object]) -> None:
+    sidecars = tuple(
+        Path(f"{_string(_mapping(state, group), 'database')}{suffix}")
+        for group in ("targets", "staging", "rollback")
+        for suffix in ("-wal", "-shm", "-journal")
+    )
+    message = "An unexpected SQLite sidecar blocks restore recovery."
+    if any(_artifact_present(path) for path in sidecars):
+        raise RestoreTamperError(message)
+
+    # All three database names are siblings. Confirm apparent absence against
+    # directory entries so an inconsistent lookup cannot authorize a mutation.
+    names = {os.path.normcase(path.name) for path in sidecars}
+    try:
+        with os.scandir(sidecars[0].parent) as entries:
+            present = any(os.path.normcase(entry.name) in names for entry in entries)
+    except OSError:
+        raise RestoreTamperError("The restore database directory could not be inspected.") from None
+    if present:
+        raise RestoreTamperError(message)
+
+
+def _verify_database_file(path: Path, record: dict[str, object], message: str) -> None:
+    actual = _safe_file_record(path)
+    if actual["byte_count"] != record.get("byte_count") or actual["sha256"] != record.get("sha256"):
+        raise RestoreTamperError(message)
+
+
+def _verify_original_database(state: dict[str, object], database: Path, original_path: Path | None) -> None:
+    existed = bool(_mapping(state, "targets")["database_existed"])
+    records = _list(_mapping(state, "original"), "database_bundle")
+    if not existed and not records and original_path is None:
+        return
+    if (
+        not existed or original_path is None or len(records) != 1
+        or not isinstance(records[0], dict) or Path(_string(records[0], "path")) != database
+    ):
+        raise RestoreTamperError("The original database rollback evidence is missing or invalid.")
+    _verify_database_file(original_path, records[0], "The original database rollback evidence changed.")
+
+
+def _verify_original_campaigns(state: dict[str, object], original_path: Path | None) -> None:
+    files = _campaign_evidence_from_records(_list(_mapping(state, "original"), "campaigns")).files
+    existed = bool(_mapping(state, "targets")["campaigns_existed"])
+    if original_path is not None:
+        if not existed:
+            raise RestoreTamperError("An unexpected campaign rollback directory appeared.")
+        _verify_campaign_tree(original_path, files)
+    elif existed or files:
+        raise RestoreTamperError("The original campaign rollback evidence is missing.")
 
 
 def _restore_artifact_paths(
@@ -886,8 +1018,14 @@ def _validate_recovery_state(state: dict[str, object], database: Path) -> None:
     transaction_id = str(state["transaction_id"])
     targets = _mapping(state, "targets")
     campaigns = Path(_string(targets, "campaigns"))
+    try:
+        _validate_path_chain(campaigns.parent, require_existing=True)
+    except RestoreTransactionError:
+        raise RestoreTamperError("The restore campaign path is unavailable or unsafe.") from None
     staging = _mapping(state, "staging")
     rollback = _mapping(state, "rollback")
+    if staging.keys() != {"database", "campaigns"} or rollback.keys() != {"database", "campaigns"}:
+        raise RestoreTamperError("The restore journal artifact paths are invalid.")
     expected_paths = _restore_artifact_paths(database, campaigns, transaction_id)
     actual_paths = {
         "stage_database": Path(_string(staging, "database")),
@@ -912,13 +1050,13 @@ def _validate_original_database_location(
     }
     for name, record in expected.items():
         active = database.parent / name
-        candidate = old if old.exists() else active
+        candidate = old if _artifact_present(old) else active
         actual = _safe_file_record(candidate)
         if actual["byte_count"] != record.get("byte_count") or actual["sha256"] != record.get("sha256"):
             raise RestoreTamperError("The original database rollback evidence changed.")
     expected_names = set(expected)
     for active in (database, Path(f"{database}-wal"), Path(f"{database}-shm")):
-        if active.exists() and active.name not in expected_names:
+        if _artifact_present(active) and active.name not in expected_names:
             raise RestoreTamperError("An unexpected database artifact appeared.")
 
 
@@ -930,10 +1068,13 @@ def _validate_original_campaign_location(
     original = _campaign_evidence_from_records(
         _list(_mapping(state, "original"), "campaigns")
     )
-    candidate = old if old.exists() else campaigns
-    if candidate.exists():
+    candidate = old if _artifact_present(old) else campaigns
+    existed = bool(_mapping(state, "targets")["campaigns_existed"])
+    if _artifact_present(candidate):
+        if not existed:
+            raise RestoreTamperError("An unexpected campaign rollback directory appeared.")
         _verify_campaign_tree(candidate, original.files)
-    elif original.file_count:
+    elif existed or original.file_count:
         raise RestoreTamperError("The original campaign rollback evidence is missing.")
 
 
@@ -947,14 +1088,14 @@ def _validate_restore_boundaries(
 ) -> None:
     _validate_path_chain(database.parent, require_existing=True)
     _validate_path_chain(campaigns.parent, require_existing=True)
-    if database.exists():
+    if _artifact_present(database):
         _validate_regular(database, single_link=True)
     elif any(os.path.lexists(Path(f"{database}{suffix}"))
              for suffix in ("-wal", "-shm", "-journal")):
         # Opening a new database at this name can discard an orphan sidecar.
         # Such a target is not proven empty and has no complete prebackup.
         raise RestoreTransactionError("An absent database has orphaned SQLite sidecars.")
-    if campaigns.exists():
+    if _artifact_present(campaigns):
         _validate_directory(campaigns)
         _scan_regular_tree(campaigns)
     paths = [archive, database, campaigns, journal]
@@ -989,7 +1130,7 @@ def _create_prebackup(
     limits: BackupArchiveLimits,
 ) -> BackupArchiveEvidence:
     created_at = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    return create_backup_archive_v2(
+    return write_backup_archive(
         db_path=database,
         campaigns_dir=campaigns,
         backup_root=backup_root,
@@ -1004,7 +1145,7 @@ def _verify_prebackup_matches_targets(
     *,
     database: Path,
     campaigns: Path,
-    staged_database: Path,
+    backup_digest: str,
     staged_campaign_files: tuple[CampaignFileEvidence, ...],
     snapshot_path: Path,
 ) -> None:
@@ -1013,13 +1154,12 @@ def _verify_prebackup_matches_targets(
             source_path=database,
             destination_path=snapshot_path,
         )
-        if _database_logical_sha256(snapshot.final_path) != _database_logical_sha256(
-            staged_database
-        ):
+        if _database_logical_sha256(snapshot.final_path) != backup_digest:
             raise RestoreTamperError(
                 "The active database changed after its mandatory prebackup."
             )
-        _verify_campaign_tree(campaigns, staged_campaign_files)
+        if staged_campaign_files or _artifact_present(campaigns):
+            _verify_campaign_tree(campaigns, staged_campaign_files)
     finally:
         _remove_path(snapshot_path)
 
@@ -1048,7 +1188,7 @@ def _hash_logical_value(digest, value: str) -> None:
 
 
 def _quiesce_database(database: Path) -> None:
-    if not database.exists():
+    if not _artifact_present(database):
         return
     try:
         with closing(sqlite3.connect(database, timeout=0)) as connection:
@@ -1063,27 +1203,28 @@ def _quiesce_database(database: Path) -> None:
         raise
     except sqlite3.Error:
         raise RestoreTransactionError("The active database is busy or invalid.") from None
-    if Path(f"{database}-wal").exists() or Path(f"{database}-shm").exists():
+    if any(_artifact_present(Path(f"{database}{suffix}")) for suffix in ("-wal", "-shm", "-journal")):
         raise RestoreTransactionError(
             "The active database retained SQLite sidecars after quiescing."
         )
 
 
 def _database_evidence(path: Path) -> DatabaseRestoreEvidence:
-    byte_count, digest = _hash_file(path)
-    uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
     try:
+        byte_count, digest = _hash_file(path)
+        uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
             integrity = tuple(str(row[0]) for row in connection.execute("PRAGMA integrity_check"))
             foreign_keys = tuple(tuple(row) for row in connection.execute("PRAGMA foreign_key_check"))
             inspection = inspect_migration_ledger(connection)
+            committed_authority_active = active(connection)
             row = None
             if inspection.applied_version:
                 row = connection.execute(
                     "SELECT name, checksum FROM schema_migrations WHERE version = ?",
                     (inspection.applied_version,),
                 ).fetchone()
-    except (sqlite3.Error, MigrationError):
+    except (OSError, sqlite3.Error, MigrationError, CommittedSourceConflict):
         raise RestoreTamperError("The restored database is invalid.") from None
     if integrity != ("ok",) or foreign_keys:
         raise RestoreTamperError("The restored database failed integrity checks.")
@@ -1095,7 +1236,7 @@ def _database_evidence(path: Path) -> DatabaseRestoreEvidence:
         applied_name=str(row[0]) if row else None,
         applied_checksum=str(row[1]) if row else None,
     )
-    return DatabaseRestoreEvidence(byte_count, digest, integrity, foreign_keys, migration)
+    return DatabaseRestoreEvidence(byte_count, digest, integrity, foreign_keys, migration, committed_authority_active)
 
 
 def _copy_campaign_tree(source: Path, destination: Path) -> None:
@@ -1108,12 +1249,14 @@ def _copy_campaign_tree(source: Path, destination: Path) -> None:
 def _verify_campaign_tree(
     root: Path,
     expected: tuple[CampaignFileEvidence, ...],
+    *,
+    allow_missing: bool = False,
 ) -> CampaignRestoreEvidence:
     try:
         actual = _scan_regular_tree(root)
     except RestoreTamperError:
         raise
-    except RestoreTransactionError:
+    except (OSError, RestoreTransactionError):
         raise RestoreTamperError(
             "Restored campaign file identities are unsafe."
         ) from None
@@ -1121,22 +1264,26 @@ def _verify_campaign_tree(
         CampaignFileEvidence(relative, size, digest)
         for relative, _, size, digest in actual
     )
-    if actual_evidence != expected:
+    if actual_evidence != expected and (
+        not allow_missing or not set(actual_evidence).issubset(expected)
+    ):
         raise RestoreTamperError("Restored campaign files do not match evidence.")
     return CampaignRestoreEvidence(
-        len(expected),
-        sum(item.byte_count for item in expected),
-        expected,
+        len(actual_evidence),
+        sum(item.byte_count for item in actual_evidence),
+        actual_evidence,
         True,
     )
 
 
 def _scan_regular_tree(root: Path) -> tuple[tuple[str, Path, int, str], ...]:
-    if not root.exists():
-        return ()
     _validate_directory(root)
+
+    def unreadable_directory(error: OSError) -> None:
+        raise RestoreTamperError("A restore campaign directory could not be read.") from error
+
     files: list[tuple[str, Path, int, str]] = []
-    for directory, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for directory, dirnames, filenames in os.walk(root, followlinks=False, onerror=unreadable_directory):
         directory_path = Path(directory)
         for name in dirnames:
             _validate_directory(directory_path / name)
@@ -1198,10 +1345,22 @@ def _evidence_record(evidence: BackupArchiveEvidence) -> dict[str, object]:
     }
 
 
-def _file_record(path: Path) -> dict[str, object]:
+def _file_record(path: Path, *, expected_size: int | None = None) -> dict[str, object]:
     resolved = _canonical_regular_file(path, require_single_link=True)
-    size, digest = _hash_file(resolved)
+    if expected_size is not None and resolved.stat(follow_symlinks=False).st_size != expected_size:
+        raise RestoreTamperError("The restore archive changed during validation.")
+    size, digest = _hash_file(resolved, maximum_bytes=expected_size)
     return {"path": str(resolved), "byte_count": size, "sha256": digest}
+
+
+def _artifact_present(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise RestoreTamperError("A restore artifact could not be inspected.") from None
+    return True
 
 
 def _safe_file_record(path: Path) -> dict[str, object]:
@@ -1211,12 +1370,19 @@ def _safe_file_record(path: Path) -> dict[str, object]:
         raise RestoreTamperError("A restore evidence file is unavailable.") from None
 
 
-def _hash_file(path: Path) -> tuple[int, str]:
+def _hash_file(path: Path, *, maximum_bytes: int | None = None) -> tuple[int, str]:
     digest = hashlib.sha256()
     total = 0
     with path.open("rb") as handle:
-        while chunk := handle.read(1024 * 1024):
+        read_size = 1024 * 1024
+        if maximum_bytes is not None:
+            read_size = min(read_size, maximum_bytes + 1)
+        while chunk := handle.read(read_size):
             total += len(chunk)
+            if maximum_bytes is not None:
+                if total > maximum_bytes:
+                    raise RestoreTamperError("The restore archive changed during validation.")
+                read_size = min(read_size, maximum_bytes - total + 1)
             digest.update(chunk)
     return total, digest.hexdigest()
 
@@ -1244,11 +1410,11 @@ def _write_journal(
 
 
 def _read_journal(journal: Path) -> dict[str, object]:
-    _validate_regular(journal, single_link=True)
     try:
+        _validate_regular(journal, single_link=True)
         raw = journal.read_bytes()
         value = json.loads(raw)
-    except (OSError, UnicodeError, json.JSONDecodeError):
+    except (OSError, RestoreTransactionError, UnicodeError, json.JSONDecodeError):
         raise RestoreTamperError("The restore journal is invalid.") from None
     if not isinstance(value, dict) or raw != canonical_json_bytes(value):
         raise RestoreTamperError("The restore journal encoding is invalid.")
@@ -1283,18 +1449,12 @@ def _mark_recovery_required(state: dict[str, object], journal: Path) -> None:
         pass
 
 
-def _cleanup_was_started(state: dict[str, object]) -> bool:
-    return state.get("phase") in ("cleanup_intent", "committed") or (
-        state.get("phase") == "recovery_required"
-        and state.get("recovery_from_phase") in ("cleanup_intent", "committed")
-    )
+def _effective_phase(state: dict[str, object]) -> str:
+    return _string(state, "recovery_from_phase" if state["phase"] == "recovery_required" else "phase")
 
 
 def _rollback_retry_uses_active_originals(state: dict[str, object]) -> bool:
-    return state.get("phase") == "rollback_intent" or (
-        state.get("phase") == "recovery_required"
-        and state.get("recovery_from_phase") in ("rollback_intent", "rolled_back")
-    )
+    return _effective_phase(state) in ("rollback_intent", "rolled_back")
 
 
 def _cleanup_prepared_paths(paths: list[Path]) -> None:
@@ -1308,23 +1468,13 @@ def _cleanup_prepared_paths(paths: list[Path]) -> None:
 
 
 def _cleanup_transaction_artifacts(state: dict[str, object]) -> None:
-    affected_parents: set[Path] = set()
-    for group in ("staging", "rollback"):
-        values = _mapping(state, group)
-        for value in values.values():
-            if isinstance(value, str):
-                _remove_path_and_track_parent(Path(value), affected_parents)
-    _sync_affected_parents(affected_parents)
-
-
-def _remove_path_and_track_parent(
-    path: Path,
-    affected_parents: set[Path],
-) -> None:
-    affected_parents.add(path.parent)
-    if not os.path.lexists(path):
-        return
-    _remove_path(path)
+    verified_paths = _validate_cleanup_artifacts(state, committed=False)
+    _validate_transaction_sidecars(state)
+    for path in verified_paths:
+        _remove_path(path)
+    # Sync both parents even if an interrupted attempt already removed a path.
+    rollback = _mapping(state, "rollback")
+    _sync_affected_parents({Path(_string(rollback, key)).parent for key in ("database", "campaigns")})
 
 
 def _sync_affected_parents(parents: set[Path]) -> None:
@@ -1332,7 +1482,8 @@ def _sync_affected_parents(parents: set[Path]) -> None:
         _sync_directory(parent)
 
 
-def _remove_journal(journal: Path) -> None:
+def _remove_journal(journal: Path, state: dict[str, object]) -> None:
+    _validate_transaction_sidecars(state)
     _remove_path(journal)
     _sync_directory(journal.parent)
 

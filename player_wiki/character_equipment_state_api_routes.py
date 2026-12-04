@@ -27,17 +27,13 @@ def register_character_equipment_state_api_route(
         return dependencies.run_character_definition_mutation(
             campaign_slug,
             character_slug,
-            lambda record, payload, user_id: dependencies.build_shared_equipment_state_update_result(
+            lambda record, values, user_id: dependencies.build_shared_equipment_state_update_result(
                 campaign_slug,
                 record,
                 item_id,
                 item_catalog=dependencies.build_character_item_catalog(campaign_slug),
                 systems_service=current_app.extensions["systems_service"],
-                values={
-                    "is_equipped": payload.get("is_equipped", False),
-                    "is_attuned": payload.get("is_attuned", False),
-                    "weapon_wield_mode": payload.get("weapon_wield_mode"),
-                },
+                values=values,
             ),
             equipment_activation=True,
             equipment_item_id=item_id,

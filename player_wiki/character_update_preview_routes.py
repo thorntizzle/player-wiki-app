@@ -2,16 +2,38 @@ from __future__ import annotations
 
 from .character_ability_inputs import AbilityInputRecoveryRequired, require_resolved_ability_inputs
 from .character_equipment_activation import ActivationPrerequisiteError
+from .character_state_service import CharacterStateConflictError
 
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from re import fullmatch, sub
-from typing import Any, Callable, Mapping, Sequence
+import sys
+from types import ModuleType
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from flask import abort, current_app, redirect, render_template, request, url_for
 
 from .auth import campaign_scope_access_required
+from . import character_builder as _guided_builder
+from . import character_builder_catalogs as _guided_builder_catalogs
+from . import character_builder_static_bundle as _guided_static_bundle
+from . import character_mechanics_projection as _guided_projection
+from . import character_read_catalogs as _guided_read_catalogs
+from . import character_read_foundation as _guided_read_foundation
+from . import character_source_authority as _guided_authority
+from . import character_source_repair as _guided_source_repair
+from . import systems_service as _guided_systems
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from .character_builder import (
+    normalize_definition_with_prepared_native_foundation,
+    prepare_native_derivation_foundation,
+)
+from .character_builder_catalogs import (
+    _build_authoring_equipment_catalog,
+    _build_scoped_spell_catalog,
+    _sort_entries_for_builder,
+)
 from .csrf import CSRF_FIELD_NAME
 from .character_update_adapters import (
     CampaignEquipmentAddIntent,
@@ -22,6 +44,7 @@ from .character_update_adapters import (
     historical_numeric_delta_paths,
     _safe_relink_definition_change,
     _attack_identity,
+    prepare_character_update_adapters,
 )
 from .character_update_apply import (
     CharacterUpdateApplyClassification,
@@ -39,6 +62,7 @@ from .character_update_planner import (
     SourceIdentity,
     SourceKind,
     StateImpact,
+    plan_character_update,
 )
 
 
@@ -46,6 +70,7 @@ MAX_OPERATIONS = 128
 MAX_SOURCE_IDENTITY_LENGTH = 512
 MAX_FORM_CHOICE_LENGTH = 1600
 MAX_QUANTITY = 999
+_UNTITLED_SOURCE_LABEL = "Untitled source"
 
 _INTENT_REVIEW = "review"
 _INTENT_BACK = "back"
@@ -192,6 +217,7 @@ class CharacterUpdatePreviewRouteDependencies:
     load_character_apply_context: Callable[..., tuple[object, object] | None]
     character_update_apply_engine: CharacterUpdateApplyEngine
     prepare_campaign_systems_entry_access: Callable[..., Callable[[str], bool]] | None = None
+    ordinary_review_authority_provider: Callable[..., object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,7 +327,7 @@ def _new_choice(
     return _UpdateChoice(
         value=value,
         kind=kind,
-        label=label or "Untitled source",
+        label=label or _UNTITLED_SOURCE_LABEL,
         source_kind=source_kind,
         source_value=source_value,
         target_id=target_id,
@@ -309,12 +335,68 @@ def _new_choice(
     )
 
 
+def _unlinked_equipment_targets(record: object) -> list[tuple[str, str]]:
+    state = dict(getattr(getattr(record, "state_record", None), "state", {}) or {})
+    inventory_counts = Counter(
+        str(row.get("catalog_ref") or row.get("id") or "").strip()
+        for row in list(state.get("inventory") or []) if isinstance(row, Mapping)
+    )
+
+    targets = []
+    definition = getattr(record, "definition", None)
+    for raw_equipment in list(getattr(definition, "equipment_catalog", None) or []):
+        equipment = dict(raw_equipment) if isinstance(raw_equipment, Mapping) else {}
+        equipment_id = str(equipment.get("id") or "").strip()
+        equipment_name = str(equipment.get("name") or "").strip()
+        if (
+            not equipment_id
+            or len(equipment_id) > MAX_SOURCE_IDENTITY_LENGTH
+            or not equipment_name
+            or equipment.get("page_ref")
+            or equipment.get("systems_ref")
+            or inventory_counts[equipment_id] != 1
+        ):
+            continue
+        targets.append((equipment_id, equipment_name))
+    return targets
+
+
+def _submitted_add_targets(
+    submitted_choices: frozenset[str],
+    source_kind: SourceKind,
+    sources: Iterable[str],
+) -> dict[str, str]:
+    """Match add identities before qualifying their source choices."""
+    if source_kind is SourceKind.CAMPAIGN_PAGE:
+        add_kinds = (
+            (OperationKind.CAMPAIGN_FEATURE_GRANT, "campaign-feature"),
+            (OperationKind.CAMPAIGN_EQUIPMENT_ADD, "campaign-item"),
+        )
+    else:
+        add_kinds = ((OperationKind.SYSTEMS_ITEM_ADD, "systems-item"),)
+    matched = {}
+    for source in sources:
+        if not source:
+            continue
+        for kind, prefix in add_kinds:
+            target = _stable_target_id(prefix, source)
+            if target:
+                choice = _choice_value(kind, source_kind, source, target)
+                if choice in submitted_choices:
+                    matched[choice] = target
+    return matched
+
+
 def _build_source_foundation(
     dependencies: CharacterUpdatePreviewRouteDependencies,
     campaign_slug: str,
     campaign: object,
     record: object,
+    *,
+    operations: Sequence[Mapping[str, Any]] | None = None,
+    submitted_choices: frozenset[str] | None = None,
 ) -> _SourceFoundation:
+    equipment_targets = _unlinked_equipment_targets(record)
     prepare_access = dependencies.prepare_campaign_systems_entry_access
     can_access_entry = (
         prepare_access(campaign_slug, campaign) if prepare_access is not None
@@ -327,13 +409,76 @@ def _build_source_foundation(
         dependencies.list_visible_character_page_records(campaign_slug, campaign)
     )
     systems_service = dependencies.get_systems_service()
-    systems_entries = tuple(
-        dependencies.list_enabled_systems_items(systems_service, campaign_slug)
-    )
+    candidate_pages = page_records
+    if operations is None and submitted_choices is None:
+        systems_entries = dependencies.list_enabled_systems_items(systems_service, campaign_slug)
+    else:
+        add_targets = {
+            str(operation["target_id"]) for operation in operations or ()
+            if operation["kind"] != OperationKind.EQUIPMENT_SAFE_RELINK.value
+        }
+        if submitted_choices is None:
+            relink_ids = {
+                str(operation["target_id"]) for operation in operations or ()
+                if operation["kind"] == OperationKind.EQUIPMENT_SAFE_RELINK.value
+            }
+            equipment_targets = [(target, name) for target, name in equipment_targets if target in relink_ids]
+            matched_adds = {}
+        else:
+            matched_adds = _submitted_add_targets(
+                submitted_choices, SourceKind.CAMPAIGN_PAGE,
+                (_page_ref(page) for page in page_records if _page_title(page)),
+            )
+            add_targets.update(matched_adds.values())
+
+        systems_entries = []
+        if (submitted_choices is not None or equipment_targets
+                or any(target.startswith("systems-item-") for target in add_targets)):
+            def select_entry_ids(identities: list[tuple[int, str, str]]) -> set[int]:
+                items = [
+                    (entry_id, _stable_target_id("systems-item", key.strip()), title.strip() or _UNTITLED_SOURCE_LABEL)
+                    for entry_id, key, title in identities
+                ]
+                if submitted_choices is not None:
+                    matched_adds.update(_submitted_add_targets(
+                        submitted_choices, SourceKind.SYSTEMS_ENTRY, (key.strip() for _, key, _ in identities),
+                    ))
+                    add_targets.update(matched_adds.values())
+                # An unresolved opaque value can be a relink. Materialize
+                # exact-title contenders and check eligibility before forming
+                # a relink value. Duplicate titles never require a Cartesian
+                # search over candidate items and retained equipment.
+                relink_names = (
+                    {name for _, name in equipment_targets}
+                    if submitted_choices is None or submitted_choices.difference(matched_adds)
+                    else set()
+                )
+                targets = add_targets | {target for _, target, title in items if title in relink_names}
+                return {entry_id for entry_id, target, _ in items if target in targets}
+
+            systems_entries = _sort_entries_for_builder(
+                systems_service.select_enabled_entries_for_campaign(
+                    campaign_slug, entry_type="item", select_entry_ids=select_entry_ids,
+                )
+            )
+        if submitted_choices is not None and not submitted_choices.difference(matched_adds):
+            equipment_targets = []
+        relink_names = {name for _, name in equipment_targets}
+        # Relink candidates also compete with other add sources that normalize
+        # to the same target, including an eligible row with a different title.
+        page_item_targets = add_targets | {
+            _stable_target_id("campaign-item", _page_ref(page))
+            for page in page_records if _page_title(page) in relink_names
+        }
+        candidate_pages = tuple(
+            page for page in page_records
+            if _stable_target_id("campaign-feature", _page_ref(page)) in add_targets
+            or _stable_target_id("campaign-item", _page_ref(page)) in page_item_targets
+        )
 
     feature_choices: list[_UpdateChoice] = []
     campaign_item_choices: list[_UpdateChoice] = []
-    for page_record in page_records:
+    for page_record in candidate_pages:
         page_ref = _page_ref(page_record)
         title = _page_title(page_record)
         if not page_ref or not title:
@@ -426,37 +571,12 @@ def _build_source_foundation(
     ]
 
     relink_choices: list[_UpdateChoice] = []
-    state = dict(getattr(getattr(record, "state_record", None), "state", {}) or {})
-    inventory_rows = [
-        dict(row)
-        for row in list(state.get("inventory") or [])
-        if isinstance(row, Mapping)
-    ]
-    inventory_by_id: dict[str, list[dict[str, Any]]] = {}
-    for row in inventory_rows:
-        row_id = str(row.get("catalog_ref") or row.get("id") or "").strip()
-        if row_id:
-            inventory_by_id.setdefault(row_id, []).append(row)
-
-    definition = getattr(record, "definition", None)
-    for raw_equipment in list(getattr(definition, "equipment_catalog", None) or []):
-        equipment = dict(raw_equipment) if isinstance(raw_equipment, Mapping) else {}
-        equipment_id = str(equipment.get("id") or "").strip()
-        equipment_name = str(equipment.get("name") or "").strip()
-        if (
-            not equipment_id
-            or len(equipment_id) > MAX_SOURCE_IDENTITY_LENGTH
-            or not equipment_name
-            or equipment.get("page_ref")
-            or equipment.get("systems_ref")
-            or len(inventory_by_id.get(equipment_id, ())) != 1
-        ):
-            continue
-        matching_sources = [
-            choice
-            for choice in campaign_item_choices + systems_item_choices
-            if choice.label == equipment_name
-        ]
+    items_by_title: dict[str, list[_UpdateChoice]] = defaultdict(list)
+    if equipment_targets:
+        for choice in campaign_item_choices + systems_item_choices:
+            items_by_title[choice.label].append(choice)
+    for equipment_id, equipment_name in equipment_targets:
+        matching_sources = items_by_title.get(equipment_name, ())
         if len(matching_sources) != 1:
             continue
         source_choice = matching_sources[0]
@@ -762,9 +882,18 @@ def _rows_for_normalized_operations(
     return rows
 
 
-def _source_digest(foundation: _SourceFoundation, authority_snapshot_digest: str) -> str:
+def _source_digest(
+    foundation: _SourceFoundation,
+    selected_choices: Sequence[_UpdateChoice],
+    authority_snapshot_digest: str,
+    *,
+    scoped_config_revision: int | None = None,
+) -> str:
+    selected_sources = {(choice.source_kind, choice.source_value) for choice in selected_choices}
     page_rows = []
     for record in foundation.campaign_page_records:
+        if (SourceKind.CAMPAIGN_PAGE, _page_ref(record)) not in selected_sources:
+            continue
         page = getattr(record, "page", None)
         page_rows.append(
             {
@@ -783,6 +912,8 @@ def _source_digest(foundation: _SourceFoundation, authority_snapshot_digest: str
         )
     systems_rows = []
     for entry in foundation.systems_entries:
+        if (SourceKind.SYSTEMS_ENTRY, _entry_key(entry)) not in selected_sources:
+            continue
         updated_at = getattr(entry, "updated_at", None)
         systems_rows.append(
             {
@@ -801,14 +932,19 @@ def _source_digest(foundation: _SourceFoundation, authority_snapshot_digest: str
                 ),
             }
         )
-    return canonical_digest({
-        "pages": page_rows,
-        "systems": systems_rows,
+    basis = {
+        "basis": "ordinary-guided-selection-v1",
         "authority_snapshot": authority_snapshot_digest,
+    } if scoped_config_revision is None else {
+        "basis": "ordinary-guided-selection-v2",
+        "config_revision": scoped_config_revision,
+    }
+    return canonical_digest({
+        **basis, "pages": page_rows, "systems": sorted(systems_rows, key=canonical_digest),
     })
 
 
-def _policy_digest(foundation: _SourceFoundation) -> str:
+def _policy_digest(selected_choices: Sequence[_UpdateChoice]) -> str:
     return canonical_digest(
         [
             {
@@ -818,9 +954,80 @@ def _policy_digest(foundation: _SourceFoundation) -> str:
                 "target_id": choice.target_id,
                 "quantity_supported": choice.quantity_supported,
             }
-            for choice in foundation.choices
+            for choice in selected_choices
         ]
     )
+
+
+_GUIDED_REVIEW_MODULES = sys.modules
+_GUIDED_REVIEW_PROJECTION = tuple(
+    (module, module.__name__, tuple((name, _capture_function_recipe(vars(module).get(name))) for name in names))
+    for module, names in (
+        (_guided_builder, ("prepare_native_derivation_foundation", "normalize_definition_with_prepared_native_foundation",
+                           "_effective_item_catalog_for_definition", "_build_common_builder_static_bundle")),
+        (_guided_builder_catalogs, ("_build_authoring_equipment_catalog", "_build_scoped_spell_catalog")),
+        (_guided_static_bundle, ("_build_builder_bundle_contents",)),
+        (_guided_projection, ("build_character_numeric_projection", "build_effective_character_values")),
+        (_guided_read_catalogs, ("read_catalog_source", "_ordinary_provider_policy")),
+        (_guided_read_foundation, ("normalize_read_facade", "build_read_item_catalog", "build_read_spell_catalog")),
+        (_guided_authority, ("_eligible_page_records", "_page_feature_resource_inputs")),
+        (_guided_systems, ("ordinary_reconstruction_systems_service",)),
+    )
+)
+_GUIDED_SYSTEMS_POLICY = vars(_guided_systems).get("ordinary_reconstruction_systems_service")
+_GUIDED_AUTHORITY_TYPE = vars(_guided_authority).get("SourceAuthority")
+_GUIDED_ELIGIBLE_PAGES = vars(_guided_authority).get("_eligible_page_records")
+_GUIDED_PAGE_RESOURCE_INPUTS = vars(_guided_authority).get("_page_feature_resource_inputs")
+_GUIDED_PAGE_MARKER_ISSUER = _capture_function_recipe(_guided_source_repair.page_feature_authorization_record)
+
+
+def _qualified_guided_comparison(dependencies, service, provider, baseline, proposed, *, marker_issuer=None):
+    # Only inspect the actual stock providers here. Eligibility should not
+    # perform a second lookup through a configured runtime callback.
+    return (type(dependencies) is CharacterUpdatePreviewRouteDependencies
+            and provider is dependencies.ordinary_review_authority_provider
+            and type(baseline) is _GUIDED_AUTHORITY_TYPE and type(proposed) is _GUIDED_AUTHORITY_TYPE
+            and dependencies.prepare_native_derivation_foundation is prepare_native_derivation_foundation
+            and dependencies.normalize_definition_with_prepared_native_foundation
+                is normalize_definition_with_prepared_native_foundation
+            and dependencies.prepare_character_update_adapters is prepare_character_update_adapters
+            and dependencies.plan_character_update is plan_character_update
+            and sys.modules is _GUIDED_REVIEW_MODULES
+            and all(type(module) is ModuleType and _GUIDED_REVIEW_MODULES.get(module_name) is module
+                    and all(_function_recipe_matches(recipe, vars(module).get(name)) for name, recipe in methods)
+                    for module, module_name, methods in _GUIDED_REVIEW_PROJECTION)
+            and _GUIDED_SYSTEMS_POLICY(service)
+            and (marker_issuer is None or _function_recipe_matches(_GUIDED_PAGE_MARKER_ISSUER, marker_issuer)))
+
+
+def _scoped_native_digest(plan, baseline, proposed, page_markers, *, candidate, page_records):
+    """Compare the actual proposal and the stable inputs to newly issued markers."""
+    page_inputs = _GUIDED_PAGE_RESOURCE_INPUTS(
+        candidate, pages=_GUIDED_ELIGIBLE_PAGES(page_records), feature_statuses=proposed.statuses,
+    )
+    derived = plan.derived_character
+    if page_markers:
+        definition = dict(derived["definition"])
+        source = dict(definition["source"])
+        markers = list(source["source_authorizations"])
+        for marker in page_markers:
+            target = marker["target_id"]
+            if markers.count(marker) != 1 or target not in page_inputs:
+                raise ValueError("Reviewed page resource proof is unavailable.")
+            comparison = {key: value for key, value in marker.items()
+                          if key not in {"action_id", "operation_digest", "source_basis_digest", "source_snapshot_digest"}}
+            markers[markers.index(marker)] = comparison
+        source["source_authorizations"] = markers
+        definition["source"] = source
+        derived = {**derived, "definition": definition}
+    return canonical_digest({
+        "basis": "ordinary-guided-qualified-proposal-v2",
+        "candidate_definition": plan.candidate_definition,
+        "derived_character": derived,
+        "page_resource_inputs": page_inputs,
+        "baseline_qualification": baseline.guided_review_identity(),
+        "candidate_qualification": proposed.guided_review_identity(page_markers),
+    })
 
 
 def _prepare_recompute(
@@ -835,6 +1042,7 @@ def _prepare_recompute(
     choice_index = {choice.value: choice for choice in foundation.choices}
     intents = _intents_for_rows(rows, choice_index)
     operations = _normalized_operations(rows, choice_index)
+    selected_choices = tuple(choice_index[str(row["choice"])] for row in rows)
     source_decisions = {
         (choice.source_kind, choice.source_value): SourceAccessDecision()
         for choice in foundation.choices
@@ -850,14 +1058,21 @@ def _prepare_recompute(
             SourceAccessDecision(False, False, False),
         )
 
+    page_records = list(foundation.campaign_page_records)
+
+    def equipment_catalog(projected, *, campaign_page_records, **_unused):
+        return _build_authoring_equipment_catalog(projected, foundation.systems_service, campaign_page_records)
+
     native_foundation = dependencies.prepare_native_derivation_foundation(
-        getattr(record, "definition"),
+        record.definition,
+        item_catalog={},
+        spell_catalog=_build_scoped_spell_catalog(foundation.systems_service, campaign_slug),
         systems_service=foundation.systems_service,
-        campaign_page_records=list(foundation.campaign_page_records),
+        campaign_page_records=page_records,
     )
 
     from .character_source_authority import (
-        build_reconciled_source_authority, numeric_target_values,
+        build_reconciled_source_authority, numeric_target_values, source_authority_snapshot_digest,
     )
     from .committed_publication import active
     from .character_source_repair import (
@@ -882,13 +1097,16 @@ def _prepare_recompute(
     pending_markers: list[dict[str, Any]] = []
 
     def source_authority(definition: object, state_payload: Mapping[str, Any]):
+        pending_options = ({"pending_page_feature_actions": tuple(pending_numeric_actions)}
+                           if pending_numeric_actions else {})
         return build_reconciled_source_authority(
             definition=definition, state=dict(state_payload),
             state_revision=authority_revision,
             systems_service=foundation.systems_service,
             campaign_page_records=list(foundation.authority_page_records),
             verified_manual_actions=manual_actions,
-            verified_numeric_actions=(*numeric_actions, *pending_numeric_actions),
+            verified_numeric_actions=numeric_actions,
+            **pending_options,
         )
 
     baseline_authority = source_authority(record.definition, state) if activated else None
@@ -910,24 +1128,32 @@ def _prepare_recompute(
         {key: value for key, value in raw_numeric.items() if unverified_target(key)}
         if activated else {}
     )
+    def normalize_for_publication(definition, authority):
+        normalized = dependencies.normalize_definition_with_prepared_native_foundation(
+            definition, native_foundation, source_authority=authority,
+            mode="authoring" if activated else "historical",
+            authoring_equipment_catalog=equipment_catalog,
+        )
+        if activated:
+            # These values are recalculated from current authority on reads.
+            # Preserve a retained value, but never publish the new projection.
+            for field in ("native_choice_ledger", "native_grant_projection", "native_grant_diagnostics"):
+                if field in definition.spellcasting:
+                    normalized.spellcasting[field] = deepcopy(definition.spellcasting[field])
+                else:
+                    normalized.spellcasting.pop(field, None)
+        return normalized
+
     # A relink cannot hide an unknown input by removing its old floor.
-    baseline = dependencies.normalize_definition_with_prepared_native_foundation(
-        record.definition, native_foundation,
-        source_authority=baseline_authority,
-        mode="effective" if activated else "historical",
-    )
+    baseline = normalize_for_publication(record.definition, baseline_authority)
     require_resolved_ability_inputs(baseline)
 
     def normalize_definition(payload: Mapping[str, Any]) -> Mapping[str, Any]:
         pending_numeric_actions.clear()
         pending_markers.clear()
         definition = dependencies.character_definition_from_dict(dict(payload))
-        normalized = dependencies.normalize_definition_with_prepared_native_foundation(
-            definition,
-            native_foundation,
-            source_authority=(source_authority(definition, authority_state)
-                              if activated else None),
-            mode="effective" if activated else "historical",
+        normalized = normalize_for_publication(
+            definition, source_authority(definition, authority_state) if activated else None,
         )
         require_resolved_ability_inputs(normalized)
         if activated:
@@ -1195,12 +1421,8 @@ def _prepare_recompute(
             raise ValueError("Character update readback projection returned warnings.")
         return tuple(projection.rows)
 
-    native_digest = canonical_digest(
-        {
-            "candidate_definition": getattr(plan, "candidate_definition", None),
-            "derived_character": getattr(plan, "derived_character", None),
-        }
-    )
+    scoped_config_revision = None
+    native_digest = None
     reviewed_authority = None
     def refresh_review_basis() -> tuple[str, str]:
         context = dependencies.load_character_apply_context(
@@ -1210,18 +1432,27 @@ def _prepare_recompute(
             raise ValueError("Reviewed Character source is unavailable.")
         current_campaign, _ = context
         current_foundation = _build_source_foundation(
-            dependencies, campaign_slug, current_campaign, record,
+            dependencies, campaign_slug, current_campaign, record, operations=operations,
         )
-        current_authority = build_reconciled_source_authority(
-            definition=record.definition, state=state, state_revision=revision,
-            systems_service=current_foundation.systems_service,
-            campaign_page_records=list(current_foundation.authority_page_records),
-            verified_manual_actions=load_verified_manual_actions(campaign_slug, character_slug),
-            verified_numeric_actions=load_verified_numeric_actions(campaign_slug, character_slug),
+        try:
+            current_rows = _rows_for_normalized_operations(operations, current_foundation.choices)
+        except CharacterUpdateStaleError as exc:
+            raise CharacterStateConflictError("Reviewed Character policy changed before publication.") from exc
+        current_choices = {choice.value: choice for choice in current_foundation.choices}
+        current_selection = tuple(current_choices[row["choice"]] for row in current_rows)
+        # The publisher still compares the full current authority within Apply.
+        snapshot_digest = source_authority_snapshot_digest(
+            campaign_slug, current_foundation.systems_service,
+            list(current_foundation.authority_page_records),
         )
+        if scoped_config_revision is not None and (
+                snapshot_digest != baseline_authority.source_snapshot_digest
+                or config(campaign_slug)[0]["revision"] != scoped_config_revision):
+            raise CharacterStateConflictError("Reviewed Character source changed during Apply.")
         return (
-            _source_digest(current_foundation, current_authority.source_snapshot_digest),
-            _policy_digest(current_foundation),
+            _source_digest(current_foundation, current_selection, snapshot_digest,
+                           scoped_config_revision=scoped_config_revision),
+            _policy_digest(current_selection),
         )
     if activated and isinstance(getattr(plan, "candidate_definition", None), Mapping):
         derived = getattr(plan, "derived_character", None)
@@ -1236,7 +1467,11 @@ def _prepare_recompute(
         provider = coordinator.numeric_authority_provider
         if not callable(provider):
             raise ValueError("Reviewed Character source authority is unavailable.")
-        reviewed_authority = provider(record, candidate_definition)
+        prospective_state = (derived.get("state")
+                             if StateImpact(plan.state_impact) is StateImpact.RECONCILE_REQUIRED else state)
+        if not isinstance(prospective_state, Mapping):
+            raise ValueError("Reviewed Character state is unavailable.")
+        reviewed_authority = provider(record, candidate_definition, dict(prospective_state))
         if pending_markers:
             from .character_source_authority import with_pending_page_feature_witnesses
             reviewed_authority = with_pending_page_feature_witnesses(
@@ -1248,14 +1483,28 @@ def _prepare_recompute(
             raise ValueError("Character source changed during update review.")
         if config(campaign_slug)[0]["revision"] != reviewed_config_revision:
             raise ValueError("Character source changed during update review.")
+        if _qualified_guided_comparison(dependencies, foundation.systems_service,
+                                        provider, baseline_authority, reviewed_authority,
+                                        marker_issuer=page_feature_authorization_record if pending_markers else None):
+            scoped_config_revision = reviewed_config_revision
+            native_digest = _scoped_native_digest(
+                plan, baseline_authority, reviewed_authority, tuple(pending_markers),
+                candidate=candidate_definition, page_records=foundation.authority_page_records,
+            )
+    if native_digest is None:
+        native_digest = canonical_digest({
+            "candidate_definition": getattr(plan, "candidate_definition", None),
+            "derived_character": getattr(plan, "derived_character", None),
+        })
     return CharacterUpdateRecompute(
         record=record,
         plan=plan,
         operations=operations,
         source_digest=_source_digest(
-            foundation, baseline_authority.source_snapshot_digest if activated else "closed"
+            foundation, selected_choices, baseline_authority.source_snapshot_digest if activated else "closed",
+            scoped_config_revision=scoped_config_revision,
         ),
-        policy_digest=_policy_digest(foundation),
+        policy_digest=_policy_digest(selected_choices),
         native_digest=native_digest,
         readback_semantic_rows=readback_semantic_rows,
         reviewed_authority=reviewed_authority,
@@ -1561,6 +1810,7 @@ def register_character_update_preview_route(
                     campaign_slug,
                     campaign,
                     record,
+                    operations=operations,
                 )
                 rows = _rows_for_normalized_operations(
                     operations,
@@ -1636,13 +1886,16 @@ def register_character_update_preview_route(
             errors = {}
             first_error = None
 
-        foundation = _build_source_foundation(
-            dependencies,
-            campaign_slug,
-            campaign,
-            record,
+        def load_foundation(submitted_choices: frozenset[str] | None = None) -> _SourceFoundation:
+            return _build_source_foundation(
+                dependencies, campaign_slug, campaign, record, submitted_choices=submitted_choices,
+            )
+
+        submitted_choices = (
+            frozenset(row["choice"] for row in rows)
+            if require_complete and not errors else None
         )
-        choice_index = {choice.value: choice for choice in foundation.choices}
+        foundation = load_foundation(submitted_choices)
         if request.method == "GET":
             return _render_page(
                 campaign=campaign,
@@ -1653,13 +1906,18 @@ def register_character_update_preview_route(
                 preview_only=preview_only,
             )
 
-        rows, errors, first_error = _validate_row_choices(
-            rows,
-            choice_index,
-            errors,
-            first_error,
-            require_complete=require_complete,
-        )
+        original_rows, original_errors, original_first_error = rows, errors, first_error
+
+        def validate_choices(candidate: _SourceFoundation):
+            return _validate_row_choices(
+                original_rows, {choice.value: choice for choice in candidate.choices},
+                original_errors, original_first_error, require_complete=require_complete,
+            )
+
+        rows, errors, first_error = validate_choices(foundation)
+        if submitted_choices is not None and errors:
+            foundation = load_foundation()
+            rows, errors, first_error = validate_choices(foundation)
         if errors:
             return _render_page(
                 campaign=campaign,
@@ -1722,6 +1980,8 @@ def register_character_update_preview_route(
                 review["apply_available"] = False
             status_code = 200
         except (AbilityInputRecoveryRequired, ActivationPrerequisiteError) as exc:
+            if submitted_choices is not None:
+                foundation = load_foundation()
             return _render_page(
                 campaign=campaign, record=record, choices=foundation.choices,
                 operation_count=operation_count, rows=rows,

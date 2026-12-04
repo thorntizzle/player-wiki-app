@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 
-from .systems_feature_values import source_digest
+from .systems_feature_values import matches_pinned_class_table, source_digest
 
 
 FIELD = "feature_capacity"
@@ -99,11 +99,8 @@ def current_capacity(entry, owner, level, *, ability_scores=None):
     table = tables.get(TABLE_ID) if type(tables) is dict else None
     raw = sources.get(TABLE_ID) if type(sources) is dict else None
     rows = normalize_table(raw)
-    import re
-    if (type(table) is not dict or set(table) != {"version", "owner", "source_path", "source_sha256", "rows"}
-            or type(table.get("version")) is not int or table["version"] != 1 or table.get("owner") != ARTIFICER
-            or table.get("source_sha256") != TABLE_DIGEST or type(table.get("source_path")) is not str
-            or re.fullmatch(r"classTableGroups\.\d+", table["source_path"]) is None
+    if (not matches_pinned_class_table(table, version=1, owner=ARTIFICER, source_sha256=TABLE_DIGEST)
+            or type(table["source_path"]) is not str
             or source_digest(table.get("rows")) != source_digest(rows)):
         raise ValueError("Current class capacity table needs source import or repair.")
     return rows[level - 1]["maximum"]

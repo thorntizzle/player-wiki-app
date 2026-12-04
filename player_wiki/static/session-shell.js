@@ -178,6 +178,16 @@
       return { template, root };
     };
 
+    const restConfirmationFromUrl = (url) => {
+      const rest = String(url.searchParams.get("confirm_rest") || "").trim().toLowerCase();
+      return ["short", "long"].includes(rest) ? rest : "";
+    };
+
+    const setRestConfirmation = (url, confirmRest) => {
+      if (confirmRest) url.searchParams.set("confirm_rest", confirmRest);
+      else url.searchParams.delete("confirm_rest");
+    };
+
     const canonicalUrlFromCharacterFragment = (parsed, fallbackValue = "") => {
       if (!parsed || !(parsed.root instanceof HTMLElement)) {
         return "";
@@ -214,6 +224,7 @@
             continue;
           }
           url.searchParams.delete("fragment");
+          setRestConfirmation(url, identity?.confirmRest);
           return `${url.pathname}${url.search}${url.hash}`;
         } catch (_error) {
           // Try the next server-rendered canonical candidate.
@@ -229,6 +240,7 @@
       const identity = {
         character: String(root.dataset.sessionCharacterCharacter || ""),
         page: String(root.dataset.sessionCharacterPage || ""),
+        confirmRest: root.dataset.sessionCharacterConfirmRest || "",
         revision: String(root.dataset.sessionCharacterRevision || ""),
         activeSession: String(root.dataset.sessionCharacterActiveSession || ""),
         projection: String(root.dataset.sessionCharacterProjection || ""),
@@ -267,6 +279,7 @@
         ? [
           identity.character,
           identity.page,
+          identity.confirmRest,
           identity.revision,
           identity.activeSession,
           identity.projection,
@@ -291,6 +304,7 @@
       && intent
       && identity.character === intent.character
       && identity.page === intent.page
+      && identity.confirmRest === intent.confirmRest
       && identity.activeSession === intent.activeSession
       && identity.access === intent.access
       && /^(0|[1-9][0-9]*)$/.test(identity.revision)
@@ -431,7 +445,9 @@
         page: hiddenValue("page"),
         returnView: hiddenValue("return_view"),
         fieldSignature,
-        ...(form.matches("[data-destructive-confirmation-form]") ? {
+        ...(form.hasAttribute("data-character-rest-confirmation") ? {
+          confirmationContext: hiddenValue("expected_revision"),
+        } : form.matches("[data-destructive-confirmation-form]") ? {
           confirmationContext: JSON.stringify([
             form.closest("dialog")?.id || "",
             describeConfirmationContext(form),
@@ -1338,6 +1354,7 @@
         play.searchParams.set("view", "character");
         play.searchParams.set("character", identity.character);
         play.searchParams.set("page", identity.page);
+        setRestConfirmation(play, identity.confirmRest);
         play.hash = canonical.hash;
         url = `${play.pathname}${play.search}${play.hash}`;
       }
@@ -1392,7 +1409,7 @@
       if (!pane.querySelector("[data-character-write-conflict]")) {
         delete pane.dataset.sessionCharacterRecovery;
       }
-      if (cacheCurrent && previousKey && previousKey !== nextKey) {
+      if (cacheCurrent && previousKey && previousKey !== nextKey && !previousIdentity.confirmRest) {
         // Retain presentation state only. Every section navigation must mount
         // its fresh response, including current forms, flashes and Session data.
         visitedCharacterFragments.set(previousKey, {
@@ -1423,7 +1440,15 @@
       if (!currentIdentity || !requestedPage || !fallbackHref) {
         return false;
       }
-      if (currentIdentity.page === requestedPage) {
+      let fragmentUrl;
+      try {
+        fragmentUrl = new URL(fallbackHref, window.location.href);
+      } catch (_error) {
+        return false;
+      }
+      const confirmRest = restConfirmationFromUrl(fragmentUrl);
+      if (currentIdentity.page === requestedPage && currentIdentity.confirmRest === confirmRest
+        && !(fromHistory && confirmRest)) {
         // This click is the latest view intent even when the pane stays put.
         abortCharacterSafeRead();
         return true;
@@ -1433,7 +1458,7 @@
       }
       const viewIntentId = shellViewIntentId;
       const lifecycleGeneration = characterLifecycleGeneration;
-      const intent = { ...currentIdentity, page: requestedPage };
+      const intent = { ...currentIdentity, page: requestedPage, confirmRest };
       const mountedIdentityKey = characterIdentityKey(currentIdentity);
 
       abortCharacterSafeRead();
@@ -1441,9 +1466,7 @@
       const controller = new AbortController();
       characterReadAbortController = controller;
       setCharacterSectionBusy(pane, true);
-      let fragmentUrl;
       try {
-        fragmentUrl = new URL(fallbackHref, window.location.href);
         const mountedUrl = new URL(canonicalUrlFromMountedCharacterPane(pane), window.location.href);
         if (
           fragmentUrl.origin !== window.location.origin
@@ -1649,6 +1672,7 @@
             const actual = parsed?.root.dataset.sessionCharacterCharacter;
             if (!parsed || (expected.searchParams.get("character")
                 && actual !== expected.searchParams.get("character"))
+                || (parsed.root.dataset.sessionCharacterConfirmRest || "") !== restConfirmationFromUrl(expected)
                 || (expected.searchParams.get("closed") === "1" && actual !== "")) return false;
           }
           return current() ? updatePaneHtml(target, html, { lifecycleGeneration }) : true;
@@ -2082,6 +2106,7 @@
         for (const key of ["character", "page", "closed"]) {
           if (original.searchParams.has(key)) play.searchParams.set(key, original.searchParams.get(key));
         }
+        setRestConfirmation(play, restConfirmationFromUrl(original));
         play.searchParams.set("view", "character"); play.hash = original.hash;
         url = `${play.pathname}${play.search}${play.hash}`;
       }
@@ -2101,14 +2126,22 @@
         const intentUrl = new URL(url || window.location.href, window.location.origin);
         const identity = currentCharacterIdentity(characterPane);
         const explicitTarget = intentUrl.searchParams.has("character") || intentUrl.searchParams.has("closed");
-        if (explicitTarget && (intentUrl.searchParams.get("character") !== identity?.character
+        const confirmRest = restConfirmationFromUrl(intentUrl);
+        const leavingConfirmation = Boolean(identity?.confirmRest && !confirmRest);
+        if (leavingConfirmation || (explicitTarget && (intentUrl.searchParams.get("character") !== identity?.character
             || intentUrl.searchParams.get("closed") === "1"
-            || (intentUrl.searchParams.get("page") || "overview") !== identity?.page)) {
+            || (intentUrl.searchParams.get("page") || "overview") !== identity?.page
+            || confirmRest !== identity?.confirmRest || (fromHistory && confirmRest)))) {
           if (blockCharacterSectionNavigation(characterPane)) return false;
           const native = new URL(shellRoot.dataset.playCharacterUrl, window.location.origin);
           for (const key of ["character", "page", "closed"]) {
             if (intentUrl.searchParams.has(key)) native.searchParams.set(key, intentUrl.searchParams.get(key));
           }
+          if (leavingConfirmation && !explicitTarget) {
+            native.searchParams.set("character", identity.character);
+            native.searchParams.set("page", identity.page);
+          }
+          setRestConfirmation(native, confirmRest);
           native.searchParams.set("fragment", "1");
           characterPane.dataset.sessionShellPaneUrl = `${native.pathname}${native.search}`;
           characterPane.dataset.sessionShellPaneStale = "1";
@@ -2200,6 +2233,7 @@
       if (
         shellRoot.dataset.sessionShellActive === target
         && shellViewIntentTarget === target
+        && !(target === "character" && currentCharacterIdentity()?.confirmRest)
       ) {
         event.preventDefault();
         return;
@@ -2227,9 +2261,17 @@
           `${window.location.pathname}${window.location.search}${window.location.hash}`,
           { replace: true },
         );
+        if (initialCharacterIdentity.confirmRest) rememberCharacterPaneUrl(window.location.href);
       }
     }
 
+    window.addEventListener("pageshow", (event) => {
+      const url = new URL(window.location.href);
+      if (event.persisted && shellRoot.hasAttribute("data-play-shell")
+        && url.searchParams.get("view") === "character" && restConfirmationFromUrl(url)) {
+        window.location.reload();
+      }
+    });
     window.addEventListener("popstate", async (event) => {
       const stateTarget = event.state && typeof event.state.sessionShellView === "string" ? event.state.sessionShellView : "";
       const resolved = normalizeTarget(stateTarget || getTargetFromUrl());
@@ -2766,7 +2808,9 @@
       && pane.dataset.sessionDmPaneStale !== "1"
     );
 
-    const loadPane = async (pane, requestId) => {
+    const paneInvalidations = new WeakMap();
+
+    const loadPane = async (pane, requestId, retryInvalidated = true) => {
       if (!(pane instanceof HTMLElement)) {
         return false;
       }
@@ -2777,6 +2821,7 @@
       if (!fragmentUrl) {
         return false;
       }
+      const invalidation = paneInvalidations.get(pane);
       const response = await fetch(fragmentUrl, {
         headers: {
           "X-Requested-With": "XMLHttpRequest",
@@ -2790,6 +2835,10 @@
       const html = await response.text();
       if (navigationRequestId !== requestId) {
         return false;
+      }
+      const invalidated = paneInvalidations.get(pane) !== invalidation;
+      if (invalidated && retryInvalidated) {
+        return loadPane(pane, requestId, false);
       }
       const openArticleIds = new Set(
         Array.from(pane.querySelectorAll("details[data-session-article-id][open]"))
@@ -2833,7 +2882,9 @@
         }
       }
       pane.dataset.sessionDmPaneLoaded = "1";
-      delete pane.dataset.sessionDmPaneStale;
+      if (!invalidated) {
+        delete pane.dataset.sessionDmPaneStale;
+      }
       if (
         dmLiveRoot instanceof HTMLElement
         && window.__playerWikiSessionLive
@@ -2894,10 +2945,16 @@
       ) {
         capturePaneUiState(previousTarget);
       }
-      if (!(await loadPane(pane, requestId))) {
-        if (navigationRequestId !== requestId) {
-          return true;
-        }
+      let loaded;
+      try {
+        loaded = await loadPane(pane, requestId);
+      } catch {
+        return navigationRequestId !== requestId;
+      }
+      if (navigationRequestId !== requestId) {
+        return true;
+      }
+      if (!loaded) {
         return false;
       }
       for (const [paneTarget, candidate] of panes.entries()) {
@@ -3028,6 +3085,7 @@
     managerStateEventRoot.addEventListener("playerWiki:session-manager-state-changed", (event) => {
       for (const pane of panes.values()) {
         if (pane.hidden && !pane.contains(event.target)) {
+          paneInvalidations.set(pane, Symbol());
           pane.dataset.sessionDmPaneStale = "1";
         }
       }

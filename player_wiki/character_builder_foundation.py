@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from .character_builder_constants import (
     CAMPAIGN_PAGE_OPTION_PREFIX,
+    INLINE_TAG_PATTERN,
+    MULTICLASS_SHARED_SLOT_REFERENCE_CLASS,
     NATIVE_CLASS_SUPPORT_BLOCKED,
     NATIVE_CLASS_SUPPORT_SUPPORTED,
     NATIVE_SOURCE_MATRIX_SUBCLASS_ENTRY_TYPES,
@@ -64,9 +67,9 @@ __all__ = [
     "_normalize_selected_choice_value",
     "_choice_option",
     "_load_phb_class_progression",
+    "_bundled_multiclass_slot_progression",
     "_load_phb_subclass_spell_progression",
     "_class_spell_progression",
-    "_phb_subclass_spell_progression_lookup_keys",
     "_subclass_spell_progression",
     "_spellcasting_mode_from_progression",
     "_spellcasting_profile_start_level",
@@ -231,7 +234,7 @@ def _supports_native_class_entry(entry: SystemsEntryRecord | None) -> bool:
         return False
     if str(entry.source_id or "").strip().upper() == PHB_SOURCE_ID:
         return True
-    progression = _class_spell_progression(str(entry.title or "").strip(), selected_class=entry)
+    progression = _class_spell_progression(selected_class=entry)
     return any(
         progression.get(key)
         for key in (
@@ -853,16 +856,41 @@ def _load_phb_subclass_spell_progression() -> dict[str, dict[str, Any]]:
     return normalized
 
 
-def _class_spell_progression(
-    class_name: str,
-    *,
-    selected_class: SystemsEntryRecord | None = None,
-) -> dict[str, Any]:
-    progression = dict(_load_phb_class_progression().get(str(class_name or "").strip()) or {})
-    if selected_class is None:
-        return progression
+def _bundled_multiclass_slot_progression() -> list[Any]:
+    reference = _load_phb_class_progression().get(MULTICLASS_SHARED_SLOT_REFERENCE_CLASS, {})
+    return list(reference.get("slot_progression") or [])
 
-    metadata = dict(selected_class.metadata or {})
+
+def _uses_phb_2014_spell_progression(entry: SystemsEntryRecord, metadata: dict[str, Any]) -> bool:
+    edition = metadata.get("edition")
+    return (str(entry.source_id or "").strip().upper() == PHB_SOURCE_ID
+            and (edition is None or str(edition).strip().lower() in {"", "classic", "2014"}))
+
+
+def _legacy_imported_slot_placeholder(entry: SystemsEntryRecord, metadata: dict[str, Any]) -> bool:
+    # Older 5etools imports materialized [] even when there was no slot table.
+    # Limit that compatibility to stock imported PHB rows. The new importer
+    # marks recognized tables, including tables with no rows.
+    if metadata.get("slot_progression") != [] or "slot_progression_declared" in metadata or "edition" in metadata:
+        return False
+    entry_type = _native_entry_type(entry)
+    class_name = entry.title if entry_type == "class" else metadata.get("class_name")
+    source_file = f"data/class/class-{slugify(str(class_name or '').strip())}.json"
+    key_prefix = f"{entry.library_slug.lower()}|{entry_type}|phb|"
+    return (entry.source_path == source_file and entry.entry_key.startswith(key_prefix)
+            and all(key in metadata for key in (
+                "caster_progression", "spellcasting_ability", "prepared_spells",
+                "prepared_spells_change", "prepared_spells_progression", "cantrip_progression",
+                "spells_known_progression", "spells_known_progression_fixed",
+            )))
+
+
+def _overlay_spell_progression(
+    entry: SystemsEntryRecord,
+    metadata: dict[str, Any],
+    fallback: dict[str, Any],
+) -> dict[str, Any]:
+    progression = dict(fallback)
     for key in (
         "spellcasting_ability",
         "caster_progression",
@@ -879,94 +907,47 @@ def _class_spell_progression(
         "spells_known_progression_fixed",
         "prepared_spells_progression",
     ):
-        values = [int(value or 0) for value in list(metadata.get(key) or [])]
-        if values:
-            progression[key] = values
-    slot_rows: list[list[dict[str, Any]]] = []
-    for row in list(metadata.get("slot_progression") or []):
-        normalized_row: list[dict[str, Any]] = []
-        for slot in list(row or []):
-            slot_payload = dict(slot or {})
-            level = int(slot_payload.get("level") or 0)
-            max_slots = int(slot_payload.get("max_slots") or 0)
-            if level > 0 and max_slots > 0:
-                normalized_row.append({"level": level, "max_slots": max_slots})
-        slot_rows.append(normalized_row)
-    if slot_rows:
+        if metadata.get(key) is not None:
+            progression[key] = [int(value or 0) for value in list(metadata[key] or [])]
+    if (metadata.get("slot_progression") is not None
+            and not (fallback and _legacy_imported_slot_placeholder(entry, metadata))):
+        slot_rows: list[list[dict[str, Any]]] = []
+        for row in list(metadata["slot_progression"] or []):
+            normalized_row: list[dict[str, Any]] = []
+            for slot in list(row or []):
+                slot_payload = dict(slot or {})
+                level = int(slot_payload.get("level") or 0)
+                max_slots = int(slot_payload.get("max_slots") or 0)
+                if level > 0 and max_slots > 0:
+                    normalized_row.append({"level": level, "max_slots": max_slots})
+            slot_rows.append(normalized_row)
         progression["slot_progression"] = slot_rows
     return progression
 
 
-def _phb_subclass_spell_progression_lookup_keys(
-    selected_subclass: SystemsEntryRecord | None,
-) -> list[str]:
-    if not isinstance(selected_subclass, SystemsEntryRecord):
-        return []
-    lookup_keys: list[str] = []
-
-    def _append(candidate: Any) -> None:
-        clean_candidate = str(candidate or "").strip()
-        if clean_candidate and clean_candidate not in lookup_keys:
-            lookup_keys.append(clean_candidate)
-
-    _append(selected_subclass.slug)
-    source_id = str(
-        selected_subclass.source_id
-        or dict(selected_subclass.metadata or {}).get("subclass_source")
-        or dict(selected_subclass.metadata or {}).get("class_source")
-        or ""
-    ).strip()
-    title_slug = slugify(str(selected_subclass.title or "").strip())
-    if source_id and title_slug:
-        _append(f"{source_id.lower()}-subclass-{title_slug}")
-    return lookup_keys
+def _class_spell_progression(*, selected_class: SystemsEntryRecord | None) -> dict[str, Any]:
+    if not isinstance(selected_class, SystemsEntryRecord) or _native_entry_type(selected_class) != "class":
+        return {}
+    metadata = dict(selected_class.metadata or {})
+    fallback = {}
+    if _uses_phb_2014_spell_progression(selected_class, metadata):
+        fallback = _load_phb_class_progression().get(str(selected_class.title or "").strip(), {})
+    return _overlay_spell_progression(selected_class, metadata, fallback)
 
 
-def _subclass_spell_progression(
-    selected_subclass: SystemsEntryRecord | None,
-) -> dict[str, Any]:
+def _subclass_spell_progression(selected_subclass: SystemsEntryRecord | None) -> dict[str, Any]:
     if not isinstance(selected_subclass, SystemsEntryRecord):
         return {}
-    progression_reference = _load_phb_subclass_spell_progression()
-    progression: dict[str, Any] = {}
-    for lookup_key in _phb_subclass_spell_progression_lookup_keys(selected_subclass):
-        reference_progression = progression_reference.get(lookup_key)
-        if isinstance(reference_progression, dict):
-            progression = dict(reference_progression)
-            break
+    entry_type = _native_entry_type(selected_subclass)
+    if entry_type not in NATIVE_SOURCE_MATRIX_SUBCLASS_ENTRY_TYPES:
+        return {}
     metadata = dict(selected_subclass.metadata or {})
-    for key in (
-        "spellcasting_ability",
-        "caster_progression",
-        "spell_list_class_name",
-        "prepared_spells",
-        "prepared_spells_change",
-    ):
-        value = str(metadata.get(key) or "").strip()
-        if value:
-            progression[key] = value
-    for key in (
-        "cantrip_progression",
-        "spells_known_progression",
-        "spells_known_progression_fixed",
-        "prepared_spells_progression",
-    ):
-        values = [int(value or 0) for value in list(metadata.get(key) or [])]
-        if values:
-            progression[key] = values
-    slot_rows: list[list[dict[str, Any]]] = []
-    for row in list(metadata.get("slot_progression") or []):
-        normalized_row: list[dict[str, Any]] = []
-        for slot in list(row or []):
-            slot_payload = dict(slot or {})
-            level = int(slot_payload.get("level") or 0)
-            max_slots = int(slot_payload.get("max_slots") or 0)
-            if level > 0 and max_slots > 0:
-                normalized_row.append({"level": level, "max_slots": max_slots})
-        slot_rows.append(normalized_row)
-    if slot_rows:
-        progression["slot_progression"] = slot_rows
-    return progression
+    fallback = {}
+    if entry_type == "subclass" and _uses_phb_2014_spell_progression(selected_subclass, metadata):
+        reference = _load_phb_subclass_spell_progression()
+        title_key = f"phb-subclass-{slugify(str(selected_subclass.title or '').strip())}"
+        fallback = reference.get(str(selected_subclass.slug or "").strip()) or reference.get(title_key, {})
+    return _overlay_spell_progression(selected_subclass, metadata, fallback)
 
 
 def _spellcasting_mode_from_progression(
@@ -1022,7 +1003,7 @@ def _effective_spellcasting_profile_for_row(
     selected_subclass: SystemsEntryRecord | None = None,
     row_level: int = 0,
 ) -> dict[str, Any]:
-    progression = _class_spell_progression(class_name, selected_class=selected_class)
+    progression = _class_spell_progression(selected_class=selected_class)
     if _spellcasting_mode_from_progression(progression) or _normalize_caster_progression(progression.get("caster_progression")):
         if not str(progression.get("spell_list_class_name") or "").strip():
             progression["spell_list_class_name"] = str(class_name or "").strip()
@@ -1079,3 +1060,23 @@ def _spellcasting_mode_for_class(
         row_level=row_level,
     )
     return _spellcasting_mode_from_progression(progression)
+
+
+def _clean_embedded_text(value: str) -> str:
+    rendered = str(value or "").strip()
+    while True:
+        updated = INLINE_TAG_PATTERN.sub(_replace_inline_tag, rendered)
+        if updated == rendered:
+            break
+        rendered = updated
+    return re.sub(r"\s+", " ", rendered).strip(" ,;")
+
+
+def _replace_inline_tag(match: re.Match[str]) -> str:
+    body = match.group(1).strip()
+    parts = [part.strip() for part in body.split("|")]
+    if len(parts) >= 3 and parts[2]:
+        return parts[2]
+    if parts:
+        return parts[0]
+    return body

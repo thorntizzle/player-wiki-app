@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable
 
-from flask import abort, current_app, g, make_response, redirect, render_template, request, send_file, url_for
+from flask import abort, current_app, make_response, redirect, render_template, request, send_file, url_for
 
+from .asset_delivery import send_legacy_campaign_asset
 from .auth import (
     can_access_campaign_scope,
     campaign_scope_access_required,
@@ -98,7 +100,6 @@ def _require_session_character_access(campaign_slug: str):
             )
         ):
             abort(404)
-    mark_character_read_access_complete()
 
 
 def campaign_session_character_view(campaign_slug: str):
@@ -110,12 +111,13 @@ def campaign_session_character_view(campaign_slug: str):
                             view="character", **values))
 
 
-@campaign_scope_access_required("characters", own_character=True)
-def character_read_view(campaign_slug: str, character_slug: str):
+@contextmanager
+def admit_character_read():
+    """Hold one shared permit through expensive Character presentation."""
     mark_character_read_access_complete()
-    dependencies = _read_dependencies()
+    admission = _read_dependencies().admission
     with measure_character_read_component("admission"):
-        admitted = dependencies.admission.try_acquire()
+        admitted = admission.try_acquire()
     if not admitted:
         set_character_read_outcome("admission-503")
         response = make_response(
@@ -128,17 +130,23 @@ def character_read_view(campaign_slug: str, character_slug: str):
         )
         response.headers["Retry-After"] = "2"
         response.headers["Cache-Control"] = "no-store"
-        return response
+        abort(response)
     try:
-        rendered = dependencies.render_character_page(campaign_slug, character_slug)
+        yield
+    finally:
+        admission.release()
+
+
+@campaign_scope_access_required("characters", own_character=True)
+def character_read_view(campaign_slug: str, character_slug: str):
+    with admit_character_read():
+        rendered = _read_dependencies().render_character_page(campaign_slug, character_slug)
         if request.method not in {"GET", "HEAD"} or not canonical_quick_read():
             return rendered
         response = make_response(rendered)
         response.vary.add(QUICK_FRAGMENT_HEADER)
         response.vary.add("X-Requested-With")
         return response
-    finally:
-        dependencies.admission.release()
 
 
 @campaign_scope_access_required("characters", own_character=True)
@@ -168,15 +176,10 @@ def character_portrait_asset(campaign_slug: str, character_slug: str):
     asset_file = dependencies.get_campaign_asset_file(campaign, portrait["asset_ref"])
     if asset_file is None:
         abort(404)
-    media_type = validated_campaign_asset_media_type(asset_file)
-    if media_type is None:
-        g.restrict_campaign_asset_csp = True
-    return send_file(
-        asset_file,
-        mimetype=media_type or "application/octet-stream",
-        as_attachment=media_type is None,
-        download_name=asset_file.name,
-    )
+    try:
+        return send_legacy_campaign_asset(asset_file)
+    except (OSError, RuntimeError):
+        abort(404)
 
 
 @campaign_scope_access_required("characters")
@@ -186,6 +189,8 @@ def character_roster_view(campaign_slug: str):
     campaign = repository.get_campaign(campaign_slug)
     if not campaign:
         abort(404)
+    from .system_policy import character_mechanics_paused
+
     native_character_tools_supported = dependencies.campaign_supports_native_character_tools(
         campaign
     )
@@ -198,7 +203,7 @@ def character_roster_view(campaign_slug: str):
 
     query = request.args.get("q", "").strip()
     character_cards = dependencies.present_character_roster(
-        dependencies.get_character_repository().list_visible_characters(campaign_slug),
+        dependencies.get_character_repository().list_visible_characters(campaign_slug, omit_held=True),
         campaign=campaign,
     )
     if query:
@@ -226,6 +231,7 @@ def character_roster_view(campaign_slug: str):
         native_character_tools_supported=native_character_tools_supported,
         native_character_create_supported=native_character_create_supported,
         character_create_lane=character_create_lane,
+        character_mechanics_paused=character_mechanics_paused(campaign.system),
         active_nav="characters",
     ))
     response.headers["Cache-Control"] = "private, no-store"

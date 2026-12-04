@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .character_page_records import list_visible_character_page_records
 from .character_ability_inputs import mechanics_changed, recover_inputs, recovery_rows, require_resolved_ability_inputs
 from .character_source_authority import build_reconciled_source_authority
 
@@ -17,6 +18,7 @@ from .character_artificer_infusions import (
     known_artificer_infusions,
 )
 from .character_adjustments import (
+    RECOVERABLE_HP_APPLICATION_EFFECTIVE,
     apply_manual_stat_adjustments,
     apply_recoverable_stat_penalties,
     apply_stat_adjustments,
@@ -94,9 +96,10 @@ from .character_builder import (
 )
 from .character_campaign_options import (
     build_campaign_page_character_option,
+    campaign_option_spell_grant_flags,
     collect_campaign_option_proficiency_grants,
-    collect_campaign_option_spell_grants,
     collect_campaign_option_stat_adjustments,
+    retain_page_feature_spell_flag_history,
 )
 from .character_importer import converge_imported_definition
 from .character_builder_spells import _quarantine_reviewed_spell_entitlement
@@ -1834,7 +1837,7 @@ def normalize_custom_equipment_entry(
     preserved_id = str(raw_id or existing.get("id") or "").strip()
     if preserved_id:
         reserved_ids.discard(preserved_id)
-    item_id = preserved_id or _build_unique_manual_id("manual-item", clean_name, reserved_ids)
+    item_id = preserved_id or _build_unique_manual_id("manual-item", clean_name.replace("/", " "), reserved_ids)
     reserved_ids.add(item_id)
 
     existing.update(
@@ -2116,84 +2119,6 @@ def apply_equipment_catalog_edit(
     return definition, import_metadata, quantity_overrides
 
 
-def apply_equipment_state_edit(
-    campaign_slug: str,
-    current_definition: CharacterDefinition,
-    current_import_metadata: CharacterImportMetadata,
-    *,
-    item_catalog: dict[str, Any] | None = None,
-    systems_service: Any | None = None,
-    target_item_id: str,
-    is_equipped: bool,
-    is_attuned: bool,
-    weapon_wield_mode: str = "",
-) -> tuple[CharacterDefinition, CharacterImportMetadata]:
-    normalized_target_item_id = str(target_item_id or "").strip()
-    if not normalized_target_item_id:
-        raise CharacterEditValidationError("Choose a valid equipment entry to update.")
-
-    found_target = False
-    next_equipment_catalog: list[dict[str, Any]] = []
-    for item in list(current_definition.equipment_catalog or []):
-        item_payload = dict(item or {})
-        if str(item_payload.get("id") or "").strip() == normalized_target_item_id:
-            equipment_support = describe_equipment_state_support(
-                item_payload,
-                item_catalog=item_catalog,
-            )
-            if not bool(equipment_support.get("supports_equipped_state")):
-                raise CharacterEditValidationError(
-                    "That inventory row stays on Inventory because it does not support equipment state."
-                )
-            if bool(is_attuned) and not bool(equipment_support.get("supports_attunement")):
-                raise CharacterEditValidationError(
-                    "Only items whose durable metadata explicitly requires attunement can be attuned."
-                )
-            if bool(equipment_support.get("supports_weapon_wield_mode")):
-                if weapon_wield_mode:
-                    item_payload["weapon_wield_mode"] = str(weapon_wield_mode or "").strip()
-                    item_payload["is_equipped"] = True
-                else:
-                    item_payload.pop("weapon_wield_mode", None)
-                    item_payload["is_equipped"] = False
-            else:
-                item_payload.pop("weapon_wield_mode", None)
-                item_payload["is_equipped"] = bool(is_equipped)
-            item_payload["is_attuned"] = bool(is_attuned and equipment_support.get("supports_attunement"))
-            found_target = True
-        next_equipment_catalog.append(item_payload)
-
-    if not found_target:
-        raise CharacterEditValidationError("Choose a valid equipment entry to update.")
-
-    payload = deepcopy(current_definition.to_dict())
-    payload["campaign_slug"] = campaign_slug
-    payload["character_slug"] = current_definition.character_slug
-    payload["equipment_catalog"] = next_equipment_catalog
-
-    definition = CharacterDefinition.from_dict(payload)
-    source_type = str((current_definition.source or {}).get("source_type") or "").strip()
-    if source_type and source_type != "native_character_builder":
-        definition = converge_imported_definition(
-            definition,
-            existing_definition=current_definition,
-            item_catalog=item_catalog,
-            systems_service=systems_service,
-        )
-    else:
-        definition = normalize_definition_to_native_model(
-            definition,
-            item_catalog=item_catalog,
-            systems_service=systems_service,
-        )
-    import_metadata = build_managed_character_import_metadata(
-        campaign_slug,
-        current_definition.character_slug,
-        current_import_metadata,
-    )
-    return definition, import_metadata
-
-
 def apply_artificer_infusion_state_edit(
     campaign_slug: str,
     current_definition: CharacterDefinition,
@@ -2321,6 +2246,191 @@ def apply_artificer_infusion_state_edit(
     return definition, import_metadata, {}, inventory_state_overrides
 
 
+def load_native_edit_catalogs(
+    campaign_slug: str,
+    campaign,
+    *,
+    page_store,
+    get_systems_service,
+    list_enabled_entries,
+    build_spell_catalog,
+    build_item_catalog,
+):
+    pages = list_visible_character_page_records(
+        page_store, campaign_slug, campaign, include_body=False, excluded_sections={"Sessions"},
+    )
+    spells = build_spell_catalog(list_enabled_entries(get_systems_service(), campaign_slug, "spell"))
+    optional_features = {
+        str(entry.slug or "").strip(): entry
+        for entry in list_enabled_entries(get_systems_service(), campaign_slug, "optionalfeature")
+        if str(entry.slug or "").strip()
+    }
+    return pages, optional_features, spells, build_item_catalog(campaign_slug)
+
+
+def _native_edit_background_fields(definition, values, item_catalog, systems_service):
+    background_fields: list[dict[str, Any]] = []
+    background_message = ""
+    if systems_service is not None:
+        background = current_background_entry(definition, systems_service)
+        saved_values = _background_instrument_saved_values(definition, background, item_catalog)
+        for name, value in saved_values.items():
+            values.setdefault(name, value)
+        background_fields = [field for field in _build_background_choice_fields(background, values, item_catalog=item_catalog)
+                             if str(field.get("name") or "").startswith("background_instrument_")]
+        if dict(definition.profile or {}).get("background_choices") and not saved_values:
+            background_message = "The saved background instrument source changed. Review the affected choice before saving."
+    elif dict(definition.profile or {}).get("background_choices"):
+        background_message = "Refresh the editor to load current background instrument sources."
+    return background_fields, background_message
+
+
+def _native_edit_choice_rows(
+    definition, campaign_page_records, values, optionalfeature_catalog,
+    spell_catalog, item_catalog, *, inventory_notes=None,
+):
+    manual_features = _manual_custom_features(definition)
+    manual_items = _manual_equipment_entries(definition)
+    resource_template_lookup = {
+        str(template.get("id") or "").strip(): dict(template)
+        for template in list(definition.resource_templates or [])
+        if str(template.get("id") or "").strip()
+    }
+    feature_linked_page_refs = {
+        _extract_page_ref_value(feature.get("page_ref"))
+        for feature in list(manual_features or [])
+        if _extract_page_ref_value(feature.get("page_ref"))
+    }
+    campaign_page_lookup = _build_campaign_page_lookup(
+        campaign_page_records or [],
+        field_kind="campaign_page_feature",
+        include_page_refs=feature_linked_page_refs,
+    )
+    generated_optionalfeature_selections = _native_edit_optionalfeature_selection_lookup(definition)
+    equipment_linked_page_refs = {
+        _extract_page_ref_value(item.get("page_ref"))
+        for item in list(manual_items or [])
+        if _extract_page_ref_value(item.get("page_ref"))
+    }
+    current_level = _character_total_level(definition)
+
+    feature_rows = []
+    for index in _editor_row_indices(values, "custom_feature", minimum=max(len(manual_features) + 1, MIN_CUSTOM_FEATURE_ROWS)):
+        existing = manual_features[index - 1] if index - 1 < len(manual_features) else {}
+        tracker = resource_template_lookup.get(str(existing.get("tracker_ref") or "").strip(), {})
+        page_ref = str(
+            values.get(f"custom_feature_page_ref_{index}")
+            or _extract_page_ref_value(existing.get("page_ref"))
+            or ""
+        ).strip()
+        campaign_option = dict(
+            _editable_campaign_option_for_page_ref(
+                page_ref,
+                campaign_page_lookup,
+                default_kind="feature",
+            )
+            or {}
+        )
+        stored_selected_choices = dict(dict(existing.get("campaign_option") or {}).get("selected_choices") or {})
+        if stored_selected_choices:
+            campaign_option["selected_choices"] = stored_selected_choices
+        feature_rows.append(
+            {
+                "index": index,
+                "id": str(values.get(f"custom_feature_id_{index}") or existing.get("id") or "").strip(),
+                "name": str(values.get(f"custom_feature_name_{index}") or existing.get("name") or "").strip(),
+                "page_ref": page_ref,
+                "activation_type": _normalize_activation_type(
+                    values.get(f"custom_feature_activation_type_{index}")
+                    or existing.get("activation_type")
+                    or "passive"
+                ),
+                "description_markdown": str(
+                    values.get(f"custom_feature_description_{index}")
+                    or existing.get("description_markdown")
+                    or ""
+                ),
+                "resource_max": str(
+                    values.get(f"custom_feature_resource_max_{index}")
+                    or tracker.get("max")
+                    or ""
+                ).strip(),
+                "resource_reset_on": _normalize_resource_reset_on(
+                    values.get(f"custom_feature_resource_reset_on_{index}")
+                    or tracker.get("reset_on")
+                    or "manual"
+                ),
+                "spell_manager": dict(existing.get("spell_manager") or {}),
+                "campaign_option": campaign_option,
+            }
+        )
+
+    equipment_rows = []
+    for index in _editor_row_indices(values, "manual_item", minimum=max(len(manual_items) + 1, MIN_CUSTOM_EQUIPMENT_ROWS)):
+        existing = manual_items[index - 1] if index - 1 < len(manual_items) else {}
+        equipment_rows.append(
+            {
+                "index": index,
+                "id": str(values.get(f"manual_item_id_{index}") or existing.get("id") or "").strip(),
+                "name": str(values.get(f"manual_item_name_{index}") or existing.get("name") or "").strip(),
+                "page_ref": str(
+                    values.get(f"manual_item_page_ref_{index}")
+                    or _extract_page_ref_value(existing.get("page_ref"))
+                    or ""
+                ).strip(),
+                "quantity": str(
+                    values[f"manual_item_quantity_{index}"]
+                    if f"manual_item_quantity_{index}" in values
+                    else existing.get("default_quantity", "")
+                ).strip(),
+                "weight": str(values.get(f"manual_item_weight_{index}") or existing.get("weight") or "").strip(),
+                "notes": str(
+                    values[f"manual_item_notes_{index}"]
+                    if f"manual_item_notes_{index}" in values
+                    else dict(inventory_notes or {}).get(str(existing.get("id") or ""), existing.get("notes") or "")
+                ),
+                "campaign_option": dict(_editable_campaign_option_for_page_ref(
+                    str(
+                        values.get(f"manual_item_page_ref_{index}")
+                        or _extract_page_ref_value(existing.get("page_ref"))
+                        or ""
+                    ).strip(),
+                    campaign_page_lookup,
+                    default_kind="item",
+                ) or {}),
+            }
+        )
+
+    feature_rows = _attach_spell_fields_to_feature_rows(
+        feature_rows=feature_rows,
+        equipment_rows=equipment_rows,
+        current_spellcasting=definition.spellcasting,
+        spell_catalog=spell_catalog,
+        values=values,
+        current_level=current_level,
+    )
+    for row in feature_rows:
+        existing_selection_map = generated_optionalfeature_selections.get(str(row.get("id") or "").strip(), {})
+        feat_choice_fields = _build_editor_feat_choice_fields_for_row(
+            row=row,
+            values=values,
+            item_catalog=item_catalog,
+        )
+        optionalfeature_fields = _build_editor_optionalfeature_fields_for_row(
+            row=row,
+            campaign_page_lookup=campaign_page_lookup,
+            optionalfeature_catalog=optionalfeature_catalog,
+            values=values,
+            selected_choices=existing_selection_map,
+        )
+        row["choice_fields"] = (
+            feat_choice_fields
+            + optionalfeature_fields
+            + list(row.get("spell_fields") or [])
+        )
+    return feature_rows, equipment_rows, feature_linked_page_refs, equipment_linked_page_refs
+
+
 def build_native_character_edit_context(
     definition: CharacterDefinition,
     *,
@@ -2345,56 +2455,12 @@ def build_native_character_edit_context(
     optionalfeature_catalog = dict(optionalfeature_catalog or {})
     spell_catalog = dict(spell_catalog or {})
     item_catalog = dict(item_catalog or _build_item_catalog([]))
-    background_fields: list[dict[str, Any]] = []
-    background_message = ""
-    if systems_service is not None:
-        background = current_background_entry(definition, systems_service)
-        saved_values = _background_instrument_saved_values(definition, background, item_catalog)
-        for name, value in saved_values.items():
-            values.setdefault(name, value)
-        background_fields = [field for field in _build_background_choice_fields(background, values, item_catalog=item_catalog)
-                             if str(field.get("name") or "").startswith("background_instrument_")]
-        if dict(definition.profile or {}).get("background_choices") and not saved_values:
-            background_message = "The saved background instrument source changed. Review the affected choice before saving."
-    elif dict(definition.profile or {}).get("background_choices"):
-        background_message = "Refresh the editor to load current background instrument sources."
+    background_fields, background_message = _native_edit_background_fields(
+        definition, values, item_catalog, systems_service,
+    )
     proficiency_lists = _display_proficiency_lists_for_editor(definition)
-    manual_features = _manual_custom_features(definition)
-    manual_items = _manual_equipment_entries(definition)
     recoverable_penalties = normalize_recoverable_penalties((definition.stats or {}).get("recoverable_penalties"))
-    resource_template_lookup = {
-        str(template.get("id") or "").strip(): dict(template)
-        for template in list(definition.resource_templates or [])
-        if str(template.get("id") or "").strip()
-    }
     stat_adjustments = normalize_manual_stat_adjustments((definition.stats or {}).get("manual_adjustments"))
-    feature_linked_page_refs = {
-        _extract_page_ref_value(feature.get("page_ref"))
-        for feature in list(manual_features or [])
-        if _extract_page_ref_value(feature.get("page_ref"))
-    }
-    campaign_page_lookup = _build_campaign_page_lookup(
-        campaign_page_records or [],
-        field_kind="campaign_page_feature",
-        include_page_refs=feature_linked_page_refs,
-    )
-    generated_optionalfeature_selections = _native_edit_optionalfeature_selection_lookup(definition)
-    campaign_page_options = _build_campaign_page_options(
-        campaign_page_records or [],
-        field_kind="campaign_page_feature",
-        include_page_refs=feature_linked_page_refs,
-    )
-    equipment_linked_page_refs = {
-        _extract_page_ref_value(item.get("page_ref"))
-        for item in list(manual_items or [])
-        if _extract_page_ref_value(item.get("page_ref"))
-    }
-    equipment_page_options = _build_campaign_page_options(
-        campaign_page_records or [],
-        field_kind="campaign_page_item",
-        include_page_refs=equipment_linked_page_refs,
-    )
-    current_level = _character_total_level(definition)
 
     proficiency_fields = [
         {
@@ -2497,13 +2563,8 @@ def build_native_character_edit_context(
         }
         for key, label, help_text in STAT_ADJUSTMENT_FIELDS
     ]
-    recoverable_penalty_row_count = max(
-        len(recoverable_penalties) + 1,
-        _max_row_index(values, "recoverable_penalty"),
-        MIN_RECOVERABLE_PENALTY_ROWS,
-    )
     recoverable_penalty_rows = []
-    for index in range(1, recoverable_penalty_row_count + 1):
+    for index in _editor_row_indices(values, "recoverable_penalty", minimum=max(len(recoverable_penalties) + 1, MIN_RECOVERABLE_PENALTY_ROWS)):
         existing = recoverable_penalties[index - 1] if index - 1 < len(recoverable_penalties) else {}
         recoverable_penalty_rows.append(
             {
@@ -2524,130 +2585,16 @@ def build_native_character_edit_context(
             }
         )
 
-    feature_row_count = max(
-        len(manual_features) + 1,
-        _max_row_index(values, "custom_feature"),
-        MIN_CUSTOM_FEATURE_ROWS,
+    feature_rows, equipment_rows, feature_refs, equipment_refs = _native_edit_choice_rows(
+        definition, campaign_page_records, values, optionalfeature_catalog, spell_catalog,
+        item_catalog, inventory_notes=inventory_notes,
     )
-    feature_rows = []
-    for index in range(1, feature_row_count + 1):
-        existing = manual_features[index - 1] if index - 1 < len(manual_features) else {}
-        tracker = resource_template_lookup.get(str(existing.get("tracker_ref") or "").strip(), {})
-        page_ref = str(
-            values.get(f"custom_feature_page_ref_{index}")
-            or _extract_page_ref_value(existing.get("page_ref"))
-            or ""
-        ).strip()
-        campaign_option = dict(
-            _editable_campaign_option_for_page_ref(
-                page_ref,
-                campaign_page_lookup,
-                default_kind="feature",
-            )
-            or {}
-        )
-        stored_selected_choices = dict(dict(existing.get("campaign_option") or {}).get("selected_choices") or {})
-        if stored_selected_choices:
-            campaign_option["selected_choices"] = stored_selected_choices
-        feature_rows.append(
-            {
-                "index": index,
-                "id": str(values.get(f"custom_feature_id_{index}") or existing.get("id") or "").strip(),
-                "name": str(values.get(f"custom_feature_name_{index}") or existing.get("name") or "").strip(),
-                "page_ref": page_ref,
-                "activation_type": _normalize_activation_type(
-                    values.get(f"custom_feature_activation_type_{index}")
-                    or existing.get("activation_type")
-                    or "passive"
-                ),
-                "description_markdown": str(
-                    values.get(f"custom_feature_description_{index}")
-                    or existing.get("description_markdown")
-                    or ""
-                ),
-                "resource_max": str(
-                    values.get(f"custom_feature_resource_max_{index}")
-                    or tracker.get("max")
-                    or ""
-                ).strip(),
-                "resource_reset_on": _normalize_resource_reset_on(
-                    values.get(f"custom_feature_resource_reset_on_{index}")
-                    or tracker.get("reset_on")
-                    or "manual"
-                ),
-                "spell_manager": dict(existing.get("spell_manager") or {}),
-                "campaign_option": campaign_option,
-            }
-        )
-
-    equipment_row_count = max(
-        len(manual_items) + 1,
-        _max_row_index(values, "manual_item"),
-        MIN_CUSTOM_EQUIPMENT_ROWS,
+    campaign_page_options = _build_campaign_page_options(
+        campaign_page_records or [], field_kind="campaign_page_feature", include_page_refs=feature_refs,
     )
-    equipment_rows = []
-    for index in range(1, equipment_row_count + 1):
-        existing = manual_items[index - 1] if index - 1 < len(manual_items) else {}
-        equipment_rows.append(
-            {
-                "index": index,
-                "id": str(values.get(f"manual_item_id_{index}") or existing.get("id") or "").strip(),
-                "name": str(values.get(f"manual_item_name_{index}") or existing.get("name") or "").strip(),
-                "page_ref": str(
-                    values.get(f"manual_item_page_ref_{index}")
-                    or _extract_page_ref_value(existing.get("page_ref"))
-                    or ""
-                ).strip(),
-                "quantity": str(
-                    values[f"manual_item_quantity_{index}"]
-                    if f"manual_item_quantity_{index}" in values
-                    else existing.get("default_quantity", "")
-                ).strip(),
-                "weight": str(values.get(f"manual_item_weight_{index}") or existing.get("weight") or "").strip(),
-                "notes": str(
-                    values[f"manual_item_notes_{index}"]
-                    if f"manual_item_notes_{index}" in values
-                    else dict(inventory_notes or {}).get(str(existing.get("id") or ""), existing.get("notes") or "")
-                ),
-                "campaign_option": dict(_editable_campaign_option_for_page_ref(
-                    str(
-                        values.get(f"manual_item_page_ref_{index}")
-                        or _extract_page_ref_value(existing.get("page_ref"))
-                        or ""
-                    ).strip(),
-                    campaign_page_lookup,
-                    default_kind="item",
-                ) or {}),
-            }
-        )
-
-    feature_rows = _attach_spell_fields_to_feature_rows(
-        feature_rows=feature_rows,
-        equipment_rows=equipment_rows,
-        current_spellcasting=definition.spellcasting,
-        spell_catalog=spell_catalog,
-        values=values,
-        current_level=current_level,
+    equipment_page_options = _build_campaign_page_options(
+        campaign_page_records or [], field_kind="campaign_page_item", include_page_refs=equipment_refs,
     )
-    for row in feature_rows:
-        existing_selection_map = generated_optionalfeature_selections.get(str(row.get("id") or "").strip(), {})
-        feat_choice_fields = _build_editor_feat_choice_fields_for_row(
-            row=row,
-            values=values,
-            item_catalog=item_catalog,
-        )
-        optionalfeature_fields = _build_editor_optionalfeature_fields_for_row(
-            row=row,
-            campaign_page_lookup=campaign_page_lookup,
-            optionalfeature_catalog=optionalfeature_catalog,
-            values=values,
-            selected_choices=existing_selection_map,
-        )
-        row["choice_fields"] = (
-            feat_choice_fields
-            + optionalfeature_fields
-            + list(row.get("spell_fields") or [])
-        )
 
     return {
         "values": values,
@@ -2698,20 +2645,28 @@ def build_native_character_retraining_context(
     item_catalog: dict[str, Any] | None = None,
     systems_service: Any | None = None,
 ) -> dict[str, Any]:
-    edit_context = build_native_character_edit_context(
-        definition,
+    # Retraining projects the saved feature controls and their linked spell
+    # choices. The full replacement editor is only needed to apply a change.
+    normalized = normalize_definition_to_native_model(
+        definition, item_catalog=item_catalog, spell_catalog=spell_catalog,
         campaign_page_records=campaign_page_records,
-        form_values=form_values,
-        optionalfeature_catalog=optionalfeature_catalog,
-        spell_catalog=spell_catalog,
-        item_catalog=item_catalog,
-        systems_service=systems_service,
     )
-    retraining_rows = _native_character_retraining_rows_from_edit_context(edit_context)
+    values = dict(form_values or {})
+    optionalfeature_catalog = dict(optionalfeature_catalog or {})
+    spell_catalog = dict(spell_catalog or {})
+    item_catalog = dict(item_catalog or _build_item_catalog([]))
+    _native_edit_background_fields(normalized, values, item_catalog, systems_service)
+    feature_rows, _, _, _ = _native_edit_choice_rows(
+        normalized, campaign_page_records, values, optionalfeature_catalog, spell_catalog, item_catalog,
+    )
+    retraining_rows = _native_character_retraining_rows_from_edit_context({"feature_rows": feature_rows})
+    from .character_retraining import restore_ritual_selections
+
+    restore_ritual_selections(definition, retraining_rows, form_values or {})
     return {
-        "values": dict(edit_context.get("values") or {}),
+        "values": values,
         "feature_rows": retraining_rows,
-        "state_revision": edit_context.get("state_revision"),
+        "state_revision": None,
         "supported_scope": [
             "Linked custom features with persisted structured choices such as optional-feature swaps, granted spell selectors, explicit spell-support replacements, and supported feature spell-manager source choices.",
             "The route reuses the existing native edit derivation pass, so spells, attacks, resources, and other downstream sheet math are rebuilt through the normal shared path instead of a retraining-only side engine.",
@@ -2745,15 +2700,11 @@ def apply_native_character_retraining(
         item_catalog=item_catalog,
         systems_service=systems_service,
     )
-    retraining_context = build_native_character_retraining_context(
-        current_definition,
-        campaign_page_records=campaign_page_records,
-        optionalfeature_catalog=optionalfeature_catalog,
-        spell_catalog=spell_catalog,
-        item_catalog=item_catalog,
-        systems_service=systems_service,
-    )
-    retraining_field_names = _native_character_retraining_field_names(retraining_context)
+    retraining_field_names = {
+        str(field["name"]).strip()
+        for row in _native_character_retraining_rows_from_edit_context(base_edit_context)
+        for field in row["choice_fields"]
+    }
     if not retraining_field_names:
         raise CharacterEditValidationError(
             "This character does not currently have any supported structured retraining options."
@@ -2831,15 +2782,6 @@ def _native_character_retraining_rows_from_edit_context(
     return rows
 
 
-def _native_character_retraining_field_names(retraining_context: dict[str, Any]) -> set[str]:
-    return {
-        str(field.get("name") or "").strip()
-        for row in list(retraining_context.get("feature_rows") or [])
-        for field in list(dict(row or {}).get("choice_fields") or [])
-        if str(field.get("name") or "").strip()
-    }
-
-
 def _native_character_edit_form_values_from_context(edit_context: dict[str, Any]) -> dict[str, str]:
     values: dict[str, str] = {}
     for field_group in ("proficiency_fields", "reference_fields", "stat_adjustment_fields"):
@@ -2890,6 +2832,46 @@ def _native_character_edit_form_values_from_context(edit_context: dict[str, Any]
         values[f"manual_item_notes_{row_index}"] = str(row.get("notes") or "")
 
     return values
+
+
+def native_character_edit_recovery_fields(
+    edit_context: dict[str, Any], submitted: dict[str, str],
+) -> tuple[tuple[str, ...], bool]:
+    """Select submitted visible controls from the ordinary editor form model."""
+    if not edit_context.get("linked_feature_authoring_supported"):
+        edit_context = {**edit_context, "feature_rows": ()}
+    visible = set(_native_character_edit_form_values_from_context(edit_context))
+    visible.update(row["name"] for row in edit_context.get("ability_recovery_rows", ()))
+    drafts = []
+    incomplete = False
+    for name in submitted:
+        if name in {"_csrf_token", "expected_revision"} or re.fullmatch(
+            r"(?:recoverable_penalty|custom_feature|manual_item)_id_[1-9][0-9]*", name,
+        ):
+            continue
+        if name in visible:
+            drafts.append(name)
+        else:
+            incomplete = True
+    # Preserve useful text and selections before empty form controls exhaust the limit.
+    drafts.sort(key=lambda name: not submitted[name].strip())
+    return tuple(drafts), incomplete
+
+
+def require_replacement_editor_values(
+    context: dict[str, Any], submitted: dict[str, str],
+) -> None:
+    """Require explicit intent for the current populated controls."""
+    retained = dict(context)
+    for group in ("recoverable_penalty_rows", "equipment_rows", "feature_rows"):
+        retained[group] = [row for row in context.get(group, ()) if row.get("id")]
+    if not context.get("linked_feature_authoring_supported", True):
+        retained["feature_rows"] = []
+    current = _native_character_edit_form_values_from_context(retained)
+    if any(value and field not in submitted for field, value in current.items()):
+        raise CharacterEditValidationError(
+            "Include the current populated Advanced Editor fields. Send an empty string to clear a field."
+        )
 
 
 def _is_inert_native_page_feature_addition(
@@ -3172,7 +3154,7 @@ def apply_native_character_edits(
     selected_spell_manager_entries: list[dict[str, Any]] = []
     seen_feature_names: set[str] = set()
     feat_selected_choices: dict[str, list[str]] = {}
-    for index in range(1, max(_max_row_index(values, "custom_feature"), MIN_CUSTOM_FEATURE_ROWS) + 1):
+    for index in _editor_row_indices(values, "custom_feature"):
         raw_id = str(values.get(f"custom_feature_id_{index}") or "").strip()
         page_ref = _normalize_selected_campaign_page_ref(
             values.get(f"custom_feature_page_ref_{index}") or "",
@@ -3330,10 +3312,12 @@ def apply_native_character_edits(
             )
         )
 
-    used_item_ids = set(manual_item_lookup.keys())
+    used_item_ids = set(manual_item_lookup) | {
+        str(item.get("id") or "").strip() for item in raw_current_definition.equipment_catalog
+    }
     inventory_quantity_overrides: dict[str, int] = {}
     manual_items: list[dict[str, Any]] = []
-    for index in range(1, max(_max_row_index(values, "manual_item"), MIN_CUSTOM_EQUIPMENT_ROWS) + 1):
+    for index in _editor_row_indices(values, "manual_item"):
         raw_id = str(values.get(f"manual_item_id_{index}") or "").strip()
         page_ref = _normalize_selected_campaign_page_ref(
             values.get(f"manual_item_page_ref_{index}") or "",
@@ -3399,7 +3383,9 @@ def apply_native_character_edits(
                 next_item.pop("notes", None)
         used_item_ids.add(str(next_item.get("id") or "").strip())
         manual_items.append(next_item)
-        inventory_quantity_overrides[str(next_item.get("id") or "").strip()] = quantity
+        # A saved definition default can differ from the current Inventory count.
+        if existing_item is None or quantity != existing_item.get("default_quantity"):
+            inventory_quantity_overrides[str(next_item.get("id") or "").strip()] = quantity
 
     selected_campaign_option_payloads = _campaign_option_payloads_from_entries(
         manual_features,
@@ -3448,7 +3434,7 @@ def apply_native_character_edits(
         ability_payloads[ability_key] = ability_payload
     if ability_payloads:
         stats["ability_scores"] = ability_payloads
-    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties, adjust_ability_scores=False)
+    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties)
     stats = apply_manual_stat_adjustments(stats, stat_adjustments)
     if (current_authority is not None
             and str((current_definition.source or {}).get("source_type") or "") == "native_character_builder"):
@@ -3494,19 +3480,30 @@ def apply_native_character_edits(
         if str(template.get("id") or "").strip() not in existing_manual_tracker_ids
     ] + manual_resource_templates
 
+    if activated:
+        payload["features"] = retain_page_feature_spell_flag_history(
+            raw_current_definition.features, payload["features"], list(campaign_page_records or []),
+        )
     definition = CharacterDefinition.from_dict(payload)
     inert_page_addition = _is_inert_native_page_feature_addition(
         current_definition, definition, campaign_page_lookup,
     )
     authority = None
+    projection_state = state
     if activated and state is not None and state_revision is not None and systems_service is not None:
+        from .character_service import prospective_inventory_projection_state
+
+        projection_state = prospective_inventory_projection_state(
+            raw_current_definition, definition, state,
+            inventory_quantity_overrides=inventory_quantity_overrides,
+        )
         if mechanics_changed(raw_current_definition, definition):
             try:
                 current_authority.require_authoring_inputs()
             except ValueError as exc:
                 raise CharacterEditValidationError(str(exc)) from exc
         authority = build_reconciled_source_authority(
-            definition=definition, state=state,
+            definition=definition, state=projection_state,
             state_revision=state_revision, systems_service=systems_service,
             campaign_page_records=campaign_page_records,
             verified_manual_actions=verified_manual_actions,
@@ -3529,7 +3526,7 @@ def apply_native_character_edits(
         if authority is not None:
             from .character_equipment_activation import effective_definition as activation_definition
 
-            definition, activation_warnings = activation_definition(definition, state)
+            definition, activation_warnings = activation_definition(definition, projection_state)
             if activation_warnings:
                 raise CharacterEditValidationError("Equipment activation identity needs manager repair before editing this Character.")
         retained_reconstruction = definition
@@ -5421,13 +5418,14 @@ def _iter_campaign_option_spell_grants(option_payloads: list[dict[str, Any]]) ->
             value = str(payload.get("value") or "").strip()
             if not value:
                 continue
+            always_prepared, ritual = campaign_option_spell_grant_flags(payload)
             grants.append(
                 {
                     "source_ref": source_ref,
                     "value": value,
                     "mark": str(payload.get("mark") or "").strip(),
-                    "always_prepared": bool(payload.get("always_prepared")),
-                    "ritual": bool(payload.get("ritual")),
+                    "always_prepared": always_prepared,
+                    "ritual": ritual,
                     **_spell_payload_support_kwargs(payload),
                 }
             )
@@ -5672,8 +5670,12 @@ def _parse_recoverable_penalties(
         for entry in list(existing_penalties or [])
         if str(entry.get("id") or "").strip()
     }
+    embedded_hp_ids = {
+        entry["id"] for entry in existing_penalties or []
+        if entry["kind"] == "max_hp" and entry.get("application") != RECOVERABLE_HP_APPLICATION_EFFECTIVE
+    }
     penalties: list[dict[str, Any]] = []
-    for index in range(1, max(_max_row_index(values, "recoverable_penalty"), MIN_RECOVERABLE_PENALTY_ROWS) + 1):
+    for index in _editor_row_indices(values, "recoverable_penalty"):
         raw_id = str(values.get(f"recoverable_penalty_id_{index}") or "").strip()
         source = str(values.get(f"recoverable_penalty_source_{index}") or "").strip()
         target = str(values.get(f"recoverable_penalty_target_{index}") or "").strip()
@@ -5705,6 +5707,8 @@ def _parse_recoverable_penalties(
         }
         if ability_key:
             penalty["ability_key"] = ability_key
+        if kind == "max_hp" and raw_id not in embedded_hp_ids:
+            penalty["application"] = RECOVERABLE_HP_APPLICATION_EFFECTIVE
         penalties.append(penalty)
     return penalties
 
@@ -5738,12 +5742,14 @@ def _build_unique_manual_id(prefix: str, name: str, used_ids: set[str]) -> str:
     return candidate
 
 
-def _max_row_index(values: dict[str, str], prefix: str) -> int:
-    highest = 0
-    pattern = re.compile(rf"^{re.escape(prefix)}_[a-z_]+_(\d+)$")
-    for key in dict(values or {}):
-        match = pattern.match(str(key))
-        if match is None:
-            continue
-        highest = max(highest, int(match.group(1)))
-    return highest
+def _editor_row_indices(values: dict[str, str], prefix: str, *, minimum: int = 0) -> list[int]:
+    pattern = re.compile(rf"{re.escape(prefix)}_[a-z_]+_([1-9][0-9]*)")
+    indices = set(range(1, minimum + 1))
+    for name in values:
+        match = pattern.fullmatch(str(name))
+        if match is not None:
+            try:
+                indices.add(int(match[1]))
+            except ValueError:
+                continue
+    return sorted(indices)

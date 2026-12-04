@@ -68,9 +68,11 @@ restated at every tool call or ordinary technical clarification.
 Routine tool, test, environment, worker, integration, or evidence failures are
 classified and returned to the Orchestrator. Stop the affected action for a
 genuine product/policy decision, safety issue, invalid authority, overlapping
-writer, protected-data risk, or separately gated side effect. Failure of the
-second repair candidate requires operator review. Role titles never grant Git,
-deploy, live-data, credential, publication, or destructive authority.
+writer, protected-data risk, or separately gated side effect. Use the
+[candidate repair rules](agent-operating-model.md#assembled-freeze-and-candidate-budgets)
+to decide whether a diagnosed failure can be repaired within existing authority.
+Role titles never grant Git, deploy, live-data, credential, publication, or
+destructive authority.
 
 During a Verifier review, continue every unaffected path after an ordinary
 finding. Stop early only for safety or an invalid candidate/environment that

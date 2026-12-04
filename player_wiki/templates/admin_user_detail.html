@@ -231,14 +231,22 @@
               </div>
               <p class="meta">
                 {% if event.actor %}
-                  <a href="{{ event.actor.href }}">{{ event.actor.label }}</a>
+                  {% if event.actor.href %}
+                    <a href="{{ event.actor.href }}">{{ event.actor.label }}</a>
+                  {% else %}
+                    {{ event.actor.label }}
+                  {% endif %}
                   {% if event.actor.meta %}<span class="meta">{{ event.actor.meta }}</span>{% endif %}
                 {% else %}
                   System
                 {% endif %}
-                {% if event.target and (not event.actor or event.target.href != event.actor.href) %}
+                {% if event.target and event.target != event.actor %}
                   &rarr;
-                  <a href="{{ event.target.href }}">{{ event.target.label }}</a>
+                  {% if event.target.href %}
+                    <a href="{{ event.target.href }}">{{ event.target.label }}</a>
+                  {% else %}
+                    {{ event.target.label }}
+                  {% endif %}
                   {% if event.target.meta %}<span class="meta">{{ event.target.meta }}</span>{% endif %}
                 {% endif %}
               </p>

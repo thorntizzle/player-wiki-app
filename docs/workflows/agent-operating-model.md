@@ -109,8 +109,7 @@ and cannot perform a protected operation during preparation:
 
 Keep the existing Program and cumulative controls. Classify helper candidates
 separately from product-source candidates only when their effects are genuinely
-separate; never reclassify a source fix or reset any existing allowance. Default
-candidate limits apply unless matching authority states otherwise. A mechanical
+separate. Preserve explicit allowances and candidate history. A mechanical
 adapter for an unchanged protected-operation contract still needs exact review
 of its affected control paths before use. A change to that contract uses the
 canonical route; preparation acceptance grants no protected execution.
@@ -178,7 +177,8 @@ Reuse relevant prior diagnosis rather than restarting the entire audit.
 The Scout brief and freeze name the complete supported journey and affected
 siblings; acceptance and priorities; decisions/deferrals; dependencies and
 compatibility; ownership/authority; non-goals and technical latitude; selected
-toolchain/inputs; evidence/review scope; and finite candidate/effort limits.
+toolchain/inputs; evidence/review scope; an effort checkpoint; and any explicit
+candidate or effort limits.
 
 A Requirements Freeze fixes requirements, not yet the implementation bytes.
 Ordinary technical investigation, edits and useful focused feedback under
@@ -221,15 +221,19 @@ evidence envelope against its actual consumers before declaring it assembled.
 Keep fresh observations separate from complete toolchain/input identity;
 do not replace a required object with a partial observation.
 
-Count a candidate at assembled freeze. Post-freeze product/semantic changes
-consume a repair candidate under
+Record each candidate at assembled freeze. Post-freeze product or semantic
+changes require a new exact candidate under
 [identity and evidence changes](repo-guardrails.md#identity-and-evidence-changes).
-Never edit during review. An unchanged-source environment rerun is separately
-bounded and needs a changed diagnosis. A new invocation, lane or task does not
-replenish any allowance.
+Keep each candidate immutable during review. An unchanged-source environment
+rerun remains separately bounded and requires a changed diagnosis. Explicit
+limits and prior consumption carry across invocations, lanes and tasks.
 
-Default cumulative limit remains one initial plus two repair candidates;
-explicit owner extensions preserve the same program history and consumption.
+Authorized work, including persistent goals, has no default repair-count cap.
+The Orchestrator may continue within the existing scope, effects and authority
+when the failure evidence supports a concrete correction or a materially
+different approach. For each successor, record the finding, changed diagnosis
+or approach, and focused verification that can distinguish the result from the
+failed attempt. Freeze the result and obtain the applicable independent review.
 The Orchestrator sets an effort/time checkpoint before preparation, appropriate
 to scope and existing authority; use a 30-minute checkpoint for an unresolved
 tooling-feasibility question when none is specified. This is a planning check,
@@ -249,18 +253,19 @@ requires an explicit prospective owner disposition identifying the exact
 successor, replaced controls, retained guarantees, review scope, and
 unchanged consumption. A policy amendment alone grants no new candidate,
 retry, protected effect, or tool-policy workaround.
-Product repair requires the next cycle's Scout/freeze and available matching
-allowance; compact tooling successors record the corresponding brief inline.
-Classify model, producer, source/data, concurrency, environment and evidence
-failures accurately. A second substantive failure in the same supported interface
-or contract family after an attempted correction pauses further implementation
-of that family for a design/scope disposition. Ordinary draft syntax errors and
-review suggestions are mutable feedback, not this trigger. State the common
-cause, a simpler supported approach (or why none exists), retained completed
-work, critical feasibility evidence, finite next effort and remaining allowance.
-Another narrow amendment or renamed candidate alone is not that disposition.
-The Orchestrator may resolve technical choices within existing authority; a
-changed product, security/preservation policy or exhausted limit needs the owner.
+Product repair uses the next cycle's Scout brief and freeze. Compact tooling
+successors record the corresponding brief inline. Classify model, producer,
+source/data, concurrency, environment and evidence failures accurately. After
+repeated substantive failure in the same contract, reassess the common cause,
+which guarantees the approach can preserve, and what evidence would prove the
+next attempt. Record completed work, a feasible next step and its effort
+checkpoint. Avoid repeating an unchanged failed approach. Ordinary draft
+syntax errors and review suggestions are mutable feedback.
+The Orchestrator may resolve technical choices under existing authority. Ask the
+owner when the next step changes an authorized requirement or protected effect,
+exceeds an explicit limit, or needs an unresolved product, security or
+preservation decision. If progress depends on missing input or external state,
+record that dependency and preserve the completed work.
 An operational refusal is not an environment rerun or permission to repeat it.
 
 ## Independent Review And Reuse

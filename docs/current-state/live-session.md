@@ -44,10 +44,14 @@ Last updated: 2026-10-02
   temporary GET/HEAD bookmark alias to that authorized route; it performs no
   Character loading or rendering. Native mutation URLs and authorization stay
   unchanged, with validated in-play returns and draft errors rendered in Play.
+  Play Character render requests share the standalone Character permit limit.
+  A full limit returns the generic Character busy response with HTTP 503,
+  `Retry-After: 2`, and `Cache-Control: no-store`. Compact Combat polls and
+  native state submissions use their existing request paths independently.
 - `/session` and `/session/dm` retain their Session/DM shell and polling. Their
   Character link opens Play; the old embedded Character pane and dedicated
   Session Character full-page templates have been removed. Play Session and
-  Combat remain peer subviews; existing standalone Combat detail consumers are
+  Combat remain peer subviews alongside the DM-only NPC reference. Existing standalone Combat detail consumers are
   still present pending their separate migration, so consolidation is partial.
   For verified committed storage, the linked Play Character document and fragment
   use the shared shell and one read-only observation of the selected PC. An open
@@ -55,12 +59,24 @@ Last updated: 2026-10-02
   database retains the earlier linked flow. A failed activation proof never
   selects that flow. The existing Character actions still validate and commit
   through their native routes.
+- A changed player Session view loads article bodies referenced by its
+  visible active feed and image labels for those articles. Image requests
+  deliver the bytes under the existing visibility rules. Manager staged
+  article previews still read the image content for versioned edit proofs.
 - Outer Session pane loading coalesces an identical in-flight safe GET for the
   same pane URL and lifecycle. Switching to a different pane aborts the obsolete
   GET, while identity checks still prevent stale HTML from being mounted. This
   does not cancel or replay mutations, alter their recovery flow, or establish
   that synchronous server work stopped when the browser aborted its request.
 - Player Session owns live chat, message composition, visible revealed article chat entries, and player-facing active/inactive state. Inactive sessions render a compact inactive-state card instead of the chat window and composer; chat appears only while a session is active.
+- The browser and API build recipient labels from active player memberships and
+  assignments in one read snapshot. The selector reads names from assigned
+  Character sources and uses the saved slug when a name is unavailable.
+  Unassigned players use their account display name, and duplicate labels
+  include the account ID.
+- When a referenced account is deleted, Session chat retains its message content,
+  sender and recipient IDs, and original audience. Historical sender and
+  recipient labels show “Deleted account” where the account was anonymized.
 - The R15 local source candidate admits a chat post only after `BEGIN IMMEDIATE`
   and an authoritative campaign-confined reread confirms the originally
   captured Session is still active. Closure or replacement before admission
@@ -70,6 +86,12 @@ Last updated: 2026-10-02
   handling remain intact; posting does not retarget or replay the draft.
   This is a local source contract, not deployment or runtime acceptance.
 - The Session message composer is the representative asynchronous adopter of the shared feedback primitive. Successful enhanced posts use one global transient, polite success path, replace and clear the composer, and restore usable textarea focus. A controller-exposed validation response with `ok: false` instead uses one form-local persistent, assertive path with stable form description and form-level invalid state; it does not infer field errors. The mounted composer preserves draft, focus, selection, and visual viewport anchor, including across a Session identity change, and suppresses the final anchor scroll. Success and validation transitions do not leave both feedback roots populated.
+- The browser composer submits the Session identity it opened against. The
+  writer checks it under the existing reservation before creating the message
+  or bumping the revision. Closed and replaced Sessions return 409. Enhanced
+  forms retain the local draft, and native forms return a private copy of the
+  submitted text and audience. Open the current composer and review the draft
+  before posting it again.
 - DM Session owns five task views under `/session/dm`: `tools`, `staged`,
   `revealed`, `article-store`, and `logs`. Manager access is checked before a
   bare or unknown `dm_view` receives a temporary `302` normalization to
@@ -80,11 +102,19 @@ Last updated: 2026-10-02
 - One nested DM shell navigation controller owns switching among those five
   views inside exactly one enclosing `data-session-live-root`; a separate
   single Session DM polling controller owns live updates for that root.
-  The requested view is server-rendered; an authorized first switch to another
-  view performs one lazy fragment GET, then retains that pane mounted. A hidden
-  pane affected by live state is marked stale and receives one refresh when it
-  is next activated. History navigation uses canonical view URLs, while real
-  links and full GETs remain the no-JavaScript fallback.
+  The requested view is server-rendered. An authorized first switch to another
+  view fetches its fragment and retains the mounted pane. A manager-state change
+  marks a hidden pane stale for its next activation. If the change arrives while
+  a fragment is loading, the shell makes one fresh request before mounting it.
+  A further change during that request keeps the pane marked stale. A newer
+  navigation choice owns the screen even if an earlier fragment request fails.
+  History navigation uses canonical view URLs. Links and full GETs provide the
+  no-JavaScript fallback.
+- Session Start keeps one active Session per campaign. If managers start
+  concurrently, one succeeds and advances the Session revision. The other
+  receives the existing already-running validation result. Browser requests
+  return to Tools with the message or show it in the current async controls.
+  The JSON endpoint uses its standard validation response at HTTP 400.
 - An authorized manager closes the active Session from Tools through a
   lower-risk confirmation naming the displayed Session ID and start time.
   Closing ends player chat and retains its DM chat log. Cancel, Escape, and
@@ -98,6 +128,9 @@ Last updated: 2026-10-02
   review of the new controls. Successful close still redirects to the closed
   log, and validation returns to DM Tools. The JSON close API retains its
   existing caller contract.
+- Revealing a staged article writes the article state, active Session chat entry,
+  and Session revision together. If the Session selected by the action closes or
+  changes before the write, the reveal is declined with a refresh instruction.
 - Retained DM workflows preserve their relevant local state across switches and
   refreshes: staged edits and selected files, revealed open details and dialog
   focus, Article store mode/search/upload/manual drafts, Logs selection, focus,
@@ -273,8 +306,9 @@ Last updated: 2026-10-02
   ordering before inactive URL validation; protected/unavailable private 409
   precedes new return validation. Ordinary normal Controls still checks late
   permission. Rest/item/spell paths, first-load initialization, one mutation
-  attempt, revision/protection, feedback, vitals success-only invalidations and
-  unexpected/post-commit propagation retain their existing behavior without retry.
+  attempt, revision and protection checks, feedback, and unexpected errors
+  retain their ordering without an automatic retry. Vitals saves include the
+  Session refresh revision in the same transaction.
   Reuse constructs URLs only. Current source/visibility/protection, campaign,
   system/spellcasting and missing-state observations from the removed second
   load move to the destination full or fragment GET's existing read/access and
@@ -400,7 +434,7 @@ Last updated: 2026-10-02
   cascade with their closeout, while the owning Session relationship restricts
   implicit deletion. Both tables are private `session_history` in campaign
   package and cutover exports, including actor-account closure, and survive the
-  existing verified-v2 backup/restore contract.
+  verified v3 backup and restore contract.
 
 ## Session Article Contract
 
@@ -408,6 +442,9 @@ Last updated: 2026-10-02
 - Upload mode accepts UTF-8 `.md` or `.markdown` files and can attach separately uploaded referenced images from frontmatter, Markdown images, or Obsidian embeds.
 - Lookup mode lazily searches visible published wiki pages plus accessible Systems entries and stages a revealable snapshot.
 - In activated committed-source mode, pulling a visible published wiki page stages its selected committed body (or summary) and an image only when the exact selected revision has a proved managed image BLOB. A nonmanaged legacy page image is omitted, with a notice on Session DM, DM Content, and JSON API success; its file bytes are not read for the pull. An image-only legacy page is refused before the Session article write, with guidance to convert the page image to managed form or create a manual article with a separate upload. Closed never-activated mode retains its file-backed page-image copy behavior. Managed image proof failures still refuse the pull.
+- The article-source lookup on Session DM and DM Content clears the selection as
+  soon as the query changes. A result becomes selectable only while its search
+  is current. A short or empty query leaves the source selection disabled.
 - Staged articles are hidden from wiki/search until converted or saved through the Player Wiki editor.
 - DMs/admins can update unrevealed staged article title, body, image alt/caption, or replacement image from Session DM or DM Content -> `Staged Articles`. Each edit carries the original article conflict baseline; title, body, image and image metadata commit together. An unchanged save leaves the article unchanged. A stale, revealed, or deleted article refuses the edit. Native and enhanced forms retain entered drafts after refusal, and replacement files must be selected again. When a response leaves the outcome uncertain, refresh the committed article before another edit.
 - Revealed session articles render into the session chat feed and remain visible in stored DM chat logs.
@@ -450,12 +487,27 @@ Last updated: 2026-10-02
   revealed articles, closed-log summaries and manager tokens remain complete.
   Player responses and lazy DM task fragments retain their existing scopes;
   matching revision/view-token polls still bypass projection and rendering.
-- DM omission is a bound on unused work, not constant total cost: included
-  article/image/source work still grows with campaign articles, and the scalar
-  chat count can have history-dependent database cost. Changed player responses
-  still fetch and present complete server-filtered visible history in order;
-  recipient lookups and revealed article rendering retain their existing cost.
-  This slice adds no pagination, visibility change or measured latency claim.
+- The DM browser establishes a manager projection token during a complete
+  poll. A matching token allows a chat change to return current Session
+  status and its chat count. The article, controls and log panes stay
+  mounted. A cold or forced request, manager change, current access change,
+  or unproved token uses the full response. Campaign publication, Systems
+  and visibility changes are observed separately from the live revision.
+- Full manager rendering still uses image contents for article write
+  preconditions. Chat-only status polling reads no article images.
+  Stored Session logs use image labels and fetch actual images through
+  the existing image route.
+- The player Session view and changed responses show the latest 24
+  visible entries in the viewer's selected order. Their status displays the
+  size of the live window when older entries exist. The optional chat poll
+  reconciles to this same view when history extends beyond the window or a
+  rich reveal needs the ordinary renderer.
+- View chat history opens separately from the live composer. It pages through
+  all visible entries in the current Session, including revealed articles.
+  Each older-page anchor must belong to that Session and be visible to the
+  effective viewer. History rechecks the current sign-in and reads campaign
+  data without running mirror recovery. Closing the Session ends player
+  history access, and DMs retain their stored Session logs.
 - The shared root-scoped async-read policy in
   `player_wiki/templates/_live_ui_helper.html` owns one in-flight safe read per
   live root, a 30-second read timeout, hidden/offline/pane-hidden cancellation,

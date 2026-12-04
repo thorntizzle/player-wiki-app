@@ -18,7 +18,8 @@ from .backup_archive import (
     DEFAULT_LIMITS,
     BackupArchiveEvidence,
     BackupArchiveLimits,
-    create_backup_archive_v2,
+    VERIFIED_FORMAT_VERSION,
+    write_backup_archive,
     inspect_backup_archive,
     stage_backup_archive,
 )
@@ -39,7 +40,7 @@ from .restore_transaction import (
 )
 from .sqlite_safety import SQLiteSnapshotEvidence, snapshot_sqlite_database
 
-BACKUP_FORMAT_VERSION = 3
+BACKUP_FORMAT_VERSION = VERIFIED_FORMAT_VERSION
 
 
 @dataclass(slots=True)
@@ -59,6 +60,7 @@ class RestoreRehearsalResult:
     migration_applied_version: int
     migration_current_version: int
     migration_required: bool
+    runtime_status: str
     database_integrity_check: tuple[str, ...]
     database_foreign_key_violation_count: int
     campaign_file_count: int
@@ -235,7 +237,7 @@ def create_backup_archive(
     if safe_label:
         archive_name = f"{archive_name}-{safe_label}"
 
-    evidence = create_backup_archive_v2(
+    evidence = write_backup_archive(
         db_path=db_path,
         campaigns_dir=campaigns_dir,
         backup_root=backup_root,
@@ -284,7 +286,7 @@ def rehearse_restore_archive(
     """Exercise a named archive against a matching disposable target."""
 
     source = inspect_backup_archive(Path(archive_path), limits=limits)
-    if source.format_version != 3:
+    if source.format_version != VERIFIED_FORMAT_VERSION:
         raise RestoreRehearsalError(
             "Pre-rework archives are inspectable only. Open one in a separate "
             "compatible old-app copy and use reviewed admission/import."
@@ -338,7 +340,7 @@ def rehearse_restore_archive(
                     "The mandatory pre-restore backup failed reinspection."
                 )
             if (
-                prebackup.format_version != 3
+                prebackup.format_version != VERIFIED_FORMAT_VERSION
                 or prebackup.verification_level != "verified_v3"
                 or not prebackup.manifest_hashes_verified
             ):
@@ -348,6 +350,8 @@ def rehearse_restore_archive(
 
             database = restored.database_verification
             campaigns = restored.campaign_verification
+            if database.byte_count != source.database_byte_count or database.sha256 != source.database_sha256:
+                raise RestoreRehearsalError("The published database does not match the verified archive.")
             if database.integrity_check != ("ok",) or database.foreign_key_violations:
                 raise RestoreRehearsalError(
                     "The rehearsal database verification failed."
@@ -392,6 +396,7 @@ def rehearse_restore_archive(
                 migration_applied_version=database.migration.applied_version,
                 migration_current_version=database.migration.current_version,
                 migration_required=restored.migration_required,
+                runtime_status=database.runtime_status,
                 database_integrity_check=database.integrity_check,
                 database_foreign_key_violation_count=len(
                     database.foreign_key_violations

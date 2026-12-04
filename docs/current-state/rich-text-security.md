@@ -1,6 +1,6 @@
 # Rich-Text Security
 
-Last updated: 2026-07-10
+Last updated: 2026-12-01
 
 ## Owns
 
@@ -8,7 +8,7 @@ Last updated: 2026-07-10
 
 ## Current Security Contract
 
-- `player_wiki/rich_text.py` is the single sanitizer implementation. It uses explicit tag, attribute, and protocol allowlists, removes dangerous elements, event attributes, URL schemes, malformed active markup, and comments, and constrains `class` and `id` values.
+- `player_wiki/rich_text.py` owns the shared sanitizer policy and Markdown entry points. It uses explicit tag, attribute, and protocol allowlists, removes dangerous elements, event attributes, URL schemes, malformed active markup, and comments, and constrains `class` and `id` values.
 - Rich links may use relative targets or `http`, `https`, and `mailto`; rich images may use relative targets or `http` and `https`. Protocol-relative and dangerous encoded or obfuscated targets are rejected.
 - Declared rich-text fields may contain Markdown plus the allowlisted HTML vocabulary. Plain fields do not pass through the rich-text helpers and remain Jinja-escaped.
 - Structured payload helpers sanitize only declared Markdown keys or HTML-valued keys; unrelated strings remain data.
@@ -26,8 +26,12 @@ Last updated: 2026-07-10
 ## Jinja And Dependency Contract
 
 - Flask registers `safe_rich_html`, which sanitizes first and marks only the sanitized result as renderable markup.
-- The template inventory contains exactly 51 `safe_rich_html` sinks. The only two remaining bare `|safe` sinks are the `header_secondary_content` framework fragments in `player_wiki/templates/base.html`; they are trusted application-composed header content rather than stored user rich text.
-- Runtime dependencies require `bleach>=6.2,<7.0`.
+- The template inventory contains 51 `safe_rich_html` sinks. The bare `|safe` sink count is zero.
+- Requirements declare `bleach>=6.2,<7.0`. The production and development locks select Bleach 6.4.0 and Python-Markdown 3.10.2.
+- `player_wiki/rich_text_bleach.py` owns the private parse-lifetime adapter for Bleach 6.4.0 with its vendored html5lib 1.1 and original etree parser. The adapter releases each fragment immediately and disposes of the reusable Cleaner at request teardown. Standalone parses dispose of their Cleaner before returning.
+- Other Bleach/parser combinations use the same policy through a fresh public Cleaner for each parse. They use the Cleaner's public instance method and normal object lifetime.
+- The qualified provider uses a request-owned Cleaner and exact-string cache. Its size-bounded process cache retains sanitized strings indexed by exact input, policy and renderer. A synchronous preparation scope can opt into string reuse outside HTTP requests.
+- When changing the locks or the adapter, compare rendered HTML, Markdown boundaries, retained parse objects, and cold/warm render latency on the proposed runtime. Review the private parser shapes before enabling the adapter for a different version.
 
 ## Preserved Invariants
 
@@ -54,6 +58,7 @@ Last updated: 2026-07-10
 ## Source Pointers
 
 - `player_wiki/rich_text.py`
+- `player_wiki/rich_text_bleach.py`
 - `player_wiki/campaign_content_service.py`
 - `player_wiki/campaign_session_service.py`
 - `player_wiki/campaign_dm_content_service.py`

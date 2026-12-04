@@ -72,6 +72,7 @@
         class="item-description-detail spell-card__fallback"
         id="{{ dialog_id }}-fallback"
         data-character-spell-fallback
+        data-live-disclosure-key="{% if spell.href and spell.class_row_id %}combat-spell:{{ campaign.slug | urlencode }}:{{ selected_combat_character.slug | urlencode }}:{{ spell.class_row_id | urlencode }}:{{ spell.href | urlencode }}{% endif %}"
       >
         <summary>Spell details</summary>
         <div class="item-description-detail__body">
@@ -80,7 +81,12 @@
       </details>
     {% endif %}
   {% endmacro %}
-  {% macro combat_item_description_details(item, dialog_id) %}
+  {% macro combat_item_disclosure_key(section, item_id) -%}
+    {%- if item_id -%}
+      combat-item:{{ campaign.slug | urlencode }}:{{ selected_combat_character.slug | urlencode }}:{{ section }}:{{ item_id | urlencode }}
+    {%- endif -%}
+  {%- endmacro %}
+  {% macro combat_item_description_details(item, dialog_id, disclosure_key) %}
     {% if item.href and (item.description_html or item.notes) %}
       <template data-combat-presentation-dialog-trigger-template>
         <button
@@ -126,7 +132,11 @@
           </div>
         </div>
       </dialog>
-      <details class="item-description-detail spell-card__fallback" data-character-spell-fallback>
+      <details
+        class="item-description-detail spell-card__fallback"
+        data-character-spell-fallback
+        data-live-disclosure-key="{{ disclosure_key ~ ':details' if disclosure_key else '' }}"
+      >
         <summary>Item details</summary>
         <div class="item-description-detail__body">
           {% if item.notes %}
@@ -733,7 +743,7 @@
                     <p class="meta">{{ item.tags | join(", ") }}</p>
                   {% endif %}
                   {% set item_dialog_id = "combat-equipment-item-detail-" ~ loop.index %}
-                  {{ combat_item_description_details(item, item_dialog_id) }}
+                  {{ combat_item_description_details(item, item_dialog_id, combat_item_disclosure_key("equipment", item.id)) }}
                   {% if can_edit_combat_equipment_state and selected_combatant_id %}
                     <form
                       class="stack-form"
@@ -833,9 +843,11 @@
                   <p class="meta">{{ item.tags | join(", ") }}</p>
                 {% endif %}
                 {% if item.charges_label and not item.item_uses_rule %}<p class="meta">Charges: {{ item.charges_label }}</p>{% endif %}
-                    {% set item_uses_editable = false %}
-                    {% include "_character_item_uses.html" %}
-                {{ combat_item_description_details(item, item_dialog_id) }}
+                {% set disclosure_key = combat_item_disclosure_key("inventory", item.id) %}
+                {% with item_uses_editable=false, item_disclosure_key=disclosure_key %}
+                  {% include "_character_item_uses.html" %}
+                {% endwith %}
+                {{ combat_item_description_details(item, item_dialog_id, disclosure_key) }}
               </article>
             {% endfor %}
           </div>

@@ -6,6 +6,7 @@ from .character_equipment_activation import (activation_marker, activation_frame
 from copy import deepcopy
 from typing import Any
 
+from .character_adjustments import effective_recoverable_max_hp
 from .character_artificer_infusions import normalize_active_infusions
 from .character_builder_equipment import _normalize_weapon_wield_mode_value
 from .character_hit_dice import (
@@ -16,6 +17,7 @@ from .character_hit_dice import (
 )
 from .character_models import CharacterDefinition
 from .character_spell_slots import (
+    bind_class_slot_observations,
     normalize_spell_slot_lane_id,
     spell_slot_lanes_from_spellcasting,
     spell_slot_state_entries_from_spellcasting,
@@ -164,7 +166,7 @@ def build_initial_state(definition: CharacterDefinition) -> dict[str, Any]:
     if is_xianxia_system(definition.system):
         return _build_xianxia_initial_state(definition)
 
-    max_hp = int(definition.stats.get("max_hp") or 0)
+    max_hp = effective_recoverable_max_hp(definition.stats, int(definition.stats.get("max_hp") or 0))
     spell_slots = spell_slot_state_entries_from_spellcasting(definition.spellcasting)
 
     resources = [build_resource_state(template) for template in definition.resource_templates]
@@ -409,44 +411,25 @@ def _reconcile_numeric_pools(
         merged_resources.append(deepcopy(resource))
 
     payload["resources"] = merged_resources
-    existing_slots = [dict(slot or {}) for slot in list(payload.get("spell_slots") or []) if isinstance(slot, dict)]
-    existing_slots_by_key = {
-        (
-            normalize_spell_slot_lane_id(slot.get("slot_lane_id")),
-            int(slot.get("level") or 0),
-        ): dict(slot)
-        for slot in existing_slots
-        if int(slot.get("level") or 0) > 0
-    }
-    legacy_slots_by_level: dict[int, list[dict[str, Any]]] = {}
-    for slot in existing_slots:
-        level = int(slot.get("level") or 0)
-        if level <= 0 or normalize_spell_slot_lane_id(slot.get("slot_lane_id")):
-            continue
-        legacy_slots_by_level.setdefault(level, []).append(dict(slot))
+    existing_slots = [dict(slot) for slot in (payload.get("spell_slots") or []) if isinstance(slot, dict)]
+    lanes = spell_slot_lanes_from_spellcasting(definition.spellcasting)
+    bound, ambiguous_levels = bind_class_slot_observations(lanes, existing_slots)
     merged_slots: list[dict[str, Any]] = []
-    tracked_slot_keys: set[tuple[str, int]] = set()
-    tracked_slot_levels: set[int] = set()
-    for lane in spell_slot_lanes_from_spellcasting(definition.spellcasting):
-        lane_id = normalize_spell_slot_lane_id(lane.get("id"))
-        for slot in list(lane.get("slot_progression") or []):
-            level = int(slot.get("level") or 0)
-            max_slots = int(slot.get("max_slots") or 0)
-            slot_key = (lane_id, level)
+    consumed_keys: set[tuple[str, int]] = set()
+    for lane in lanes:
+        lane_id = lane["id"]
+        for slot in lane["slot_progression"]:
+            level = slot["level"]
+            if level in ambiguous_levels:
+                continue
+            max_slots = slot["max_slots"]
+            existing_slot = bound.get((lane_id, level))
             if source_authority is not None and not source_authority.resource_status(
                 "spell_slot", f"{lane_id}:{level}"
             ).is_effective:
-                existing_slot = existing_slots_by_key.get(slot_key)
-                if existing_slot is not None:
-                    merged_slots.append(deepcopy(existing_slot))
-                tracked_slot_keys.add(slot_key)
-                tracked_slot_levels.add(level)
                 continue
-            tracked_slot_keys.add(slot_key)
-            tracked_slot_levels.add(level)
-            existing_slot = existing_slots_by_key.get(slot_key)
-            if existing_slot is None and legacy_slots_by_level.get(level):
-                existing_slot = legacy_slots_by_level[level].pop(0)
+            if existing_slot is not None:
+                consumed_keys.add((normalize_spell_slot_lane_id(existing_slot.get("slot_lane_id")), level))
             used_slots = int((existing_slot or {}).get("used") or 0)
             merged_slot = {
                 "level": level,
@@ -457,19 +440,9 @@ def _reconcile_numeric_pools(
                 merged_slot["slot_lane_id"] = lane_id
             merged_slots.append(merged_slot)
     for slot in existing_slots:
-        lane_id = normalize_spell_slot_lane_id(slot.get("slot_lane_id"))
-        level = int(slot.get("level") or 0)
-        slot_key = (lane_id, level)
-        if slot_key in tracked_slot_keys:
-            continue
-        if source_authority is not None and not source_authority.resource_status(
-            "spell_slot", f"{lane_id}:{level}"
-        ).is_effective:
-            merged_slots.append(deepcopy(slot))
-            continue
-        if not lane_id and level in tracked_slot_levels:
-            continue
-        merged_slots.append(deepcopy(slot))
+        key = (normalize_spell_slot_lane_id(slot.get("slot_lane_id")), int(slot.get("level") or 0))
+        if key not in consumed_keys:
+            merged_slots.append(slot)
     payload["spell_slots"] = merged_slots
     return payload
 
@@ -486,7 +459,8 @@ def _reconcile_current_hp(
         if hp_delta:
             raise CharacterStateValidationError("HP maximum needs repair before an HP adjustment.")
         return payload
-    max_hp = int(max_hp_status.effective if max_hp_status is not None else (definition.stats or {}).get("max_hp") or 0)
+    max_hp = (int(max_hp_status.effective) if max_hp_status is not None
+              else effective_recoverable_max_hp(definition.stats, int(definition.stats.get("max_hp") or 0)))
     if hp_delta:
         current_hp += int(hp_delta)
     vitals["current_hp"] = max(0, min(current_hp, max_hp))
@@ -916,7 +890,7 @@ def validate_state(
     hp_status = source_authority.field_status("stats.max_hp") if source_authority is not None and not is_xianxia else None
     max_hp = xianxia_hp_max(definition) if is_xianxia else int(
         hp_status.effective if hp_status is not None and hp_status.is_effective
-        else definition.stats.get("max_hp") or 0
+        else effective_recoverable_max_hp(definition.stats, int(definition.stats.get("max_hp") or 0))
     )
     current_hp = int(vitals.get("current_hp") or 0)
     temp_hp = int(vitals.get("temp_hp") or 0)

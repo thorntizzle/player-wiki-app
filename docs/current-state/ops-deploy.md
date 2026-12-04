@@ -27,6 +27,11 @@ or live-data authority.
 - `requirements.txt` owns direct runtime ranges, `requirements-prod.txt`
   adds Gunicorn, and `requirements-dev.txt` adds Playwright for optional live
   latency diagnosis. Their hashed locks support reproducible installs.
+- The Windows wrapper's `install` and `bootstrap` actions check the selected
+  interpreter against `.python-version`, install `requirements-dev.lock` with
+  pip hash enforcement, and verify the resulting environment. Bootstrap
+  starts database initialization after dependency verification succeeds.
+  Repeating `install` brings applicable installed dependencies back to the lock.
 - Refresh locks with pinned uv 0.9.28 through
   `scripts/refresh_requirements_locks.ps1`. The production lock is unchanged
   by the suite retirement.
@@ -35,9 +40,11 @@ or live-data authority.
   and restore transaction actions, artifact
   inventory/retention assessment, Player Wiki reconciliation inspection/apply,
   prepare-fly-campaigns, sync-fly, and deploy-fly.
-- `phase-closeout-anchor-*` preserves the protected evidence ledger workflow.
-  Its write action uses the shared Git-common-directory lock in
-  `scripts/evidence_lock.psm1`; it does not invoke the retired suite.
+- `phase-closeout-anchor-*` preserves the
+  [historical suite-based evidence ledger](../contracts/phase-closeout-evidence-anchors.md).
+  The write action uses the shared Git-common-directory lock in
+  `scripts/evidence_lock.psm1`. Current candidates use the
+  [diagnostic review ladder](../workflows/repo-guardrails.md#diagnostic-review-ladder).
 - `environment-check` reports the selected interpreter, exact Python version,
   development-lock SHA-256, installed pinned dependencies, and dependency
   consistency. It does not invoke pytest.
@@ -51,6 +58,97 @@ or live-data authority.
   `docs/contracts/` remain static security and compatibility references.
   Runtime authorization is enforced in application code.
 
+## Local Artifact Inventory And Retention Assessment
+
+`artifact-inventory` and `artifact-retention-assess` report filesystem metadata
+from explicit local roots. Use `--data-root`, `--archive-root`, or
+`--scratch-root` with `ops.py`, or the matching `-ArtifactDataRoot`,
+`-ArtifactArchiveRoot`, and `-ArtifactScratchRoot` wrapper options. Both
+commands return path-redacted aggregates and leave the inputs untouched.
+
+Recognized backup staging ZIPs follow the age and recovery rules for incomplete
+stages. The scanner treats other ZIPs under an archive root as protected
+unverified candidates, including archives verified by a separate operation.
+The ordinary verified archive and pre-restore/pre-sync assessment rows retain
+their threshold IDs and configured limits. Their `assessment_status` is
+`unavailable` because this scanner has no reviewed archive evidence. Both rows
+set `assessment_blocked` to true, `triggered` to false, and `triggered_by` to an
+empty list. Check availability before interpreting the trigger fields.
+
+Other rows have `assessment_status` set to `assessed`. The existing
+`assessment_blocked` field still reports scan or protection blockers. The
+top-level `complete` field describes the inventory scan. All thresholds are
+advisory and all rows have `actionable` set to false.
+
+## Local Exports And Token Listing
+
+- The account exporter reads one SQLite snapshot in a read-only transaction.
+  It requires a recognized CPW migration ledger and verifies the required
+  account tables against that schema version. A valid database with no accounts
+  can produce an empty package. The exporter verifies references, counts,
+  sanitization, and artifact digests before publishing. The original SQLite
+  database stays external to the package.
+- The campaign reference CLI checks the destination first. It captures existing
+  SQLite state into a disposable working database. Schema preparation, legacy
+  page synchronization, and Systems materialization use that working database.
+  With no source database, it initializes only the disposable database.
+  The private operator package can include unpublished pages, private Session
+  messages, and Character data for the selected campaign. Choose a restricted
+  local directory outside campaign source and public app asset storage. The
+  Systems artifacts include the bound library's shared definitions and the
+  selected campaign's attributable custom sources and entries. The same
+  scope controls bindings, links, indexes, and Systems entries resolved for
+  Character sheets. The Systems summary counts only the selected campaign's
+  recorded shared-entry edit events, including retained history. Protected
+  backups keep raw edit records and the complete catalog. A committed reference
+  package records managed images and page-linked legacy assets whose resolved
+  files are present in the checked campaign snapshot. A supplied app URL
+  formats links to proved assets. Missing references stay in the audit.
+  Image binaries stay in their original storage. The optional legacy image
+  report contributes existing local PNG
+  paths when page and asset URLs agree on the selected campaign, current
+  association, and any supplied HTTP(S) app URL. Conflicting paths leave the
+  association unresolved.
+- The standalone DND-5E sheet exporter checks the destination against the
+  campaign root and SQLite storage before opening the database. Empty source
+  or destination options are rejected. It checks the campaign's configured
+  source directories before rendering and publication.
+  The command requires an existing source database and prepares the sheets on a
+  disposable SQLite snapshot. Campaign files used for presentation are read
+  in place. SQLite read-only access may use WAL coordination files. File and
+  directory exports verify their staged bytes and publish to a fresh path.
+  A single sheet can also be printed to stdout.
+- Both package export commands require a new output directory. They assemble and
+  verify the package in a private staging directory and publish it by a single
+  no-clobber move. Destinations cannot occupy SQLite's source or companion
+  paths. Reference verification compares staged files against the inventory
+  and digests recorded by the builder. Account export binds its manifest to
+  the artifact bytes checked by validation. Windows output paths with ambiguous
+  names are refused before staging. A failed assembly leaves no published
+  package. A concurrently created destination is preserved.
+- `manage.py list-api-tokens` reads token status from an existing initialized,
+  current database without starting the application or running migrations.
+  Read-only SQLite access can use WAL coordination files when needed.
+- `manage.py normalize-character-state --campaign <slug> --character <slug>
+  --expected-revision <number>` previews the inventory default repair on an
+  existing, current, stopped installation with the Character configured for
+  prepared reads. The preview uses a read-only SQLite connection and validates
+  the proposed state against the committed Character and Systems sources.
+  Pass `--apply` with the reviewed state revision to write the defaults. Schema
+  migration and runtime preparation are separate operator commands.
+- Prepared Character workers and `manage.py prepare-character-reads --watch-seconds`
+  back off failed campaign summary preparation per campaign, from 2 seconds
+  up to 30 seconds. A new campaign input token restarts the retry schedule.
+  A broad watch rotates among campaigns while a summary remains unavailable.
+  When the current summary becomes available, the worker can compile pending
+  Characters at the same Character source token. Older
+  `campaign_unavailable` markers are cleared only when an attempt takes the
+  Character lease. Character compile failures still use their own token.
+  The supervised worker observes its configured heads together on idle ticks.
+  It reuses a verified Summary for scheduling while the observed database and
+  producer stay current. An actual attempt rechecks the Summary, then verifies
+  its source and lease at claim and publication.
+
 ## Diagnostics And Live Health
 
 - `scripts/qualify_local_read.py` provides one fixed credential-free local
@@ -63,7 +161,9 @@ or live-data authority.
   local tooling, not a standing candidate gate or a replacement backup.
 
 - The default-on, separately disableable `PLAYER_WIKI_INCIDENT_DIAGNOSTICS_ENABLED` stream emits privacy-bounded `incident_event_v1` records for access decisions, non-read requests, and named publication/apply outcomes. [Incident Diagnostics](../incident-diagnostics.md) owns its schema and runbook. It writes through the existing app logger; no new durable store or retention guarantee is added.
+- The latency and Compact Combat measurement commands write each run's `samples.json` and `summary.md` together in a distinct UTC-stamped directory under the requested output parent. Use the command's printed destination to compare runs. A run is published only when both files have been written.
 - The older request trail and live timing stream remain off by default behind `PLAYER_WIKI_REQUEST_TRAIL_ENABLED` and `PLAYER_WIKI_LIVE_DIAGNOSTICS`. The request-trail payload no longer includes a path or remote address. It omits health/static requests.
+- Slow-request trail records measure buffered response bodies. For streamed and direct-passthrough responses, they use the declared Content-Length when present and omit `response_bytes` when it is unknown. Logging leaves the stream available for WSGI to consume.
 - `player_wiki/character_read_diagnostics.py` remains in the runtime and attaches request-scoped Character read timing and outcome headers only when `PLAYER_WIKI_LIVE_DIAGNOSTICS` is enabled. The dedicated Character read measurement harness was retired; the retained `scripts/measure_live_latency.py` measures Session and Combat surfaces. Production activation and monitoring require a separately authorized deployment/configuration decision.
 - `/livez` reports process liveness and `/readyz` reports service readiness; normal authorized deploy verification reads both. Activating or changing live diagnostics, monitors, deployment configuration, or live data is a separate operator gate, not an effect of local candidate review.
 
@@ -126,6 +226,13 @@ or live-data authority.
   `NONE`, exact-candidate comparison disposition.
 
 ## Backup, Migration, And Recovery Contract
+
+Snapshot coherence streams retained generation payloads to verify their
+digests and keeps only narrow generation evidence for later checks. An
+outbox entry checks the earliest matching prior digest pair for its object.
+Current payloads needed for semantic verification are reloaded within the
+same snapshot. The verifier restores the caller's row factory and preserves
+the ownership of any transaction the caller already has open.
 
 - SQLite schema changes use ordered numbered migrations with recorded migration state. `manage.py init-db` applies pending migrations before the production server starts.
 - The integrated prepared-read baseline reaches schema 26. Migrations 19-20
@@ -203,8 +310,28 @@ or live-data authority.
   `session_history` family; out-of-scope rows remain sealed preservation and
   selected actor references participate in the existing account closure.
 - Backup uses SQLite-aware online snapshots so committed WAL state is included.
-  Pre-committed schemas use format v2; committed-source schemas 15-26 use
-  verified format v3, with reader support explicitly bounded to schema 26.
+  Pre-committed schemas use format v2. Committed-source schemas 15–38 use
+  verified format v3, with reader support explicitly bounded to schema 38.
+  Migration 33 adds a nullable retired-account marker and a row constraint
+  requiring retired accounts to stay disabled, without administrator privileges
+  or a password. Existing account rows start with no retirement marker.
+  Migration 34 adds partial indexes for global and campaign-scoped mirror
+  recovery. It preserves outbox rows, source generations and the version-18
+  activation marker. Restoring an older supported archive reports migration
+  required until the stopped target applies all pending migrations.
+  Migration 35 adds the manager Session revision table and triggers.
+  Existing Session, article, and image rows retain their stored values.
+  Migration 36 separates the prepared mechanics and Character directory
+  epochs. Existing authoritative rows are preserved. The prepared worker
+  refreshes derived artifacts against the new schema.
+  Migration 37 indexes spell-storage and prepared-ammunition custody.
+  It classifies retained audit receipts without changing their contents or
+  saved Character state. Older archives retain their original migration
+  evidence and gain the locators when migrated.
+  Migration 38 adds account-attribution indexes without rewriting historical rows.
+  The Python entry point `backup_archive.write_backup_archive` selects the
+  format from the source schema. The compatibility name
+  `create_backup_archive_v2` invokes the same writer.
   Historical v3 archives retain their original producer registry evidence;
   their applied ledger version, name and checksum must match the archived
   database and the complete trusted migration prefix. Schema proof uses each
@@ -214,6 +341,29 @@ or live-data authority.
   coherence are validated. Unknown future schemas/reader ranges and malformed
   evidence fail closed. Backup support does not change cutover or activation
   eligibility, and source support is not evidence of live deployment.
+- Migration 28 permits the ordinary confirmed native edit audit in the legacy
+  Character journal. It uses the existing guarded migration and SQLite snapshot
+  path and preserves retained journal rows and indexes. The archive format and
+  committed authority marker version stay unchanged.
+- Migration 29 restored three prepared Character invalidation triggers on the
+  journal table rebuilt by migration 28. Migration 30 moved that invalidation
+  to the Character operation holds projection.
+- Migration 30 indexes unresolved pre-activation Character publication and
+  deletion records as Character operation holds. The original rows remain
+  part of verified backup and restore. Since migration 36, a hold change
+  invalidates the campaign directory and the affected Character's mechanics.
+  Preparation and readiness verify the hold schema and its correspondence
+  with the retained records.
+- Migration 31 retires superseded prepared Character artifacts while preserving
+  the current heads and signed sections. A successful rebuild retires its
+  previous version in the same transaction. SQLite can reuse the freed pages.
+  The supported migration path backs up the database before upgrading.
+  SQLite lock contention during worker build or publication uses the existing
+  bounded scheduling backoff for the same input. Deterministic refusals retain
+  their input token. If a lock also prevents lease release, the lease expires
+  normally and the same input becomes eligible again.
+- Migration 32 adds an index for Character Review and Apply receipts. It preserves
+  the original audit rows and uses the existing SQLite backup and upgrade path.
 - `sync-from-fly` captures one archive using the deployed writer's supported
   format on the selected Fly machine.
   The capture helper rejects database or campaign paths that differ from the
@@ -237,57 +387,81 @@ or live-data authority.
 - The entire coherent database survives backup/restore: mutable character play
   state and revision, auth/audit rows, Systems data/revision, committed source
   history/current pointers, admission/publication/outbox/mirror rows, private
-  portrait bytes, Session history and reconciliation/deletion journals.
+  portrait bytes, Session history and reconciliation/deletion journals. Restore
+  publishes the verified database payload byte for byte. Campaign Rules
+  Settings preparations, enabled selections, and selection serials are part
+  of that payload.
   Prepared versions, signed sections, heads, full/baseline epochs, campaign
   summaries and worker lease/failure metadata are preserved too. They are
   derived data, not a replacement for durable play state; backup does not purge
   them or require every retained artifact to be current or the signing secret
   to be available. Ordinary currentness/signature checks decline stale
   prepared data after restore. These archives remain private recovery material.
-  Format v1/v2 archives remain inspectable only; direct restore and rehearsal
-  require verified v3. Self-consistent historical v3 archives can restore to
+  Use `ops.py inspect <archive>` for the archive's version and eligibility.
+  It reports `verified_v3` for an admitted v3 archive. Supported v1 and v2
+  archives remain inspectable. Direct restore and rehearsal require verified v3. Self-consistent historical v3 archives can restore to
   an eligible absent target with `migration_required=True`; restore itself
-  does not apply migrations. A later separately authorized guarded
-  `manage.py init-db` advances the restored database before server startup.
+  does not apply migrations. Restore, successful resume, and rehearsal report
+  the runtime status. Current databases with committed authority report
+  `ready`. If the status includes `migration_required` or
+  `migration_and_preparation_required`, run the guarded `manage.py init-db`.
+  For `preparation_required` or `migration_and_preparation_required`, run
+  `ops.py prepare-runtime` after any required migration while CPW is stopped.
+  The normal readiness gate applies before serving the restored installation.
   Current-version active deletion rows retain exact metadata-only recovery
   evidence and resume forward recovery; any captured file bytes remain only in
   private same-parent tombstones and are included with the campaign files.
   Tampered, future, and internally inconsistent producer migration evidence is
   rejected.
-- Every restore requires explicit destructive-action confirmation. Any existing
-  database file counts as nonempty, including a schema-only database, and
-  requires a transaction-correlated prebackup that is reinspected before
-  publication. An absent database with campaign files is inconsistent and
-  refused, as is an absent database with WAL/SHM/rollback-journal sidecars;
-  a genuinely absent target intentionally creates no prebackup.
-  Restore exposes no skip-prebackup option or caller-selected prebackup label.
-  It refuses older authority over an upgraded target, deactivation of active
+- Restore requires explicit confirmation. An existing database, including a
+  schema-only database, requires a transaction-correlated safety backup and
+  reinspection before publication. Use `--output-dir` or the wrapper's
+  `-BackupDir` to select the backup directory. Restore can publish directly to
+  a genuinely absent target with no database, SQLite sidecars, or campaign
+  files when the remaining eligibility checks pass.
+  Restore refuses older authority over an upgraded target, deactivation of active
   committed authority, or a nonempty target whose logical database or campaign
   files differ from the archive. Later edits and drafts require reviewed
   admission/import, not overwrite through restore.
-- Schema-14 backup/restore carries `systems_revision` with the database
-  snapshot. Covered Systems writes update its opaque identity within their
-  transaction, rollback preserves the prior committed token, and restore
-  returns the identity of the restored data rather than advancing a counter.
+- Backup and restore carry the `systems_revision` token introduced by
+  migration `0014_systems_revision`. Covered Systems writes update its
+  opaque identity within their transaction. Rollback preserves the prior
+  committed token. Restore returns the token stored in the recovered snapshot.
   [Systems](systems.md#durable-systems-revision-and-custody) owns the seven-table
   contract and cache/process/prepared-value identity boundaries. Campaign
   cutover seals the revision table as runtime-only preservation and validates
   all 21 revision triggers against trusted application SQL, rejecting missing,
   altered, or extra triggers. Keep that custody intact in database export/sync
   planning; do not transplant a source revision token to label different merged
-  data or accept arbitrary source trigger definitions. Current integrated
-  schema/init target 26 is not evidence of live migration or deployment.
+  data or accept arbitrary source trigger definitions. The
+  [migration registry](../../player_wiki/migrations.py) defines the current
+  initialization target.
 - Restore publication is journaled and atomic. The runtime lease prevents concurrent state-changing operations, and startup refuses to proceed while an interrupted restore journal requires recovery.
-- `restore-status` reports a path-redacted recovery summary and fails closed for invalid or tampered journal state. `restore-resume` and `restore-rollback` require explicit confirmation and provide idempotent recovery for supported interrupted phases.
+- Direct restore expands the source archive once from a bounded private copy of
+  the compressed input. It releases the compressed copy after verifying the
+  staged files. Under the exclusive lease, it rechecks the selected archive's
+  exact size and SHA-256, bounded by the admitted size. It releases the extracted
+  source after verifying the restore work copies. A verified pre-restore backup
+  still protects an occupied target. If that backup differs from the proposed
+  restore, the command refuses before switching the target's SQLite journal mode.
+- `restore-status` reports a path-redacted recovery summary and fails closed
+  for invalid or tampered journal state. `restore-resume` and `restore-rollback`
+  require explicit confirmation. After publication enters cleanup, status
+  recommends resume. Each retry verifies the published database and campaign
+  files and continues cleanup from the recorded phase. Remaining files in a
+  partially removed rollback tree must match the original evidence. Rollback
+  verifies the original and any files it will replace or remove. Unexpected
+  SQLite sidecars block recovery. Rollback is unavailable after commit.
 - `restore-rehearsal` requires a verified-v3 archive. It uses a disposable,
   nonempty synthetic target matching that archive, forces a mandatory v3
-  prebackup, then verifies integrity/FKs, migration-required evidence, hashes,
+  prebackup, then verifies the exact archive database hash, integrity/FKs,
+  migration and runtime status, campaign hashes,
   counts, committed/clean journal state and cleanup. It does not apply pending
   migrations or publish into active application data.
-- The committed authority marker remains schema 18 under database schemas
-  18-26. Activation readiness separately requires both a current ledger and
-  applied schema 18, so it cannot ready a target under the schema-26 registry.
-  Backup/restore reader support does not change that activation restriction.
+- Committed authority uses marker version 18. Activation requires a closed
+  target at the current supported database
+  schema with a verified migration ledger and exact schema proof. Restore
+  support for older schemas does not grant eligibility to activate them.
 
 - The isolated prepared Session Equipment extension advances producer identity
   and requires preparation under the actual current source/build. Worker
@@ -346,6 +520,24 @@ or live-data authority.
   are unchanged. This is pure parsing reuse; it does not cache source authority
   or skip generation/audit checks. Request profiling identified repeated parsing
   as material, but a recency policy alone does not establish a latency gain.
+
+- Committed configuration has a narrower request cache with eight entries for
+  exact inputs up to 64 KiB. A miss reaches the general committed-YAML request
+  loader through the mapping reader. Full reads detach the parsed mapping for
+  their callers. Eligible system-only reads use the private mapping to
+  determine the validated system code. The private mapping also supplies a
+  shape check for the guarded page batch. Source generation, admission, and
+  visibility checks keep their own proof.
+
+- The general committed-YAML request cache serves other source readers and
+  separates Character import sidecars from ordinary YAML by key. It detaches
+  returned content and checks parser and codec policy before sharing it.
+  An ordinary YAML request-cache miss enters the parser path. Eligible stock
+  YAML there can use a bounded process-wide cache of frozen content, keyed by
+  the exact text. A hit there thaws a detached result for a new request.
+  Small inputs and unsupported representations use the ordinary parser.
+  These layers reuse content while each read still proves its source and
+  evaluates the applicable permissions. [Architecture details](flask-architecture.md#pure-committed-yaml-parsing)
 
 - Native source phases retain one structural eligibility result for an identical
   immutable catalog under the unchanged stock checker policy. Fresh source
@@ -429,10 +621,10 @@ or live-data authority.
   `-ReconciliationKind`, `-ReconciliationOperationId`,
   `-ReconciliationApplyAction`, `-ConfirmReconciliationApply`, and optional
   `-BackupDir`.
-- Apply refuses active restore recovery, acquires the exclusive runtime lease,
-  requires a stable current-version-14 inspection whose exact operation and
-  recommendation match the request, creates a verified-v2 safety backup, and
-  revalidates that exact evidence after backup. It then invokes the existing
+- The retained schema-14 apply operation refuses active restore recovery,
+  acquires the exclusive runtime lease, and requires schema-14 inspection.
+  The exact operation and recommendation must match the request. The command
+  creates a verified v2 safety backup and revalidates that evidence after backup. It then invokes the existing
   publication or deletion coordinator and proves the selected journal row is
   gone while other rows are unchanged. Manual-conflict and manual-attention
   classifications are refused. Repeating an already completed exact request
@@ -527,36 +719,82 @@ or live-data authority.
   workload. The historical two-performance-CPU/4096 MB size remains the
   recovery size if the trial shows insufficient headroom or instability.
 - Fly enforces a tracked `[[vm]]` section on later deploys. A manual `fly scale vm` or `fly scale memory` change is reset to the committed `[[vm]]` requirements by the next deploy unless `fly.toml` is updated.
+- Docker's context admits the app package, runtime launchers, the production lock, version, and license. Recursive exclusions keep local SQLite, sidecars, environment configuration, backups, and local working data outside eligible directories. The local PowerShell admin bootstrap pipes the password to `manage.py` and reports bounded progress and the outcome. Child output is withheld from the wrapper console.
 - The Dockerfile pins `python:3.12.12-slim-bookworm` to immutable OCI index digest `sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c` and installs only `requirements-prod.lock` with pip hash enforcement.
 - The real container entrypoint runs `manage.py init-db`, then Gunicorn with one worker, four threads, and a 60-second timeout. Fly retains one always-on machine, one `/data` volume, and one SQLite writer.
 - Fly mounts the production SQLite/content volume at `/data`; the app DB lives on that mounted volume.
 - `/livez` is the minimal dependency-free liveness endpoint. `/readyz` checks
-  database access, schema/migration state, required storage, and campaign
+  database access, schema/migration state, committed authority, and campaign
   storage without self-healing, mutating dependencies, or initializing
-  storage. The legacy `/healthz` endpoint remains available and returns
-  application metadata. All three paths bypass automatic Player Wiki,
-  character publication, and character deletion recovery before any recovery
-  database or repository access. The exact Flask `static` endpoint also skips
-  all three recovery operations, including conditional, range and missing-file
-  responses. Existing favicon and mechanics-impact exclusions remain in place.
+  storage. The lightweight compatibility endpoint `/healthz` returns status,
+  app version and build ID. Public `/api/v1/app` returns the same app version
+  and build ID. The matched app metadata endpoint and the three health paths
+  bypass automatic recovery before any recovery database or repository access.
+  Health probe GET and HEAD requests stay available during a capture lease.
+  The probe routes skip identity loading and credential maintenance. Probe
+  JSON uses private, no-store and no-referrer when the request carries an
+  Authorization or session cookie value.
+  The exact Flask `static` endpoint
+  also skips recovery, including conditional, range and missing-file
+  responses. Existing favicon and Mechanics Impact exclusions remain in place.
   Campaign assets, Session article images and Character portraits remain
   eligible, as do static-looking dynamic routes and unmatched routes when
-  earlier request guards allow them. Eligible application requests retain all
-  three internal recovery triggers; the wiki trigger handles both publication
-  and deletion journals. App construction does not drain these journals.
-  Static-only traffic leaves pending work unchanged until an eligible request
-  attempts the existing bounded recovery; no idle completion is promised.
-- Guided Character apply interruptions use the existing character-publication
-  trigger on eligible requests. Exact prior or already-desired evidence resumes
-  forward; conflicting evidence remains protected and requires manual repair.
-  The Player Wiki dry-run/apply commands do not inspect or operate on Character
-  journals, and this slice adds no live or bulk recovery command.
+  earlier request guards allow them. An eligible activated request runs one
+  shared committed-mirror sweep of up to eight entries under the runtime
+  state lease. The unprepared Wiki compatibility path retains its own
+  publication and deletion recovery.
+  App construction and static-only traffic leave queued work untouched.
+- Character publication and deletion use committed authority during serving.
+  Browser requests cannot start or replay pre-activation Character journal
+  operations. Preparation reports an unresolved Character record before
+  activation. An activated restore preserves existing holds, which protect
+  affected Character reads and writes and appear in manager repair diagnostics.
+  Retained operations require review against their original evidence. The
+  Player Wiki dry-run and apply commands cover Wiki journals only.
 - Real app identity comes from `PLAYER_WIKI_FLY_APP`, `local.ps1 -Action deploy-fly`, or an explicit Fly app argument.
 - Fly deploys snapshot the current working tree. Deploy from a clean copy if live should match committed state exactly.
 - `.local/`, SQLite files, and local content mirrors are intentionally excluded from images.
 - The Docker image is Python-only; it no longer builds or copies a separate browser bundle.
 
 ## Data And Volume Boundaries
+
+### Preparing the serving runtime
+
+After schema migration, run `ops.py prepare-runtime` for the stopped installation. It
+takes explicit absolute database, campaigns and backup paths outside the
+checkout and requires confirmation equal to the resolved database path.
+It verifies a backup of the original corpus and groups staged paths by
+campaign. Under one corpus writer reservation, it checks legacy enum
+compatibility once and admits each object with its own source, identity, and
+receipt checks. Readiness and activation each perform their own compatibility
+check. Standalone admission also checks compatibility in its own transaction.
+It creates missing source projections, built-in catalog metadata, and reference
+seeds for empty built-in sources. Existing source rows and Character state
+retain their identity and bytes. Preparation refuses a Systems library whose
+ruleset differs from the campaign's, keeping the configured binding intact.
+A partial incompatible reference seed or a
+source path that differs from the canonical portable mirror needs review.
+Configured content, Character and asset roots must use their exact directory
+spelling. Paths with a trailing dot or space, reserved Windows names, or
+filesystem aliases are refused before activation.
+A disagreement, incomplete source, or pending recovery produces a bounded
+operator refusal. Readiness checks both the current schema and committed
+authority. The normal launcher refuses to serve an unprepared database.
+
+The preparation command exits 2 for a refusal or uncertain outcome. After
+the admission commit starts, its JSON receipt reports the phase, the
+admission and activation outcomes, and the verified `preparation_backup`
+of the corpus before admission. A committed admission also reports the
+schema and admitted campaign and object counts. When available,
+`activation_backup` identifies the separately verified corpus before
+activation. Activation can be refused or require readback after admission
+commits. Inspect the reported phase and evidence before retrying. Only
+`ready` or `already_ready` is a successful preparation result.
+
+The migration lock and runtime state lease use independent files and ownership
+rules. Both use the POSIX flock helper in `player_wiki/file_lock.py`. Windows
+migration locking uses the existing CRT byte lock and the runtime lease uses
+the existing Win32 shared/exclusive byte lock.
 
 ### Committed-source activation (integrated, separately gated)
 
@@ -565,9 +803,10 @@ The integrated Stage 7 source provides private `ops.py committed-activation-insp
 `--campaigns-dir`; apply also requires `--backup-root`, `--confirm-target`
 equal to the resolved database path, and the fresh `--readiness-sha256` from
 inspect. Inspect reports bounded object identities and reason codes, without
-source payloads. Apply creates and verifies a private v3 backup, then takes one
-SQLite writer reservation and recomputes global readiness before the trusted
-v18 marker changes from closed to active. Activation is one-way. The default
+source payloads. Readiness is bound to the current verified database schema as
+well as the corpus. Apply creates and verifies a private v3 backup, then takes
+one SQLite writer reservation and recomputes global readiness before the
+format-18 marker changes from closed to active. Activation is one-way. The default
 after migration remains closed, and any blocked or missing configured object
 prevents activation. Apply requires the app to be stopped and holds the
 exclusive runtime lease through backup and commit. External campaign-file
@@ -601,8 +840,9 @@ For activated page-image mirror conflicts, inspect the
 manager-only content page list for the affected page and repair reason. Preserve
 the differing file while investigating it; compare or restore the canonical
 managed file against the verified committed image through an authorized
-operator procedure. Restart the app after correction so startup recovery retries
-the current conflict entry without replacing a competing file. A missing file
+operator procedure. Restart the app after correction and make an eligible
+request to give current page conflicts their one-time retry, within the
+shared batch limit and preserving competing files. A missing file
 can be recreated from the committed BLOB by replay. A current mismatch remains
 visible to manager diagnostics even if an older outbox entry was complete.
 
@@ -613,9 +853,27 @@ a final differing file is a conflict and is preserved. Existing no-replace,
 retained-draft and image checks remain in force. Completed outbox rows are not
 replayed simply to refresh observation metadata.
 
+A failed entry proof or unsafe primary path records a `source_proof` retry.
+A differing or unsafe Wiki image mirror remains a file conflict. Transient
+filesystem errors record `mirror_io`. Both wait at least 30
+seconds before another eligible sweep can retry them, and other selected
+entries can advance. Eligible pending and retry entries are ordered by their
+last update, followed by the existing one-time page-conflict allowance.
+Request recovery reads ordered pending and due-retry ranges from the
+mirror queue indexes. The conflict pass takes only a bounded batch of
+page conflicts. Campaign-scoped replay uses its own index range.
+Completed rows remain available to custody and backup checks.
+Page replay verifies the selected managed image identity, digest and media
+before touching the mirror. Character replay verifies the current and prior
+generation's portrait claims before changing files. Global activation,
+database and transaction errors stop the sweep. Web recovery logs bounded
+counts or the exception class. Postcommit config, Wiki
+and Character publication share this reporting policy and keep the durable
+generation as the success boundary. Retries require eligible activity.
+
 For an otherwise matching current config mirror whose observation metadata is
-stale, `committed_publication.reobserve_config_mirror` is a private operator
-service, not a web endpoint or automatic recovery action. A separately
+stale, `committed_publication.reobserve_config_mirror` is the private Python
+operator entry point. It runs outside request and startup processing. A separately
 authorized operation supplies the exact revision/hash and complete mirror and
 outbox preimages. The service uses the configured campaign root and durable
 exclusive source reservation; it proves current admission, completed publication,
@@ -644,8 +902,18 @@ on the exact assembled source and relevant inputs. The acceptance records
 below describe historical releases.
 
 - For dependency incidents, the development-lock, pip, WSGI import, Gunicorn, and lock-script checks are available as focused diagnostics.
-- `local.ps1 -Action runtime-check` requires an available Docker engine. It builds the current repo with a unique local tag, runs the real entrypoint using a strong disposable secret, ephemeral localhost port, and disposable `/tmp` data paths, then checks `/livez`, legacy `/healthz`, `/readyz`, Python 3.12.12, Gunicorn 23.0.0, `pip check`, production WSGI metadata, and one Gunicorn worker before cleaning the container and image.
-- The validator never contacts Fly or mounts real app data. Its local Docker Desktop Linux/amd64 engine-backed build/run verifies the pinned image, real migration from schema 0 to 13 before server start, `/livez` and legacy `/healthz` HTTP 200, missing-campaign `/readyz` HTTP 503 with `self_heal: false`, Python 3.12.12, Gunicorn 23.0.0, `pip check`, and one Gunicorn master with one worker. Disposable containers and images are cleaned up. The local validator itself performs no Fly deployment or live health validation.
+- `local.ps1 -Action runtime-check` uses a local Docker Unix socket or Windows
+  named pipe. It pins that socket and uses the engine's bundled builder. A
+  one-shot container initializes and prepares the fixture in a named
+  disposable volume. A separate serving container mounts it at `/data` and
+  uses the image's declared default command on an ephemeral localhost port.
+- The smoke checks `/livez`, `/readyz`, public `/healthz` and `/api/v1/app`,
+  Python 3.12.12, Gunicorn 23.0.0, `pip check`, production WSGI, and one worker.
+  It moves the fixture's campaign directory aside and verifies that liveness
+  stays healthy, readiness returns 503 with `campaigns_missing`, and the
+  directory stays absent. Ordinary runs remove their containers, image, and
+  volume. The direct validator's `-KeepArtifacts` option retains the serving
+  container, image, and volume for inspection.
 - Historical acceptance: the deployed Phase 3B runtime commit has runtime identity `973202997e403d2a8402280d427ee72e419a9fbc`, test identity `8d1f1c0e9e10f184c8c04c200e85284ecba6fed6`, and pre-release documentation identity `4ee14ebb29cb96d9db7330ce7382774a7dbad55a`. Its authoritative pushed-`main` complete suite collected 4,092 tests: 4,083 passed and nine were fully classified Windows symlink-capability skips, with zero failures, errors, or xfails and exit code 0 in 1,310.37 seconds. That qualification was reusable under the former exact-identity rule; it does not establish current candidate credit.
 - Normal deploy verification checks Fly status plus live `/livez` and `/readyz`; legacy `/healthz` remains an application-metadata compatibility check.
 - For a concrete browser-route uncertainty, representative Flask `/campaigns/...` URLs are available as a focused diagnostic.

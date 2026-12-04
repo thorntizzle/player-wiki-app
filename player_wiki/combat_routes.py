@@ -8,9 +8,10 @@ import time
 import unicodedata
 from typing import Any, Callable
 
-from flask import Blueprint, abort, current_app, flash, redirect, render_template, request, url_for
+from flask import Blueprint, abort, current_app, flash, jsonify, redirect, render_template, request, url_for
 
 from .auth import (
+    can_access_campaign_scope,
     can_manage_campaign_combat,
     can_access_own_character,
     campaign_scope_access_required,
@@ -32,6 +33,11 @@ from .campaign_combat_preset_store import (
     CampaignCombatPresetConflictError,
     normalize_preset_name,
 )
+from .character_service import CharacterStateValidationError
+from .character_store import CharacterStateConflictError
+from .character_equipment_state import build_equipment_state_update_result as build_shared_equipment_state_update_result
+from .character_mechanics_projection import parse_item_action_slot_selection
+from .combat_npc_resources import build_npc_resource_seeds_from_markdown, build_npc_resource_seeds_from_systems_entry
 from .combat_models import (
     COMBAT_SOURCE_KIND_CHARACTER,
     COMBAT_SOURCE_KIND_DM_STATBLOCK,
@@ -40,6 +46,8 @@ from .combat_models import (
     COMBAT_SOURCE_KINDS,
 )
 from .combat_preset_models import CampaignCombatPresetEntryInput
+from .divine_avatar_forms import divine_avatar_action_success_message
+from .system_policy import DND5E_CHARACTER_SPELLCASTING_TOOLS_UNSUPPORTED_MESSAGE
 from .live_presenter import (
     build_unchanged_live_payload,
     should_short_circuit_live_response,
@@ -657,7 +665,6 @@ def _render_preset_controls_document(
         include_control_choices=True,
         combat_subpage="dm",
         combat_dm_view="controls",
-        sync_player_character_snapshots=False,
     )
     context["combat_preset_browser"] = _build_preset_browser(
         campaign_slug,
@@ -711,24 +718,42 @@ def build_play_combat_reference(campaign_slug: str) -> dict[str, object]:
     from .play_combat_read import build_play_combat_read
     return build_play_combat_read(campaign_slug)
 
+def build_play_combat_board_payload(campaign_slug: str) -> dict[str, object]:
+    context = build_play_combat_reference(campaign_slug)
+    return {"changed": True, **context["play_combat_metadata"],
+            "can_manage": context["play_combat_manager"],
+            "html": render_template("_play_combat_reference.html", **context)}
+
+
 @campaign_scope_access_required("combat")
 def campaign_play_combat_reference(campaign_slug: str):
-    if _dependencies().require_supported_combat_system(campaign_slug) is None:
+    dependencies = _dependencies()
+    if dependencies.require_supported_combat_system(campaign_slug) is None:
         abort(404)
-    context = build_play_combat_reference(campaign_slug)
-    metadata = context["play_combat_metadata"]
     is_poll = request.args.get("poll") == "1"
-    changed = not (is_poll and should_short_circuit_live_response(
-        request.headers, live_revision=int(metadata["live_revision"] or 0),
-        live_view_token=str(metadata["live_view_token"] or ""),
-    ))
-    html = None
-    if changed:
-        html = render_template("_play_combat_reference.html", **context)
+    state_check_started_at = time.perf_counter()
     if is_poll:
-        from flask import jsonify
-        response = jsonify(changed=changed, live_revision=metadata["live_revision"],
-            live_view_token=metadata["live_view_token"], html=html)
+        from .play_combat_read import poll_play_combat_read
+
+        receipt, context = poll_play_combat_read(campaign_slug, request.headers)
+    else:
+        context = build_play_combat_reference(campaign_slug)
+    state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
+    changed = context is not None
+    html = None
+    render_ms = 0.0
+    if changed:
+        render_started_at = time.perf_counter()
+        html = render_template("_play_combat_reference.html", **context)
+        render_ms = (time.perf_counter() - render_started_at) * 1000
+    if is_poll:
+        response = dependencies.build_live_json_response(
+            {"changed": changed, "live_revision": receipt.revision,
+             "live_view_token": receipt.token, "html": html, "can_manage": receipt.manager},
+            view_name="play-combat", changed=changed,
+            live_revision=receipt.revision,
+            state_check_ms=state_check_ms, render_ms=render_ms,
+        )
     else:
         from flask import make_response
         response = make_response(html)
@@ -741,7 +766,6 @@ def campaign_combat_live_state(campaign_slug: str):
     dependencies = _dependencies()
     state_check_started_at = time.perf_counter()
     live_metadata = dependencies.build_combat_live_metadata(campaign_slug, "combat")
-    snapshot_sync_metrics = live_metadata.get("snapshot_sync_metrics")
     state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
     if request.headers.get("X-Play-Combat-Handoff") == "1":
         destination = dependencies.player_combat_handoff_url(
@@ -753,7 +777,7 @@ def campaign_combat_live_state(campaign_slug: str):
                  "live_view_token": live_metadata["live_view_token"], "navigation_url": destination},
                 view_name="combat", changed=True,
                 live_revision=int(live_metadata["live_revision"] or 0),
-                snapshot_sync_metrics=snapshot_sync_metrics, state_check_ms=state_check_ms, render_ms=0.0)
+                state_check_ms=state_check_ms, render_ms=0.0)
     if should_short_circuit_live_response(
         request.headers,
         live_revision=int(live_metadata["live_revision"] or 0),
@@ -767,7 +791,6 @@ def campaign_combat_live_state(campaign_slug: str):
             view_name="combat",
             changed=False,
             live_revision=int(live_metadata["live_revision"] or 0),
-            snapshot_sync_metrics=snapshot_sync_metrics,
             state_check_ms=state_check_ms,
             render_ms=0.0,
         )
@@ -779,7 +802,7 @@ def campaign_combat_live_state(campaign_slug: str):
         live_revision=int(live_metadata["live_revision"] or 0),
         live_view_token=str(live_metadata["live_view_token"] or ""),
         selected_combatant_id=dependencies.parse_requested_combatant_id(),
-        sync_player_character_snapshots=False,
+        combat_observation=live_metadata["combat_observation"],
         owned_character_slugs=live_metadata.get("owned_character_slugs"),
     )
     render_ms = (time.perf_counter() - render_started_at) * 1000
@@ -788,7 +811,6 @@ def campaign_combat_live_state(campaign_slug: str):
         view_name="combat",
         changed=True,
         live_revision=int(live_metadata["live_revision"] or 0),
-        snapshot_sync_metrics=snapshot_sync_metrics,
         state_check_ms=state_check_ms,
         render_ms=render_ms,
     )
@@ -807,7 +829,6 @@ def campaign_combat_dm_view(campaign_slug: str):
                 include_control_choices=True,
                 combat_subpage="dm",
                 combat_dm_view=combat_dm_view,
-                sync_player_character_snapshots=False,
             )
             return render_template("combat_dm.html", **context)
         try:
@@ -819,7 +840,6 @@ def campaign_combat_dm_view(campaign_slug: str):
             include_control_choices=True,
             combat_subpage="dm",
             combat_dm_view=combat_dm_view,
-            sync_player_character_snapshots=False,
         )
         page_text = request.args.get("preset_page", "1")
         try:
@@ -1331,7 +1351,6 @@ def campaign_combat_dm_live_state(campaign_slug: str):
         selected_combatant_id=selected_combatant_id,
         combat_dm_view=combat_dm_view,
     )
-    snapshot_sync_metrics = live_metadata.get("snapshot_sync_metrics")
     state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
     if should_short_circuit_live_response(
         request.headers,
@@ -1346,7 +1365,6 @@ def campaign_combat_dm_live_state(campaign_slug: str):
             view_name="combat-dm",
             changed=False,
             live_revision=int(live_metadata["live_revision"] or 0),
-            snapshot_sync_metrics=snapshot_sync_metrics,
             state_check_ms=state_check_ms,
             render_ms=0.0,
         ))
@@ -1358,7 +1376,7 @@ def campaign_combat_dm_live_state(campaign_slug: str):
         dm_status_context = dependencies.build_campaign_combat_dm_status_context(
             campaign_slug,
             selected_combatant_id=selected_combatant_id,
-            sync_player_character_snapshots=False,
+            combat_observation=live_metadata["combat_observation"],
         )
         include_selected_detail = not should_skip_selected_combatant_detail_render(
             requested_detail_state_token=requested_detail_state_token,
@@ -1370,7 +1388,7 @@ def campaign_combat_dm_live_state(campaign_slug: str):
         combat_dm_view=combat_dm_view,
         live_revision=int(live_metadata["live_revision"] or 0),
         live_view_token=str(live_metadata["live_view_token"] or ""),
-        sync_player_character_snapshots=False,
+        combat_observation=live_metadata["combat_observation"],
         include_selected_detail=include_selected_detail,
         context=dm_status_context,
     )
@@ -1380,7 +1398,6 @@ def campaign_combat_dm_live_state(campaign_slug: str):
         view_name="combat-dm",
         changed=True,
         live_revision=int(live_metadata["live_revision"] or 0),
-        snapshot_sync_metrics=snapshot_sync_metrics,
         state_check_ms=state_check_ms,
         render_ms=render_ms,
     ))
@@ -1418,7 +1435,6 @@ def campaign_combat_status_live_state(campaign_slug: str):
         "status",
         selected_combatant_id=selected_combatant_id,
     )
-    snapshot_sync_metrics = live_metadata.get("snapshot_sync_metrics")
     state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
     if should_short_circuit_live_response(
         request.headers,
@@ -1433,7 +1449,6 @@ def campaign_combat_status_live_state(campaign_slug: str):
             view_name="combat-status",
             changed=False,
             live_revision=int(live_metadata["live_revision"] or 0),
-            snapshot_sync_metrics=snapshot_sync_metrics,
             state_check_ms=state_check_ms,
             render_ms=0.0,
         )
@@ -1442,7 +1457,7 @@ def campaign_combat_status_live_state(campaign_slug: str):
     status_context = dependencies.build_campaign_combat_status_context(
         campaign_slug,
         selected_combatant_id=selected_combatant_id,
-        sync_player_character_snapshots=False,
+        combat_observation=live_metadata["combat_observation"],
         strict_selected_combatant=False,
     )
     include_selected_detail = not should_skip_selected_combatant_detail_render(
@@ -1454,7 +1469,7 @@ def campaign_combat_status_live_state(campaign_slug: str):
         selected_combatant_id=selected_combatant_id,
         live_revision=int(live_metadata["live_revision"] or 0),
         live_view_token=str(live_metadata["live_view_token"] or ""),
-        sync_player_character_snapshots=False,
+        combat_observation=live_metadata["combat_observation"],
         include_selected_detail=include_selected_detail,
         context=status_context,
     )
@@ -1464,7 +1479,6 @@ def campaign_combat_status_live_state(campaign_slug: str):
         view_name="combat-status",
         changed=True,
         live_revision=int(live_metadata["live_revision"] or 0),
-        snapshot_sync_metrics=snapshot_sync_metrics,
         state_check_ms=state_check_ms,
         render_ms=render_ms,
     )
@@ -1568,12 +1582,24 @@ def campaign_combat_advance_turn(campaign_slug: str):
         abort(403)
 
     from .prepared_dm_status import DisplayedOrderConflict, ORDER_FIELD
+    from .play_combat_read import is_play_combat_board_action
     mutation_succeeded = False
+    mutation_outcome = None
     try:
         arguments = {"updated_by_user_id": user.id}
-        if ORDER_FIELD in request.form:
+        if is_play_combat_board_action():
+            try:
+                arguments["expected_tracker_revision"] = _bounded_integer(
+                    request.form.get("expected_tracker_revision"), "tracker revision", minimum=0,
+                )
+            except ValueError as exc:
+                raise CampaignCombatRevisionConflictError("Refresh Combat before advancing.") from exc
+        elif ORDER_FIELD in request.form:
             arguments["displayed_order"] = request.form[ORDER_FIELD]
         dependencies.get_campaign_combat_service().advance_turn(campaign_slug, **arguments)
+    except CampaignCombatRevisionConflictError as exc:
+        mutation_outcome = "combatant-revision-conflict"
+        flash(str(exc), "error")
     except DisplayedOrderConflict as exc:
         from flask import jsonify
         response = jsonify(ok=False, error=str(exc))
@@ -1590,6 +1616,7 @@ def campaign_combat_advance_turn(campaign_slug: str):
     return dependencies.respond_to_campaign_combat_mutation(
         campaign_slug,
         mutation_succeeded=mutation_succeeded,
+        mutation_outcome=mutation_outcome,
         anchor="combat-summary",
         ignore_requested_combatant_for_dm=(
             dependencies.normalize_combat_return_view(request.values.get("combat_view", "")) == "dm"
@@ -1649,13 +1676,27 @@ def campaign_combat_set_current_turn(campaign_slug: str, combatant_id: int):
     if user is None:
         abort(403)
 
+    from .play_combat_read import is_play_combat_board_action
     mutation_succeeded = False
+    mutation_outcome = None
     try:
+        arguments = {"updated_by_user_id": user.id}
+        if is_play_combat_board_action():
+            revisions = request.form.getlist("expected_tracker_revision")
+            try:
+                arguments["expected_tracker_revision"] = _bounded_integer(
+                    revisions[0] if len(revisions) == 1 else None, "tracker revision", minimum=0,
+                )
+            except ValueError as exc:
+                raise CampaignCombatRevisionConflictError("Refresh Combat before selecting a combatant.") from exc
         dependencies.get_campaign_combat_service().set_current_turn(
             campaign_slug,
             combatant_id,
-            updated_by_user_id=user.id,
+            **arguments,
         )
+    except CampaignCombatRevisionConflictError as exc:
+        mutation_outcome = "combatant-revision-conflict"
+        flash(str(exc), "error")
     except CampaignCombatValidationError as exc:
         flash(str(exc), "error")
     else:
@@ -1665,6 +1706,7 @@ def campaign_combat_set_current_turn(campaign_slug: str, combatant_id: int):
     return dependencies.respond_to_campaign_combat_mutation(
         campaign_slug,
         mutation_succeeded=mutation_succeeded,
+        mutation_outcome=mutation_outcome,
         anchor=f"combatant-{combatant_id}",
     )
 
@@ -1845,15 +1887,26 @@ def campaign_combat_add_condition(campaign_slug: str, combatant_id: int):
     if user is None:
         abort(403)
 
+    from .play_combat_read import is_play_combat_board_action
     mutation_succeeded = False
+    mutation_outcome = None
     try:
-        dependencies.get_campaign_combat_service().add_condition(
-            campaign_slug,
-            combatant_id,
-            name=request.form.get("condition_name", ""),
-            duration_text=request.form.get("duration_text", ""),
-            created_by_user_id=user.id,
-        )
+        arguments = {
+            "name": request.form.get("condition_name", ""),
+            "duration_text": request.form.get("duration_text", ""),
+            "created_by_user_id": user.id,
+        }
+        if is_play_combat_board_action():
+            try:
+                arguments["expected_tracker_revision"] = _bounded_integer(
+                    request.form.get("expected_tracker_revision"), "tracker revision", minimum=0,
+                )
+            except ValueError as exc:
+                raise CampaignCombatRevisionConflictError("Refresh Combat before adding a condition.") from exc
+        dependencies.get_campaign_combat_service().add_condition(campaign_slug, combatant_id, **arguments)
+    except CampaignCombatRevisionConflictError as exc:
+        mutation_outcome = "tracker-revision-conflict"
+        flash(str(exc), "error")
     except CampaignCombatValidationError as exc:
         flash(str(exc), "error")
     else:
@@ -1863,6 +1916,7 @@ def campaign_combat_add_condition(campaign_slug: str, combatant_id: int):
     return dependencies.respond_to_campaign_combat_mutation(
         campaign_slug,
         mutation_succeeded=mutation_succeeded,
+        mutation_outcome=mutation_outcome,
         anchor=f"combatant-{combatant_id}",
     )
 
@@ -2206,3 +2260,670 @@ def register_combat_routes(
         get_requested_combatant_id_from_values=get_requested_combatant_id_from_values,
     )
     app.register_blueprint(combat)
+
+
+def register_combat_command_routes(
+    app: Any,
+    *,
+    require_supported_combat_system: Callable[..., Any],
+    respond_to_campaign_combat_mutation: Callable[..., Any],
+    get_campaign_combat_service: Callable[..., Any],
+    get_campaign_dm_content_service: Callable[..., Any],
+    get_systems_service: Callable[..., Any],
+    get_owned_character_slugs: Callable[..., Any],
+    parse_expected_revision: Callable[..., Any],
+    parse_expected_combatant_revision: Callable[..., Any],
+    parse_hit_dice_current_values: Callable[..., Any],
+) -> None:
+    @app.get("/campaigns/<campaign_slug>/combat/systems-monsters/search")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_search_systems_monsters(campaign_slug: str):
+        if not can_manage_campaign_combat(campaign_slug):
+            abort(403)
+        if require_supported_combat_system(campaign_slug) is None:
+            return jsonify(
+                {
+                    "results": [],
+                    "message": "Combat tracker support for this campaign system is not available yet.",
+                }
+            )
+        if not can_access_campaign_scope(campaign_slug, "systems"):
+            abort(403)
+
+        query = request.args.get("q", "").strip()
+        if len(query) < 2:
+            return jsonify(
+                {
+                    "results": [],
+                    "message": "Type at least 2 letters to search the Systems monster list.",
+                }
+            )
+
+        systems_service = get_systems_service()
+        results = []
+        for entry in systems_service.search_monster_entries_for_campaign(
+            campaign_slug,
+            query=query,
+            limit=30,
+        ):
+            seed = systems_service.build_monster_combat_seed(entry)
+            results.append(
+                {
+                    "entry_key": entry.entry_key,
+                    "title": entry.title,
+                    "source_id": entry.source_id,
+                    "subtitle": f"HP {seed.max_hp} - Speed {seed.speed_label or f'{seed.movement_total} ft.'}",
+                    "initiative_bonus": (
+                        f"+{seed.initiative_bonus}"
+                        if seed.initiative_bonus > 0
+                        else str(seed.initiative_bonus)
+                    ),
+                }
+            )
+
+        if results:
+            message = (
+                "Showing the first 30 matching monsters."
+                if len(results) == 30
+                else f"Found {len(results)} matching monster{'s' if len(results) != 1 else ''}."
+            )
+        else:
+            message = "No Systems monsters matched that search."
+
+        return jsonify(
+            {
+                "results": results,
+                "message": message,
+            }
+        )
+
+    register_combat_basic_seeding_routes(app)
+
+    @app.post("/campaigns/<campaign_slug>/combat/statblock-combatants")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_add_statblock_npc(campaign_slug: str):
+        if not can_manage_campaign_combat(campaign_slug):
+            abort(403)
+        if require_supported_combat_system(campaign_slug) is None:
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=False,
+                anchor="combat-tracker",
+            )
+        if not can_access_campaign_scope(campaign_slug, "dm_content"):
+            abort(403)
+
+        user = get_current_user()
+        if user is None:
+            abort(403)
+
+        statblock_id_raw = request.form.get("statblock_id", "").strip()
+        try:
+            statblock_id = int(statblock_id_raw)
+        except ValueError:
+            flash("Choose a valid DM Content statblock to add.", "error")
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=False,
+                anchor="combat-tracker",
+            )
+
+        statblock = get_campaign_dm_content_service().get_statblock(campaign_slug, statblock_id)
+        if statblock is None:
+            flash("Choose a valid DM Content statblock to add.", "error")
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=False,
+                anchor="combat-tracker",
+            )
+
+        resource_counter_seeds, resource_note_seeds = build_npc_resource_seeds_from_markdown(
+            statblock.body_markdown,
+            source_label="DM Content",
+        )
+        mutation_succeeded = False
+        try:
+            get_campaign_combat_service().add_npc_combatant(
+                campaign_slug,
+                display_name=request.form.get("display_name", "").strip() or statblock.title,
+                turn_value=request.form.get("turn_value", "").strip() or statblock.initiative_bonus,
+                initiative_bonus=statblock.initiative_bonus,
+                dexterity_modifier=get_campaign_dm_content_service().get_statblock_dexterity_modifier(statblock),
+                initiative_priority=request.form.get("initiative_priority"),
+                current_hp=statblock.max_hp,
+                max_hp=statblock.max_hp,
+                temp_hp=0,
+                movement_total=statblock.movement_total,
+                source_kind=COMBAT_SOURCE_KIND_DM_STATBLOCK,
+                source_ref=str(statblock.id),
+                display_name_is_override=bool(request.form.get("display_name", "").strip()),
+                turn_value_is_override=bool(request.form.get("turn_value", "").strip()),
+                resource_counter_seeds=resource_counter_seeds,
+                resource_note_seeds=resource_note_seeds,
+                created_by_user_id=user.id,
+            )
+        except CampaignCombatValidationError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("NPC combatant added from DM Content.", "success")
+            mutation_succeeded = True
+
+        return respond_to_campaign_combat_mutation(
+            campaign_slug,
+            mutation_succeeded=mutation_succeeded,
+            anchor="combat-tracker",
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/systems-monsters")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_add_systems_monster(campaign_slug: str):
+        if not can_manage_campaign_combat(campaign_slug):
+            abort(403)
+        if require_supported_combat_system(campaign_slug) is None:
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=False,
+                anchor="combat-tracker",
+            )
+        if not can_access_campaign_scope(campaign_slug, "systems"):
+            abort(403)
+
+        user = get_current_user()
+        if user is None:
+            abort(403)
+
+        entry_key = request.form.get("entry_key", "").strip()
+        monster_entry = get_systems_service().get_entry_for_campaign(campaign_slug, entry_key)
+        if monster_entry is None or monster_entry.entry_type != "monster":
+            flash("Choose a valid Systems monster to add.", "error")
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=False,
+                anchor="combat-tracker",
+            )
+
+        monster_seed = get_systems_service().build_monster_combat_seed(monster_entry)
+        resource_counter_seeds, resource_note_seeds = build_npc_resource_seeds_from_systems_entry(
+            monster_entry,
+            source_label=f"Systems {monster_entry.source_id}",
+        )
+
+        mutation_succeeded = False
+        try:
+            get_campaign_combat_service().add_npc_combatant(
+                campaign_slug,
+                display_name=request.form.get("display_name", "").strip() or monster_entry.title,
+                turn_value=request.form.get("turn_value", "").strip() or monster_seed.initiative_bonus,
+                initiative_bonus=monster_seed.initiative_bonus,
+                dexterity_modifier=monster_seed.dexterity_modifier,
+                initiative_priority=request.form.get("initiative_priority"),
+                current_hp=monster_seed.max_hp,
+                max_hp=monster_seed.max_hp,
+                temp_hp=0,
+                movement_total=monster_seed.movement_total,
+                source_kind=COMBAT_SOURCE_KIND_SYSTEMS_MONSTER,
+                source_ref=monster_entry.entry_key,
+                display_name_is_override=bool(request.form.get("display_name", "").strip()),
+                turn_value_is_override=bool(request.form.get("turn_value", "").strip()),
+                resource_counter_seeds=resource_counter_seeds,
+                resource_note_seeds=resource_note_seeds,
+                created_by_user_id=user.id,
+            )
+        except CampaignCombatValidationError as exc:
+            flash(str(exc), "error")
+        else:
+            flash(f"NPC combatant added from Systems ({monster_entry.source_id}).", "success")
+            mutation_succeeded = True
+
+        return respond_to_campaign_combat_mutation(
+            campaign_slug,
+            mutation_succeeded=mutation_succeeded,
+            anchor="combat-tracker",
+        )
+
+    register_combat_advance_turn_route(app)
+
+    register_combat_clear_route(app)
+
+    register_combat_set_current_turn_route(app)
+
+    register_combat_update_turn_value_route(app)
+
+    @app.post("/campaigns/<campaign_slug>/combat/combatants/<int:combatant_id>/vitals")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_update_vitals(campaign_slug: str, combatant_id: int):
+        if require_supported_combat_system(campaign_slug) is None:
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=False,
+                anchor=f"combatant-{combatant_id}",
+            )
+
+        combat_service = get_campaign_combat_service()
+        combatant = combat_service.get_combatant(campaign_slug, combatant_id)
+        if combatant is None:
+            abort(404)
+
+        user = get_current_user()
+        if user is None:
+            abort(403)
+
+        if combatant.is_player_character and combatant.character_slug:
+            if not can_manage_campaign_combat(campaign_slug) and combatant.character_slug not in get_owned_character_slugs(
+                campaign_slug
+            ):
+                abort(403)
+            mutation_succeeded = False
+            mutation_outcome = None
+            try:
+                expected_revision = parse_expected_revision()
+                combat_service.update_player_character_vitals(
+                    campaign_slug,
+                    combatant_id,
+                    expected_revision=expected_revision,
+                    current_hp=request.form.get("current_hp"),
+                    temp_hp=request.form.get("temp_hp"),
+                    hit_dice_current=parse_hit_dice_current_values(),
+                    updated_by_user_id=user.id,
+                )
+            except CharacterStateConflictError:
+                mutation_outcome = "character-revision-conflict"
+                flash("This sheet changed in another session. Refresh the page and try again.", "error")
+            except (CharacterStateValidationError, CampaignCombatValidationError, ValueError) as exc:
+                flash(str(exc), "error")
+            else:
+                flash("Combat vitals updated.", "success")
+                mutation_succeeded = True
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=mutation_succeeded,
+                mutation_outcome=mutation_outcome,
+                anchor=f"combatant-{combatant_id}",
+                player_vitals_return=True,
+            )
+
+        if not can_manage_campaign_combat(campaign_slug):
+            abort(403)
+
+        mutation_succeeded = False
+        mutation_outcome = None
+        try:
+            expected_combatant_revision = parse_expected_combatant_revision()
+            combat_service.update_npc_vitals(
+                campaign_slug,
+                combatant_id,
+                expected_revision=expected_combatant_revision,
+                current_hp=request.form.get("current_hp"),
+                max_hp=request.form.get("max_hp"),
+                temp_hp=request.form.get("temp_hp"),
+                movement_total=request.form.get("movement_total"),
+                updated_by_user_id=user.id,
+            )
+        except CampaignCombatRevisionConflictError:
+            mutation_outcome = "combatant-revision-conflict"
+            flash("This combatant changed in another combat view. Refresh and try again.", "error")
+        except CampaignCombatValidationError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("Combat vitals updated.", "success")
+            mutation_succeeded = True
+
+        return respond_to_campaign_combat_mutation(
+            campaign_slug,
+            mutation_succeeded=mutation_succeeded,
+            mutation_outcome=mutation_outcome,
+            anchor=f"combatant-{combatant_id}",
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/combatants/<int:combatant_id>/resources")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_update_resources(campaign_slug: str, combatant_id: int):
+        if require_supported_combat_system(campaign_slug) is None:
+            return respond_to_campaign_combat_mutation(
+                campaign_slug,
+                mutation_succeeded=False,
+                anchor=f"combatant-{combatant_id}",
+            )
+
+        user = get_current_user()
+        if user is None:
+            abort(403)
+        combat_service = get_campaign_combat_service()
+        combatant = combat_service.get_combatant(campaign_slug, combatant_id)
+        if combatant is None:
+            abort(404)
+        if combatant.is_player_character and combatant.character_slug:
+            if not can_manage_campaign_combat(campaign_slug) and combatant.character_slug not in get_owned_character_slugs(
+                campaign_slug
+            ):
+                abort(403)
+        elif not can_manage_campaign_combat(campaign_slug):
+            abort(403)
+
+        mutation_succeeded = False
+        mutation_outcome = None
+        try:
+            try:
+                expected_combatant_revision = parse_expected_combatant_revision()
+            except ValueError as exc:
+                raise CampaignCombatRevisionConflictError(
+                    "Invalid combatant revision. Refresh and try again."
+                ) from exc
+            combat_service.update_resources(
+                campaign_slug,
+                combatant_id,
+                expected_revision=expected_combatant_revision,
+                has_action=request.form.get("has_action") == "1",
+                has_bonus_action=request.form.get("has_bonus_action") == "1",
+                has_reaction=request.form.get("has_reaction") == "1",
+                movement_remaining=request.form.get("movement_remaining"),
+                updated_by_user_id=user.id,
+            )
+        except CampaignCombatRevisionConflictError:
+            mutation_outcome = "combatant-revision-conflict"
+            flash("This combatant changed in another combat view. Refresh and try again.", "error")
+        except CampaignCombatValidationError as exc:
+            flash(str(exc), "error")
+        else:
+            flash("Combat resources updated.", "success")
+            mutation_succeeded = True
+
+        return respond_to_campaign_combat_mutation(
+            campaign_slug,
+            mutation_succeeded=mutation_succeeded,
+            mutation_outcome=mutation_outcome,
+            anchor=f"combatant-{combatant_id}",
+        )
+
+    register_combat_update_player_detail_visibility_route(app)
+
+    register_combat_condition_routes(app)
+
+    register_combat_delete_combatant_route(app)
+
+def register_combat_character_routes(
+    app,
+    *,
+    parse_requested_combatant_id: Callable[..., Any],
+    redirect_to_campaign_combat_status: Callable[..., Any],
+    build_campaign_combat_character_context: Callable[..., Any],
+    require_explicit_combat_character_target_access: Callable[..., Any],
+    build_combat_live_metadata: Callable[..., Any],
+    build_live_json_response: Callable[..., Any],
+    build_campaign_combat_character_live_state: Callable[..., Any],
+    run_combat_character_mutation: Callable[..., Any],
+    get_character_state_service: Callable[..., Any],
+    load_campaign_context: Callable[..., Any],
+    campaign_supports_dnd5e_character_spellcasting_tools: Callable[..., Any],
+    resolve_projected_item_use_action: Callable[..., Any],
+    build_equipment_state_form_values: Callable[..., Any],
+    run_combat_character_equipment_mutation: Callable[..., Any],
+    get_systems_service: Callable[..., Any],
+    build_character_item_catalog: Callable[..., Any],
+    equipment_state_page_records: Callable[..., Any],
+    build_divine_avatar_proposed_state_validator: Callable[..., Any],
+) -> None:
+    @app.get("/campaigns/<campaign_slug>/combat/character")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_view(campaign_slug: str):
+        requested_combatant_id = parse_requested_combatant_id()
+        if can_manage_campaign_combat(campaign_slug):
+            return redirect_to_campaign_combat_status(
+                campaign_slug,
+                combatant_id=requested_combatant_id,
+            )
+        context = build_campaign_combat_character_context(campaign_slug)
+        return render_template("combat_character.html", **context)
+
+    @app.get("/campaigns/<campaign_slug>/combat/character/live-state")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_live_state(campaign_slug: str):
+        require_explicit_combat_character_target_access(campaign_slug)
+        state_check_started_at = time.perf_counter()
+        live_metadata = build_combat_live_metadata(campaign_slug, "character")
+        state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
+        if should_short_circuit_live_response(
+            request.headers,
+            live_revision=int(live_metadata["live_revision"] or 0),
+            live_view_token=str(live_metadata["live_view_token"] or ""),
+        ):
+            return build_live_json_response(
+                build_unchanged_live_payload(
+                    live_revision=int(live_metadata["live_revision"] or 0),
+                    live_view_token=str(live_metadata["live_view_token"] or ""),
+                ),
+                view_name="combat-character",
+                changed=False,
+                live_revision=int(live_metadata["live_revision"] or 0),
+                state_check_ms=state_check_ms,
+                render_ms=0.0,
+            )
+
+        render_started_at = time.perf_counter()
+        payload = build_campaign_combat_character_live_state(
+            campaign_slug,
+            live_revision=int(live_metadata["live_revision"] or 0),
+            live_view_token=str(live_metadata["live_view_token"] or ""),
+            combat_observation=live_metadata["combat_observation"],
+        )
+        render_ms = (time.perf_counter() - render_started_at) * 1000
+        return build_live_json_response(
+            payload,
+            view_name="combat-character",
+            changed=True,
+            live_revision=int(live_metadata["live_revision"] or 0),
+            state_check_ms=state_check_ms,
+            render_ms=render_ms,
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/resources/<resource_id>")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_resource(
+        campaign_slug: str,
+        combatant_id: int,
+        resource_id: str,
+    ):
+        return run_combat_character_mutation(
+            campaign_slug,
+            combatant_id,
+            anchor="combat-character-resources",
+            success_message="Resource updated.",
+            action=lambda record, expected_revision, user_id: get_character_state_service().update_resource(
+                record,
+                resource_id,
+                expected_revision=expected_revision,
+                current=request.form.get("current"),
+                delta=request.form.get("delta"),
+                updated_by_user_id=user_id,
+            ),
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/spell-slots/<int:level>")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_spell_slots(
+        campaign_slug: str,
+        combatant_id: int,
+        level: int,
+    ):
+        campaign = load_campaign_context(campaign_slug)
+        if not campaign_supports_dnd5e_character_spellcasting_tools(campaign):
+            flash(DND5E_CHARACTER_SPELLCASTING_TOOLS_UNSUPPORTED_MESSAGE, "error")
+            return redirect(url_for("campaign_view", campaign_slug=campaign_slug))
+
+        return run_combat_character_mutation(
+            campaign_slug,
+            combatant_id,
+            anchor="combat-character-spell-slots",
+            success_message="Spell slot usage updated.",
+            action=lambda record, expected_revision, user_id: get_character_state_service().update_spell_slots(
+                record,
+                level,
+                slot_lane_id=request.form.get("slot_lane_id", ""),
+                expected_revision=expected_revision,
+                used=request.form.get("used"),
+                delta_used=request.form.get("delta_used"),
+                updated_by_user_id=user_id,
+            ),
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/flexible-casting")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_flexible_casting(campaign_slug: str, combatant_id: int):
+        campaign = load_campaign_context(campaign_slug)
+        if not campaign_supports_dnd5e_character_spellcasting_tools(campaign):
+            flash(DND5E_CHARACTER_SPELLCASTING_TOOLS_UNSUPPORTED_MESSAGE, "error")
+            return redirect(url_for("campaign_view", campaign_slug=campaign_slug))
+
+        def action(record, expected_revision, user_id):
+            direction = request.form.get("direction", "")
+            if direction == "convert":
+                from .character_spell_slots import parse_spell_slot_selection
+                lane, level = parse_spell_slot_selection(request.form.get("slot_selection"))
+            else:
+                lane, level = "", request.form.get("level")
+            return get_character_state_service().flexible_casting(
+                record, direction=direction, slot_level=level, slot_lane_id=lane,
+                expected_revision=expected_revision, updated_by_user_id=user_id)
+
+        return run_combat_character_mutation(campaign_slug, combatant_id,
+            anchor="combat-character-spell-slots", success_message="Flexible Casting updated.", action=action)
+
+    @app.post("/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/item-actions/<action_id>/use")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_item_action_use(
+        campaign_slug: str,
+        combatant_id: int,
+        action_id: str,
+    ):
+        campaign = load_campaign_context(campaign_slug)
+        if not campaign_supports_dnd5e_character_spellcasting_tools(campaign):
+            flash(DND5E_CHARACTER_SPELLCASTING_TOOLS_UNSUPPORTED_MESSAGE, "error")
+            return redirect(url_for("campaign_view", campaign_slug=campaign_slug))
+
+        def _action(record, expected_revision, user_id):
+            slot_lane_id, slot_level = parse_item_action_slot_selection(
+                request.form.get("slot_selection")
+            )
+            if not slot_level:
+                slot_level = int(request.form.get("slot_level") or 0)
+                slot_lane_id = request.form.get("slot_lane_id", "")
+            return get_character_state_service().use_spell_slot_item_action(
+                record,
+                resolve_projected_item_use_action(campaign_slug, campaign, record, action_id),
+                choice_id=request.form.get("choice_id", ""),
+                slot_level=slot_level,
+                slot_lane_id=slot_lane_id,
+                expected_revision=expected_revision,
+                updated_by_user_id=user_id,
+            )
+
+        return run_combat_character_mutation(
+            campaign_slug,
+            combatant_id,
+            anchor="combat-character-equipment",
+            success_message="Item action used.",
+            action=_action,
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/equipment/<item_id>/state")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_equipment_state(
+        campaign_slug: str,
+        combatant_id: int,
+        item_id: str,
+    ):
+        values = build_equipment_state_form_values()
+
+        return run_combat_character_equipment_mutation(
+            campaign_slug,
+            combatant_id,
+            success_message="Equipment state updated.",
+            equipment_item_id=item_id,
+            equipment_values=values,
+            action=lambda record: build_shared_equipment_state_update_result(
+                campaign_slug,
+                record,
+                item_id,
+                item_catalog=build_character_item_catalog(campaign_slug),
+                systems_service=get_systems_service(),
+                campaign_page_records=equipment_state_page_records(campaign_slug),
+                values=values,
+            ),
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/feature-states/<feature_key>")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_feature_state(
+        campaign_slug: str,
+        combatant_id: int,
+        feature_key: str,
+    ):
+        return run_combat_character_mutation(
+            campaign_slug,
+            combatant_id,
+            anchor="combat-character-equipment",
+            success_message="Feature state updated.",
+            action=lambda record, expected_revision, user_id: get_character_state_service().update_feature_state(
+                record,
+                feature_key,
+                expected_revision=expected_revision,
+                enabled=request.form.get("enabled") == "1",
+                updated_by_user_id=user_id,
+            ),
+        )
+
+    @app.post("/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/divine-avatar-forms/<form_key>/<action>")
+    @campaign_scope_access_required("combat")
+    def campaign_combat_character_divine_avatar_form(
+        campaign_slug: str,
+        combatant_id: int,
+        form_key: str,
+        action: str,
+    ):
+        normalized_avatar_action = str(action or "").strip().lower().replace("-", "_")
+        avatar_action_requires_acknowledgement = normalized_avatar_action in {
+            "cooldown_complete",
+            "correct_end_cost",
+            "end",
+            "resolve_end_cost",
+            "undo_last_action",
+        }
+        avatar_action_confirmed = request.form.get("confirmed") == "1" and (
+            not avatar_action_requires_acknowledgement
+            or request.form.get("destructive_acknowledgement") == "1"
+        )
+        avatar_correction_fields = {
+            "rounds": "correction_rounds",
+            "exhaustion_gained": "correction_exhaustion_gained",
+            "radiant_damage_dice": "correction_radiant_damage_dice",
+            "radiant_damage_applied": "correction_radiant_damage_applied",
+            "reason": "correction_reason",
+        }
+        avatar_correction = {
+            correction_key: value
+            for correction_key, form_field in avatar_correction_fields.items()
+            if (value := request.form.get(form_field)) is not None and str(value).strip()
+        }
+        return run_combat_character_mutation(
+            campaign_slug,
+            combatant_id,
+            anchor="combat-character-divine-avatar-forms",
+            success_message=divine_avatar_action_success_message(normalized_avatar_action),
+            invalidate_session_live=True,
+            action=lambda record, expected_revision, user_id: get_character_state_service().update_divine_avatar_form(
+                record,
+                form_key,
+                action,
+                expected_revision=expected_revision,
+                confirmed=avatar_action_confirmed,
+                resolution_id=request.form.get("resolution_id", ""),
+                radiant_damage_applied=request.form.get("radiant_damage_applied"),
+                correction=avatar_correction or None,
+                proposed_state_validator=build_divine_avatar_proposed_state_validator(
+                    campaign_slug,
+                    record,
+                    normalized_avatar_action,
+                ),
+                updated_by_user_id=user_id,
+            ),
+        )

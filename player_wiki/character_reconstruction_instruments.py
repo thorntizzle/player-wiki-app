@@ -15,9 +15,8 @@ def choice_context(definition, background, service, pages, values):
         if saved not in (None, {}):
             builder.validated_background_instrument_names(definition, service, strict=True)
         return [], {}
-    from .character_read_foundation import read_item_catalog_for_definition
-    catalog = read_item_catalog_for_definition(
-        definition, systems_service=service, campaign_page_records=pages)
+    from .character_read_foundation import read_item_catalog_for_definition, reconstruction_instrument_catalog
+    catalog = reconstruction_instrument_catalog(definition, service, pages, read_item_catalog_for_definition)
     previous = (builder._background_instrument_saved_values(
         definition, background, catalog, strict=True) if saved not in (None, {}) else {})
     selected = {**previous, **{name.removeprefix("feature_"): value

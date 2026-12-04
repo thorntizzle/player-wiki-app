@@ -1,23 +1,29 @@
 from __future__ import annotations
 
 from .character_source_reads import source_active
-from .systems_feature_semantics import FeatureSemantics
+from .systems_feature_semantics import FeatureSemantics, enabled_source_ids, feature_entries_by_identity
 
 from html import escape
 from hashlib import sha256
 import json
+import logging
 import re
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from pathlib import Path
+from typing import Callable, Literal, TypeVar
 
 from flask import g, has_request_context
 import markdown
 
 from .auth_store import isoformat, utcnow
+from .campaign_page_refresh import CampaignPageReferenceError
+from .committed_publication import read_snapshot
+from .db import get_db
 from .campaign_item_mechanics import (
     build_campaign_item_mechanics_metadata,
     campaign_item_character_metadata,
@@ -69,18 +75,33 @@ from .source_health import (
 from .systems_models import (
     CampaignEntryOverrideRecord,
     CampaignSystemsPolicyRecord,
+    RulesReferenceEntry,
     SystemsEntryRecord,
     SystemsLibraryRecord,
     SystemsSourceRecord,
 )
-from .systems_store import SystemsStore
-from .systems_mutations import PreparedSystemsMutation, resolve_systems_mutation, systems_transaction
+from .systems_store import SystemsStore, reference_catalog_identity, entry_replacement_fields
+from .systems_custom_entry_writes import (
+    CustomEntryReceipt,
+    ItemRefreshTarget, checked_custom_item_page, custom_item_page_refs,
+    index_custom_items_by_page, is_custom_campaign_source, is_selectable_campaign_source,
+    normalize_custom_entry_type, require_custom_entry_write,
+    require_idle_custom_entry_preparation, save_custom_campaign_entry,
+    unambiguous_campaign_custom_source_id,
+)
+from .systems_mutations import (
+    PreparedSystemsMutation, SystemsSourcePolicyUpdate, require_source_policy_manager,
+    prepare_systems_mutation, resolve_systems_mutation, systems_transaction,
+)
 from .system_policy import (
     DND_5E_SYSTEM_CODE,
     XIANXIA_SYSTEM_CODE,
     default_systems_library_slug,
     is_dnd_5e_systems_library,
     normalize_system_code,
+    character_mechanics_paused,
+    resolve_systems_library_slug,
+    systems_library_matches_ruleset,
 )
 from .xianxia_systems_seed import (
     XIANXIA_HOMEBREW_SOURCE_ID,
@@ -91,6 +112,22 @@ from .xianxia_systems_seed import (
     build_xianxia_systems_seed_entries,
     get_xianxia_entry_facet_definition,
 )
+
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=2)
+def _packaged_reference_entries(builder):
+    return builder()
+
+
+@lru_cache(maxsize=2)
+def _packaged_reference_identity(source_id, builder):
+    return reference_catalog_identity(source_id, (
+        entry_replacement_fields(entry) for entry in _packaged_reference_entries(builder)
+    ))
+
 
 LICENSE_CLASS_LABELS = {
     "app_reference": "App-authored reference",
@@ -629,6 +666,51 @@ def _systems_service_request_cache() -> dict[tuple[object, ...], object] | None:
     return cache
 
 
+def _systems_snapshot_cache_identity(service, campaign_slug, entry_types):
+    from .campaign_rules_settings import _bound
+    from .committed_publication import combat_snapshot_systems_cache, reconstruction_snapshot_systems_identities
+    caches = combat_snapshot_systems_cache()
+    memo = caches[0] if caches is not None else reconstruction_snapshot_systems_identities(campaign_slug)
+    if (memo is None or type(service) is not SystemsService
+            or any(name in vars(service) or vars(SystemsService).get(name) is not provider
+                   for name, provider in _COMBAT_SYSTEMS_CONTEXT_PROVIDERS)
+            or type(service.store) is not SystemsStore
+            or "get_durable_revision" in vars(service.store)
+            or SystemsStore.get_durable_revision is not _COMBAT_SYSTEMS_STORE_REVISION):
+        return None
+    if ((campaign_slug is not None and type(campaign_slug) is not str)
+            or type(entry_types) is not tuple or any(type(kind) is not str for kind in entry_types)):
+        return None
+    key = (id(service), id(service.store), _bound.get(), campaign_slug, entry_types)
+    if key not in memo:
+        revision = service.get_durable_revision()
+        context = service.get_cache_context(campaign_slug, entry_types=entry_types) if campaign_slug is not None else None
+        if revision is None or len(memo) >= 64:
+            return None
+        memo[key] = (revision, context)
+    return memo[key]
+
+
+def _systems_combat_entry(service, campaign_slug, identifier, *, by_slug):
+    """Return the input slot only for ordinary SQLite-backed rule entry reads."""
+    from .campaign_rules_settings import _bound
+    from .committed_publication import combat_snapshot_systems_cache
+    caches = combat_snapshot_systems_cache()
+    if (caches is None or type(service) is not SystemsService
+            or type(campaign_slug) is not str or type(identifier) is not str
+            or any(name in vars(service) or vars(SystemsService).get(name) is not provider
+                   for name, provider in _COMBAT_SYSTEMS_ENTRY_PROVIDERS)
+            or type(service.store) is not SystemsStore
+            or any(name in vars(service.store) or vars(SystemsStore).get(name) is not provider
+                   for name, provider in _COMBAT_SYSTEMS_STORE_ENTRIES)):
+        return None
+    _, memo = caches
+    key = (id(service), id(service.store), _bound.get(), campaign_slug, by_slug, identifier)
+    if key not in memo and len(memo) >= 512:
+        return None
+    return memo, key
+
+
 def _systems_service_cache_get(
     cache_key: tuple[object, ...], build_value, *, systems_service, campaign_slug=None,
     entry_types: tuple[str, ...] = (),
@@ -640,8 +722,12 @@ def _systems_service_cache_get(
         context = (systems_service.get_cache_context(campaign_slug, entry_types=entry_types)
                    if campaign_slug is not None else None)
         return phase.resolve("systems-service", (cache_key, context), build_value)
-    revision = systems_service.get_durable_revision()
-    context = systems_service.get_cache_context(campaign_slug, entry_types=entry_types) if campaign_slug is not None else None
+    scoped_receipt = _systems_snapshot_cache_identity(systems_service, campaign_slug, entry_types)
+    if scoped_receipt is None:
+        revision = systems_service.get_durable_revision()
+        context = systems_service.get_cache_context(campaign_slug, entry_types=entry_types) if campaign_slug is not None else None
+    else:
+        revision, context = scoped_receipt
     cache = _systems_service_request_cache()
     if cache is None or revision is None:
         return build_value()
@@ -656,8 +742,8 @@ def _systems_service_cache_get(
     if key in cache:
         return cache[key]
     value = build_value()
-    if (systems_service.get_durable_revision() == revision
-            and (campaign_slug is None or systems_service.get_cache_context(campaign_slug, entry_types=entry_types) == context)):
+    if (scoped_receipt is not None or (systems_service.get_durable_revision() == revision
+            and (campaign_slug is None or systems_service.get_cache_context(campaign_slug, entry_types=entry_types) == context))):
         cache[key] = value
     return value
 
@@ -710,6 +796,9 @@ def _systems_service_cache_clear() -> None:
     if isinstance(cache, dict):
         cache.clear()
     g._systems_service_cache_generation = getattr(g, "_systems_service_cache_generation", 0) + 1
+
+
+_CUSTOM_ENTRY_RECEIPT = TypeVar("_CUSTOM_ENTRY_RECEIPT")
 
 
 ABILITY_NAME_LABELS = {
@@ -855,6 +944,10 @@ class SystemsPolicyValidationError(ValueError):
     pass
 
 
+class SystemsSetupConflict(ValueError):
+    """A built-in reference source cannot be seeded without replacing retained data."""
+
+
 @dataclass(slots=True)
 class CampaignSourceState:
     source: SystemsSourceRecord
@@ -942,6 +1035,11 @@ def _normalize_mechanics_impact_entry_type(value: object) -> str:
     return normalize_lookup(str(value or "").strip())
 
 
+def ordinary_systems_catalog_selection():
+    from .systems_feature_read_model import ordinary_feature_catalog_selectors
+    return ordinary_feature_catalog_selectors(enabled_source_ids, feature_entries_by_identity)
+
+
 class SystemsService(FeatureSemantics):
     def __init__(self, store: SystemsStore, repository_store: RepositoryStore) -> None:
         self.store = store
@@ -984,12 +1082,28 @@ class SystemsService(FeatureSemantics):
             normalized_campaign_slug = "CAMPAIGN"
         return f"CUSTOM-{normalized_campaign_slug}"
 
-    def ensure_builtin_library_seeded(self, library_slug: str) -> SystemsLibraryRecord | None:
+    def get_unambiguous_campaign_custom_source_id(self, campaign_slug: str) -> str | None:
+        return unambiguous_campaign_custom_source_id(
+            get_db(), campaign_slug, self.repository_store.get().campaigns, self.get_campaign_custom_source_id,
+        )
+
+    def ensure_builtin_library_seeded(self, library_slug: str, *, connection=None) -> SystemsLibraryRecord | None:
         catalog = BUILTIN_LIBRARY_CATALOG.get(library_slug)
-        existing_library = self.store.get_library(library_slug)
+        transaction = {} if connection is None else {"connection": connection}
+        existing_library = self.store.get_library(library_slug, **transaction)
         if catalog is None:
             return existing_library
 
+        # A built-in slug is reserved for its catalog's ruleset.
+        if existing_library is not None and not systems_library_matches_ruleset(
+            catalog["system_code"], existing_library.system_code,
+        ):
+            return None
+        # Runtime reads of a paused ruleset use existing catalog rows. Setup
+        # may seed the historical corpus inside its reserved transaction.
+        if (connection is None and character_mechanics_paused(catalog["system_code"])
+                and source_active(self)):
+            return existing_library
         # Normal page loads should not rewrite the Systems catalog on every read.
         library = existing_library
         if library is None:
@@ -1000,10 +1114,11 @@ class SystemsService(FeatureSemantics):
                 library_slug,
                 title=str(catalog["title"]),
                 system_code=str(catalog["system_code"]),
+                **transaction,
             )
         existing_source_ids = {
             source.source_id
-            for source in self.store.list_sources(library_slug)
+            for source in self.store.list_sources(library_slug, **transaction)
         }
         for source in catalog["sources"]:
             source_id = str(source["source_id"])
@@ -1019,9 +1134,10 @@ class SystemsService(FeatureSemantics):
                 license_class=str(source["license_class"]),
                 public_visibility_allowed=bool(source.get("public_visibility_allowed", False)),
                 requires_unofficial_notice=bool(source.get("requires_unofficial_notice", True)),
+                **transaction,
             )
-        self._ensure_builtin_reference_entries_seeded(library.library_slug)
-        self._ensure_xianxia_systems_entries_seeded(library.library_slug)
+        self._ensure_builtin_reference_entries_seeded(library.library_slug, **transaction)
+        self._ensure_xianxia_systems_entries_seeded(library.library_slug, **transaction)
         return library
 
     def _campaign_policy_inputs(self, campaign_slug: str):
@@ -1069,7 +1185,7 @@ class SystemsService(FeatureSemantics):
                     self._normalize_or_default_visibility(item.get("default_visibility"), fallback=""),
                 )
         context = (
-            default_systems_library_slug(library_slug or system),
+            resolve_systems_library_slug(system, library_slug),
             tuple(sorted((source_id, *values) for source_id, values in defaults.items())),
         )
         if source is not None:
@@ -1080,8 +1196,18 @@ class SystemsService(FeatureSemantics):
         policy = self._campaign_policy_inputs(campaign_slug)
         if policy is None:
             return ""
-        system, library_slug, _, _ = policy
-        return default_systems_library_slug(library_slug or system)
+        system, configured_library, _, _ = policy
+        library_slug = resolve_systems_library_slug(system, configured_library)
+        if not library_slug:
+            return ""
+        library = self.store.get_library(library_slug)
+        if library is None:
+            if not configured_library and library_slug in BUILTIN_LIBRARY_CATALOG:
+                return library_slug
+            return ""
+        if library.status != "active" or not systems_library_matches_ruleset(system, library.system_code):
+            return ""
+        return library_slug
 
     def build_source_health_access_context(
         self,
@@ -1096,9 +1222,7 @@ class SystemsService(FeatureSemantics):
 
         normalized_campaign_slug = str(campaign_slug or "").strip()
         normalized_system_code = normalize_system_code(system_code)
-        library_slug = default_systems_library_slug(
-            systems_library_slug or normalized_system_code
-        )
+        library_slug = resolve_systems_library_slug(normalized_system_code, systems_library_slug)
         if not normalized_campaign_slug or not normalized_system_code or not library_slug:
             return None
         return SourceHealthAccessContext(
@@ -1117,7 +1241,7 @@ class SystemsService(FeatureSemantics):
         """Resolve current Systems metadata without seeding or request/process caches."""
 
         system_code = normalize_system_code(context.system_code)
-        library_slug = default_systems_library_slug(context.library_slug)
+        library_slug = resolve_systems_library_slug(system_code, context.library_slug)
         if not context.campaign_slug or not system_code or not library_slug:
             raise ValueError("Source Health campaign context is incomplete.")
 
@@ -1197,22 +1321,35 @@ class SystemsService(FeatureSemantics):
             campaign_slug=campaign_slug,
         )
 
+    def _require_writable_campaign_systems(self, campaign_slug: str) -> None:
+        policy = self._campaign_policy_inputs(campaign_slug)
+        if policy is not None and character_mechanics_paused(policy[0]):
+            raise SystemsPolicyValidationError("Xianxia Systems entries are read-only while mechanics are paused.")
+
     def ensure_campaign_custom_source(
         self,
         campaign_slug: str,
         *,
         actor_user_id: int | None = None,
+        connection=None,
     ) -> SystemsSourceRecord:
-        library = self.get_campaign_library(campaign_slug)
+        self._require_writable_campaign_systems(campaign_slug)
+        library = (
+            self.get_campaign_library(campaign_slug)
+            if connection is None else self.store.get_library(self.get_campaign_library_slug(campaign_slug))
+        )
         if library is None:
             raise SystemsPolicyValidationError("That campaign does not have a systems library configured.")
-        campaign = self._get_campaign(campaign_slug)
+        if connection is not None and source_active(self):
+            from .committed_publication import config
+            _, settings = config(campaign_slug, connection=connection)
+            campaign_title = settings["title"]
+        else:
+            campaign = self._get_campaign(campaign_slug)
+            campaign_title = campaign.title if campaign is not None else ""
         source_id = self.get_campaign_custom_source_id(campaign_slug)
-        source_title = (
-            f"{campaign.title} Custom Systems"
-            if campaign is not None and str(campaign.title or "").strip()
-            else f"{campaign_slug} Custom Systems"
-        )
+        source_label = campaign_title if str(campaign_title or "").strip() else campaign_slug
+        source_title = f"{source_label} Custom Systems"
         source = self.store.upsert_source(
             library.library_slug,
             source_id,
@@ -1220,11 +1357,12 @@ class SystemsService(FeatureSemantics):
             license_class="custom_campaign",
             public_visibility_allowed=True,
             requires_unofficial_notice=False,
+            connection=connection,
         )
         self.store.upsert_campaign_policy(
             campaign_slug,
             library_slug=library.library_slug,
-            updated_by_user_id=actor_user_id,
+            updated_by_user_id=actor_user_id, commit=connection is None,
         )
         if self.store.get_campaign_enabled_source(campaign_slug, source.source_id) is None:
             self.store.upsert_campaign_enabled_source(
@@ -1232,10 +1370,12 @@ class SystemsService(FeatureSemantics):
                 library_slug=library.library_slug,
                 source_id=source.source_id,
                 is_enabled=True,
-                default_visibility=self.get_custom_campaign_entry_default_visibility(campaign_slug),
-                updated_by_user_id=actor_user_id,
+                default_visibility=VISIBILITY_DM if library.library_slug.lower() == XIANXIA_SYSTEM_CODE.lower()
+                else VISIBILITY_PLAYERS,
+                updated_by_user_id=actor_user_id, commit=connection is None,
             )
-        _systems_service_cache_clear()
+        if connection is None:
+            _systems_service_cache_clear()
         return source
 
     def get_custom_campaign_entry_default_visibility(self, campaign_slug: str) -> str:
@@ -1251,42 +1391,78 @@ class SystemsService(FeatureSemantics):
             return VISIBILITY_DM
         return VISIBILITY_PLAYERS
 
-    def is_campaign_custom_entry(
-        self, campaign_slug: str, entry: SystemsEntryRecord, *, source_state=None,
-    ) -> bool:
-        if source_state is None:
-            source_state = self.get_campaign_source_state(campaign_slug, entry.source_id)
-        if source_state is None:
-            return False
-        metadata = dict(entry.metadata or {})
-        custom_campaign_slug = str(metadata.get("custom_campaign_slug") or "").strip()
-        return source_state.source.license_class == "custom_campaign" and (
-            not custom_campaign_slug or custom_campaign_slug == campaign_slug
-        )
-
+    @read_snapshot
     def get_custom_campaign_entry_by_slug(
         self,
         campaign_slug: str,
         entry_slug: str,
     ) -> SystemsEntryRecord | None:
-        # Looking up an existing custom row is not catalog/source preparation.
         library_slug = self.get_campaign_library_slug(campaign_slug)
-        library = self.store.get_library(library_slug)
-        if library is None:
+        if not library_slug:
             return None
-        entry = self.store.get_entry_by_slug(library.library_slug, str(entry_slug or "").strip())
+        rows = self.store.list_owned_campaign_custom_entries(
+            campaign_slug, library_slug, self.get_unambiguous_campaign_custom_source_id(campaign_slug),
+            entry_slug=str(entry_slug or "").strip(),
+        )
+        return next((entry for entries in rows.values() for entry in entries), None)
+
+    @read_snapshot
+    def classify_management_entry(
+        self, campaign_slug: str, entry: SystemsEntryRecord,
+    ) -> Literal["shared", "custom"] | None:
+        if self.get_campaign_library_slug(campaign_slug) != entry.library_slug:
+            return None
+        shared = self.store.get_shared_management_entry(entry.library_slug, entry.entry_key)
+        if shared is not None and (shared.id, shared.slug, shared.source_id) == (entry.id, entry.slug, entry.source_id):
+            return "shared"
+        owned = self.get_custom_campaign_entry_by_slug(campaign_slug, entry.slug)
+        if owned is not None and (owned.id, owned.entry_key, owned.source_id) == (entry.id, entry.entry_key, entry.source_id):
+            return "custom"
+        return None
+
+    @read_snapshot
+    def get_management_entry_for_campaign(
+        self, campaign_slug: str, entry_key: str,
+    ) -> tuple[SystemsEntryRecord, CampaignSourceState, int] | None:
+        library_slug = self.get_campaign_library_slug(campaign_slug)
+        entry = self._read_management_entry(campaign_slug, library_slug, entry_key) if library_slug else None
         if entry is None:
             return None
-        source = self.store.get_source(library.library_slug, entry.source_id)
-        owner = str(dict(entry.metadata or {}).get("custom_campaign_slug") or "").strip()
-        if (source is None or source.license_class != "custom_campaign"
-                or source.library_slug != library.library_slug
-                or owner not in ("", campaign_slug)):
+        states = {state.source.source_id: state for state in self.list_existing_campaign_source_states(campaign_slug)}
+        selected = states.get(entry.source_id.strip())
+        if selected is None or not selected.is_enabled:
             return None
-        return entry
+        override = self.store.get_campaign_entry_override(campaign_slug, entry.entry_key)
+        if override is not None and override.library_slug == library_slug and override.is_enabled_override is False:
+            return None
+        raw_state = states[entry.source_id]
+        if is_custom_campaign_source(raw_state.source):
+            canonical = self.get_unambiguous_campaign_custom_source_id(campaign_slug)
+            count = self.store.count_owned_campaign_custom_entries(
+                campaign_slug, library_slug, canonical, entry.source_id,
+            )
+            if raw_state.source.source_id != canonical:
+                raw_state = replace(raw_state, source=replace(raw_state.source, title="Custom Systems"))
+        else:
+            count = self.store.count_shared_management_entries(campaign_slug, library_slug, raw_state.source.source_id)
+        return entry, raw_state, count
 
-    def list_campaign_item_page_rows(self, campaign_slug: str) -> list[dict[str, object]]:
-        entries_by_page = self._custom_campaign_item_entries_by_linked_page(campaign_slug)
+    def _read_management_entry(self, campaign_slug, library_slug, entry_key):
+        entry_key = entry_key.strip()
+        shared = self.store.get_shared_management_entry(library_slug, entry_key)
+        if shared is not None:
+            return shared
+        owned = self.store.list_owned_campaign_custom_entries(
+            campaign_slug, library_slug, self.get_unambiguous_campaign_custom_source_id(campaign_slug),
+            entry_key=entry_key,
+        )
+        return next((entry for entries in owned.values() for entry in entries), None)
+
+    def list_campaign_item_page_rows(
+        self, campaign_slug: str, *, entries_by_page: dict[str, SystemsEntryRecord] | None = None,
+    ) -> list[dict[str, object]]:
+        if entries_by_page is None:
+            entries_by_page = self._custom_campaign_item_entries_by_linked_page(campaign_slug)
         rows: list[dict[str, object]] = []
         for record in self._list_campaign_item_page_records(campaign_slug):
             page = getattr(record, "page", None)
@@ -1331,6 +1507,7 @@ class SystemsService(FeatureSemantics):
         actor_user_id: int,
         can_set_private: bool,
     ) -> SystemsEntryRecord:
+        require_idle_custom_entry_preparation()
         page_record = self._get_campaign_item_page_record(campaign_slug, page_ref)
         if page_record is None:
             raise SystemsPolicyValidationError("Choose a valid published item page before importing item mechanics.")
@@ -1342,8 +1519,19 @@ class SystemsService(FeatureSemantics):
         if not body_markdown:
             raise SystemsPolicyValidationError("Published item pages need a body before they can be imported.")
 
-        previous = self._custom_campaign_item_entries_by_linked_page(campaign_slug).get(
-            str(getattr(page_record, "page_ref", "") or page_ref or "").strip()
+        normalized_page_ref = str(getattr(page_record, "page_ref", "") or page_ref or "").strip()
+        slug_leaf = slugify(title).replace("/", "-").strip("-")
+        source_id = self.get_campaign_custom_source_id(campaign_slug)
+        title_slug = f"{source_id.lower()}-{slug_leaf}"
+        previous = self._custom_campaign_item_entries_by_linked_page(campaign_slug).get(normalized_page_ref)
+        expected_library = self.get_campaign_library_slug(campaign_slug)
+        existing = previous or self.store.get_entry_by_slug(expected_library, title_slug)
+        if (previous is None and existing is not None
+                and self.get_custom_campaign_entry_by_slug(campaign_slug, title_slug) is None):
+            raise SystemsPolicyValidationError("That imported item Systems slug is already in use.")
+        target = ItemRefreshTarget(
+            normalized_page_ref, title_slug, previous is not None,
+            custom_item_page_refs(existing) if existing is not None else (),
         )
         self._validate_new_item_spell_support(
             title=title, body_markdown=sanitize_rich_markdown(body_markdown).strip(),
@@ -1359,43 +1547,28 @@ class SystemsService(FeatureSemantics):
         library = self.get_campaign_library(campaign_slug)
         if library is None:
             raise SystemsPolicyValidationError("That campaign does not have a systems library configured.")
-        normalized_page_ref = str(getattr(page_record, "page_ref", "") or page_ref or "").strip()
-        slug_leaf = slugify(title).replace("/", "-").strip("-")
         if not slug_leaf:
             raise SystemsPolicyValidationError("Published item pages need a usable title before they can be imported.")
-        slug = f"{source.source_id.lower()}-{slug_leaf}"
-        existing = self._custom_campaign_item_entries_by_linked_page(campaign_slug).get(normalized_page_ref)
-        existing_slug_entry = self.store.get_entry_by_slug(library.library_slug, slug)
-        if existing is None and existing_slug_entry is not None:
-            if not self.is_campaign_custom_entry(campaign_slug, existing_slug_entry):
-                raise SystemsPolicyValidationError("That imported item Systems slug is already in use.")
-            existing = existing_slug_entry
+        if library.library_slug != expected_library or source.source_id != source_id:
+            raise SystemsPolicyValidationError("That campaign Systems library changed before saving.")
         entry_key = (
             existing.entry_key
             if existing is not None
             else f"{library.library_slug.lower()}|custom|{campaign_slug}|{slug_leaf}"
         )
-        override = (
-            self.store.get_campaign_entry_override(campaign_slug, existing.entry_key)
-            if existing is not None
-            else None
-        )
-        normalized_visibility = (
-            str(visibility or "").strip()
-            or (
-                override.visibility_override
-                if override is not None and override.visibility_override
-                else self.get_custom_campaign_entry_default_visibility(campaign_slug)
-            )
-        )
+        normalized_visibility = str(visibility or "").strip()
+        if existing is None and not normalized_visibility:
+            normalized_visibility = self.get_custom_campaign_entry_default_visibility(campaign_slug)
         provenance = str(getattr(page, "source_ref", "") or "").strip()
         if not provenance:
             provenance = f"Published item page: {title}"
-        return self._save_custom_campaign_entry(
-            campaign_slug,
-            source=source,
+        return save_custom_campaign_entry(
+            self, campaign_slug,
+            expected_library=library.library_slug,
+            source_id=existing.source_id if existing is not None else source.source_id,
+            expected_entry=existing, prepared_item_page=page_record, item_refresh=target,
             entry_key=entry_key,
-            slug=existing.slug if existing is not None else slug,
+            slug=existing.slug if existing is not None else title_slug,
             title=title,
             entry_type="item",
             provenance=provenance,
@@ -1407,7 +1580,6 @@ class SystemsService(FeatureSemantics):
             item_mechanics=item_mechanics,
             actor_user_id=actor_user_id,
             can_set_private=can_set_private,
-            is_enabled_override=override.is_enabled_override if override is not None else None,
         )
 
     def create_custom_campaign_entry(
@@ -1428,17 +1600,20 @@ class SystemsService(FeatureSemantics):
         spell_higher_level_markdown: str | None = None,
         actor_user_id: int,
         can_set_private: bool,
-    ) -> SystemsEntryRecord:
+        audit_source: str | None = None,
+        prepare_receipt: Callable[[CustomEntryReceipt], _CUSTOM_ENTRY_RECEIPT] | None = None,
+    ) -> SystemsEntryRecord | _CUSTOM_ENTRY_RECEIPT:
+        require_idle_custom_entry_preparation()
         from .systems_spell_authoring import normalize_spell_profile
         normalize_spell_profile(spell_profile)
-        target_type = re.sub(r"[^a-z0-9_]+", "", str(entry_type or "").strip().lower())
+        target_type = normalize_custom_entry_type(entry_type)
         if spell_profile is not None and (target_type != "spell" or self.get_campaign_library_slug(campaign_slug).lower() != "dnd-5e"):
             raise SystemsPolicyValidationError("Spell details require a DND-5E spell entry.")
         if spell_higher_level_markdown is not None and (
                 type(spell_higher_level_markdown) is not str or len(spell_higher_level_markdown) > 30000
                 or spell_higher_level_markdown and target_type != "spell"):
             raise SystemsPolicyValidationError("Higher-level rules require bounded spell text.")
-        if re.sub(r"[^a-z0-9_]+", "", str(entry_type or "").strip().lower()) == "item":
+        if target_type == "item":
             page = self._get_campaign_item_page_record(campaign_slug, source_page_ref) if source_page_ref else None
             preflight_body = str(body_markdown or "").strip()
             if not preflight_body and page is not None:
@@ -1449,24 +1624,26 @@ class SystemsService(FeatureSemantics):
                 source_page_metadata=dict(getattr(page, "metadata", {}) or {}) if page else {},
                 review_status=item_mechanics_review_status,
             )
-        source = self.ensure_campaign_custom_source(
-            campaign_slug,
-            actor_user_id=actor_user_id,
-        )
+        self._require_writable_campaign_systems(campaign_slug)
+        source_id = self.get_campaign_custom_source_id(campaign_slug)
         normalized_slug_leaf = slugify(slug_leaf or title).replace("/", "-").strip("-")
         if not normalized_slug_leaf:
             raise SystemsPolicyValidationError("Choose a URL slug or title before saving a custom Systems entry.")
-        slug = f"{source.source_id.lower()}-{normalized_slug_leaf}"
-        library = self.get_campaign_library(campaign_slug)
+        slug = f"{source_id.lower()}-{normalized_slug_leaf}"
+        library_slug = self.get_campaign_library_slug(campaign_slug)
+        library = self.store.get_library(library_slug) if library_slug else None
+        if library is None and library_slug:
+            library = self.ensure_builtin_library_seeded(library_slug)
         if library is None:
             raise SystemsPolicyValidationError("That campaign does not have a systems library configured.")
         existing = self.store.get_entry_by_slug(library.library_slug, slug)
         if existing is not None:
             raise SystemsPolicyValidationError("That custom Systems entry slug is already in use.")
         entry_key = f"{library.library_slug.lower()}|custom|{campaign_slug}|{normalized_slug_leaf}"
-        return self._save_custom_campaign_entry(
-            campaign_slug,
-            source=source,
+        return save_custom_campaign_entry(
+            self, campaign_slug,
+            expected_library=library.library_slug, source_id=source_id,
+            ensure_custom_source=True, audit_source=audit_source, prepare_receipt=prepare_receipt,
             entry_key=entry_key,
             slug=slug,
             title=title,
@@ -1481,7 +1658,6 @@ class SystemsService(FeatureSemantics):
             spell_profile=spell_profile, spell_higher_level_markdown=spell_higher_level_markdown,
             actor_user_id=actor_user_id,
             can_set_private=can_set_private,
-            is_enabled_override=None,
         )
 
     def update_custom_campaign_entry(
@@ -1502,58 +1678,33 @@ class SystemsService(FeatureSemantics):
         spell_higher_level_markdown: str | None = None,
         actor_user_id: int,
         can_set_private: bool,
-    ) -> SystemsEntryRecord:
+        audit_source: str | None = None,
+        prepare_receipt: Callable[[CustomEntryReceipt], _CUSTOM_ENTRY_RECEIPT] | None = None,
+    ) -> SystemsEntryRecord | _CUSTOM_ENTRY_RECEIPT:
+        require_idle_custom_entry_preparation()
+        self._require_writable_campaign_systems(campaign_slug)
         existing = self.get_custom_campaign_entry_by_slug(campaign_slug, entry_slug)
         if existing is None:
             raise SystemsPolicyValidationError("Choose a valid custom Systems entry before saving.")
-        from .systems_spell_authoring import (
-            normalize_spell_profile, save_custom_spell_edit,
-        )
+        from .systems_spell_authoring import normalize_spell_profile
         normalize_spell_profile(spell_profile)
-        target_type = re.sub(r"[^a-z0-9_]+", "", str(entry_type or "").strip().lower())
+        target_type = normalize_custom_entry_type(entry_type)
         if spell_profile is not None and (target_type != "spell" or existing.library_slug.lower() != "dnd-5e"):
             raise SystemsPolicyValidationError("Spell details require a DND-5E spell entry.")
         if spell_higher_level_markdown is not None and (
                 type(spell_higher_level_markdown) is not str or len(spell_higher_level_markdown) > 30000
                 or spell_higher_level_markdown and target_type != "spell"):
             raise SystemsPolicyValidationError("Higher-level rules require bounded spell text.")
-        if existing.library_slug.lower() == "dnd-5e" and existing.entry_type == "spell":
-            return save_custom_spell_edit(
-                self, campaign_slug, entry_slug, expected_entry=existing,
-                title=title, entry_type=entry_type, provenance=provenance,
-                visibility=visibility, search_metadata=search_metadata,
-                body_markdown=body_markdown, source_page_ref=source_page_ref,
-                item_mechanics_review_status=item_mechanics_review_status,
-                item_mechanics=item_mechanics, spell_profile=spell_profile,
-                spell_higher_level_markdown=spell_higher_level_markdown,
-                actor_user_id=actor_user_id, can_set_private=can_set_private,
-            )
-        if existing.entry_type == "feature":
-            from .systems_feature_authoring import save_custom_feature_edit, structured_feature_metadata
-            target_type = re.sub(r"[^a-z0-9_]+", "", str(entry_type or "").strip().lower())
-            if target_type == "feature":
-                return save_custom_feature_edit(
-                    self, campaign_slug, entry_slug, expected_entry=existing,
-                    title=title, entry_type=entry_type,
-                    provenance=provenance, visibility=visibility,
-                    search_metadata=search_metadata, body_markdown=body_markdown,
-                    source_page_ref=source_page_ref,
-                    item_mechanics_review_status=item_mechanics_review_status,
-                    item_mechanics=item_mechanics, actor_user_id=actor_user_id,
-                    can_set_private=can_set_private,
-                )
+        if existing.entry_type == "feature" and target_type != "feature":
+            from .systems_feature_authoring import structured_feature_metadata
+
             if structured_feature_metadata(dict(existing.metadata or {})):
                 raise SystemsPolicyValidationError(
                     "Structured feature mechanics cannot be moved to another entry type by editing prose.")
-            # Unstructured conversions keep their existing item/page preparation
-            # outside the new feature write owner, including legacy refresh.
-        source_state = self.get_campaign_source_state(campaign_slug, existing.source_id)
-        if source_state is None:
-            raise SystemsPolicyValidationError("The custom Systems source is no longer available.")
-        override = self.store.get_campaign_entry_override(campaign_slug, existing.entry_key)
-        return self._save_custom_campaign_entry(
-            campaign_slug,
-            source=source_state.source,
+        return save_custom_campaign_entry(
+            self, campaign_slug,
+            expected_library=existing.library_slug, source_id=existing.source_id,
+            expected_entry=existing, audit_source=audit_source, prepare_receipt=prepare_receipt,
             entry_key=existing.entry_key,
             slug=existing.slug,
             title=title,
@@ -1568,7 +1719,6 @@ class SystemsService(FeatureSemantics):
             spell_profile=spell_profile, spell_higher_level_markdown=spell_higher_level_markdown,
             actor_user_id=actor_user_id,
             can_set_private=can_set_private,
-            is_enabled_override=override.is_enabled_override if override is not None else None,
         )
 
     def archive_custom_campaign_entry(
@@ -1578,19 +1728,7 @@ class SystemsService(FeatureSemantics):
         *,
         actor_user_id: int,
     ) -> SystemsEntryRecord:
-        entry = self.get_custom_campaign_entry_by_slug(campaign_slug, entry_slug)
-        if entry is None:
-            raise SystemsPolicyValidationError("Choose a valid custom Systems entry before archiving.")
-        override = self.store.get_campaign_entry_override(campaign_slug, entry.entry_key)
-        self.update_campaign_entry_override(
-            campaign_slug,
-            entry_key=entry.entry_key,
-            visibility_override=override.visibility_override if override is not None else None,
-            is_enabled_override=False,
-            actor_user_id=actor_user_id,
-            can_set_private=True,
-        )
-        return entry
+        return self._set_custom_entry_archived(campaign_slug, entry_slug, actor_user_id, archived=True)
 
     def restore_custom_campaign_entry(
         self,
@@ -1599,18 +1737,27 @@ class SystemsService(FeatureSemantics):
         *,
         actor_user_id: int,
     ) -> SystemsEntryRecord:
-        entry = self.get_custom_campaign_entry_by_slug(campaign_slug, entry_slug)
-        if entry is None:
-            raise SystemsPolicyValidationError("Choose a valid custom Systems entry before restoring.")
-        override = self.store.get_campaign_entry_override(campaign_slug, entry.entry_key)
-        self.update_campaign_entry_override(
-            campaign_slug,
-            entry_key=entry.entry_key,
-            visibility_override=override.visibility_override if override is not None else None,
-            is_enabled_override=None,
-            actor_user_id=actor_user_id,
-            can_set_private=True,
-        )
+        return self._set_custom_entry_archived(campaign_slug, entry_slug, actor_user_id, archived=False)
+
+    def _set_custom_entry_archived(self, campaign_slug, entry_slug, actor_user_id, *, archived):
+        action = "archiving" if archived else "restoring"
+        invalid = f"Choose a valid custom Systems entry before {action}."
+        if self.get_custom_campaign_entry_by_slug(campaign_slug, entry_slug) is None:
+            raise SystemsPolicyValidationError(invalid)
+        prepared = prepare_systems_mutation(self, campaign_slug)
+        with systems_transaction():
+            entry = self.get_custom_campaign_entry_by_slug(campaign_slug, entry_slug)
+            if entry is None:
+                raise SystemsPolicyValidationError(invalid)
+            override = self.store.get_campaign_entry_override(campaign_slug, entry.entry_key)
+            self.update_campaign_entry_override(
+                campaign_slug, entry_key=entry.entry_key,
+                visibility_override=override.visibility_override if override is not None else None,
+                is_enabled_override=False if archived else None,
+                actor_user_id=actor_user_id, can_set_private=True,
+                commit=False, prepared=prepared,
+            )
+        _systems_service_cache_clear()
         return entry
 
     def build_shared_core_entry_mechanics_impact_warning(
@@ -1767,14 +1914,14 @@ class SystemsService(FeatureSemantics):
         context = resolve_systems_mutation(
             self, campaign_slug, commit=commit, prepared=prepared,
         )
-        existing = self.store.get_entry_by_slug(context.library.library_slug, entry_slug)
+        existing, _ = self.store.get_shared_editor_entry(context.library.library_slug, entry_slug)
         if existing is None:
             raise SystemsPolicyValidationError("Choose a valid shared/core Systems entry before saving.")
         source_state = next((state for state in context.source_states if state.source.source_id == existing.source_id), None)
         if source_state is None:
             raise SystemsPolicyValidationError("The shared/core Systems source is no longer available.")
-        if self.is_campaign_custom_entry(campaign_slug, existing, source_state=source_state):
-            raise SystemsPolicyValidationError("Campaign custom entries must use the custom entry editor.")
+        if "custom_campaign_slug" in (metadata or {}):
+            raise SystemsPolicyValidationError("Shared/core Systems entries cannot declare a campaign owner.")
         if str(existing.entry_type or "").strip().casefold() == "item":
             self._validate_saved_item_spell_support(
                 dict(metadata or {}).get("spell_support"),
@@ -1820,6 +1967,11 @@ class SystemsService(FeatureSemantics):
             raise SystemsPolicyValidationError("Shared/core Systems rendered HTML must stay under 500,000 characters.")
 
         with systems_transaction(commit=commit):
+            current, _ = self.store.get_shared_editor_entry(existing.library_slug, entry_slug)
+            if (current is None or self.get_campaign_library_slug(campaign_slug) != existing.library_slug
+                    or (current.id, current.entry_key, current.source_id, current.entry_type)
+                    != (existing.id, existing.entry_key, existing.source_id, existing.entry_type)):
+                raise SystemsPolicyValidationError("That shared/core Systems entry changed. Open the editor again.")
             entry = self.store.upsert_entry(
                 existing.library_slug,
                 existing.source_id,
@@ -1845,9 +1997,7 @@ class SystemsService(FeatureSemantics):
         self,
         campaign_slug: str,
         *,
-        source: SystemsSourceRecord,
-        entry_key: str,
-        slug: str,
+        _write,
         title: str,
         entry_type: str,
         provenance: str,
@@ -1861,39 +2011,19 @@ class SystemsService(FeatureSemantics):
         spell_higher_level_markdown: str | None = None,
         actor_user_id: int,
         can_set_private: bool,
-        is_enabled_override: bool | None,
-        _feature_write=None,
-        _spell_write=None,
     ) -> SystemsEntryRecord:
-        if _feature_write is not None and _spell_write is not None:
-            raise RuntimeError("Choose one custom-entry write owner.")
-        write_context = _feature_write or _spell_write
-        if write_context is None:
-            library = self.get_campaign_library(campaign_slug)
-            previous_entry = None
-        elif _feature_write is not None:
-            from .systems_feature_authoring import feature_write_library
-            library = feature_write_library(_feature_write, self, campaign_slug, source, entry_key, slug)
-            previous_entry = _feature_write.previous
-        else:
-            from .systems_spell_authoring import spell_write_library
-            library = spell_write_library(_spell_write, self, campaign_slug, source, entry_key, slug)
-            previous_entry = _spell_write.previous
-        if library is None:
-            raise SystemsPolicyValidationError("That campaign does not have a systems library configured.")
+        require_custom_entry_write(_write, self, campaign_slug)
+        library, source = _write.library, _write.source
+        entry_key, slug = _write.entry_key, _write.slug
+        previous_entry = _write.previous
         normalized_title = str(title or "").strip()
         if not normalized_title:
             raise SystemsPolicyValidationError("Custom Systems entries need a title.")
         if len(normalized_title) > 200:
             raise SystemsPolicyValidationError("Custom Systems entry titles must stay under 200 characters.")
-        normalized_entry_type = re.sub(r"[^a-z0-9_]+", "", str(entry_type or "").strip().lower())
+        normalized_entry_type = normalize_custom_entry_type(entry_type)
         if not normalized_entry_type:
             raise SystemsPolicyValidationError("Choose an entry type before saving this custom Systems entry.")
-        if _feature_write is not None and previous_entry is not None and normalized_entry_type != "feature":
-            from .systems_feature_authoring import structured_feature_metadata
-            if structured_feature_metadata(dict(previous_entry.metadata or {})):
-                raise SystemsPolicyValidationError(
-                    "Structured feature mechanics cannot be moved to another entry type by editing prose.")
         from .systems_spell_authoring import normalize_spell_profile, spell_narrative, render_spell_summary, PROFILE_FIELDS
         normalized_profile = normalize_spell_profile(spell_profile)
         if normalized_profile is not None and (normalized_entry_type != "spell" or library.library_slug.lower() != "dnd-5e"):
@@ -1924,12 +2054,7 @@ class SystemsService(FeatureSemantics):
                 raise SystemsPolicyValidationError("Linked item page references must stay under 500 characters.")
             if normalized_entry_type != "item":
                 raise SystemsPolicyValidationError("Only item custom Systems entries can link item mechanics pages.")
-            if _spell_write is not None:
-                if _spell_write.prepared_item_page_ref != normalized_source_page_ref:
-                    raise RuntimeError("The owned spell conversion has no matching prepared item page.")
-                linked_item_page = _spell_write.prepared_item_page
-            else:
-                linked_item_page = self._get_campaign_item_page_record(campaign_slug, normalized_source_page_ref)
+            linked_item_page = checked_custom_item_page(_write, normalized_source_page_ref)
             if linked_item_page is None:
                 raise SystemsPolicyValidationError("Choose a valid published item page before saving item mechanics.")
             normalized_source_page_ref = str(getattr(linked_item_page, "page_ref", "") or "").strip()
@@ -1962,8 +2087,10 @@ class SystemsService(FeatureSemantics):
         ).lower()
         # Preserve server-owned feature/spell metadata from the same locked identity.
         # Omitting a profile never normalizes or invents mechanical fields.
-        metadata = (deepcopy(dict(previous_entry.metadata or {}))
-                    if previous_entry is not None and normalized_entry_type in {"feature", "spell"} else {})
+        preserve_structure = (previous_entry is not None
+                              and previous_entry.entry_type == normalized_entry_type
+                              and normalized_entry_type in {"feature", "spell"})
+        metadata = deepcopy(dict(previous_entry.metadata or {})) if preserve_structure else {}
         metadata.update({
             "custom_campaign_slug": campaign_slug,
             "provenance": normalized_provenance,
@@ -1972,12 +2099,11 @@ class SystemsService(FeatureSemantics):
             "body_markdown": normalized_body_markdown,
             "updated_by_user_id": actor_user_id,
         })
-        if _feature_write is not None and _feature_write.effects is not None:
+        if _write.effects is not None:
             if normalized_entry_type != "feature" or previous_entry is not None:
                 raise SystemsPolicyValidationError("Registered grants are create-only.")
-            metadata["mechanic_effects"] = deepcopy(_feature_write.effects)
-        body = (deepcopy(dict(previous_entry.body or {}))
-                if previous_entry is not None and normalized_entry_type in {"feature", "spell"} else {})
+            metadata["mechanic_effects"] = deepcopy(_write.effects)
+        body = deepcopy(dict(previous_entry.body or {})) if preserve_structure else {}
         body["markdown"] = normalized_body_markdown
         if normalized_entry_type == "item":
             source_page_metadata = (
@@ -1985,7 +2111,7 @@ class SystemsService(FeatureSemantics):
                 if linked_item_page is not None
                 else {}
             )
-            previous = self.store.get_entry(library.library_slug, entry_key)
+            previous = previous_entry
             old_metadata = dict(getattr(previous, "metadata", {}) or {})
             retained_mechanics = None
             if item_mechanics is None:
@@ -2007,7 +2133,7 @@ class SystemsService(FeatureSemantics):
             )
             old_invalid = bool(old_rule not in (None, "", [], {}) and
                                parse_item_spell_support(old_rule).diagnostics)
-            if old_invalid and draft_metadata.get("spell_support") == old_rule:
+            if old_invalid and self._same_saved_item_spell_support(draft_metadata.get("spell_support"), old_rule):
                 item_mechanics_metadata = draft_metadata
                 item_mechanics_metadata["campaign_item_mechanics_review_status"] = (
                     normalize_campaign_item_review_status(item_mechanics_review_status)
@@ -2066,9 +2192,6 @@ class SystemsService(FeatureSemantics):
                 slug=slug,
                 title=normalized_title,
             )
-        existing_slug_entry = self.store.get_entry_by_slug(library.library_slug, slug)
-        if existing_slug_entry is not None and existing_slug_entry.entry_key != entry_key:
-            raise SystemsPolicyValidationError("That custom Systems entry slug is already in use.")
         entry = self.store.upsert_entry(
             library.library_slug,
             source.source_id,
@@ -2079,32 +2202,31 @@ class SystemsService(FeatureSemantics):
             source_path=normalized_provenance,
             search_text=search_text,
             player_safe_default=(previous_entry.player_safe_default
-                if write_context is not None and write_context.retain_visibility
+                if _write.retain_visibility
                 else normalized_visibility in {VISIBILITY_PUBLIC, VISIBILITY_PLAYERS}),
             dm_heavy=(previous_entry.dm_heavy
-                if write_context is not None and write_context.retain_visibility
+                if _write.retain_visibility
                 else normalized_visibility in {VISIBILITY_DM, VISIBILITY_PRIVATE}),
             metadata=metadata,
             body=body,
             source_page=(previous_entry.source_page if previous_entry is not None else ""),
             rendered_html=rendered_html,
-            commit=write_context is None,
+            commit=False,
         )
-        if write_context is None:
-            self.update_campaign_entry_override(
-                campaign_slug, entry_key=entry.entry_key,
-                visibility_override=normalized_visibility,
-                is_enabled_override=is_enabled_override,
-                actor_user_id=actor_user_id, can_set_private=can_set_private,
+        if _write.refresh_policy:
+            self.store.upsert_campaign_policy(
+                campaign_slug, library_slug=library.library_slug,
+                updated_by_user_id=actor_user_id, commit=False,
             )
-            _systems_service_cache_clear()
-        elif not (write_context.retain_visibility and write_context.previous_override is None):
+        previous_override = _write.previous_override
+        if not _write.retain_visibility or previous_override is not None:
             self.store.upsert_campaign_entry_override(
                 campaign_slug, library_slug=library.library_slug,
                 entry_key=entry.entry_key,
-                visibility_override=(write_context.previous_override.visibility_override
-                    if write_context.retain_visibility else normalized_visibility),
-                is_enabled_override=is_enabled_override,
+                visibility_override=(previous_override.visibility_override
+                    if _write.retain_visibility else normalized_visibility),
+                is_enabled_override=(previous_override.is_enabled_override
+                    if previous_override is not None else None),
                 updated_by_user_id=actor_user_id, commit=False,
             )
         refreshed_entry = self.store.get_entry(library.library_slug, entry.entry_key)
@@ -2113,11 +2235,20 @@ class SystemsService(FeatureSemantics):
         return refreshed_entry
 
     @staticmethod
-    def _validate_saved_item_spell_support(rule: object, *, previous: object = None,
+    def _same_saved_item_spell_support(left: object, right: object) -> bool:
+        # Match stored JSON types, including nonfinite historical values
+        # accepted by the existing Systems JSON encoder.
+        try:
+            return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+        except (TypeError, ValueError):
+            return False
+
+    @classmethod
+    def _validate_saved_item_spell_support(cls, rule: object, *, previous: object = None,
                                            origin: str) -> None:
-        if rule in (None, "", [], {}) or rule == previous:
+        if rule in (None, "", [], {}) or cls._same_saved_item_spell_support(rule, previous):
             return
-        parsed = parse_item_spell_support(rule, strict=True, origin=origin)
+        parsed = parse_item_spell_support(rule, origin=origin)
         if parsed.diagnostics or any(record.invalid for record in parsed.records):
             first = parsed.diagnostics[0] if parsed.diagnostics else None
             location = f"{first.origin}.{first.field_path}" if first else origin
@@ -2154,12 +2285,13 @@ class SystemsService(FeatureSemantics):
                            parse_item_spell_support(old).diagnostics)
         old_status = str(dict(getattr(previous, "metadata", {}) or {}).get(
             "campaign_item_mechanics_review_status") or "").strip()
-        if (old_invalid and preview_rule == old and old_status
+        retained_invalid = old_invalid and cls._same_saved_item_spell_support(preview_rule, old)
+        if (retained_invalid and old_status
                 and normalize_campaign_item_review_status(review_status) != old_status):
             raise SystemsPolicyValidationError(
                 "Repair the saved item spell rule before changing its review status."
             )
-        if not (old_invalid and preview_rule == old):
+        if not retained_invalid:
             # The approved build checks cross-contribution behavior and
             # duplicate claims even when the entry is being saved as draft.
             final_preview = build_campaign_item_mechanics_metadata(
@@ -2253,7 +2385,7 @@ class SystemsService(FeatureSemantics):
             return None
         policy = self.store.get_campaign_policy(campaign_slug)
         if policy is not None:
-            return policy
+            return policy if policy.library_slug == library.library_slug else None
         now = utcnow()
         return CampaignSystemsPolicyRecord(
             campaign_slug=campaign_slug,
@@ -2311,6 +2443,24 @@ class SystemsService(FeatureSemantics):
             or []
         )
 
+    def list_existing_campaign_source_states(self, campaign_slug: str) -> list[CampaignSourceState]:
+        """Resolve the campaign's current ruleset and read a seeded catalog without provisioning."""
+        library_slug = self.get_campaign_library_slug(campaign_slug)
+        library = self.store.get_library(library_slug) if library_slug else None
+        return self._build_campaign_source_states(campaign_slug, library) if library is not None else []
+
+    def count_management_sources(self, campaign_slug: str) -> int:
+        self.get_campaign_library(campaign_slug)
+        return len(self.list_management_source_states(campaign_slug))
+
+    @read_snapshot
+    def list_management_source_states(self, campaign_slug: str) -> list[CampaignSourceState]:
+        source_id = self.get_unambiguous_campaign_custom_source_id(campaign_slug)
+        return [
+            state for state in self.list_existing_campaign_source_states(campaign_slug)
+            if is_selectable_campaign_source(state.source, source_id)
+        ]
+
     def list_campaign_source_states_for_character_read(
         self,
         campaign_slug: str,
@@ -2344,34 +2494,27 @@ class SystemsService(FeatureSemantics):
             if item.library_slug == library.library_slug
         }
         seed_by_id = self._campaign_source_seed_map(campaign_slug)
-        rows: list[CampaignSourceState] = []
-        for source in self.store.list_sources(library.library_slug):
-            configured = configured_by_id.get(source.source_id)
-            seed = seed_by_id.get(source.source_id, {})
-            if configured is not None:
-                is_enabled = configured.is_enabled
-                default_visibility = configured.default_visibility
-                is_configured = True
-            else:
-                is_enabled = (
-                    bool(seed.get("enabled"))
-                    if "enabled" in seed
-                    else self._default_enabled_for_source(source)
-                )
-                default_visibility = self._normalize_or_default_visibility(
-                    seed.get("default_visibility"),
-                    fallback=self._default_visibility_for_source(source),
-                )
-                is_configured = False
-            rows.append(
-                CampaignSourceState(
-                    source=source,
-                    is_enabled=is_enabled,
-                    default_visibility=self.clamp_visibility_for_source(source, default_visibility),
-                    is_configured=is_configured,
-                )
+        return [
+            self._resolve_campaign_source_state(source, configured_by_id.get(source.source_id),
+                                                seed_by_id.get(source.source_id, {}))
+            for source in self.store.list_sources(library.library_slug)
+        ]
+
+    def _resolve_campaign_source_state(self, source, configured, seed) -> CampaignSourceState:
+        if configured is not None:
+            is_enabled = configured.is_enabled
+            default_visibility = configured.default_visibility
+        else:
+            is_enabled = bool(seed["enabled"]) if "enabled" in seed else self._default_enabled_for_source(source)
+            default_visibility = self._normalize_or_default_visibility(
+                seed.get("default_visibility"), fallback=self._default_visibility_for_source(source),
             )
-        return rows
+        return CampaignSourceState(
+            source=source,
+            is_enabled=is_enabled,
+            default_visibility=self.clamp_visibility_for_source(source, default_visibility),
+            is_configured=configured is not None,
+        )
 
     def _campaign_source_state_map(self, campaign_slug: str) -> dict[str, CampaignSourceState]:
         def _load_state_map() -> dict[str, CampaignSourceState]:
@@ -2539,6 +2682,30 @@ class SystemsService(FeatureSemantics):
         state = self.get_campaign_source_state(campaign_slug, source_id)
         if state is None or not state.is_enabled:
             return []
+        return self.list_entries_for_source_state(
+            campaign_slug, state, entry_type=entry_type, query=query, limit=limit,
+        )
+
+    def list_source_category_entry_ids(
+        self, campaign_slug: str, state: CampaignSourceState, *,
+        entry_type: str, query: str, entry_ids: list[int],
+    ) -> list[int]:
+        return self.store.list_source_category_entry_ids(
+            campaign_slug, state.source.library_slug, state.source.source_id,
+            entry_type=entry_type, query=query, entry_ids=entry_ids, book_sort_key=self._book_browse_sort_key,
+        )
+
+    def list_entries_for_source_state(
+        self,
+        campaign_slug: str,
+        state: CampaignSourceState,
+        *,
+        entry_type: str | None = None,
+        query: str = "",
+        limit: int | None = None,
+        entry_ids: list[int] | None = None,
+    ) -> list[SystemsEntryRecord]:
+        """Read one group from a source already resolved in this snapshot."""
         entries = self.store.list_entries_for_campaign_source(
             campaign_slug,
             state.source.library_slug,
@@ -2546,6 +2713,7 @@ class SystemsService(FeatureSemantics):
             entry_type=entry_type,
             query=query,
             limit=limit,
+            **({"entry_ids": entry_ids} if entry_ids is not None else {}),
         )
         if any(entry.entry_type == "book" for entry in entries):
             return sorted(entries, key=self._entry_source_browse_sort_key)
@@ -2573,6 +2741,43 @@ class SystemsService(FeatureSemantics):
             limit=limit,
             cache_namespace="enabled-entries",
         )
+
+    def select_enabled_entries_for_campaign(
+        self,
+        campaign_slug: str,
+        *,
+        entry_type: str,
+        select_entry_ids: Callable[[list[tuple]], set[int]],
+        include_slug: bool = False,
+        include_metadata: bool = False,
+    ) -> list[SystemsEntryRecord]:
+        """Select from eligible ID, key and title rows with optional source fields."""
+        library = self.get_campaign_library(campaign_slug)
+        if library is None:
+            return []
+        source_ids = [
+            str(row.source.source_id or "").strip()
+            for row in self.list_campaign_source_states(campaign_slug)
+            if row.is_enabled and str(row.source.source_id or "").strip()
+        ]
+        metadata_options = {"include_metadata": True} if include_metadata else {}
+        return self.store.select_entries_for_campaign(
+            campaign_slug, library.library_slug, source_ids, entry_type=entry_type,
+            select_entry_ids=select_entry_ids, include_slug=include_slug, **metadata_options,
+        )
+
+    def get_enabled_entry_by_raw_key_for_campaign(
+        self, campaign_slug: str, entry_key: str, *, entry_type: str,
+    ) -> SystemsEntryRecord | None:
+        """Apply the enabled catalog's policy to one verbatim, indexed identity."""
+        library = self.get_campaign_library(campaign_slug)
+        if library is None:
+            return None
+        entries = self.store.list_entries_for_campaign_by_identity(
+            campaign_slug, library.library_slug, enabled_source_ids(self.list_campaign_source_states(campaign_slug)),
+            entry_type=entry_type, raw_entry_key=entry_key,
+        )
+        return entries[0] if entries else None
 
     def list_enabled_entries_by_identity_for_campaign(
         self,
@@ -2639,17 +2844,13 @@ class SystemsService(FeatureSemantics):
         normalized_query = str(query or "").strip()
 
         def _load_entries() -> list[SystemsEntryRecord]:
-            enabled_source_ids = [
-                str(row.source.source_id or "").strip()
-                for row in source_states
-                if row.is_enabled and str(row.source.source_id or "").strip()
-            ]
-            if not enabled_source_ids:
+            source_ids = enabled_source_ids(source_states)
+            if not source_ids:
                 return []
             return self.store.list_entries_for_campaign(
                 campaign_slug,
                 library.library_slug,
-                enabled_source_ids,
+                source_ids,
                 entry_type=entry_type,
                 query=normalized_query,
                 limit=limit,
@@ -2696,17 +2897,9 @@ class SystemsService(FeatureSemantics):
         *, identity: tuple[str, str] | None = None,
     ) -> dict[tuple[str, str], list[SystemsEntryRecord]] | list[SystemsEntryRecord]:
         def _load_lookup() -> dict[tuple[str, str], list[SystemsEntryRecord]]:
-            lookup: dict[tuple[str, str], list[SystemsEntryRecord]] = defaultdict(list)
-            for candidate in self.list_enabled_entries_for_campaign(
-                campaign_slug,
-                entry_type="classfeature",
-                limit=None,
-            ):
-                class_name = str(candidate.metadata.get("class_name", "") or "").strip()
-                class_source = str(candidate.metadata.get("class_source", "") or "").strip().upper()
-                if class_name and class_source:
-                    lookup[(class_name, class_source)].append(candidate)
-            return dict(lookup)
+            return feature_entries_by_identity(self.list_enabled_entries_for_campaign(
+                campaign_slug, entry_type="classfeature", limit=None,
+            ), kind="classfeature")
 
         cache_key = (
             "class-feature-entries-by-class", self._policy_read_cache_namespace(), campaign_slug,
@@ -2733,18 +2926,9 @@ class SystemsService(FeatureSemantics):
         *, identity: tuple[str, str, str] | None = None,
     ) -> dict[tuple[str, str, str], list[SystemsEntryRecord]] | list[SystemsEntryRecord]:
         def _load_lookup() -> dict[tuple[str, str, str], list[SystemsEntryRecord]]:
-            lookup: dict[tuple[str, str, str], list[SystemsEntryRecord]] = defaultdict(list)
-            for candidate in self.list_enabled_entries_for_campaign(
-                campaign_slug,
-                entry_type="subclassfeature",
-                limit=None,
-            ):
-                class_name = str(candidate.metadata.get("class_name", "") or "").strip()
-                class_source = str(candidate.metadata.get("class_source", "") or "").strip().upper()
-                subclass_source = str(candidate.metadata.get("subclass_source", "") or "").strip().upper()
-                if class_name and class_source and subclass_source:
-                    lookup[(class_name, class_source, subclass_source)].append(candidate)
-            return dict(lookup)
+            return feature_entries_by_identity(self.list_enabled_entries_for_campaign(
+                campaign_slug, entry_type="subclassfeature", limit=None,
+            ), kind="subclassfeature")
 
         cache_key = (
             "subclass-feature-entries-by-class-source", self._policy_read_cache_namespace(), campaign_slug,
@@ -2941,6 +3125,15 @@ class SystemsService(FeatureSemantics):
         )
 
     def get_entry_by_slug_for_campaign(self, campaign_slug: str, entry_slug: str) -> SystemsEntryRecord | None:
+        slot = _systems_combat_entry(self, campaign_slug, entry_slug, by_slug=True)
+        if slot is None:
+            return self._load_entry_by_slug_for_campaign(campaign_slug, entry_slug)
+        memo, key = slot
+        if key not in memo:
+            memo[key] = deepcopy(self._load_entry_by_slug_for_campaign(campaign_slug, entry_slug))
+        return deepcopy(memo[key])
+
+    def _load_entry_by_slug_for_campaign(self, campaign_slug: str, entry_slug: str) -> SystemsEntryRecord | None:
         # Global search has already seeded and selected this exact campaign
         # library. Its selected-result authorization still reloads each entry,
         # but need not repeat the four built-in seed checks for every result.
@@ -2967,7 +3160,70 @@ class SystemsService(FeatureSemantics):
             return None
         return self.store.get_entry_by_slug(library.library_slug, entry_slug.strip())
 
+    def available_monster_reference_keys(
+        self, campaign_slug: str, entry_keys: set[str], *,
+        visible_to: tuple[str, ...], is_admin: bool,
+    ) -> set[str]:
+        """Qualify tracked references from the current catalog without seeding or loading bodies."""
+        if not entry_keys or not visible_to:
+            return set()
+        library = self.get_campaign_library_slug(campaign_slug)
+        if not library:
+            return set()
+
+        seeds = self._campaign_source_seed_map(campaign_slug)
+        states = {}
+
+        def source_state(raw_source_id):
+            source_id = (raw_source_id or "").strip()
+            if not source_id:
+                return None
+            if source_id not in states:
+                source = self.store.get_source(library, source_id)
+                configured = self.store.get_campaign_enabled_source(campaign_slug, source_id)
+                if configured is not None and configured.library_slug != library:
+                    configured = None
+                states[source_id] = (
+                    self._resolve_campaign_source_state(source, configured, seeds.get(source_id, {}))
+                    if source is not None else None
+                )
+            return states[source_id]
+
+        available = set()
+        for entry in self.store.monster_reference_candidates(
+            campaign_slug, library, entry_keys, check_slug_access=not is_admin,
+        ):
+            state = source_state(entry["source_id"])
+            if state is None or not state.is_enabled:
+                continue
+            enabled = entry["is_enabled_override"]
+            if enabled is not None and not enabled and entry["override_library"] == library:
+                continue
+            if not is_admin:
+                # Ordinary detail resolves the entry key for enablement, then
+                # authorizes the entry found at its normalized slug.
+                access = source_state(entry["access_source_id"])
+                access_enabled = entry["access_enabled"]
+                if access is None or not access.is_enabled or (access_enabled is not None and not access_enabled):
+                    continue
+                visibility = entry["access_visibility"] or self.default_source_entry_visibility(
+                    access, entry["access_entry_type"],
+                )
+                if self.clamp_visibility_for_source(access.source, visibility) not in visible_to:
+                    continue
+            available.add(entry["entry_key"])
+        return available
+
     def get_entry_for_campaign(self, campaign_slug: str, entry_key: str) -> SystemsEntryRecord | None:
+        slot = _systems_combat_entry(self, campaign_slug, entry_key, by_slug=False)
+        if slot is None:
+            return self._load_entry_for_campaign(campaign_slug, entry_key)
+        memo, key = slot
+        if key not in memo:
+            memo[key] = deepcopy(self._load_entry_for_campaign(campaign_slug, entry_key))
+        return deepcopy(memo[key])
+
+    def _load_entry_for_campaign(self, campaign_slug: str, entry_key: str) -> SystemsEntryRecord | None:
         library = self.get_campaign_library(campaign_slug)
         if library is None:
             return None
@@ -4194,16 +4450,21 @@ class SystemsService(FeatureSemantics):
             )
         )
 
-    def _entry_source_browse_sort_key(self, entry: SystemsEntryRecord) -> tuple[int, int, int, int, str, int]:
+    def _book_browse_sort_key(
+        self, metadata: dict[str, Any], source_page: str, title: str, entry_id: int,
+    ) -> tuple[int, int, int, int, str, int]:
+        return (
+            0,
+            self._coerce_int(metadata.get("chapter_index"), default=10_000),
+            self._coerce_int(metadata.get("target_order"), default=10_000),
+            self._coerce_int(source_page, default=10_000),
+            title.lower(),
+            entry_id,
+        )
+
+    def _entry_source_browse_sort_key(self, entry: SystemsEntryRecord | RulesReferenceEntry) -> tuple:
         if entry.entry_type == "book":
-            return (
-                0,
-                self._coerce_int((entry.metadata or {}).get("chapter_index"), default=10_000),
-                self._coerce_int((entry.metadata or {}).get("target_order"), default=10_000),
-                self._coerce_int(entry.source_page, default=10_000),
-                entry.title.lower(),
-                entry.id,
-            )
+            return self._book_browse_sort_key(entry.metadata or {}, entry.source_page, entry.title, entry.id)
         return (1, 10_000, 10_000, entry.title.lower(), entry.id)
 
     def _source_catalog_sort_key(self, source_id: str) -> tuple[int, str]:
@@ -4263,10 +4524,13 @@ class SystemsService(FeatureSemantics):
         source_state = self.get_campaign_source_state(campaign_slug, entry.source_id)
         if source_state is None or not source_state.is_enabled:
             return VISIBILITY_PRIVATE
+        return self.default_source_entry_visibility(source_state, entry.entry_type)
+
+    def default_source_entry_visibility(self, source_state: CampaignSourceState, entry_type: str) -> str:
         default_visibility = source_state.default_visibility
         entry_default_visibility = self._entry_default_visibility_for_source(
             source_state.source,
-            entry,
+            entry_type,
         )
         if entry_default_visibility:
             default_visibility = most_private_visibility(default_visibility, entry_default_visibility)
@@ -4281,7 +4545,7 @@ class SystemsService(FeatureSemantics):
         catalog_entry = self._source_catalog_entry(source, library_slug=library_slug)
         return str((catalog_entry or {}).get("book_entry_policy_note") or "").strip()
 
-    def _rules_reference_entry_sort_key(self, entry: SystemsEntryRecord) -> tuple[int, str, int, int, str, int]:
+    def rules_reference_entry_sort_key(self, entry: SystemsEntryRecord | RulesReferenceEntry) -> tuple:
         return (*self._source_catalog_sort_key(entry.source_id), *self._entry_source_browse_sort_key(entry))
 
     def _normalize_source_filter(self, source_ids: list[str] | None) -> list[str] | None:
@@ -4297,9 +4561,9 @@ class SystemsService(FeatureSemantics):
     def _entry_default_visibility_for_source(
         self,
         source: SystemsSourceRecord,
-        entry: SystemsEntryRecord,
+        entry_type: str,
     ) -> str:
-        if entry.entry_type != "book":
+        if entry_type != "book":
             return ""
         catalog_entry = self._source_catalog_entry(source)
         default_visibility = normalize_visibility_choice(
@@ -4325,7 +4589,7 @@ class SystemsService(FeatureSemantics):
         cleaned = str(value or "").strip()
         return [cleaned] if cleaned else []
 
-    def _build_rules_reference_search_text(self, entry: SystemsEntryRecord) -> str:
+    def build_rules_reference_search_text(self, entry: SystemsEntryRecord | RulesReferenceEntry) -> str:
         metadata = dict(entry.metadata or {})
         search_parts: list[str] = [entry.title, entry.source_id, entry.entry_type]
         if entry.entry_type == "book":
@@ -4370,7 +4634,7 @@ class SystemsService(FeatureSemantics):
             )
         if normalized_source_ids is not None:
             entries = [entry for entry in entries if str(entry.source_id or "").strip().upper() in normalized_source_ids]
-        entries = sorted(entries, key=self._rules_reference_entry_sort_key)
+        entries = sorted(entries, key=self.rules_reference_entry_sort_key)
         if limit is not None:
             return entries[:limit]
         return entries
@@ -4398,35 +4662,11 @@ class SystemsService(FeatureSemantics):
                 include_source_ids=include_source_ids,
                 limit=None,
             )
-            if all(term in self._build_rules_reference_search_text(entry) for term in normalized_terms)
+            if all(term in self.build_rules_reference_search_text(entry) for term in normalized_terms)
         ]
         if limit is not None:
             return matches[:limit]
         return matches
-
-    def list_monster_entries_for_campaign(
-        self,
-        campaign_slug: str,
-        *,
-        limit: int = 1000,
-    ) -> list[SystemsEntryRecord]:
-        library = self.get_campaign_library(campaign_slug)
-        if library is None:
-            return []
-        enabled_source_ids = [
-            row.source.source_id
-            for row in self.list_campaign_source_states(campaign_slug)
-            if row.is_enabled
-        ]
-        if not enabled_source_ids:
-            return []
-        entries = self.store.list_entries(
-            library.library_slug,
-            source_ids=enabled_source_ids,
-            entry_type="monster",
-            limit=limit,
-        )
-        return [entry for entry in entries if self.is_entry_enabled_for_campaign(campaign_slug, entry)]
 
     def build_monster_combat_seed(self, entry: SystemsEntryRecord) -> SystemsMonsterCombatSeed:
         if entry.entry_type != "monster":
@@ -4890,95 +5130,84 @@ class SystemsService(FeatureSemantics):
         self,
         campaign_slug: str,
         *,
-        updates: list[dict[str, object]],
+        updates: tuple[SystemsSourcePolicyUpdate, ...],
         actor_user_id: int,
         acknowledge_proprietary: bool,
-        can_set_private: bool,
+        expected_library_slug: str | None = None,
         commit: bool = True,
         prepared: PreparedSystemsMutation | None = None,
     ) -> list[SystemsSourceRecord]:
         context = resolve_systems_mutation(
             self, campaign_slug, commit=commit, prepared=prepared,
         )
-        library = context.library
-        current_policy = self.store.get_campaign_policy(campaign_slug)
-        current_states = {row.source.source_id: row for row in context.source_states}
-        source_records = {row.source.source_id: row.source for row in current_states.values()}
-        normalized_updates: list[dict[str, object]] = []
-        newly_enabled_proprietary = False
-        for raw_update in updates:
-            source_id = str(raw_update.get("source_id", "") or "").strip()
-            source = source_records.get(source_id)
-            if source is None:
-                raise SystemsPolicyValidationError("Choose a valid systems source.")
-            is_enabled = bool(raw_update.get("is_enabled", False))
-            default_visibility = self._normalize_or_default_visibility(
-                raw_update.get("default_visibility"),
-                fallback=current_states[source_id].default_visibility,
-            )
-            if not is_valid_visibility(default_visibility):
-                raise SystemsPolicyValidationError(f"Choose a valid visibility for {source.title}.")
-            if default_visibility == VISIBILITY_PRIVATE and not can_set_private:
-                raise SystemsPolicyValidationError("Private visibility is reserved for app admins.")
-            if default_visibility == VISIBILITY_PUBLIC and not source.public_visibility_allowed:
-                raise SystemsPolicyValidationError(
-                    f"{source.title} cannot be made public because that source is marked as proprietary or otherwise non-public."
-                )
-            if (
-                is_enabled
-                and not current_states[source_id].is_enabled
-                and source.license_class == "proprietary_private"
-                and (current_policy is None or current_policy.proprietary_acknowledged_at is None)
-            ):
-                newly_enabled_proprietary = True
-            normalized_updates.append(
-                {
-                    "source_id": source_id,
-                    "is_enabled": is_enabled,
-                    "default_visibility": self.clamp_visibility_for_source(source, default_visibility),
-                }
-            )
-
-        if newly_enabled_proprietary and not acknowledge_proprietary:
-            raise SystemsPolicyValidationError(
-                "Acknowledge the proprietary-source notice before enabling a protected systems source."
-            )
-
         with systems_transaction(commit=commit):
+            actor = require_source_policy_manager(campaign_slug, actor_user_id)
+            library_slug = self.get_campaign_library_slug(campaign_slug)
+            if (library_slug != context.library.library_slug
+                    or expected_library_slug is not None and library_slug != expected_library_slug):
+                raise SystemsPolicyValidationError("The campaign Systems library changed. Open the source controls again.")
+            library = self.store.get_library(library_slug)
+            if library is None:
+                raise SystemsPolicyValidationError("The current Systems library is unavailable.")
+            current_policy = self.store.get_campaign_policy(campaign_slug)
+            acknowledged = (
+                current_policy is not None and current_policy.library_slug == library_slug
+                and current_policy.proprietary_acknowledged_at is not None
+            )
+            states = {state.source.source_id: state for state in self._build_campaign_source_states(campaign_slug, library)}
+            changes = []
+            newly_enabled_proprietary = False
+            custom_source_id = self.get_unambiguous_campaign_custom_source_id(campaign_slug) if any(
+                update.source_id in states and is_custom_campaign_source(states[update.source_id].source)
+                for update in updates
+            ) else None
+            for update in updates:
+                state = states.get(update.source_id)
+                if state is None or not is_selectable_campaign_source(state.source, custom_source_id):
+                    raise SystemsPolicyValidationError("Choose a valid Systems source.")
+                source = state.source
+                enabling = update.is_enabled and not state.is_enabled
+                if enabling and source.status != "active":
+                    raise SystemsPolicyValidationError(f"{source.title} is unavailable for enablement.")
+                visibility = update.default_visibility if update.default_visibility is not None else state.default_visibility
+                if visibility == VISIBILITY_PRIVATE and not actor.is_admin:
+                    raise SystemsPolicyValidationError("Private visibility is reserved for app admins.")
+                if visibility == VISIBILITY_PUBLIC and not source.public_visibility_allowed:
+                    raise SystemsPolicyValidationError(
+                        f"{source.title} cannot be made public because that source is marked as proprietary or otherwise non-public."
+                    )
+                if enabling and source.license_class == "proprietary_private" and not acknowledged:
+                    newly_enabled_proprietary = True
+
+                effective = self.clamp_visibility_for_source(source, visibility)
+                if (update.is_enabled, effective) != (state.is_enabled, state.default_visibility):
+                    changes.append((source, update.is_enabled, effective))
+
+            if newly_enabled_proprietary and not acknowledge_proprietary:
+                raise SystemsPolicyValidationError(
+                    "Acknowledge the proprietary-source notice before enabling a protected systems source."
+                )
+            if not changes:
+                return []
+
             self.store.upsert_campaign_policy(
                 campaign_slug,
-                library_slug=library.library_slug,
-                proprietary_acknowledged_at=(
-                    isoformat(utcnow()) if newly_enabled_proprietary and acknowledge_proprietary else None
-                ),
-                proprietary_acknowledged_by_user_id=actor_user_id if newly_enabled_proprietary and acknowledge_proprietary else None,
-                updated_by_user_id=actor_user_id,
+                library_slug=library_slug,
+                proprietary_acknowledged_at=isoformat(utcnow()) if newly_enabled_proprietary else None,
+                proprietary_acknowledged_by_user_id=actor.id if newly_enabled_proprietary else None,
+                updated_by_user_id=actor.id,
                 commit=False,
             )
-
-            changed_sources: list[SystemsSourceRecord] = []
-            for update in normalized_updates:
-                source_id = str(update["source_id"])
-                current = current_states[source_id]
-                if current.is_enabled == bool(update["is_enabled"]) and current.default_visibility == str(update["default_visibility"]) and current.is_configured:
-                    continue
-                if current.is_enabled == bool(update["is_enabled"]) and current.default_visibility == str(update["default_visibility"]) and not current.is_configured:
-                    continue
+            for source, enabled, visibility in changes:
                 self.store.upsert_campaign_enabled_source(
-                    campaign_slug,
-                    library_slug=library.library_slug,
-                    source_id=source_id,
-                    is_enabled=bool(update["is_enabled"]),
-                    default_visibility=str(update["default_visibility"]),
-                    updated_by_user_id=actor_user_id,
-                    commit=False,
+                    campaign_slug, library_slug=library_slug, source_id=source.source_id,
+                    is_enabled=enabled, default_visibility=visibility,
+                    updated_by_user_id=actor.id, commit=False,
                 )
-                source = source_records.get(source_id)
-                if source is not None:
-                    changed_sources.append(source)
-        if commit and changed_sources:
+
+        if commit:
             _systems_service_cache_clear()
-        return changed_sources
+        return [source for source, _, _ in changes]
 
     def update_campaign_entry_override(
         self,
@@ -4995,26 +5224,33 @@ class SystemsService(FeatureSemantics):
         context = resolve_systems_mutation(
             self, campaign_slug, commit=commit, prepared=prepared,
         )
-        library = context.library
-        entry = self.store.get_entry(library.library_slug, entry_key.strip())
-        if entry is None:
-            raise SystemsPolicyValidationError("Choose a valid systems entry before saving an override.")
-        source_state = next((state for state in context.source_states if state.source.source_id == entry.source_id), None)
-        if source_state is None:
-            raise SystemsPolicyValidationError("That source is not available for this campaign.")
-        normalized_visibility = None
-        if visibility_override is not None and visibility_override != "":
-            normalized_visibility = self._normalize_or_default_visibility(
-                visibility_override,
-                fallback=source_state.default_visibility,
-            )
-            if normalized_visibility == VISIBILITY_PRIVATE and not can_set_private:
-                raise SystemsPolicyValidationError("Private visibility is reserved for app admins.")
-            if normalized_visibility == VISIBILITY_PUBLIC and not source_state.source.public_visibility_allowed:
-                raise SystemsPolicyValidationError(
-                    f"{source_state.source.title} cannot be made public because that source is marked as proprietary or otherwise non-public."
-                )
         with systems_transaction(commit=commit):
+            library = context.library
+            if self.get_campaign_library_slug(campaign_slug) != library.library_slug:
+                raise SystemsPolicyValidationError("The campaign Systems library changed. Open the entry controls again.")
+            entry = self._read_management_entry(campaign_slug, library.library_slug, entry_key)
+            if entry is None:
+                raise SystemsPolicyValidationError("Choose a valid systems entry before saving an override.")
+            source = self.store.get_source(library.library_slug, entry.source_id)
+            source_state = next((state for state in context.source_states if state.source.source_id == entry.source_id), None)
+            if source is None or source_state is None:
+                raise SystemsPolicyValidationError("That source is not available for this campaign.")
+            normalized_visibility = None
+            if visibility_override not in (None, ""):
+                normalized_visibility = self._normalize_or_default_visibility(
+                    visibility_override,
+                    fallback=source_state.default_visibility,
+                )
+                if normalized_visibility == VISIBILITY_PRIVATE and not can_set_private:
+                    raise SystemsPolicyValidationError("Private visibility is reserved for app admins.")
+                if normalized_visibility == VISIBILITY_PUBLIC and not source.public_visibility_allowed:
+                    title = source.title
+                    if (is_custom_campaign_source(source)
+                            and source.source_id != self.get_unambiguous_campaign_custom_source_id(campaign_slug)):
+                        title = "Custom Systems"
+                    raise SystemsPolicyValidationError(
+                        f"{title} cannot be made public because that source is marked as proprietary or otherwise non-public."
+                    )
             self.store.upsert_campaign_policy(
                 campaign_slug,
                 library_slug=library.library_slug,
@@ -5055,12 +5291,15 @@ class SystemsService(FeatureSemantics):
         page_store = getattr(self.repository_store, "page_store", None)
         if campaign is None or page_store is None:
             return None
-        record = page_store.get_page_record(
-            campaign_slug,
-            page_ref,
-            content_dir=Path(campaign.player_content_dir),
-            include_body=True,
-        )
+        try:
+            record = page_store.get_page_record(
+                campaign_slug,
+                page_ref,
+                content_dir=Path(campaign.player_content_dir),
+                include_body=True,
+            )
+        except CampaignPageReferenceError as exc:
+            raise SystemsPolicyValidationError(str(exc)) from exc
         if record is None:
             return None
         page = getattr(record, "page", None)
@@ -5089,31 +5328,26 @@ class SystemsService(FeatureSemantics):
             and bool(getattr(page, "published", False))
         ]
 
-    def _custom_campaign_item_entries_by_linked_page(self, campaign_slug: str) -> dict[str, SystemsEntryRecord]:
-        library = self.get_campaign_library(campaign_slug)
-        if library is None:
+    def _custom_campaign_item_entries_by_linked_page(
+        self, campaign_slug: str, *, source_states: list[CampaignSourceState] | None = None,
+    ) -> dict[str, SystemsEntryRecord]:
+        if source_states is None:
+            if self.get_campaign_library(campaign_slug) is None:
+                return {}
+            source_states = self.list_campaign_source_states(campaign_slug)
+        if not source_states:
             return {}
-        entries_by_page: dict[str, SystemsEntryRecord] = {}
-        for state in self.list_campaign_source_states(campaign_slug):
-            if state.source.license_class != "custom_campaign":
-                continue
-            for entry in self.store.list_entries_for_source(
-                state.source.library_slug,
-                state.source.source_id,
-                entry_type="item",
-                limit=None,
-            ):
-                if not self.is_campaign_custom_entry(campaign_slug, entry):
-                    continue
-                metadata = dict(entry.metadata or {})
-                for raw_page_ref in (
-                    metadata.get("linked_published_page_ref"),
-                    metadata.get("page_ref"),
-                ):
-                    page_ref = str(raw_page_ref or "").strip()
-                    if page_ref and page_ref not in entries_by_page:
-                        entries_by_page[page_ref] = entry
-        return entries_by_page
+        return self._list_owned_item_page_entries(campaign_slug, source_states)
+
+    @read_snapshot
+    def _list_owned_item_page_entries(self, campaign_slug, source_states):
+        owned = self.store.list_owned_campaign_custom_entries(
+            campaign_slug, source_states[0].source.library_slug,
+            self.get_unambiguous_campaign_custom_source_id(campaign_slug), entry_type="item",
+        )
+        return index_custom_items_by_page(
+            entry for state in source_states for entry in owned.get(state.source.source_id, ())
+        )
 
     def _campaign_source_seed_map(self, campaign_slug: str) -> dict[str, dict[str, object]]:
         policy = self._campaign_policy_inputs(campaign_slug)
@@ -5143,52 +5377,68 @@ class SystemsService(FeatureSemantics):
                 return bool(item.get("enabled_by_default", False))
         return False
 
-    def _ensure_builtin_reference_entries_seeded(self, library_slug: str) -> None:
+    def _ensure_builtin_reference_entries_seeded(self, library_slug: str, *, connection=None) -> None:
         if not is_dnd_5e_systems_library(library_slug):
             return
-        expected_entries = build_dnd5e_rules_reference_entries()
-        sentinel_metadata = self.store.get_entry_seed_metadata(library_slug, DND5E_RULES_REFERENCE_SENTINEL_ENTRY_KEY)
-        existing_count = self.store.count_entries_for_source(library_slug, DND5E_RULES_REFERENCE_SOURCE_ID)
-        if (
-            sentinel_metadata is not None
-            and sentinel_metadata["source_id"] == DND5E_RULES_REFERENCE_SOURCE_ID
-            and sentinel_metadata["seed_version"] == DND5E_RULES_REFERENCE_VERSION
-            and existing_count == len(expected_entries)
-        ):
-            return
-        if play_linked_repository_active():
-            from .character_source_reads import SourceReadConflict
-            raise SourceReadConflict("Linked Character cannot replace Systems reference entries.")
-        self.store.replace_entries_for_source(
-            library_slug,
-            DND5E_RULES_REFERENCE_SOURCE_ID,
-            entries=expected_entries,
+        self._ensure_reference_seed(
+            library_slug, DND5E_RULES_REFERENCE_SOURCE_ID,
+            DND5E_RULES_REFERENCE_SENTINEL_ENTRY_KEY, DND5E_RULES_REFERENCE_VERSION,
+            build_dnd5e_rules_reference_entries, connection=connection,
         )
 
-    def _ensure_xianxia_systems_entries_seeded(self, library_slug: str) -> None:
+    def _ensure_xianxia_systems_entries_seeded(self, library_slug: str, *, connection=None) -> None:
         if library_slug != XIANXIA_SYSTEM_CODE:
             return
-        expected_entries = build_xianxia_systems_seed_entries()
+        expected_entries = _packaged_reference_entries(build_xianxia_systems_seed_entries)
         if not expected_entries:
             return
-        sentinel_entry_key = str(expected_entries[0]["entry_key"])
-        sentinel_metadata = self.store.get_entry_seed_metadata(library_slug, sentinel_entry_key)
-        existing_count = self.store.count_entries_for_source(library_slug, XIANXIA_HOMEBREW_SOURCE_ID)
+        self._ensure_reference_seed(
+            library_slug, XIANXIA_HOMEBREW_SOURCE_ID,
+            str(expected_entries[0]["entry_key"]), XIANXIA_SYSTEMS_SEED_VERSION,
+            build_xianxia_systems_seed_entries, connection=connection,
+        )
+
+    def _ensure_reference_seed(self, library_slug, source_id, sentinel_key, version,
+                               builder, *, connection) -> None:
+        expected_entries = _packaged_reference_entries(builder)
+        transaction = {} if connection is None else {"connection": connection}
+        sentinel_metadata = self.store.get_entry_seed_metadata(library_slug, sentinel_key, **transaction)
+        existing_count = self.store.count_entries_for_source(library_slug, source_id, **transaction)
         if (
             sentinel_metadata is not None
-            and sentinel_metadata["source_id"] == XIANXIA_HOMEBREW_SOURCE_ID
-            and sentinel_metadata["seed_version"] == XIANXIA_SYSTEMS_SEED_VERSION
+            and sentinel_metadata["source_id"] == source_id
+            and sentinel_metadata["seed_version"] == version
             and existing_count == len(expected_entries)
         ):
+            if connection is not None:
+                expected_identity = _packaged_reference_identity(source_id, builder)
+                retained_identity = self.store.get_reference_catalog_identity(
+                    library_slug, source_id, connection=connection,
+                )
+                if retained_identity != expected_identity:
+                    logger.warning(
+                        "Retaining managed Systems catalog %s/%s with identity %s (packaged %s)",
+                        library_slug, source_id, retained_identity, expected_identity,
+                    )
             return
         if play_linked_repository_active():
             from .character_source_reads import SourceReadConflict
             raise SourceReadConflict("Linked Character cannot replace Systems reference entries.")
-        self.store.replace_entries_for_source(
-            library_slug,
-            XIANXIA_HOMEBREW_SOURCE_ID,
-            entries=expected_entries,
-        )
+        if connection is None:
+            if source_active(self):
+                # Browsing keeps retained catalog edits and only fills an empty seed.
+                if not existing_count and sentinel_metadata is None:
+                    self.store.bootstrap_reference_entries(
+                        library_slug, source_id, sentinel_key=sentinel_key, entries=deepcopy(expected_entries),
+                    )
+                return
+            self.store.replace_entries_for_source(library_slug, source_id, entries=deepcopy(expected_entries))
+        else:
+            if existing_count or sentinel_metadata is not None:
+                raise SystemsSetupConflict("A retained built-in Systems reference seed requires review.")
+            self.store._replace_entries_for_source(
+                library_slug, source_id, entries=deepcopy(expected_entries), connection=connection,
+            )
 
     def _normalize_or_default_visibility(self, value: object, *, fallback: str) -> str:
         normalized = normalize_visibility_choice(str(value or ""))
@@ -6620,14 +6870,16 @@ class PhaseCharacterReadSystemsService(CharacterReadSystemsService):
                         for name in recipe)
             and not any(name in vars(self) for name, _original in _CURRENT_INPUT_PHASE_METHODS)
             and all(getattr(type(self), name) is original for name, original in _CURRENT_INPUT_PHASE_METHODS)
+            and ordinary_systems_catalog_selection()
             and ordinary_current_input_store(self.store))
 
     def _feature_engine(self, campaign_slug):
+        from .systems_feature_read_model import PhaseFeatureReadModel
         self._check_campaign(campaign_slug)
-        if not self._ordinary_feature_source or not self.store._supports_feature_facts():
+        if (not self._ordinary_feature_source or not self.store._supports_feature_facts()
+                or not ordinary_systems_catalog_selection()):
             return None  # Decline before any native producer has entered.
         if self._feature_read_model is None:
-            from .systems_feature_read_model import PhaseFeatureReadModel
             self._feature_read_model = PhaseFeatureReadModel(self)
         return self._feature_read_model
 
@@ -6636,12 +6888,13 @@ class PhaseCharacterReadSystemsService(CharacterReadSystemsService):
         self._check_campaign(campaign_slug)
         if kind not in {"item", "spell"} or not self.store._supports_feature_facts():
             raise ValueError("Unsupported private read catalog.")
+        if not ordinary_systems_catalog_selection():
+            from .character_source_reads import SourceReadConflict
+            raise SourceReadConflict("Systems catalog selection changed after source dispatch.")
         library = self.get_campaign_library(campaign_slug)
         if library is None:
             return ("sequence", list, ()), True
-        source_ids = [str(row.source.source_id or "").strip()
-            for row in self.list_campaign_source_states(campaign_slug)
-            if row.is_enabled and str(row.source.source_id or "").strip()]
+        source_ids = enabled_source_ids(self.list_campaign_source_states(campaign_slug))
         if not source_ids:
             return ("sequence", list, ()), True
         return self.store._feature_catalog_facts(campaign_slug, library.library_slug,
@@ -6672,6 +6925,12 @@ class PhaseCharacterReadSystemsService(CharacterReadSystemsService):
         return engine.result_for("collect_attained_deterministic_feature_entries",
             campaign_slug, entry, attained_level=attained_level,
             selected_feature_branches=selected_feature_branches)
+
+    def has_unique_class_progression_member(self, campaign_slug, owner, member, *, level):
+        engine = self._feature_engine(campaign_slug)
+        if engine is None:
+            return super().has_unique_class_progression_member(campaign_slug, owner, member, level=level)
+        return engine.result_for("has_unique_class_progression_member", campaign_slug, owner, member, level=level)
 
     def _check_campaign(self, campaign_slug):
         self.source_read_phase.require_open()
@@ -6806,6 +7065,23 @@ class PhaseCharacterReadSystemsService(CharacterReadSystemsService):
         return str(render_page_content(campaign, record.page, phase.page_store()) or "").strip()
 
 
+_COMBAT_SYSTEMS_CONTEXT_PROVIDERS = tuple((name, vars(SystemsService)[name]) for name in (
+    "_campaign_policy_inputs", "get_cache_context", "get_durable_revision",
+    "_normalize_or_default_visibility",
+))
+_COMBAT_SYSTEMS_STORE_REVISION = SystemsStore.get_durable_revision
+
+
+_COMBAT_SYSTEMS_ENTRY_PROVIDERS = (*_COMBAT_SYSTEMS_CONTEXT_PROVIDERS, *((name, vars(SystemsService)[name])
+    for name in ("get_campaign_library", "get_campaign_library_slug", "ensure_builtin_library_seeded",
+                 "_load_entry_for_campaign", "_load_entry_by_slug_for_campaign",
+                 "is_entry_enabled_for_campaign", "_campaign_source_state_map", "_campaign_entry_override_map",
+                 "list_campaign_source_states", "get_entry_for_campaign", "get_entry_by_slug_for_campaign")))
+_COMBAT_SYSTEMS_STORE_ENTRIES = tuple((name, vars(SystemsStore)[name]) for name in (
+    "get_durable_revision", "get_entry", "get_entry_by_slug", "_map_entry", "get_library",
+))
+
+
 # Positive ordinary-provider boundary; custom dispatch remains on the legacy
 # phase facade before any private catalog producer is entered.
 _FEATURE_PROVIDER_METHODS = {name: {
@@ -6816,13 +7092,15 @@ _FEATURE_PROVIDER_METHODS = {name: {
     "get_campaign_library_for_character_read", "list_campaign_source_states",
     "list_campaign_source_states_for_character_read",
     "_class_feature_entries_by_class_identity", "_subclass_feature_entries_by_class_and_source",
+    "has_unique_class_progression_member",
 )}
 
 
 _CURRENT_INPUT_PROVIDER_METHODS = {name: {
     kind: getattr(kind, name) for kind in (SystemsService, CharacterReadSystemsService)
 } for name in (
-    "get_entry_for_campaign", "get_entry_for_character_read", "get_entry_by_slug_for_campaign",
+    "get_entry_for_campaign", "get_enabled_entry_by_raw_key_for_campaign",
+    "get_entry_for_character_read", "get_entry_by_slug_for_campaign",
     "get_entry_by_slug_for_character_read", "is_entry_enabled_for_campaign", "is_entry_enabled_for_character_read",
     "build_class_feature_progression_for_class_entry",
     "_campaign_source_state_map_for_character_read", "_campaign_entry_override_map",
@@ -6902,3 +7180,43 @@ def ordinary_selected_character_phase(service):
         and not any(name in vars(service) for name, _original in _SELECTED_READ_PHASE)
         and ordinary_current_input_service(service)
         and ordinary_selected_character_service(service.source_read_phase._service))
+
+
+# Reconstruction folds an unchanged authority build only with the ordinary
+# Systems dispatch. Its calls traverse service methods, inherited feature
+# semantics and backing-store lookups, including policy/cache identity reads.
+_RECONSTRUCTION_SYSTEMS_CLASSES = (SystemsService, FeatureSemantics, SystemsStore)
+_RECONSTRUCTION_SYSTEMS_DECLARATIONS = tuple(
+    (kind, kind.__mro__, tuple(vars(kind).items()))
+    for kind in _RECONSTRUCTION_SYSTEMS_CLASSES
+)
+
+
+def ordinary_reconstruction_systems_service(service):
+    """Conservatively detect stock dispatch without resolving provider hooks."""
+    service_type, feature_type, store_type = _RECONSTRUCTION_SYSTEMS_CLASSES
+    if (type(service) is not service_type or SystemsService is not service_type
+            or FeatureSemantics is not feature_type or SystemsStore is not store_type):
+        return False
+    for kind, bases, declarations in _RECONSTRUCTION_SYSTEMS_DECLARATIONS:
+        current = vars(kind)
+        if (kind.__mro__ is not bases or len(current) != len(declarations)
+                or any(name not in current or current[name] is not original
+                       for name, original in declarations)):
+            return False
+    data = vars(service)
+    if (type(data) is not dict or any(type(name) is not str for name in data)
+            or data.keys() != {"store", "repository_store", "_character_read_view", "_combat_detail_scope"}):
+        return False
+    store, scope = data["store"], data["_combat_detail_scope"]
+    if (type(store) is not store_type or type(scope) is not ContextVar
+            or type(data["repository_store"]) is not RepositoryStore
+            or type(data["_character_read_view"]) is not CharacterReadSystemsService):
+        return False
+    store_data = vars(store)
+    if type(store_data) is not dict or store_data:
+        return False
+    try:
+        return scope.get() is None
+    except LookupError:
+        return False

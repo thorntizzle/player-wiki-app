@@ -3,7 +3,6 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .campaign_session_service import ALLOWED_SESSION_ARTICLE_IMAGE_EXTENSIONS
 from .character_builder import (
     CAMPAIGN_ITEMS_SECTION,
     _attach_campaign_item_page_support,
@@ -98,13 +97,6 @@ def prepare_character_portrait_file(filename: str, data_blob: bytes) -> tuple[st
     clean_filename = Path(str(filename or "").strip()).name
     if not clean_filename:
         raise ValueError("Choose an image file before saving the portrait.")
-    extension = Path(clean_filename).suffix.lower()
-    if extension not in ALLOWED_SESSION_ARTICLE_IMAGE_EXTENSIONS:
-        raise ValueError("Character portraits must be PNG, JPG, GIF, or WEBP files.")
-    if not data_blob:
-        raise ValueError("Uploaded portrait files cannot be empty.")
-    if len(data_blob) > CHARACTER_PORTRAIT_MAX_BYTES:
-        raise ValueError("Character portraits must stay under 8 MB.")
     try:
         return prepare_published_article_image(clean_filename, data_blob)
     except ValueError as exc:

@@ -56,6 +56,10 @@ class MechanicsImpactStale(MechanicsImpactCursorError):
     """A valid signed state no longer matches its frozen read snapshot."""
 
 
+class MechanicsImpactQueuePayloadTooLarge(ValueError):
+    """A queue window needs fewer rows to fit the kernel payload limit."""
+
+
 class MechanicsImpactInvalidMetadata(ValueError):
     """A selected row contains a non-empty state outside the frozen vocabulary."""
 
@@ -124,7 +128,15 @@ def validate_mechanics_impact_statuses(
     return review, support
 
 
-def mechanics_impact_attention_rank(review: str, support: str) -> int:
+def mechanics_impact_queue_rank(metadata: Mapping[str, object]) -> int | None:
+    """Select and order one row with the same vocabulary the review displays."""
+    try:
+        review, support = validate_mechanics_impact_statuses(metadata)
+    except MechanicsImpactInvalidMetadata:
+        return None
+    if (review not in MECHANICS_IMPACT_QUEUE_REVIEW_STATES
+            and support not in MECHANICS_IMPACT_QUEUE_SUPPORT_STATES):
+        return None
     if support == "needs_implementation":
         return 0
     if support == "unsupported":
@@ -133,9 +145,7 @@ def mechanics_impact_attention_rank(review: str, support: str) -> int:
         return 2
     if review == "draft":
         return 3
-    if review == "reference_only" or support == "reference_only":
-        return 4
-    return 5
+    return 4
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -152,6 +162,7 @@ class MechanicsImpactIdentity:
 @dataclass(frozen=True, slots=True)
 class MechanicsImpactMetadataRow:
     row_id: int
+    attention_rank: int
     identity: MechanicsImpactIdentity
     entry_type: str
     slug: str
@@ -164,6 +175,7 @@ class MechanicsImpactMetadataRow:
 
 @dataclass(frozen=True, slots=True)
 class MechanicsImpactQueueRow:
+    row_id: int
     identity: MechanicsImpactIdentity
     entry_type: str
     review_status: str
@@ -474,6 +486,10 @@ class MechanicsImpactOverlaySystemsService:
         entry = self._service.store.get_entry(self._entry.library_slug, entry_key)
         return self._enabled_entry(campaign_slug, entry)
 
+    def get_enabled_entry_by_raw_key_for_campaign(self, campaign_slug, entry_key, *, entry_type):
+        entry = self._service.store.get_entry(self._entry.library_slug, entry_key)
+        return self._enabled_entry(campaign_slug, entry) if entry is not None and entry.entry_type == entry_type else None
+
     def get_entry_by_slug_for_campaign(self, *args, **kwargs):
         campaign_slug = str(args[0] if args else kwargs.get("campaign_slug") or "")
         entry_slug = str(
@@ -645,23 +661,24 @@ class MechanicsImpactKernel:
             context=context,
         )
 
-    def list_queue(
-        self,
-        campaign_slug: str,
-        *,
-        continuation: str = "",
-    ) -> MechanicsImpactQueuePage:
-        context = self._context(campaign_slug)
-        return self.list_queue_for_context(
-            context,
-            continuation=continuation,
-        )
+    def resolve_snapshot_identity(
+        self, context: MechanicsImpactAccessContext, snapshot: str, row_id: object,
+    ) -> MechanicsImpactIdentity:
+        if not context.can_manage_systems or not context.campaign_slug:
+            raise MechanicsImpactDenied("Mechanics-impact inspection is unavailable.")
+        if type(row_id) is not int or not 0 < row_id < 2**63 or not isinstance(snapshot, str):
+            raise MechanicsImpactCursorError("Invalid mechanics-impact row identity.")
+        current = self.store.mechanics_impact_identity_at_snapshot(context.library_slug, row_id, snapshot)
+        if current is None:
+            raise MechanicsImpactStale("The mechanics-impact row no longer matches its snapshot.")
+        return MechanicsImpactIdentity(context.library_slug, *current)
 
     def list_queue_for_context(
         self,
         context: MechanicsImpactAccessContext,
         *,
         continuation: str = "",
+        page_limit: int = MECHANICS_IMPACT_RESULT_LIMIT,
     ) -> MechanicsImpactQueuePage:
         """List a queue after the browser route has already admitted its actor."""
 
@@ -671,21 +688,22 @@ class MechanicsImpactKernel:
         if continuation:
             state = self._decode_cursor(continuation, kind="queue", context=context)
             raw_after = state.get("after")
-            if (
-                not isinstance(raw_after, list)
-                or len(raw_after) != 4
-                or type(raw_after[0]) is not int
-                or not isinstance(raw_after[1], str)
-                or not isinstance(raw_after[2], str)
-                or type(raw_after[3]) is not int
-            ):
+            if (isinstance(raw_after, list) and len(raw_after) == 2
+                    and type(raw_after[0]) is int and type(raw_after[1]) is int):
+                rank, row_id = raw_after
+                identity = self.resolve_snapshot_identity(context, state.get("snapshot"), row_id)
+                after = (rank, identity.source_id, identity.entry_key, row_id)
+            elif (isinstance(raw_after, list) and len(raw_after) == 4
+                    and type(raw_after[0]) is int and isinstance(raw_after[1], str)
+                    and isinstance(raw_after[2], str) and type(raw_after[3]) is int):
+                after = (raw_after[0], raw_after[1], raw_after[2], raw_after[3])
+            else:
                 raise MechanicsImpactCursorError("Invalid mechanics-impact cursor.")
-            after = (raw_after[0], raw_after[1], raw_after[2], raw_after[3])
 
         raw_rows, has_more, snapshot = self.store.scan_mechanics_impact_metadata(
             context.library_slug,
             after=after,
-            limit=MECHANICS_IMPACT_RESULT_LIMIT,
+            limit=page_limit,
             with_snapshot=True,
         )
         if continuation and state.get("snapshot") != snapshot:
@@ -713,6 +731,7 @@ class MechanicsImpactKernel:
                 continue
             queue_rows.append(
                 MechanicsImpactQueueRow(
+                    row_id=raw.row_id,
                     identity=raw.identity,
                     entry_type=str(raw.entry_type or "")[:48],
                     review_status=review,
@@ -729,17 +748,11 @@ class MechanicsImpactKernel:
         next_cursor = ""
         if has_more and raw_rows:
             last = raw_rows[-1]
-            review, support = mechanics_impact_statuses(last.metadata)
             state = self._cursor_base(kind="queue", context=context)
             state.update(
                 {
                     "snapshot": snapshot,
-                    "after": [
-                        mechanics_impact_attention_rank(review, support),
-                        last.identity.source_id,
-                        last.identity.entry_key,
-                        last.row_id,
-                    ],
+                    "after": [last.attention_rank, last.row_id],
                 }
             )
             next_cursor = self._cursor_codec.encode(state)
@@ -754,7 +767,7 @@ class MechanicsImpactKernel:
                 "utf-8"
             )
         ) > MECHANICS_IMPACT_PAYLOAD_LIMIT_BYTES:
-            raise ValueError("Mechanics-impact queue payload exceeds its cap.")
+            raise MechanicsImpactQueuePayloadTooLarge("Mechanics-impact queue payload exceeds its cap.")
         return page
 
     def _selected_entry(
@@ -777,29 +790,6 @@ class MechanicsImpactKernel:
             raise MechanicsImpactDenied("Mechanics-impact row is unavailable.")
         validate_mechanics_impact_statuses(entry.metadata)
         return entry
-
-    def list_affected_consumers(
-        self,
-        campaign_slug: str,
-        identity: MechanicsImpactIdentity,
-        *,
-        owner_id: str,
-        continuation: str = "",
-    ) -> MechanicsImpactConsumerPage:
-        context = self._context(campaign_slug)
-        try:
-            entry = self._selected_entry(context, identity)
-        except MechanicsImpactInvalidMetadata:
-            return MechanicsImpactConsumerPage(
-                state="invalid_metadata",
-                disclosure="The selected row has invalid mechanics review metadata.",
-            )
-        return self._list_affected_consumers_resolved(
-            context,
-            entry,
-            owner_id=owner_id,
-            continuation=continuation,
-        )
 
     def _list_affected_consumers_resolved(
         self,
@@ -964,6 +954,7 @@ class MechanicsImpactKernel:
             review_status = support_state = "Invalid metadata"
             invalid_metadata = True
         row = MechanicsImpactQueueRow(
+            row_id=entry.id,
             identity=identity,
             entry_type=str(entry.entry_type or "")[:48],
             review_status=review_status,
@@ -1038,67 +1029,6 @@ class MechanicsImpactKernel:
             preview=preview,
             owner_id=selected_owner,
             owner_authorized=owner_authorized,
-        )
-
-    def preview(
-        self,
-        campaign_slug: str,
-        identity: MechanicsImpactIdentity,
-        *,
-        expected_updated_at: str,
-        expected_input_digest: str,
-        proposed_entry: SystemsEntryRecord,
-        character_slug: str = "",
-    ) -> MechanicsImpactPreview:
-        context = self._context(campaign_slug)
-        try:
-            current = self._selected_entry(context, identity)
-        except MechanicsImpactInvalidMetadata:
-            unresolved = self.systems_service.resolve_mechanics_impact_entry(identity)
-            if unresolved is None:
-                raise MechanicsImpactDenied("Mechanics-impact row is unavailable.") from None
-            return MechanicsImpactPreview(
-                state="invalid_metadata",
-                identity=identity,
-                entry_type=str(unresolved.entry_type or "")[:48],
-                input_digest="",
-                disclosure="The selected row has invalid mechanics review metadata.",
-                destination=self.systems_service.mechanics_impact_destination(
-                    context.campaign_slug, unresolved.slug
-                ),
-            )
-        current_digest = self.systems_service.mechanics_impact_input_digest(current)
-        if (
-            str(expected_updated_at or "") != current.updated_at.isoformat()
-            or not hmac.compare_digest(str(expected_input_digest or ""), current_digest)
-        ):
-            return MechanicsImpactPreview(
-                state="stale_review",
-                identity=identity,
-                entry_type=current.entry_type,
-                input_digest=current_digest,
-                disclosure="The Systems row changed. Refresh before previewing it again.",
-                destination=self.systems_service.mechanics_impact_destination(
-                    context.campaign_slug, current.slug
-                ),
-            )
-        if not isinstance(proposed_entry, SystemsEntryRecord):
-            raise ValueError("A normalized Systems record is required for preview.")
-        proposed_identity = MechanicsImpactIdentity(
-            proposed_entry.library_slug,
-            proposed_entry.source_id,
-            proposed_entry.entry_key,
-        )
-        if proposed_identity != identity or proposed_entry.entry_type != current.entry_type:
-            raise ValueError("Mechanics-impact preview identity is immutable.")
-        validate_mechanics_impact_statuses(proposed_entry.metadata)
-
-        return self._preview_resolved(
-            context,
-            current,
-            proposed_entry,
-            current_digest=current_digest,
-            character_slug=character_slug,
         )
 
     def _preview_resolved(

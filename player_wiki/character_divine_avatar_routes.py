@@ -84,6 +84,7 @@ def register_character_divine_avatar_route(
                 radiant_damage_applied=request.form.get("radiant_damage_applied"),
                 correction=_end_cost_correction_from_form(),
                 updated_by_user_id=user_id,
+                refresh_live_views=True,
                 **validator_arguments,
             )
 
@@ -92,7 +93,6 @@ def register_character_divine_avatar_route(
             character_slug,
             anchor="character-divine-avatar-forms",
             success_message=divine_avatar_action_success_message(normalized_action),
-            invalidate_live_views=True,
             action=update_avatar_state,
         )
 

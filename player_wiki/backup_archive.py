@@ -9,11 +9,11 @@ import tempfile
 import unicodedata
 import zipfile
 import zlib
-from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Callable, Iterator
+from typing import BinaryIO, Callable, Iterator
 
 from .migrations import MigrationError, inspect_migration_ledger
 from .sqlite_safety import SQLiteSnapshotEvidence, snapshot_sqlite_database
@@ -23,8 +23,9 @@ from .version import read_app_version
 
 
 FORMAT_NAME = "campaign-player-wiki-backup"
-FORMAT_VERSION = 2
+LEGACY_HASHED_FORMAT_VERSION = 2
 VERIFIED_FORMAT_VERSION = 3
+FORMAT_VERSION = LEGACY_HASHED_FORMAT_VERSION
 DATABASE_MEMBER = "database/player_wiki.sqlite3"
 MANIFEST_MEMBER = "manifest.json"
 PRODUCER = "campaign-player-wiki"
@@ -109,6 +110,7 @@ class StagedBackupArchive:
     database_path: Path
     campaigns_dir: Path
     campaign_files: tuple[CampaignFileEvidence, ...]
+    source_identity: tuple[int, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +131,7 @@ def canonical_json_bytes(value: object) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def create_backup_archive_v2(
+def write_backup_archive(
     *,
     db_path: Path,
     campaigns_dir: Path,
@@ -141,6 +143,7 @@ def create_backup_archive_v2(
     hooks: BackupArchiveHooks | None = None,
     verified_committed: bool | None = None,
 ) -> BackupArchiveEvidence:
+    """Write a verified v3 archive or a v2 archive for a pre-committed schema."""
     hooks = hooks or BackupArchiveHooks()
     db_path = Path(db_path)
     campaigns_dir = Path(campaigns_dir)
@@ -202,7 +205,7 @@ def create_backup_archive_v2(
             raise BackupArchiveError("The backup payload exceeds its expanded size limit.")
 
         stage_path = _exclusive_temp_path(backup_root, ".zip")
-        _write_v2_zip(stage_path, manifest_bytes, snapshot_path, campaign_files, limits, hooks)
+        _write_hashed_archive_zip(stage_path, manifest_bytes, snapshot_path, campaign_files, limits, hooks)
         if _scan_campaign_files(campaigns_dir, limits) != campaign_files:
             raise BackupArchiveError("Campaign files changed during backup capture.")
         if hooks.before_archive_fsync:
@@ -256,6 +259,10 @@ def create_backup_archive_v2(
                 _remove_file(path)
 
 
+# The historical name also wrote format v3 after committed-source backup was introduced.
+create_backup_archive_v2 = write_backup_archive
+
+
 def inspect_backup_archive(
     archive_path: Path,
     *,
@@ -270,6 +277,7 @@ def stage_backup_archive(
     archive_path: Path,
     *,
     limits: BackupArchiveLimits = DEFAULT_LIMITS,
+    copy_source: bool = False,
 ) -> Iterator[StagedBackupArchive]:
     archive_path = Path(archive_path)
     if not archive_path.exists():
@@ -282,13 +290,21 @@ def stage_backup_archive(
     with tempfile.TemporaryDirectory(prefix="player-wiki-archive-stage-") as temp_name:
         staging_root = Path(temp_name)
         try:
-            with zipfile.ZipFile(archive_path, "r") as archive:
+            with ExitStack() as inputs:
+                archive_input: Path | BinaryIO = archive_path
+                source_identity = None
+                if copy_source:
+                    archive_input = inputs.enter_context(tempfile.TemporaryFile(dir=staging_root))
+                    source_identity = _copy_restore_source(archive_path, archive_input, limits.compressed_archive_bytes)
+                archive = inputs.enter_context(zipfile.ZipFile(archive_input, "r"))
                 infos = archive.infolist()
                 version, manifest = _load_and_classify_manifest(archive, infos, limits)
-                if version >= 2:
-                    staged = _stage_v2(archive_path, archive, infos, manifest, staging_root, limits)
+                if version >= LEGACY_HASHED_FORMAT_VERSION:
+                    staged = _stage_hashed_archive(archive_path, archive, infos, manifest, staging_root, limits)
                 else:
                     staged = _stage_v1(archive_path, archive, infos, manifest, staging_root, limits)
+                if source_identity is not None:
+                    staged = replace(staged, source_identity=source_identity)
         except (BackupArchiveError, FileNotFoundError):
             raise
         except (
@@ -297,6 +313,29 @@ def stage_backup_archive(
         ) as exc:
             raise BackupArchiveError("The backup archive is invalid or unreadable.") from exc
         yield staged
+
+
+def _copy_restore_source(path: Path, destination: BinaryIO, maximum: int) -> tuple[int, str]:
+    """Bind the private input to the bytes copied from a stable regular file."""
+    digest = hashlib.sha256()
+    total = 0
+    with path.open("rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise BackupArchiveError("The restore archive must be a regular single-link file.")
+        while chunk := source.read(_CHUNK_SIZE):
+            total += len(chunk)
+            if total > maximum:
+                raise BackupArchiveError("The backup archive exceeds its compressed size limit.")
+            digest.update(chunk)
+            destination.write(chunk)
+        after = os.fstat(source.fileno())
+    if (total != before.st_size or after.st_size != before.st_size
+            or after.st_mtime_ns != before.st_mtime_ns or after.st_ctime_ns != before.st_ctime_ns
+            or after.st_nlink != 1):
+        raise BackupArchiveError("The restore archive changed during staging.")
+    destination.seek(0)
+    return total, digest.hexdigest()
 
 
 def _load_and_classify_manifest(
@@ -315,14 +354,14 @@ def _load_and_classify_manifest(
     raw = _read_member_limited(archive, manifest_info, limits.manifest_bytes)
     manifest = _load_json_object(raw)
     version = _strict_int(manifest.get("format_version"), "format_version", minimum=1)
-    if version not in (1, 2, VERIFIED_FORMAT_VERSION):
+    if version not in (1, LEGACY_HASHED_FORMAT_VERSION, VERIFIED_FORMAT_VERSION):
         raise BackupArchiveError("The backup archive format is unsupported.")
-    if version >= 2 and raw != canonical_json_bytes(manifest):
+    if version >= LEGACY_HASHED_FORMAT_VERSION and raw != canonical_json_bytes(manifest):
         raise BackupArchiveError("The backup manifest is not canonically encoded.")
     return version, manifest
 
 
-def _stage_v2(
+def _stage_hashed_archive(
     archive_path: Path,
     archive: zipfile.ZipFile,
     infos: list[zipfile.ZipInfo],
@@ -330,7 +369,7 @@ def _stage_v2(
     staging_root: Path,
     limits: BackupArchiveLimits,
 ) -> StagedBackupArchive:
-    version = _strict_int(manifest.get("format_version"), "format_version", minimum=2)
+    version = _strict_int(manifest.get("format_version"), "format_version", minimum=LEGACY_HASHED_FORMAT_VERSION)
     _require_keys(manifest, {"format", "format_version", "created_at", "producer", "database", "campaigns", "totals"}
                   | ({"coherence", "application"} if version == VERIFIED_FORMAT_VERSION else set()))
     if manifest["format"] != FORMAT_NAME or manifest["producer"] != PRODUCER:
@@ -540,7 +579,7 @@ def _build_manifest(
     campaign_total = sum(item[2] for item in campaign_files)
     return {
         "format": FORMAT_NAME,
-        "format_version": FORMAT_VERSION,
+        "format_version": LEGACY_HASHED_FORMAT_VERSION,
         "created_at": created_at,
         "producer": PRODUCER,
         "database": {
@@ -554,7 +593,7 @@ def _build_manifest(
     }
 
 
-def _write_v2_zip(
+def _write_hashed_archive_zip(
     path: Path,
     manifest: bytes,
     snapshot_path: Path,
@@ -613,7 +652,10 @@ def _scan_campaign_files(
     terminal_aliases: dict[str, str] = {}
     directory_aliases: dict[str, str] = {}
     total = 0
-    for directory, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    def unreadable_directory(error: OSError) -> None:
+        raise BackupArchiveError("A campaign source directory could not be read.") from error
+
+    for directory, dirnames, filenames in os.walk(root, followlinks=False, onerror=unreadable_directory):
         directory_path = Path(directory)
         for name in list(dirnames):
             child = directory_path / name

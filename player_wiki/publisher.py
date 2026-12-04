@@ -15,7 +15,7 @@ from .repository import normalize_lookup, parse_frontmatter, slugify
 DRAFT_REVIEW_COMMENT = """<!--
 IMPORTED DRAFT
 This file was copied from the GM-side source wiki.
-Review and redact it before promoting it into published player content.
+Review and redact it before creating a player-facing Wiki draft in DM Content.
 -->
 """
 
@@ -271,42 +271,6 @@ def resolve_source_path(config: CampaignPublishConfig, source_arg: str) -> Path:
     )
 
 
-def resolve_draft_path(config: CampaignPublishConfig, draft_arg: str) -> Path:
-    direct_candidate = Path(draft_arg)
-    if direct_candidate.is_absolute() and direct_candidate.exists():
-        return direct_candidate
-
-    normalized = draft_arg.replace("\\", "/").strip("/")
-    candidates = [config.draft_dir / normalized, config.draft_dir / f"{normalized}.md"]
-    for candidate in candidates:
-        if candidate.exists():
-            return candidate
-
-    matches: list[Path] = []
-    lowered = draft_arg.lower()
-    draft_files = sorted(config.draft_dir.rglob("*.md")) if config.draft_dir.exists() else []
-    for file_path in draft_files:
-        rel_path = file_path.relative_to(config.draft_dir).as_posix().lower()
-        metadata, _ = parse_frontmatter(file_path.read_text(encoding="utf-8"))
-        title = str(metadata.get("title", file_path.stem)).lower()
-        source_ref = str(metadata.get("source_ref", "")).lower()
-        if lowered in rel_path or lowered in title or lowered in source_ref:
-            matches.append(file_path)
-
-    if len(matches) == 1:
-        return matches[0]
-
-    if not matches:
-        raise PublishError(f"No draft page matched '{draft_arg}'.")
-
-    examples = "\n".join(
-        f"  - {match.relative_to(config.draft_dir).as_posix()}" for match in matches[:10]
-    )
-    raise PublishError(
-        f"Draft path '{draft_arg}' is ambiguous. Matches:\n{examples}"
-    )
-
-
 def find_publish_rule(config: CampaignPublishConfig, source_ref: str) -> PublishRule | None:
     matches = [rule for rule in config.publish_rules if rule.matches(source_ref)]
     if not matches:
@@ -410,51 +374,6 @@ def write_markdown_file(
     )
 
 
-def strip_draft_review_comment(body: str) -> str:
-    stripped = body.lstrip()
-    if stripped.startswith("<!--") and "IMPORTED DRAFT" in stripped.split("-->", 1)[0]:
-        _, _, remainder = stripped.partition("-->")
-        return remainder.lstrip()
-    return body
-
-
-def promote_draft(
-    config: CampaignPublishConfig,
-    draft_path: Path,
-    *,
-    force: bool = False,
-    reveal_after_session: int | None = None,
-) -> Path:
-    from .committed_publication import active
-    if active():
-        raise PublishError("CLI promotion requires the committed publication API in activated mode.")
-    metadata, body = parse_frontmatter(draft_path.read_text(encoding="utf-8"))
-    if not metadata:
-        raise PublishError(f"Draft file is missing frontmatter: {draft_path}")
-
-    relative_ref = draft_path.relative_to(config.draft_dir).with_suffix("").as_posix()
-    destination_path = config.content_dir / draft_path.relative_to(config.draft_dir)
-
-    metadata["slug"] = str(metadata.get("slug") or relative_ref)
-    metadata["published"] = True
-    if reveal_after_session is not None:
-        metadata["reveal_after_session"] = reveal_after_session
-
-    cleaned_body = strip_draft_review_comment(body)
-    write_markdown_file(destination_path, metadata, cleaned_body, force=force)
-    return destination_path
-
-
-def sync_read_model_after_promotion() -> None:
-    from .app import create_app
-    from .db import init_database
-
-    app = create_app()
-    with app.app_context():
-        init_database()
-        app.extensions["repository_store"].refresh()
-
-
 def search_sources(config: CampaignPublishConfig, query: str, limit: int) -> list[SourceDocument]:
     query_lower = query.lower().strip()
     results: list[SourceDocument] = []
@@ -521,43 +440,13 @@ def command_draft(project_root: Path, args: argparse.Namespace) -> int:
 
     write_markdown_file(plan.destination_path, plan.metadata, plan.body, force=args.force)
     print(f"Draft created: {plan.destination_path}")
-    print("Review and redact the draft before promotion.")
-    return 0
-
-
-def command_promote(project_root: Path, args: argparse.Namespace) -> int:
-    config = load_publish_config(project_root, args.campaign)
-    draft_path = resolve_draft_path(config, args.draft)
-    if args.dry_run:
-        metadata, _ = parse_frontmatter(draft_path.read_text(encoding="utf-8"))
-        destination_path = config.content_dir / draft_path.relative_to(config.draft_dir)
-        reveal_after_session = (
-            args.reveal_after_session
-            if args.reveal_after_session is not None
-            else metadata.get("reveal_after_session", config.current_session)
-        )
-        print(f"Draft:   {draft_path}")
-        print(f"Publish: {destination_path}")
-        print(f"Slug:    {metadata.get('slug', destination_path.stem)}")
-        print(f"Section: {metadata.get('section', config.default_section)}")
-        print(f"Type:    {metadata.get('type', config.default_page_type)}")
-        print(f"Reveal:  {reveal_after_session}")
-        return 0
-
-    destination_path = promote_draft(
-        config,
-        draft_path,
-        force=args.force,
-        reveal_after_session=args.reveal_after_session,
-    )
-    sync_read_model_after_promotion()
-    print(f"Published content written to: {destination_path}")
+    print("Review and redact the draft. Publish approved material through DM Content > Player Wiki.")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Search GM wiki pages, import them into drafts, and promote reviewed drafts."
+        description="Search GM wiki pages and import them into local drafts."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -584,21 +473,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Print the planned output without writing a file"
     )
 
-    promote_parser = subparsers.add_parser(
-        "promote", help="Promote a reviewed draft into published player content."
-    )
-    promote_parser.add_argument("campaign", help="Campaign slug, for example linden-pass")
-    promote_parser.add_argument("draft", help="Draft path or unique draft path fragment")
-    promote_parser.add_argument(
-        "--reveal-after-session",
-        type=int,
-        help="Override reveal_after_session during promotion",
-    )
-    promote_parser.add_argument("--force", action="store_true", help="Overwrite published content")
-    promote_parser.add_argument(
-        "--dry-run", action="store_true", help="Print the promotion plan without writing a file"
-    )
-
     return parser
 
 
@@ -612,8 +486,6 @@ def main(argv: list[str] | None = None) -> int:
             return command_search(project_root, args)
         if args.command == "draft":
             return command_draft(project_root, args)
-        if args.command == "promote":
-            return command_promote(project_root, args)
     except PublishError as error:
         print(error)
         return 1

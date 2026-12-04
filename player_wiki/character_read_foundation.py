@@ -113,12 +113,6 @@ def read_item_catalog_for_definition(definition, *, item_catalog=None,
         systems_service=systems_service, campaign_page_records=campaign_page_records)
 
 
-def read_spell_catalog_for_definition(definition, *, spell_catalog=None,
-                                      systems_service=None, campaign_page_records=None):
-    return _read_catalog_for_definition("spell", definition, spell_catalog=spell_catalog,
-        systems_service=systems_service, campaign_page_records=campaign_page_records)
-
-
 def build_read_item_catalog(service, campaign_slug, pages):
     source = read_catalog_source(service, campaign_slug, pages)
     return None if source is None else source.build_item(source.capture("item"), pages)
@@ -168,7 +162,105 @@ def normalize_read_facade(legacy_normalizer, definition, **kwargs):
     return builder.normalize_definition_for_source_read(definition, **kwargs)
 
 
+def ordinary_reconstruction_catalog(service, legacy_reader=None, *, normalizer=None, read_facade=None):
+    from .character_mechanics_projection import _ordinary_linked_numeric_catalog
+    from .character_read_catalogs import _ordinary_provider_policy
+
+    return (_ordinary_linked_numeric_catalog(service) and _ordinary_provider_policy()
+            and (legacy_reader is None or any(_function_recipe_matches(recipe, legacy_reader)
+                    for recipe in _RECONSTRUCTION_CATALOG_READERS))
+            and (normalizer is None or _function_recipe_matches(_RECONSTRUCTION_NORMALIZER, normalizer))
+            and (read_facade is None or _function_recipe_matches(_RECONSTRUCTION_READ_FACADE, read_facade))
+            and all(_function_recipe_matches(recipe, vars(owner).get(name))
+                    for owner, name, recipe in _RECONSTRUCTION_CATALOG_PROVIDERS)
+            and vars(_reconstruction_builder).get("_item_type_code") is _RECONSTRUCTION_ITEM_TYPE
+            and _RECONSTRUCTION_ITEM_TYPE.__code__ is _RECONSTRUCTION_ITEM_TYPE_CODE)
+
+
+def _reconstruction_tool_catalog(definition, service, item_type):
+    from .character_builder_catalogs import (
+        _builder_service_cache_identity, _cached_builder_entry_records,
+        _first_entries_by_builder_key, _sort_entries_for_builder,
+    )
+
+    def select_rows(rows):
+        eligible = _first_entries_by_builder_key(rows, lambda row: row[1])
+        return {row[0] for row in eligible
+                if _RECONSTRUCTION_ITEM_TYPE(row, _field=lambda entry, _name: entry[3]) == item_type}
+
+    campaign_slug = definition.campaign_slug
+    entries = _cached_builder_entry_records(
+        ("reconstruction-tool-entries", _builder_service_cache_identity(service), campaign_slug, item_type),
+        service, campaign_slug,
+        lambda: _sort_entries_for_builder(service.select_enabled_entries_for_campaign(
+            campaign_slug, entry_type="item", select_entry_ids=select_rows, include_metadata=True,
+        )),
+        entry_types=("item",),
+    )
+    return {"entries": entries}
+
+
+def reconstruction_derivation_catalogs(definition, service, pages, legacy_reader, *, normalizer, read_facade=None):
+    if not ordinary_reconstruction_catalog(service, legacy_reader, normalizer=normalizer, read_facade=read_facade):
+        return {}
+    from .character_builder_catalogs import _build_authoring_equipment_catalog, _build_scoped_spell_catalog
+    return {
+        "item_catalog": _build_authoring_equipment_catalog(definition, service, pages),
+        "spell_catalog": _build_scoped_spell_catalog(service, definition.campaign_slug),
+    }
+
+
+def reconstruction_instrument_catalog(definition, service, pages, legacy_reader):
+    if ordinary_reconstruction_catalog(service, legacy_reader):
+        return _reconstruction_tool_catalog(definition, service, "INS")
+    return legacy_reader(definition, systems_service=service, campaign_page_records=pages)
+
+
+def reconstruction_artisan_arguments(definition, service, pages, legacy_reader):
+    if not ordinary_reconstruction_catalog(service, legacy_reader):
+        return {"item_catalog": legacy_reader(definition, systems_service=service, campaign_page_records=pages)}
+
+    # A parsed grant contract asks for this domain only when it owns such a slot.
+    # The callback and its result live only in this invocation.
+    from functools import cache
+    from .character_builder import _tool_proficiency_options
+
+    @cache
+    def load_artisan_options():
+        catalog = _reconstruction_tool_catalog(definition, service, "AT")
+        return [row["value"] for row in _tool_proficiency_options(catalog, artisan_only=True)]
+
+    return {"load_artisan_options": load_artisan_options}
+
+
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from . import character_builder as _reconstruction_builder
+from . import character_builder_static_bundle as _reconstruction_bundle
+
+_RECONSTRUCTION_CATALOG_READERS = tuple(_capture_function_recipe(reader) for reader in (
+    _reconstruction_builder._effective_item_catalog_for_definition, read_item_catalog_for_definition,
+))
+_RECONSTRUCTION_NORMALIZER = _capture_function_recipe(_reconstruction_builder.normalize_definition_to_native_model)
+_RECONSTRUCTION_READ_FACADE = _capture_function_recipe(normalize_read_facade)
+_RECONSTRUCTION_ITEM_TYPE = _reconstruction_builder._item_type_code
+_RECONSTRUCTION_ITEM_TYPE_CODE = _RECONSTRUCTION_ITEM_TYPE.__code__
+_RECONSTRUCTION_CATALOG_PROVIDERS = tuple(
+    (owner, name, _capture_function_recipe(vars(owner)[name]))
+    for owner, names in (
+        (_reconstruction_builder, ("_tool_proficiency_options", "_background_instrument_entries",
+                                   "_build_common_builder_static_bundle")),
+        (_reconstruction_bundle, ("_build_builder_bundle_contents",)),
+    )
+    for name in names
+)
+
+
 # Finite ordinary callback surface omitted by invocation-owned current inputs.
 _CURRENT_INPUT_RECIPE = tuple((name, globals()[name]) for name in (
     'read_item_catalog_for_definition',
+    'ordinary_reconstruction_catalog',
+    '_reconstruction_tool_catalog',
+    'reconstruction_artisan_arguments',
+    'reconstruction_derivation_catalogs',
+    'reconstruction_instrument_catalog',
 ))

@@ -171,15 +171,18 @@ def advance_inputs(stats: dict[str, Any], deltas: dict[str, int], *, fixed_bonus
     """Apply explicit advancement choices to inputs, never the displayed score."""
     records = input_records(stats)
     for key, row in records.items():
-        if row["stage"] == "pre_penalty" and int(deltas.get(key, 0)) and int(row.get("layers", {}).get("minimum", 0)) >= row["score"]:
+        if row["stage"] == "unresolved":
+            continue
+        improvement = int(deltas.get(key, 0))
+        minimum = row.get("layers", {}).get("minimum", 0)
+        if row["stage"] == "pre_penalty" and improvement and minimum > 0 and row["score"] <= minimum:
             raise AbilityInputRecoveryRequired(f"Recover {LABELS[key]} before its ability minimum before applying an ability improvement.")
-        if row["stage"] != "unresolved":
-            row["score"] += int(deltas.get(key, 0))
-            fixed_bonus = int((fixed_bonuses or {}).get(key, 0))
-            if row["stage"] == "base":
-                row["fixed_bonus"] = int(row.get("fixed_bonus", 0)) + fixed_bonus
-            elif fixed_bonus:
-                row["score"] = min(row["score"] + fixed_bonus, 20)
+        row["score"] += improvement
+        fixed_bonus = int((fixed_bonuses or {}).get(key, 0))
+        if row["stage"] == "base":
+            row["fixed_bonus"] = int(row.get("fixed_bonus", 0)) + fixed_bonus
+        elif fixed_bonus:
+            row["score"] = min(row["score"] + fixed_bonus, 20)
     if records:
         write_inputs(stats, records)
 

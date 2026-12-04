@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 import yaml
 
+from .file_publication import classify_publication_digest as _digest_disposition
 from .input_limits import MAX_CONTENT_LENGTH
 from .migrations import MigrationError, inspect_migration_ledger
 from .migrations import (
@@ -1048,14 +1049,6 @@ def _wal_has_reusable_read_mark(shm_path: Path) -> bool:
         for offset in range(100, 120, 4)
     ]
     return maximum_frame in read_marks[1:]
-
-
-def _digest_disposition(actual: str, *, previous: str, desired: str) -> str:
-    if actual == desired:
-        return "desired"
-    if actual == previous:
-        return "previous"
-    return "conflict"
 
 
 def _stable_report(scope: dict[str, object], snapshot: _Snapshot) -> dict[str, object]:

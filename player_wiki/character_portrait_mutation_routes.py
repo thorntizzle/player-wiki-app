@@ -8,24 +8,21 @@ from flask import abort, current_app, flash, request, url_for
 from .auth import campaign_scope_access_required
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError, CharacterStateUnavailableError
-from .character_reconciliation import CharacterPublicationConflict, PendingReviewedSourceProof
+from .character_assets import character_portrait_profile, validate_character_portrait_text
+from .character_portrait import CharacterPortraitUpload, save_character_portrait
+from .character_reconciliation import CharacterPublicationConflict, CharacterPublicationCoordinator
 
 
 @dataclass(frozen=True)
 class CharacterPortraitMutationRouteDependencies:
+    build_item_catalog: Callable[[str], dict[str, Any]]
+    coordinator: CharacterPublicationCoordinator
     load_character_context: Callable[..., tuple[object, object]]
     parse_expected_revision: Callable[..., int]
     validate_character_portrait_upload: Callable[..., tuple[str, bytes]]
-    prepare_character_portrait_definition_for_write: Callable[..., object]
     redirect_to_character_mode: Callable[..., object]
     has_session_mode_access: Callable[..., bool]
     get_current_user: Callable[..., object | None]
-    validate_character_portrait_text: Callable[..., tuple[str, str]]
-    build_character_portrait_asset_ref: Callable[..., str]
-    update_character_portrait_profile: Callable[..., object]
-    build_managed_character_import_metadata: Callable[..., object]
-    merge_state_with_definition: Callable[..., dict]
-    publish_character_portrait: Callable[..., object]
     render_protected_character_conflict: Callable[..., object | None]
 
 
@@ -33,60 +30,30 @@ def _dependencies() -> CharacterPortraitMutationRouteDependencies:
     return current_app.extensions["character_portrait_mutation_route_dependencies"]
 
 
-def _prospective_numeric_authority(record: object, definition: object) -> object | None:
-    from .committed_publication import active
-
-    if not active():
-        return None
-    coordinator = current_app.extensions["character_publication_coordinator"]
-    provider = coordinator.numeric_authority_provider
-    if not callable(provider):
-        raise ValueError("Character numeric authority is unavailable.")
-    return provider(record, definition)
-
-
-def _reviewed_config_revision(definition: object) -> int | None:
-    from .committed_publication import active
-    if not active():
-        return None
-    from .committed_character_publication import config
-    return config(definition.campaign_slug)[0]["revision"]
-
-
 def register_character_portrait_mutation_routes(
     app: Any,
     *,
+    build_item_catalog: Callable[[str], dict[str, Any]],
+    coordinator: CharacterPublicationCoordinator,
     load_character_context: Callable[..., tuple[object, object]],
     parse_expected_revision: Callable[..., int],
     validate_character_portrait_upload: Callable[..., tuple[str, bytes]],
-    prepare_character_portrait_definition_for_write: Callable[..., object],
     redirect_to_character_mode: Callable[..., object],
     has_session_mode_access: Callable[..., bool],
     get_current_user: Callable[..., object | None],
-    validate_character_portrait_text: Callable[..., tuple[str, str]],
-    build_character_portrait_asset_ref: Callable[..., str],
-    update_character_portrait_profile: Callable[..., object],
-    build_managed_character_import_metadata: Callable[..., object],
-    merge_state_with_definition: Callable[..., dict],
-    publish_character_portrait: Callable[..., object],
     render_protected_character_conflict: Callable[..., object | None],
 ) -> None:
     app.extensions[
         "character_portrait_mutation_route_dependencies"
     ] = CharacterPortraitMutationRouteDependencies(
+        build_item_catalog=build_item_catalog,
+        coordinator=coordinator,
         load_character_context=load_character_context,
         parse_expected_revision=parse_expected_revision,
         validate_character_portrait_upload=validate_character_portrait_upload,
-        prepare_character_portrait_definition_for_write=prepare_character_portrait_definition_for_write,
         redirect_to_character_mode=redirect_to_character_mode,
         has_session_mode_access=has_session_mode_access,
         get_current_user=get_current_user,
-        validate_character_portrait_text=validate_character_portrait_text,
-        build_character_portrait_asset_ref=build_character_portrait_asset_ref,
-        update_character_portrait_profile=update_character_portrait_profile,
-        build_managed_character_import_metadata=build_managed_character_import_metadata,
-        merge_state_with_definition=merge_state_with_definition,
-        publish_character_portrait=publish_character_portrait,
         render_protected_character_conflict=render_protected_character_conflict,
     )
 
@@ -130,48 +97,19 @@ def register_character_portrait_mutation_routes(
             filename, data_blob = dependencies.validate_character_portrait_upload(
                 portrait_upload
             )
-            alt_text, caption = dependencies.validate_character_portrait_text(
+            alt_text, caption = validate_character_portrait_text(
                 request.form.get("portrait_alt", ""),
                 request.form.get("portrait_caption", ""),
             )
 
-            next_asset_ref = dependencies.build_character_portrait_asset_ref(
-                character_slug, filename
-            )
-            definition = dependencies.update_character_portrait_profile(
-                record.definition,
-                asset_ref=next_asset_ref,
-                alt_text=alt_text,
-                caption=caption,
-            )
-            definition = dependencies.prepare_character_portrait_definition_for_write(
-                campaign_slug, definition, campaign=campaign
-            )
-            import_metadata = dependencies.build_managed_character_import_metadata(
-                campaign_slug,
-                record.definition.character_slug,
-                record.import_metadata,
-            )
-            config_revision = _reviewed_config_revision(definition)
-            prospective_authority = _prospective_numeric_authority(record, definition)
-            merged_state = dependencies.merge_state_with_definition(
-                definition, record.state_record.state,
-                source_authority=prospective_authority,
-            )
-            dependencies.publish_character_portrait(
+            save_character_portrait(
+                campaign,
                 record,
-                definition,
-                import_metadata,
-                merged_state,
+                upload=CharacterPortraitUpload(filename, data_blob, alt_text, caption),
                 expected_revision=expected_revision,
-                updated_by_user_id=user.id,
-                operation_kind="portrait_upsert",
-                desired_asset_ref=next_asset_ref,
-                desired_asset_bytes=data_blob,
-                reviewed_source_proof=(PendingReviewedSourceProof.capture(
-                    record, definition, merged_state, prospective_authority,
-                    config_revision=config_revision,
-                ) if prospective_authority is not None else None),
+                actor_id=user.id,
+                build_item_catalog=dependencies.build_item_catalog,
+                coordinator=dependencies.coordinator,
             )
         except CharacterPublicationConflict:
             return protected_recovery(
@@ -221,10 +159,7 @@ def register_character_portrait_mutation_routes(
         if user is None:
             abort(403)
 
-        existing_asset_ref = str(
-            (record.definition.profile or {}).get("portrait_asset_ref") or ""
-        ).strip()
-        if not existing_asset_ref:
+        if not character_portrait_profile(record.definition)["asset_ref"]:
             protected_response = protected_recovery(
                 dependencies, campaign_slug, character_slug, status_code=409,
                 message="This Character is temporarily unavailable. Refresh and review the current portrait before trying again.",
@@ -238,35 +173,14 @@ def register_character_portrait_mutation_routes(
 
         try:
             expected_revision = dependencies.parse_expected_revision()
-            definition = dependencies.update_character_portrait_profile(
-                record.definition
-            )
-            definition = dependencies.prepare_character_portrait_definition_for_write(
-                campaign_slug, definition, campaign=campaign
-            )
-            import_metadata = dependencies.build_managed_character_import_metadata(
-                campaign_slug,
-                record.definition.character_slug,
-                record.import_metadata,
-            )
-            config_revision = _reviewed_config_revision(definition)
-            prospective_authority = _prospective_numeric_authority(record, definition)
-            merged_state = dependencies.merge_state_with_definition(
-                definition, record.state_record.state,
-                source_authority=prospective_authority,
-            )
-            dependencies.publish_character_portrait(
+            save_character_portrait(
+                campaign,
                 record,
-                definition,
-                import_metadata,
-                merged_state,
+                upload=None,
                 expected_revision=expected_revision,
-                updated_by_user_id=user.id,
-                operation_kind="portrait_remove",
-                reviewed_source_proof=(PendingReviewedSourceProof.capture(
-                    record, definition, merged_state, prospective_authority,
-                    config_revision=config_revision,
-                ) if prospective_authority is not None else None),
+                actor_id=user.id,
+                build_item_catalog=dependencies.build_item_catalog,
+                coordinator=dependencies.coordinator,
             )
         except CharacterPublicationConflict:
             return protected_recovery(

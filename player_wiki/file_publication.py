@@ -12,6 +12,15 @@ from typing import Any, BinaryIO, TextIO
 _TEMP_CREATE_ATTEMPTS = 100
 
 
+def classify_publication_digest(actual: str, *, previous: str, desired: str) -> str:
+    """Compare an observed digest with the journal's desired and previous digests."""
+    if actual == desired:
+        return "desired"
+    if actual == previous:
+        return "previous"
+    return "conflict"
+
+
 def atomic_write_bytes(destination: Path, data: bytes) -> int:
     """Publish bytes through a flushed and synced sibling before replacement."""
     payload = bytes(data)

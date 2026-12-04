@@ -1,17 +1,24 @@
 from __future__ import annotations
 
-from collections import OrderedDict, defaultdict
-from copy import deepcopy
 import hashlib
 import json
 import re
+from collections import (
+    defaultdict,
+    OrderedDict,
+)
+from copy import deepcopy
+from flask import (
+    g,
+    has_request_context,
+)
 from functools import lru_cache
-from pathlib import Path
+from threading import (
+    Event,
+    RLock,
+)
 from types import MappingProxyType
-from threading import Event, RLock
 from typing import Any, Callable, TypeVar
-
-from flask import g, has_request_context
 
 from .auth_store import isoformat
 from .character_builder_constants import (
@@ -24,10 +31,13 @@ from .character_builder_constants import (
     CAMPAIGN_MECHANICS_SECTION,
     CAMPAIGN_MIXED_SOURCE_SUBSECTIONS_BY_KIND,
     CAMPAIGN_SESSIONS_SECTION,
-    EXTRA_PHB_LEVEL_ONE_SPELL_LISTS,
 )
 from .character_builder_derivation import _build_campaign_option_entry
-from .character_builder_equipment import _load_phb_armor_profiles, _load_phb_weapon_profiles
+from .character_builder_equipment import (
+    _load_phb_armor_profiles,
+    _load_phb_weapon_profiles,
+    _merge_name_candidates,
+)
 from .character_builder_foundation import (
     _class_supports_shared_slot_multiclass,
     _entry_page_ref,
@@ -37,7 +47,7 @@ from .character_builder_foundation import (
     _supports_native_class_entry,
     _supports_native_subclass_entry,
 )
-from .character_builder_spells import _merge_name_candidates
+from .character_builder_spell_rules import _load_phb_level_one_spell_lists
 from .character_campaign_options import build_campaign_page_character_option
 from .repository import normalize_lookup
 from .systems_models import SystemsEntryRecord
@@ -501,18 +511,22 @@ def _builder_static_revision_key(
     return _RevisionBoundCacheKey(revision, lambda: _load_revision_key() == revision)
 
 
-def _sort_entries_for_builder(entries: list[SystemsEntryRecord], *, field=getattr) -> list[SystemsEntryRecord]:
-    deduped_entries: list[SystemsEntryRecord] = []
+def _first_entries_by_builder_key(entries, entry_key):
+    deduped_entries = []
     seen_entry_keys: set[str] = set()
-    for entry in list(entries or []):
-        entry_key = str(field(entry, "entry_key") or "").strip()
-        if entry_key and entry_key in seen_entry_keys:
+    for entry in entries or ():
+        key = str(entry_key(entry) or "").strip()
+        if key and key in seen_entry_keys:
             continue
-        if entry_key:
-            seen_entry_keys.add(entry_key)
+        if key:
+            seen_entry_keys.add(key)
         deduped_entries.append(entry)
+    return deduped_entries
+
+
+def _sort_entries_for_builder(entries: list[SystemsEntryRecord], *, field=getattr) -> list[SystemsEntryRecord]:
     return sorted(
-        deduped_entries,
+        _first_entries_by_builder_key(entries, lambda entry: field(entry, "entry_key")),
         key=lambda entry: (
             normalize_lookup(field(entry, "title")),
             str(field(entry, "source_id") or "").strip().upper(),
@@ -664,10 +678,13 @@ def _list_shared_slot_multiclass_class_entries(
     campaign_slug: str,
     *,
     campaign_page_records: list[Any] | None = None,
+    supported_entries: list[SystemsEntryRecord] | None = None,
 ) -> list[SystemsEntryRecord]:
+    entries = (_list_supported_class_entries(systems_service, campaign_slug)
+               if supported_entries is None else supported_entries)
     return [
         entry
-        for entry in _list_supported_class_entries(systems_service, campaign_slug)
+        for entry in entries
         if _class_supports_shared_slot_multiclass(
             systems_service,
             campaign_slug,
@@ -902,31 +919,6 @@ def _campaign_page_option_allowed_for_mixed_source(
     return subsection in CAMPAIGN_MIXED_SOURCE_SUBSECTIONS_BY_KIND.get(kind, set())
 
 
-@lru_cache(maxsize=1)
-def _load_phb_level_one_spell_lists() -> dict[str, dict[str, list[str]]]:
-    reference_path = Path(__file__).resolve().parent / "data" / "phb_level_one_spell_lists.json"
-    if not reference_path.exists():
-        return {}
-    payload = json.loads(reference_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        return {}
-    normalized: dict[str, dict[str, list[str]]] = {}
-    for class_name, levels in payload.items():
-        if not isinstance(levels, dict):
-            continue
-        normalized[str(class_name)] = {
-            str(level_key): [str(item).strip() for item in list(level_values or []) if str(item).strip()]
-            for level_key, level_values in levels.items()
-        }
-    for class_name, levels in EXTRA_PHB_LEVEL_ONE_SPELL_LISTS.items():
-        class_payload = normalized.setdefault(str(class_name), {})
-        for level_key, titles in levels.items():
-            existing_titles = list(class_payload.get(str(level_key)) or [])
-            merged_titles = existing_titles + [title for title in titles if title not in existing_titles]
-            class_payload[str(level_key)] = merged_titles
-    return normalized
-
-
 def _item_catalog_groups(item_entries, field=getattr):
     entries_by_key: dict[str, list[SystemsEntryRecord]] = {}
     entries_by_slug: dict[str, list[SystemsEntryRecord]] = {}
@@ -988,6 +980,55 @@ def _build_scoped_item_catalog(
         ),
         campaign_page_records,
     )
+
+
+def _build_authoring_equipment_catalog(definition, systems_service, campaign_page_records):
+    """Keep the stock exact-key and unique-slug indices for projected equipment."""
+    select_entries = getattr(systems_service, "select_enabled_entries_for_campaign", None)
+    if not callable(select_entries):
+        return _build_scoped_item_catalog(
+            systems_service, definition.campaign_slug,
+            campaign_page_records=campaign_page_records,
+        )
+
+    keys, slugs = set(), set()
+    for item in definition.equipment_catalog:
+        if not isinstance(item, dict) or item.get("mechanics_suppressed"):
+            continue
+        try:
+            ref = dict(item.get("systems_ref") or {})
+        except (TypeError, ValueError):
+            # The derivation and authority owners still validate retained links.
+            continue
+        key = str(ref.get("entry_key") or "").strip()
+        slug = str(ref.get("slug") or "").strip()
+        if key:
+            keys.add(key)
+        elif slug:
+            slugs.add(slug)
+
+    def select_item_ids(identities):
+        # The rows are in the same source order as the full builder input.
+        # Deduplicate keys first, including rows that miss all requested slugs.
+        return {
+            entry_id for entry_id, key, _, slug in
+            _first_entries_by_builder_key(identities, lambda row: row[1])
+            if key.strip() in keys or slug.strip() in slugs
+        }
+
+    entries = []
+    if keys or slugs:
+        campaign_slug = definition.campaign_slug
+        entries = _cached_builder_entry_records(
+            ("authoring-equipment", _builder_service_cache_identity(systems_service),
+             campaign_slug, tuple(sorted(keys)), tuple(sorted(slugs))),
+            systems_service, campaign_slug,
+            lambda: _sort_entries_for_builder(select_entries(
+                campaign_slug, entry_type="item", select_entry_ids=select_item_ids, include_slug=True,
+            )),
+            entry_types=("item",),
+        )
+    return _attach_campaign_item_page_support(_build_item_catalog(entries), campaign_page_records)
 
 
 def _build_scoped_spell_catalog(
@@ -1543,7 +1584,8 @@ _NATIVE_CATALOG_RECIPE = tuple((name, globals()[name]) for name in (
     "_builtin_phb_item_profile_snapshots", "_freeze_builtin_profile_value",
     "_materialize_builtin_profile_value", "_load_phb_weapon_profiles",
     "_load_phb_armor_profiles", "_load_phb_level_one_spell_lists",
-    "_list_campaign_enabled_entries", "_sort_entries_for_builder", "normalize_lookup",
+    "_list_campaign_enabled_entries", "_first_entries_by_builder_key",
+    "_sort_entries_for_builder", "normalize_lookup",
     "_cached_builder_entry_records", "_builder_cache_get", "_builder_cache_context",
     "_builder_service_cache_identity", "_builder_static_revision_key", "_bind_revision_key",
 ))

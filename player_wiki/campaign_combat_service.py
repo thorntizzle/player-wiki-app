@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import replace
 from contextlib import contextmanager
 import re
-import threading
-import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Any, Callable
 
 from yaml import YAMLError
@@ -15,11 +13,9 @@ from .campaign_combat_store import (
     CampaignCombatRevisionConflictError,
     CampaignCombatStore,
 )
+from .character_adjustments import effective_recoverable_max_hp
 from .db import get_db
-from .character_repository import (
-    CharacterRepository,
-    CharacterSnapshotSourceFileToken,
-)
+from .character_repository import CharacterRepository
 from .character_store import (
     CharacterStateConflictError, source_write_transaction, source_writer_reserved,
 )
@@ -35,6 +31,7 @@ from .combat_models import (
     CampaignCombatantResourceCounterRecord,
     CampaignCombatantResourceNoteRecord,
     CampaignCombatTrackerRecord,
+    combat_turn_order_key,
 )
 from .combat_npc_resources import NpcResourceCounterSeed, NpcResourceNoteSeed
 from .divine_avatar_forms import divine_avatar_forms_state_from
@@ -42,73 +39,25 @@ from .divine_avatar_forms import divine_avatar_forms_state_from
 MOVEMENT_VALUE_PATTERN = re.compile(r"(?P<distance>\d+)")
 
 
-@dataclass
-class PlayerCharacterSnapshotSyncMetrics:
-    status: str
-    lock_wait_ms: float = 0.0
-    sync_elapsed_ms: float = 0.0
-    sync_ran: bool = False
-    sync_changed: bool = False
-    lock_acquired: bool = False
-
-    def to_diagnostics_payload(self) -> dict[str, object]:
-        return {
-            "snapshot_sync_status": self.status,
-            "snapshot_sync_lock_wait_ms": round(self.lock_wait_ms, 2),
-            "snapshot_sync_ms": round(self.sync_elapsed_ms, 2),
-            "snapshot_sync_ran": self.sync_ran,
-            "snapshot_sync_changed": self.sync_changed,
-            "snapshot_sync_lock_acquired": self.lock_acquired,
-        }
-
-
-SNAPSHOT_SYNC_STATUS_PRE_LOCK_THROTTLED = "skipped_throttle_pre_lock"
-SNAPSHOT_SYNC_STATUS_POST_LOCK_THROTTLED = "skipped_throttle_post_lock"
-SNAPSHOT_SYNC_STATUS_LOCK_HELD = "skipped_lock_busy_nonblocking"
-SNAPSHOT_SYNC_STATUS_TOKEN_UNCHANGED = "skipped_unchanged_source_token"
-SNAPSHOT_SYNC_STATUS_SYNCED = "synced"
-SNAPSHOT_SYNC_STATUS_DEFERRED = "deferred_conflict"
-PLAYER_SNAPSHOT_SYNC_MAX_ATTEMPTS = 2
-
-
-@dataclass(frozen=True, slots=True)
-class _PlayerCharacterSnapshotDatabaseToken:
-    combatant_id: int
-    character_slug: str
-    display_name: str
-    initiative_bonus: int
-    dexterity_modifier: int
-    current_hp: int
-    max_hp: int
-    temp_hp: int
-    movement_total: int
-    movement_remaining: int
-    character_state_revision: int | None
-    reconciliation_protected: bool
-
-
-@dataclass(frozen=True, slots=True)
-class _PlayerCharacterSnapshotSourceToken:
-    database: tuple[_PlayerCharacterSnapshotDatabaseToken, ...]
-    files: CharacterSnapshotSourceFileToken
-    authorities: tuple[tuple[str, str], ...]
-
-
-@dataclass(frozen=True, slots=True)
-class _PlayerCharacterSnapshotFullSyncResult:
-    changed: bool
-    loaded_character_slugs: frozenset[str]
-    deferred: bool = False
-
-
 class CampaignCombatValidationError(ValueError):
     pass
+
+
+def _require_committed_combat_ruleset(campaign_slug, connection):
+    from .committed_publication import _config_system_code, active
+    from .system_policy import supports_combat_tracker
+
+    if active(connection) and not supports_combat_tracker(
+        _config_system_code(campaign_slug, connection=connection),
+    ):
+        raise CampaignCombatValidationError("Combat automation is unavailable for this campaign's ruleset.")
 
 
 @contextmanager
 def _combat_source_write_transaction(campaign_slug):
     try:
-        with source_write_transaction(campaign_slug=campaign_slug):
+        with source_write_transaction(campaign_slug=campaign_slug) as connection:
+            _require_committed_combat_ruleset(campaign_slug, connection)
             yield
     except CharacterStateConflictError as exc:
         raise CampaignCombatValidationError(str(exc)) from exc
@@ -164,7 +113,7 @@ def build_character_combat_seed(definition: object) -> dict[str, int | str]:
         "display_name": str(getattr(definition, "name", "") or ""),
         "initiative_bonus": int(stats.get("initiative_bonus") or 0),
         "dexterity_modifier": extract_combat_dexterity_modifier(stats),
-        "max_hp": int(stats.get("max_hp") or 0),
+        "max_hp": effective_recoverable_max_hp(stats, int(stats.get("max_hp") or 0)),
         "movement_total": parse_combat_movement_total(stats.get("speed")),
     }
 
@@ -217,6 +166,23 @@ def build_character_combat_snapshot(record: object, *, source_authority: Any | N
         "current_hp": current_hp,
         "temp_hp": temp_hp,
     }
+
+
+def project_player_combatant(
+    combatant: CampaignCombatantRecord, record: object, *, source_authority: Any | None = None,
+) -> CampaignCombatantRecord:
+    snapshot = build_character_combat_snapshot(record, source_authority=source_authority)
+    return replace(
+        combatant,
+        display_name=str(snapshot["display_name"]),
+        initiative_bonus=int(snapshot["initiative_bonus"]),
+        dexterity_modifier=int(snapshot["dexterity_modifier"]),
+        current_hp=int(snapshot["current_hp"]),
+        max_hp=int(snapshot["max_hp"]),
+        temp_hp=int(snapshot["temp_hp"]),
+        movement_total=int(snapshot["movement_total"]),
+        movement_remaining=min(combatant.movement_remaining, int(snapshot["movement_total"])),
+    )
 
 
 def _normalize_seed_int(
@@ -339,38 +305,23 @@ class CampaignCombatService:
         character_state_service: CharacterStateService,
         *,
         session_revision_callback: Callable[..., None] | None = None,
-        player_snapshot_sync_interval_seconds: float = 0.0,
     ) -> None:
         self.store = store
         self.character_repository = character_repository
         self.character_state_service = character_state_service
         self.session_revision_callback = session_revision_callback
         self.source_resolver = None
-        self.player_snapshot_sync_interval_seconds = max(
-            0.0,
-            float(player_snapshot_sync_interval_seconds),
-        )
-        self._player_snapshot_sync_lock = threading.Lock()
-        self._player_snapshot_sync_completed_at: dict[str, float] = {}
-        self._player_snapshot_sync_source_tokens: dict[
-            str,
-            _PlayerCharacterSnapshotSourceToken,
-        ] = {}
 
     def get_tracker(self, campaign_slug: str) -> CampaignCombatTrackerRecord:
-        return self.store.ensure_tracker(campaign_slug)
+        _require_committed_combat_ruleset(campaign_slug, get_db())
+        # An encounter write owns the transition from empty observation to a
+        # persisted tracker. Reading state cannot initialize it.
+        return self.store.get_tracker(campaign_slug) or CampaignCombatTrackerRecord.empty(campaign_slug)
 
     def get_live_revision(self, campaign_slug: str) -> int:
-        return self.store.ensure_tracker(campaign_slug).revision
+        return self.get_tracker(campaign_slug).revision
 
-    def list_combatants(
-        self,
-        campaign_slug: str,
-        *,
-        sync_player_character_snapshots: bool = True,
-    ) -> list[CampaignCombatantRecord]:
-        if sync_player_character_snapshots:
-            self.sync_player_character_snapshots(campaign_slug)
+    def list_combatants(self, campaign_slug: str) -> list[CampaignCombatantRecord]:
         return self.store.list_combatants(campaign_slug)
 
     def get_combatant(self, campaign_slug: str, combatant_id: int) -> CampaignCombatantRecord | None:
@@ -438,7 +389,7 @@ class CampaignCombatService:
         }
         return [
             record
-            for record in self.character_repository.list_visible_characters(campaign_slug)
+            for record in self.character_repository.list_visible_characters(campaign_slug, omit_held=True)
             if record.definition.character_slug not in existing_slugs
         ]
 
@@ -462,6 +413,7 @@ class CampaignCombatService:
                     campaign_slug, character_slug=character_slug, turn_value=turn_value,
                     initiative_priority=initiative_priority, created_by_user_id=created_by_user_id,
                 )
+        _require_committed_combat_ruleset(campaign_slug, get_db())
         record = (self._load_current_player_character(campaign_slug, character_slug)
                   if active() else self.character_repository.get_visible_character(campaign_slug, character_slug))
         if record is None:
@@ -541,6 +493,7 @@ class CampaignCombatService:
         resource_note_seeds: list[object] | None = None,
         created_by_user_id: int | None = None,
     ) -> CampaignCombatantRecord:
+        _require_committed_combat_ruleset(campaign_slug, get_db())
         normalized_name = (display_name or "").strip()
         if not normalized_name:
             raise CampaignCombatValidationError("NPC name is required.")
@@ -829,10 +782,7 @@ class CampaignCombatService:
         dnd_authority_required = activated and not is_xianxia_system(record.definition.system)
         if dnd_authority_required and hp_edit and (max_hp_status is None or not max_hp_status.is_effective):
             raise CampaignCombatValidationError("Character HP needs manager repair before Combat automation.")
-        if dnd_authority_required:
-            max_hp = int(max_hp_status.effective) if hp_edit else None
-        else:
-            max_hp = int(record.definition.stats.get("max_hp") or 0)
+        max_hp = int(max_hp_status.effective) if dnd_authority_required and hp_edit else None
         try:
             with get_db() as connection:
                 state_record = self.character_state_service.update_vitals(
@@ -863,7 +813,7 @@ class CampaignCombatService:
                     dexterity_modifier=legacy_snapshot["dexterity_modifier"] if legacy_snapshot is not None else None,
                     current_hp=(int((state_record.state.get("vitals") or {}).get("current_hp") or 0)
                                 if hp_edit or not dnd_authority_required else None),
-                    max_hp=max_hp,
+                    max_hp=legacy_snapshot["max_hp"] if legacy_snapshot is not None else max_hp,
                     temp_hp=(int((state_record.state.get("vitals") or {}).get("temp_hp") or 0)
                              if hp_edit or not dnd_authority_required else None),
                     movement_total=legacy_snapshot["movement_total"] if legacy_snapshot is not None else None,
@@ -912,21 +862,25 @@ class CampaignCombatService:
                 )
         combatant = self._require_combatant(campaign_slug, combatant_id)
         activated = active()
-        if activated and combatant.is_player_character and combatant.character_slug:
+        if activated and (
+            (combatant.is_player_character and combatant.character_slug)
+            or (combatant.is_npc and expected_revision is not None)
+        ):
             if (type(expected_revision) is not int or expected_revision < 1
                     or combatant.revision != expected_revision):
                 raise CampaignCombatRevisionConflictError(
                     "This combatant changed in another combat view. Refresh and try again."
                 )
+        movement_input = "" if movement_remaining is None else str(movement_remaining).strip()
         normalized_movement_remaining = self._parse_int(
-            movement_remaining,
+            movement_input,
             label="Remaining movement",
             default=combatant.movement_remaining,
             minimum=0,
         )
         movement_total_for_write = None
         movement_authority_identity = None
-        legacy_movement_limit = not activated
+        use_stored_movement_limit = not activated or (combatant.is_npc and bool(movement_input))
         if (combatant.is_player_character and combatant.character_slug
                 and normalized_movement_remaining != combatant.movement_remaining):
             character_record = (self._load_current_player_character(
@@ -944,7 +898,7 @@ class CampaignCombatService:
                     and not movement_authority.field_status("stats.speed").is_effective):
                 raise CampaignCombatValidationError("Movement speed needs manager repair before it can change.")
             from .system_policy import is_xianxia_system
-            legacy_movement_limit = legacy_movement_limit or is_xianxia_system(
+            use_stored_movement_limit = use_stored_movement_limit or is_xianxia_system(
                 character_record.definition.system
             )
             if activated and not is_xianxia_system(character_record.definition.system):
@@ -961,7 +915,7 @@ class CampaignCombatService:
                 if normalized_movement_remaining > movement_total_for_write:
                     raise CampaignCombatValidationError("Remaining movement cannot exceed current speed.")
             movement_authority_identity = movement_authority.identity if movement_authority is not None else None
-        if legacy_movement_limit and normalized_movement_remaining > combatant.movement_total:
+        if use_stored_movement_limit and normalized_movement_remaining > combatant.movement_total:
             raise CampaignCombatValidationError("Remaining movement cannot exceed total movement.")
 
         try:
@@ -1116,8 +1070,8 @@ class CampaignCombatService:
         name: str,
         duration_text: str = "",
         created_by_user_id: int | None = None,
+        expected_tracker_revision: int | None = None,
     ) -> CampaignCombatConditionRecord:
-        self._require_combatant(campaign_slug, combatant_id)
         normalized_name = (name or "").strip()
         if not normalized_name:
             raise CampaignCombatValidationError("Condition name is required.")
@@ -1129,6 +1083,16 @@ class CampaignCombatService:
             raise CampaignCombatValidationError("Condition duration text must stay under 120 characters.")
 
         with get_db() as connection:
+            if expected_tracker_revision is not None:
+                if not connection.in_transaction:
+                    connection.execute("BEGIN IMMEDIATE")
+                _require_committed_combat_ruleset(campaign_slug, connection)
+                tracker = self.store.get_tracker(campaign_slug)
+                if tracker is None or tracker.revision != expected_tracker_revision:
+                    raise CampaignCombatRevisionConflictError(
+                        "Combat changed. Review the current conditions before adding one.",
+                    )
+            self._require_combatant(campaign_slug, combatant_id)
             condition = self.store.create_condition(
                 combatant_id,
                 name=normalized_name,
@@ -1149,6 +1113,7 @@ class CampaignCombatService:
         condition_id: int,
     ) -> CampaignCombatConditionRecord:
         with get_db() as connection:
+            _require_committed_combat_ruleset(campaign_slug, connection)
             condition = self.store.delete_condition(campaign_slug, condition_id, commit=False)
             if condition is None:
                 raise CampaignCombatValidationError("That condition could not be found.")
@@ -1178,6 +1143,7 @@ class CampaignCombatService:
             raise CampaignCombatValidationError("Condition duration text must stay under 120 characters.")
 
         with get_db() as connection:
+            _require_committed_combat_ruleset(campaign_slug, connection)
             condition = self.store.update_condition(
                 campaign_slug,
                 condition_id,
@@ -1199,8 +1165,13 @@ class CampaignCombatService:
         campaign_slug: str,
         *,
         updated_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> None:
-        self.store.bump_tracker_revision(campaign_slug, updated_by_user_id=updated_by_user_id)
+        _require_committed_combat_ruleset(campaign_slug, get_db())
+        if self.store.get_tracker(campaign_slug) is not None:
+            self.store.bump_tracker_revision(
+                campaign_slug, updated_by_user_id=updated_by_user_id, commit=commit,
+            )
 
     def delete_combatant(
         self,
@@ -1208,6 +1179,7 @@ class CampaignCombatService:
         combatant_id: int,
     ) -> CampaignCombatantRecord:
         with get_db() as connection:
+            _require_committed_combat_ruleset(campaign_slug, connection)
             combatant = self.store.delete_combatant(campaign_slug, combatant_id, commit=False)
             if combatant is None:
                 raise CampaignCombatValidationError("That combatant could not be found.")
@@ -1220,6 +1192,7 @@ class CampaignCombatService:
         *,
         updated_by_user_id: int | None = None,
     ) -> CampaignCombatTrackerRecord:
+        _require_committed_combat_ruleset(campaign_slug, get_db())
         try:
             return self.store.clear_tracker(
                 campaign_slug,
@@ -1234,20 +1207,32 @@ class CampaignCombatService:
         combatant_id: int,
         *,
         updated_by_user_id: int | None = None,
+        expected_tracker_revision: int | None = None,
     ) -> CampaignCombatTrackerRecord:
         from .committed_publication import active
         if active() and not source_writer_reserved(get_db()):
             with _combat_source_write_transaction(campaign_slug):
                 return self.set_current_turn(
                     campaign_slug, combatant_id, updated_by_user_id=updated_by_user_id,
+                    expected_tracker_revision=expected_tracker_revision,
                 )
+        _require_committed_combat_ruleset(campaign_slug, get_db())
         try:
             with get_db() as connection:
-                tracker = self.store.ensure_tracker(
-                    campaign_slug,
-                    updated_by_user_id=updated_by_user_id,
-                    commit=False,
-                )
+                if not connection.in_transaction:
+                    connection.execute("BEGIN IMMEDIATE")
+                if expected_tracker_revision is None:
+                    tracker = self.store.ensure_tracker(
+                        campaign_slug,
+                        updated_by_user_id=updated_by_user_id,
+                        commit=False,
+                    )
+                else:
+                    tracker = self.store.get_tracker(campaign_slug)
+                    if tracker is None or tracker.revision != expected_tracker_revision:
+                        raise CampaignCombatRevisionConflictError(
+                            "Combat changed. Review the current turn before selecting a combatant.",
+                        )
                 combatant = self._require_combatant(campaign_slug, combatant_id)
                 if tracker.current_combatant_id == combatant.id:
                     return tracker
@@ -1271,6 +1256,8 @@ class CampaignCombatService:
                     updated_by_user_id=updated_by_user_id,
                 )
                 return updated_tracker
+        except CampaignCombatRevisionConflictError:
+            raise
         except CampaignCombatConflictError as exc:
             raise CampaignCombatValidationError("The current turn could not be updated.") from exc
 
@@ -1280,24 +1267,31 @@ class CampaignCombatService:
         *,
         updated_by_user_id: int | None = None,
         displayed_order: str | None = None,
+        expected_tracker_revision: int | None = None,
     ) -> CampaignCombatTrackerRecord:
         from .committed_publication import active
         if active() and not source_writer_reserved(get_db()):
             with _combat_source_write_transaction(campaign_slug):
+                arguments = {"updated_by_user_id": updated_by_user_id}
                 if displayed_order is not None:
-                    return self.advance_turn(
-                        campaign_slug, updated_by_user_id=updated_by_user_id, displayed_order=displayed_order,
-                    )
-                return self.advance_turn(campaign_slug, updated_by_user_id=updated_by_user_id)
+                    arguments["displayed_order"] = displayed_order
+                if expected_tracker_revision is not None:
+                    arguments["expected_tracker_revision"] = expected_tracker_revision
+                return self.advance_turn(campaign_slug, **arguments)
+        _require_committed_combat_ruleset(campaign_slug, get_db())
         try:
             with get_db() as connection:
+                if not connection.in_transaction:
+                    connection.execute("BEGIN IMMEDIATE")
                 if displayed_order is None:
                     tracker = self.store.ensure_tracker(
                         campaign_slug,
                         updated_by_user_id=updated_by_user_id,
                         commit=False,
                     )
-                    combatants = self.store.list_combatants(campaign_slug)
+                    if expected_tracker_revision is not None and tracker.revision != expected_tracker_revision:
+                        raise CampaignCombatRevisionConflictError("Turn order changed. Review Combat before advancing.")
+                    combatants = self._current_turn_order(campaign_slug)
                 else:
                     from .prepared_dm_status import verify_advance
                     tracker = self.store.get_tracker(campaign_slug)
@@ -1342,8 +1336,32 @@ class CampaignCombatService:
                     updated_by_user_id=updated_by_user_id,
                 )
                 return updated_tracker
+        except CampaignCombatRevisionConflictError:
+            raise
         except CampaignCombatConflictError as exc:
             raise CampaignCombatValidationError("The turn order could not be advanced.") from exc
+
+    def _current_turn_order(self, campaign_slug: str) -> list[CampaignCombatantRecord]:
+        """Resolve Character tie-breakers while executing the Advance command."""
+        from .committed_publication import CommittedSourceConflict
+
+        stored = self.store.list_combatants(campaign_slug)
+        turn_counts = Counter(row.turn_value for row in stored)
+        if not any(row.is_player_character and turn_counts[row.turn_value] > 1 for row in stored):
+            return stored
+        rows = []
+        for row in stored:
+            if row.is_player_character and row.character_slug and turn_counts[row.turn_value] > 1:
+                try:
+                    record = self.character_repository.get_combat_seed_character(campaign_slug, row.character_slug)
+                    if record is not None:
+                        authority = self.character_state_service.current_authority(record)
+                        row = project_player_combatant(row, record, source_authority=authority)
+                except (CommittedSourceConflict, CharacterStateConflictError, OSError, TypeError, ValueError, YAMLError):
+                    # Use the historical encounter order when current source proof is unavailable.
+                    pass
+            rows.append(row)
+        return sorted(rows, key=combat_turn_order_key)
 
     def _advance_divine_avatar_form_turn(
         self,
@@ -1397,461 +1415,6 @@ class CampaignCombatService:
                 commit=False,
             )
 
-    def sync_player_character_snapshots(
-        self,
-        campaign_slug: str,
-        *,
-        blocking: bool = True,
-    ) -> PlayerCharacterSnapshotSyncMetrics:
-        from .committed_publication import active
-        if active():
-            return self._sync_activated_player_character_snapshots(
-                campaign_slug, blocking=blocking,
-            )
-        sync_interval_seconds = self.player_snapshot_sync_interval_seconds
-        metrics = PlayerCharacterSnapshotSyncMetrics(status=SNAPSHOT_SYNC_STATUS_SYNCED)
-
-        now = time.monotonic()
-        last_synced_at = self._player_snapshot_sync_completed_at.get(campaign_slug)
-        if (
-            sync_interval_seconds > 0
-            and last_synced_at is not None
-            and (now - last_synced_at) < sync_interval_seconds
-        ):
-            metrics.status = SNAPSHOT_SYNC_STATUS_PRE_LOCK_THROTTLED
-            return metrics
-
-        lock_started_at = time.perf_counter()
-        if not blocking:
-            if not self._player_snapshot_sync_lock.acquire(blocking=False):
-                metrics.status = SNAPSHOT_SYNC_STATUS_LOCK_HELD
-                return metrics
-            metrics.lock_acquired = True
-            metrics.lock_wait_ms = (time.perf_counter() - lock_started_at) * 1000
-        else:
-            self._player_snapshot_sync_lock.acquire()
-            metrics.lock_acquired = True
-            metrics.lock_wait_ms = (time.perf_counter() - lock_started_at) * 1000
-
-        try:
-            last_synced_at = self._player_snapshot_sync_completed_at.get(campaign_slug)
-            now = time.monotonic()
-            if (
-                sync_interval_seconds > 0
-                and last_synced_at is not None
-                and (now - last_synced_at) < sync_interval_seconds
-            ):
-                metrics.status = SNAPSHOT_SYNC_STATUS_POST_LOCK_THROTTLED
-                return metrics
-
-            previous_source_token = self._player_snapshot_sync_source_tokens.get(campaign_slug)
-            source_token = self._read_player_character_snapshot_source_token(
-                campaign_slug,
-                previous=previous_source_token,
-            )
-            if previous_source_token is not None and source_token == previous_source_token:
-                metrics.status = SNAPSHOT_SYNC_STATUS_TOKEN_UNCHANGED
-                self._player_snapshot_sync_completed_at[campaign_slug] = time.monotonic()
-                return metrics
-
-            metrics.status = SNAPSHOT_SYNC_STATUS_SYNCED
-            sync_started_at = time.perf_counter()
-            sync_result = self._sync_player_character_snapshots_now(
-                campaign_slug,
-                source_token=source_token,
-            )
-            metrics.sync_changed = sync_result.changed
-            metrics.sync_ran = True
-            metrics.sync_elapsed_ms = (time.perf_counter() - sync_started_at) * 1000
-            self._player_snapshot_sync_completed_at[campaign_slug] = time.monotonic()
-            if sync_result.deferred:
-                metrics.status = SNAPSHOT_SYNC_STATUS_DEFERRED
-                self._player_snapshot_sync_source_tokens.pop(campaign_slug, None)
-                return metrics
-            if source_token is not None and not self._player_snapshot_source_token_is_cacheable(
-                source_token, sync_result
-            ):
-                self._player_snapshot_sync_source_tokens.pop(campaign_slug, None)
-            refreshed_source_token = self._read_player_character_snapshot_source_token(
-                campaign_slug,
-                previous=source_token,
-            )
-            if (
-                source_token is not None
-                and refreshed_source_token == source_token
-                and self._player_snapshot_source_token_is_cacheable(
-                    refreshed_source_token,
-                    sync_result,
-                )
-            ):
-                self._player_snapshot_sync_source_tokens[campaign_slug] = refreshed_source_token
-        finally:
-            if metrics.lock_acquired:
-                self._player_snapshot_sync_lock.release()
-
-        return metrics
-
-    def _sync_activated_player_character_snapshots(
-        self, campaign_slug: str, *, blocking: bool,
-    ) -> PlayerCharacterSnapshotSyncMetrics:
-        """Refresh only from committed rows while holding the writer reservation."""
-        metrics = PlayerCharacterSnapshotSyncMetrics(status=SNAPSHOT_SYNC_STATUS_SYNCED)
-        last_synced_at = self._player_snapshot_sync_completed_at.get(campaign_slug)
-        if (self.player_snapshot_sync_interval_seconds > 0
-                and last_synced_at is not None
-                and time.monotonic() - last_synced_at < self.player_snapshot_sync_interval_seconds):
-            metrics.status = SNAPSHOT_SYNC_STATUS_PRE_LOCK_THROTTLED
-            return metrics
-        started = time.perf_counter()
-        acquired = self._player_snapshot_sync_lock.acquire(blocking=blocking)
-        if not acquired:
-            metrics.status = SNAPSHOT_SYNC_STATUS_LOCK_HELD
-            return metrics
-        metrics.lock_acquired = True
-        metrics.lock_wait_ms = (time.perf_counter() - started) * 1000
-        from .committed_publication import CommittedSourceConflict
-        try:
-            if get_db().in_transaction:
-                metrics.status = SNAPSHOT_SYNC_STATUS_DEFERRED
-                return metrics
-            last_synced_at = self._player_snapshot_sync_completed_at.get(campaign_slug)
-            if (self.player_snapshot_sync_interval_seconds > 0
-                    and last_synced_at is not None
-                    and time.monotonic() - last_synced_at < self.player_snapshot_sync_interval_seconds):
-                metrics.status = SNAPSHOT_SYNC_STATUS_POST_LOCK_THROTTLED
-                return metrics
-            changed = False
-            deferred = False
-            pending: list[tuple[CampaignCombatantRecord, object, dict[str, int], int]] = []
-            with source_write_transaction(campaign_slug=campaign_slug):
-                for combatant in self.store.list_combatants(campaign_slug):
-                    if not combatant.is_player_character or not combatant.character_slug:
-                        continue
-                    try:
-                        record = self.character_repository.get_combat_seed_character(
-                            campaign_slug, combatant.character_slug,
-                        )
-                    except (CommittedSourceConflict, CharacterStateConflictError,
-                            OSError, TypeError, ValueError, YAMLError):
-                        deferred = True
-                        continue
-                    if record is None:
-                        deferred = True
-                        continue
-                    try:
-                        snapshot = self._build_player_character_snapshot(record)
-                    except (CampaignCombatValidationError, CommittedSourceConflict,
-                            CharacterStateConflictError, ValueError):
-                        deferred = True
-                        continue
-                    remaining = min(combatant.movement_remaining, snapshot["movement_total"])
-                    if (
-                        combatant.display_name == record.definition.name
-                        and combatant.initiative_bonus == snapshot["initiative_bonus"]
-                        and combatant.dexterity_modifier == snapshot["dexterity_modifier"]
-                        and combatant.current_hp == snapshot["current_hp"]
-                        and combatant.max_hp == snapshot["max_hp"]
-                        and combatant.temp_hp == snapshot["temp_hp"]
-                        and combatant.movement_total == snapshot["movement_total"]
-                        and combatant.movement_remaining == remaining
-                    ):
-                        continue
-                    pending.append((combatant, record, snapshot, remaining))
-                for combatant, record, snapshot, remaining in pending:
-                    self.store.update_combatant(
-                        campaign_slug, combatant.id,
-                        display_name=record.definition.name,
-                        initiative_bonus=snapshot["initiative_bonus"],
-                        dexterity_modifier=snapshot["dexterity_modifier"],
-                        current_hp=snapshot["current_hp"], max_hp=snapshot["max_hp"],
-                        temp_hp=snapshot["temp_hp"],
-                        movement_total=snapshot["movement_total"],
-                        movement_remaining=remaining,
-                        expected_revision=combatant.revision, commit=False,
-                    )
-                    changed = True
-                if changed:
-                    self.store.bump_tracker_revision(campaign_slug, commit=False)
-            metrics.sync_changed = changed
-            metrics.sync_ran = True
-            metrics.status = SNAPSHOT_SYNC_STATUS_DEFERRED if deferred else SNAPSHOT_SYNC_STATUS_SYNCED
-            self._player_snapshot_sync_completed_at[campaign_slug] = time.monotonic()
-            self._player_snapshot_sync_source_tokens.pop(campaign_slug, None)
-            return metrics
-        except (CharacterStateConflictError, CampaignCombatRevisionConflictError):
-            metrics.status = SNAPSHOT_SYNC_STATUS_DEFERRED
-            return metrics
-        finally:
-            metrics.sync_elapsed_ms = (time.perf_counter() - started) * 1000
-            self._player_snapshot_sync_lock.release()
-
-    def _read_player_character_snapshot_source_token(
-        self,
-        campaign_slug: str,
-        *,
-        previous: _PlayerCharacterSnapshotSourceToken | None,
-    ) -> _PlayerCharacterSnapshotSourceToken | None:
-        try:
-            rows = get_db().execute(
-                """
-                SELECT
-                    combatant.id AS combatant_id,
-                    combatant.character_slug,
-                    combatant.display_name,
-                    combatant.initiative_bonus,
-                    combatant.dexterity_modifier,
-                    combatant.current_hp,
-                    combatant.max_hp,
-                    combatant.temp_hp,
-                    combatant.movement_total,
-                    combatant.movement_remaining,
-                    character_state.revision AS character_state_revision,
-                    CASE
-                        WHEN EXISTS (
-                            SELECT 1
-                            FROM character_reconciliation_operations AS reconciliation
-                            WHERE reconciliation.campaign_slug = combatant.campaign_slug
-                              AND reconciliation.character_slug = combatant.character_slug
-                              AND reconciliation.state IN (
-                                  'prepared',
-                                  'repository_pending',
-                                  'conflict'
-                              )
-                        )
-                        OR EXISTS (
-                            SELECT 1
-                            FROM character_deletion_operations AS deletion
-                            WHERE deletion.campaign_slug = combatant.campaign_slug
-                              AND deletion.character_slug = combatant.character_slug
-                              AND deletion.state IN (
-                                  'prepared',
-                                  'repository_pending',
-                                  'conflict'
-                              )
-                        )
-                        THEN 1
-                        ELSE 0
-                    END AS reconciliation_protected
-                FROM campaign_combatants AS combatant
-                LEFT JOIN character_state
-                  ON character_state.campaign_slug = combatant.campaign_slug
-                 AND character_state.character_slug = combatant.character_slug
-                WHERE combatant.campaign_slug = ?
-                  AND combatant.combatant_type = 'player_character'
-                ORDER BY combatant.id ASC
-                """,
-                (campaign_slug,),
-            ).fetchall()
-            database_token = tuple(
-                _PlayerCharacterSnapshotDatabaseToken(
-                    combatant_id=int(row["combatant_id"]),
-                    character_slug=str(row["character_slug"] or ""),
-                    display_name=str(row["display_name"] or ""),
-                    initiative_bonus=int(row["initiative_bonus"] or 0),
-                    dexterity_modifier=int(row["dexterity_modifier"] or 0),
-                    current_hp=int(row["current_hp"] or 0),
-                    max_hp=int(row["max_hp"] or 0),
-                    temp_hp=int(row["temp_hp"] or 0),
-                    movement_total=int(row["movement_total"] or 0),
-                    movement_remaining=int(row["movement_remaining"] or 0),
-                    character_state_revision=(
-                        int(row["character_state_revision"])
-                        if row["character_state_revision"] is not None
-                        else None
-                    ),
-                    reconciliation_protected=bool(row["reconciliation_protected"]),
-                )
-                for row in rows
-            )
-            if any(not item.character_slug for item in database_token):
-                return None
-            file_token = self.character_repository.get_snapshot_source_file_token(
-                campaign_slug,
-                [
-                    item.character_slug
-                    for item in database_token
-                    if item.character_state_revision is not None
-                    and not item.reconciliation_protected
-                ],
-                previous=previous.files if previous is not None else None,
-            )
-            if file_token is None:
-                return None
-            # A policy or page revision can change effective Character numbers
-            # without touching either the definition file or SQLite state.
-            # Bind the skip token to the same current SourceAuthority used by
-            # snapshot construction, including its source snapshot digest.
-            authority_tokens: list[tuple[str, str]] = []
-            for item in database_token:
-                if item.character_state_revision is None or item.reconciliation_protected:
-                    continue
-                record = self.character_repository.get_combat_seed_character(
-                    campaign_slug, item.character_slug,
-                )
-                if record is None or record.state_record.revision != item.character_state_revision:
-                    return None
-                authority = self.character_state_service.current_authority(record)
-                authority_tokens.append((item.character_slug,
-                                         authority.identity if authority is not None else "xianxia"))
-        except Exception:
-            return None
-
-        return _PlayerCharacterSnapshotSourceToken(
-            database=database_token,
-            files=file_token,
-            authorities=tuple(authority_tokens),
-        )
-
-    @staticmethod
-    def _player_snapshot_source_token_is_cacheable(
-        source_token: _PlayerCharacterSnapshotSourceToken,
-        sync_result: _PlayerCharacterSnapshotFullSyncResult,
-    ) -> bool:
-        return all(
-            item.character_state_revision is not None
-            and not item.reconciliation_protected
-            and item.character_slug in sync_result.loaded_character_slugs
-            for item in source_token.database
-        )
-
-    def _sync_player_character_snapshots_now(
-        self,
-        campaign_slug: str,
-        *,
-        source_token: _PlayerCharacterSnapshotSourceToken | None = None,
-    ) -> _PlayerCharacterSnapshotFullSyncResult:
-        for attempt in range(PLAYER_SNAPSHOT_SYNC_MAX_ATTEMPTS):
-            if source_token is None or attempt:
-                source_token = self._read_player_character_snapshot_source_token(
-                    campaign_slug,
-                    previous=source_token,
-                )
-            if source_token is None:
-                break
-
-            try:
-                pending_updates, loaded_character_slugs = self._prepare_player_snapshot_updates(
-                    campaign_slug,
-                    source_token=source_token,
-                )
-            except (OSError, TypeError, ValueError, YAMLError):
-                # A source being replaced or malformed cannot authorize a
-                # snapshot write. Re-read at most once, like revision drift.
-                continue
-            if pending_updates is None:
-                continue
-            if not pending_updates:
-                return _PlayerCharacterSnapshotFullSyncResult(
-                    changed=False,
-                    loaded_character_slugs=loaded_character_slugs,
-                    deferred=any(
-                        item.character_state_revision is None or item.reconciliation_protected
-                        for item in source_token.database
-                    ),
-                )
-
-            connection = get_db()
-            # Snapshot refresh owns its commit. Never consume an unrelated
-            # caller's open transaction just to serve a live read.
-            if connection.in_transaction:
-                break
-            try:
-                with connection:
-                    connection.execute("BEGIN IMMEDIATE")
-                    current_source_token = self._read_player_character_snapshot_source_token(
-                        campaign_slug,
-                        previous=source_token,
-                    )
-                    if current_source_token is None or current_source_token != source_token:
-                        raise CampaignCombatRevisionConflictError("Snapshot source changed.")
-                    for combatant, record, snapshot, movement_remaining in pending_updates:
-                        self.store.update_combatant(
-                            campaign_slug,
-                            combatant.id,
-                            display_name=record.definition.name,
-                            initiative_bonus=snapshot["initiative_bonus"],
-                            dexterity_modifier=snapshot["dexterity_modifier"],
-                            current_hp=snapshot["current_hp"],
-                            max_hp=snapshot["max_hp"],
-                            temp_hp=snapshot["temp_hp"],
-                            movement_total=snapshot["movement_total"],
-                            movement_remaining=movement_remaining,
-                            expected_revision=combatant.revision,
-                            commit=False,
-                        )
-                    self.store.bump_tracker_revision(campaign_slug, commit=False)
-            except CampaignCombatRevisionConflictError:
-                # Rebuild once from current resources and Character inputs;
-                # never replay the captured movement or another stale row.
-                continue
-            except CampaignCombatConflictError as exc:
-                raise CampaignCombatValidationError("Unable to refresh combat tracker data.") from exc
-            except BaseException:
-                # The instrumented context does not roll back if commit itself
-                # raises. Roll back only an uncommitted transaction we own.
-                if connection.in_transaction:
-                    connection.rollback()
-                raise
-            return _PlayerCharacterSnapshotFullSyncResult(
-                changed=True,
-                loaded_character_slugs=loaded_character_slugs,
-            )
-
-        return _PlayerCharacterSnapshotFullSyncResult(
-            changed=False,
-            loaded_character_slugs=frozenset(),
-            deferred=True,
-        )
-
-    def _prepare_player_snapshot_updates(
-        self,
-        campaign_slug: str,
-        *,
-        source_token: _PlayerCharacterSnapshotSourceToken,
-    ) -> tuple[list[tuple[CampaignCombatantRecord, Any, dict[str, int], int]] | None, frozenset[str]]:
-        source_by_id = {item.combatant_id: item for item in source_token.database}
-        combatants = self.store.list_combatants(campaign_slug)
-        pending_updates: list[tuple[CampaignCombatantRecord, Any, dict[str, int], int]] = []
-        loaded_character_slugs: set[str] = set()
-        for combatant in combatants:
-            if not combatant.is_player_character or not combatant.character_slug:
-                continue
-            source = source_by_id.get(combatant.id)
-            if source is None or source.character_slug != combatant.character_slug:
-                return None, frozenset()
-            if source.character_state_revision is None or source.reconciliation_protected:
-                # A deleted/protected Character retains its previous encounter
-                # snapshot. It is not a target in this fresh eligible batch.
-                continue
-            record = self.character_repository.get_combat_seed_character(
-                campaign_slug,
-                combatant.character_slug,
-            )
-            if record is None or record.state_record.revision != source.character_state_revision:
-                return None, frozenset()
-            loaded_character_slugs.add(combatant.character_slug)
-            try:
-                snapshot = self._build_player_character_snapshot(record)
-            except (CampaignCombatValidationError, ValueError):
-                # Keep the numeric encounter snapshot as historical table state;
-                # unrelated combatants can still refresh.
-                continue
-            movement_remaining = min(combatant.movement_remaining, snapshot["movement_total"])
-            if (
-                combatant.display_name == record.definition.name
-                and combatant.initiative_bonus == snapshot["initiative_bonus"]
-                and combatant.dexterity_modifier == snapshot["dexterity_modifier"]
-                and combatant.current_hp == snapshot["current_hp"]
-                and combatant.max_hp == snapshot["max_hp"]
-                and combatant.temp_hp == snapshot["temp_hp"]
-                and combatant.movement_total == snapshot["movement_total"]
-                and combatant.movement_remaining == movement_remaining
-            ):
-                continue
-            pending_updates.append((combatant, record, snapshot, movement_remaining))
-
-        return pending_updates, frozenset(loaded_character_slugs)
-
     def _refresh_combatant_turn_resources(
         self,
         campaign_slug: str,
@@ -1862,8 +1425,10 @@ class CampaignCombatService:
     ) -> CampaignCombatantRecord:
         combatant = self._require_combatant(campaign_slug, combatant_id)
         movement_total = combatant.movement_total
+        projected = None
         from .committed_publication import active
-        if active() and combatant.is_player_character:
+        activated = active()
+        if activated and combatant.is_player_character:
             if not source_writer_reserved(get_db()) or not combatant.character_slug:
                 raise CampaignCombatValidationError("Character movement source reservation is unavailable.")
             record = self._load_current_player_character(
@@ -1886,19 +1451,41 @@ class CampaignCombatService:
                         "Movement speed needs manager repair before automatic turn refill."
                     )
                 movement_total = parse_combat_movement_total(status.effective)
+                try:
+                    projected = project_player_combatant(combatant, record, source_authority=authority)
+                except CampaignCombatValidationError:
+                    # Verified speed can refill movement independently of other source fields.
+                    pass
+        elif combatant.is_player_character and combatant.character_slug:
+            try:
+                record = self.character_repository.get_combat_seed_character(campaign_slug, combatant.character_slug)
+                if record is not None:
+                    projected = project_player_combatant(combatant, record)
+                    movement_total = projected.movement_total
+            except (CharacterStateConflictError, OSError, TypeError, ValueError, YAMLError):
+                # Retain the last encounter-owned values for unresolved legacy records.
+                pass
         return self.store.update_combatant(
             campaign_slug,
             combatant_id,
+            display_name=projected.display_name if projected is not None else None,
+            initiative_bonus=projected.initiative_bonus if projected is not None else None,
+            dexterity_modifier=projected.dexterity_modifier if projected is not None else None,
+            current_hp=projected.current_hp if projected is not None else None,
+            max_hp=projected.max_hp if projected is not None else None,
+            temp_hp=projected.temp_hp if projected is not None else None,
             has_action=True,
             has_bonus_action=True,
             has_reaction=True,
             movement_total=movement_total,
             movement_remaining=movement_total,
+            expected_revision=combatant.revision,
             updated_by_user_id=updated_by_user_id,
             commit=commit,
         )
 
     def _require_combatant(self, campaign_slug: str, combatant_id: int) -> CampaignCombatantRecord:
+        _require_committed_combat_ruleset(campaign_slug, get_db())
         combatant = self.store.get_combatant(campaign_slug, combatant_id)
         if combatant is None:
             raise CampaignCombatValidationError("That combatant could not be found.")

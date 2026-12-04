@@ -3,13 +3,19 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from dataclasses import dataclass
-from html import escape
+from functools import lru_cache
+from html import escape, unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
+from xml.etree.ElementTree import Element
 
 import markdown
 import yaml
+from markdown.extensions import Extension
+from markdown.extensions.tables import TableExtension, TableProcessor
+from markdown.inlinepatterns import HtmlInlineProcessor, InlineProcessor
+from markdown.util import AtomicString, HTML_PLACEHOLDER_RE, INLINE_PLACEHOLDER_RE
 
 # Capture the fixed native parser recipe during app imports, before extensions
 # can configure YAML callbacks. Each call still supplies its selected callback.
@@ -21,6 +27,16 @@ from .system_policy import default_systems_library_slug, normalize_system_code
 
 FRONTMATTER_PATTERN = re.compile(r"\A---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 OBSIDIAN_LINK_PATTERN = re.compile(r"\[\[([^\]]+)\]\]")
+WIKI_MARKDOWN_EXTENSIONS = ("fenced_code", "sane_lists")
+_ANCHOR_HREF_PATTERN = re.compile(r'(<a\b[^>]*?\shref=")([^"]*)(")')
+_WIKILINK_TABLE_PATTERN = re.compile(r"\[\[(?:\\.|[^\]\\])+\]\]")
+_MARKDOWN_ESCAPE = re.compile(r"\x02([0-9]+)\x03")
+_HTML_TAG_ATTRIBUTES = r"""(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*"""
+_HTML_TAG = rf"""<(?P<closing>/)?(?P<tag>[A-Za-z][^\s/"'<>@=]*){_HTML_TAG_ATTRIBUTES}(?P<self_closing>/)?>"""
+_RAW_INLINE_HTML = (
+    rf"(?s)({_HTML_TAG}|<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>)"
+)
+_PROTECTED_HTML_ELEMENTS = frozenset({"a", "code", "pre"})
 
 
 def slugify(value: str) -> str:
@@ -52,13 +68,173 @@ def parse_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
     return metadata, body
 
 
-def extract_obsidian_targets(markdown_text: str) -> list[str]:
+def legacy_obsidian_projection_targets(markdown_text: str) -> list[str]:
+    """Retain the serialized page projection used to prove committed rows."""
     targets: list[str] = []
     for raw_target in OBSIDIAN_LINK_PATTERN.findall(markdown_text):
         link_target = raw_target.split("|", 1)[0].split("#", 1)[0].strip()
         if link_target:
             targets.append(link_target)
     return targets
+
+
+class _ObsidianLinkProcessor(InlineProcessor):
+    ANCESTOR_EXCLUDES = ("a", "code", "pre")
+
+    def __init__(self, campaign_slug, alias_index, raw_targets, resolved_links):
+        super().__init__(OBSIDIAN_LINK_PATTERN.pattern)
+        self.campaign_slug = campaign_slug
+        self.alias_index = alias_index
+        self.raw_targets = raw_targets
+        self.resolved_links = resolved_links
+
+    def handleMatch(self, match, data):
+        inline_stash = self.md.treeprocessors["inline"].stashed_nodes
+
+        def restore_html_marker(placeholder):
+            value = inline_stash.get(placeholder[1])
+            if isinstance(value, str) and HTML_PLACEHOLDER_RE.fullmatch(value):
+                return value
+            if isinstance(value, str) and _MARKDOWN_ESCAPE.fullmatch(value):
+                return value
+            return placeholder[0]
+
+        # Raw HTML in a wikilink label used to be shown as text. Recover its
+        # source before escaping the label, leaving ordinary code tokens intact.
+        raw = INLINE_PLACEHOLDER_RE.sub(restore_html_marker, match.group(1))
+        raw_target = HTML_PLACEHOLDER_RE.sub(
+            lambda placeholder: self.md.htmlStash.rawHtmlBlocks[int(placeholder[1])], raw,
+        ).strip()
+        target, _, alias = raw_target.partition("|")
+        target_core, _, heading = target.partition("#")
+
+        def code_target_text(placeholder):
+            value = inline_stash.get(placeholder[1])
+            if isinstance(value, Element) and value.tag == "code":
+                return unescape(value.text or "")
+            return placeholder[0]
+
+        # Code in the target contributes its text to lookup. The display
+        # keeps the Markdown node so the same text can still render as code.
+        core = INLINE_PLACEHOLDER_RE.sub(code_target_text, target_core)
+        core = _MARKDOWN_ESCAPE.sub(lambda marker: chr(int(marker[1])), core).strip()
+        if self.raw_targets is not None and core:
+            self.raw_targets.append(core)
+        if self.alias_index is None:
+            return AtomicString(match.group(0)), match.start(), match.end()
+        slug = resolve_link_target(core, self.alias_index)
+        if slug:
+            campaign_path = quote(self.campaign_slug, safe="")
+            node = Element("a", href=f"/campaigns/{campaign_path}/pages/{quote(slug, safe='/')}")
+            if self.resolved_links is not None:
+                self.resolved_links.append(slug)
+        else:
+            node = Element("span", {"class": "broken-link"})
+        node.text = escape(alias.strip() or heading.strip() or target_core.strip(), quote=False)
+        return node, match.start(), match.end()
+
+
+class _WikiRawHtmlProcessor(HtmlInlineProcessor):
+    def handleMatch(self, match, data):
+        name = (match["tag"] or "").lower()
+        if name not in _PROTECTED_HTML_ELEMENTS or match["closing"] or match["self_closing"]:
+            return super().handleMatch(match, data)
+
+        # Walk complete tokens so a child tag's quoted attributes and comments
+        # cannot close the protected element. Preserve nested code as one span.
+        depth = 1
+        end = len(data)
+        for token in self.getCompiledRegExp().finditer(data, match.end()):
+            if (token["tag"] or "").lower() != name or token["self_closing"]:
+                continue
+            depth += -1 if token["closing"] else 1
+            if depth == 0:
+                end = token.end()
+                break
+        raw = self.backslash_unescape(self.unescape(data[match.start():end]))
+        return self.md.htmlStash.store(raw), match.start(), end
+
+
+class _ObsidianLinks(Extension):
+    def __init__(self, campaign_slug, alias_index, raw_targets, resolved_links):
+        super().__init__()
+        self.processor = _ObsidianLinkProcessor(campaign_slug, alias_index, raw_targets, resolved_links)
+
+    def extendMarkdown(self, md):
+        # Markdown has already recognized code, escapes, ordinary links and
+        # images. Stash complete raw HTML tokens before scanning for links.
+        # Autolinks run later so URLs inside wikilink labels stay literal.
+        self.processor.md = md
+        md.inlinePatterns.register(
+            _WikiRawHtmlProcessor(_RAW_INLINE_HTML, md),
+            "raw-html-before-wikilinks", 123,
+        )
+        md.inlinePatterns.register(self.processor, "obsidian-link", 121)
+
+
+class _WikiTableProcessor(TableProcessor):
+    def _split(self, row):
+        # Hide wikilink pipes from table splitting without changing any cell
+        # text. Markdown's normal inline parser owns the eventual link.
+        masked = _WIKILINK_TABLE_PATTERN.sub(lambda match: match[0].replace("|", " "), row)
+        cells = super()._split(masked)
+        if masked == row:
+            return cells
+        start = 0
+        original_cells = []
+        for cell in cells:
+            end = start + len(cell)
+            original_cells.append(row[start:end])
+            start = end + 1
+        return original_cells
+
+
+class _WikiTables(TableExtension):
+    def extendMarkdown(self, md):
+        super().extendMarkdown(md)
+        md.parser.blockprocessors.register(_WikiTableProcessor(md.parser, self.getConfigs()), "table", 75)
+
+
+def wiki_markdown_renderer(campaign_slug, alias_index, *, raw_targets=None, resolved_links=None):
+    return markdown.Markdown(extensions=[
+        *WIKI_MARKDOWN_EXTENSIONS,
+        _WikiTables(),
+        _ObsidianLinks(campaign_slug, alias_index, raw_targets, resolved_links),
+    ])
+
+
+def _classify_obsidian_targets(markdown_text):
+    targets: list[str] = []
+    wiki_markdown_renderer("", None, raw_targets=targets).convert(markdown_text)
+    return tuple(targets)
+
+
+_small_obsidian_targets = lru_cache(maxsize=256)(_classify_obsidian_targets)
+
+
+def extract_obsidian_targets(markdown_text: str) -> list[str]:
+    if "[[" not in markdown_text:
+        return []
+    classify = _small_obsidian_targets if len(markdown_text) <= 32_768 else _classify_obsidian_targets
+    return list(classify(markdown_text))
+
+
+def normalize_campaign_markdown_hrefs(html: str, campaign_slug: str, *, prefer_flask: bool = False) -> str:
+    """Apply retained link aliases to anchor destinations in sanitized HTML."""
+    campaign_path = f"/campaigns/{quote(campaign_slug, safe='')}/"
+
+    def rewrite(match):
+        href = match[2]
+        if href.startswith("/campaigns/{campaign_slug}/"):
+            href = campaign_path + href.removeprefix("/campaigns/{campaign_slug}/")
+        elif prefer_flask and href.startswith("/app-next/campaigns/{campaign_slug}/"):
+            href = campaign_path + href.removeprefix("/app-next/campaigns/{campaign_slug}/")
+        elif prefer_flask and href.startswith(("/app-next" + campaign_path + "pages/",
+                                                "/app-next" + campaign_path + "sections/")):
+            href = href.removeprefix("/app-next")
+        return match[1] + href + match[3]
+
+    return _ANCHOR_HREF_PATTERN.sub(rewrite, html)
 
 
 @dataclass(slots=True)
@@ -167,7 +343,7 @@ class Repository:
                     source = current(campaign_slug, "page", row["page_ref"])
                     if source is None or cached.committed_revision != source["revision"]:
                         continue
-                    if not row["published"] or row["reveal_after_session"] > int(settings["current_session"]):
+                    if not row["published"] or row["reveal_after_session"] > int(settings.get("current_session", 0)):
                         continue
                     if cached.is_deprecated_wiki_overview:
                         continue
@@ -313,23 +489,8 @@ def build_page_from_content(
         reveal_after_session=int(metadata.get("reveal_after_session", 0) or 0),
         source_ref=metadata.get("source_ref", "").strip(),
         redirect_from=[str(value).strip() for value in redirect_from if str(value).strip()],
-        raw_link_targets=list(raw_link_targets or extract_obsidian_targets(body_markdown)),
+        raw_link_targets=list(extract_obsidian_targets(body_markdown) if raw_link_targets is None else raw_link_targets),
         content_loaded=content_loaded,
-    )
-
-
-def load_page(file_path: Path, content_root: Path) -> Page:
-    raw_text = file_path.read_text(encoding="utf-8")
-    metadata, body = parse_frontmatter(raw_text)
-
-    rel_path = file_path.relative_to(content_root).with_suffix("")
-    return build_page_from_content(
-        source_path=str(file_path),
-        default_slug=slugify(rel_path.as_posix()),
-        metadata=metadata,
-        body_markdown=body,
-        raw_link_targets=extract_obsidian_targets(body),
-        content_loaded=False,
     )
 
 
@@ -348,17 +509,17 @@ def build_alias_index(campaign: Campaign) -> WikiLinkIndex:
     )
 
 
-def resolve_link_target(raw_target: str, alias_index: WikiLinkIndex) -> str | None:
-    target_core = raw_target.split("|", 1)[0].split("#", 1)[0].strip()
+def resolve_link_target(target_core: str, alias_index: WikiLinkIndex) -> str | None:
+    """Resolve a parsed target, including any escaped delimiters in its name."""
     if target_core in alias_index.canonical_routes:
         return target_core
     return alias_index.unique_targets.get(normalize_lookup(target_core))
 
 
-def resolve_link_targets(raw_targets: list[str], alias_index: WikiLinkIndex) -> list[str]:
+def resolve_link_targets(targets: list[str], alias_index: WikiLinkIndex) -> list[str]:
     resolved_links: list[str] = []
-    for raw_target in raw_targets:
-        page_slug = resolve_link_target(raw_target, alias_index)
+    for target in targets:
+        page_slug = resolve_link_target(target, alias_index)
         if page_slug:
             resolved_links.append(page_slug)
     return resolved_links
@@ -425,7 +586,7 @@ def load_page_content(campaign: Campaign, page: Page, page_store: Any) -> str:
         if (record is None or page.committed_revision != record.page.committed_revision
                 or page.committed_config_revision != settings[0]["revision"]
                 or record.page.route_slug != page.route_slug or not record.page.published
-                or record.page.reveal_after_session > int(settings[1]["current_session"])
+                or record.page.reveal_after_session > int(settings[1].get("current_session", 0))
                 or page.is_deprecated_wiki_overview):
             raise SourceReadConflict("Page changed or is not visible in this source view.")
         return record.body_markdown
@@ -444,7 +605,7 @@ def load_page_content(campaign: Campaign, page: Page, page_store: Any) -> str:
                     page.committed_config_revision != settings_source["revision"] or
                     row["route_slug"] != page.route_slug or
                     not row["published"] or
-                    row["reveal_after_session"] > int(settings["current_session"]) or
+                    row["reveal_after_session"] > int(settings.get("current_session", 0)) or
                     page.is_deprecated_wiki_overview):
                 raise CommittedSourceConflict("Page changed or is not visible.")
             return str(row["body_markdown"] or "")
@@ -467,31 +628,16 @@ def render_page_content(campaign: Campaign, page: Page, page_store: Any) -> str:
         return page.body_html
 
     body = load_page_content(campaign, page, page_store)
-    renderer = markdown.Markdown(extensions=["fenced_code", "tables", "sane_lists"])
     resolved_links: list[str] = []
-    linked_markdown = render_obsidian_links(body, campaign.alias_index, resolved_links)
-    page.body_html = sanitize_rich_html(renderer.convert(linked_markdown))
+    page.body_html = render_campaign_page_markdown(campaign, body, resolved_links=resolved_links)
     page.resolved_links = resolved_links
     page.html_loaded = True
     return page.body_html
 
 
-def render_obsidian_links(
-    markdown_text: str, alias_index: WikiLinkIndex, resolved_links: list[str]
+def render_campaign_page_markdown(
+    campaign: Campaign, body: str, *, resolved_links: list[str] | None = None,
 ) -> str:
-    def replace(match: re.Match[str]) -> str:
-        raw_target = match.group(1).strip()
-        target_part, _, label_part = raw_target.partition("|")
-        target_core, _, heading = target_part.partition("#")
-        label = label_part.strip() or heading.strip() or target_core.strip()
-        page_slug = resolve_link_target(raw_target, alias_index)
-        safe_label = escape(label)
-
-        if not page_slug:
-            return f"<span class=\"broken-link\">{safe_label}</span>"
-
-        resolved_links.append(page_slug)
-        safe_label = safe_label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
-        return f'[{safe_label}](/campaigns/{{campaign_slug}}/pages/{quote(page_slug, safe="/")})'
-
-    return OBSIDIAN_LINK_PATTERN.sub(replace, markdown_text)
+    """Render already selected page Markdown with normal campaign link and HTML rules."""
+    renderer = wiki_markdown_renderer(campaign.slug, campaign.alias_index, resolved_links=resolved_links)
+    return normalize_campaign_markdown_hrefs(sanitize_rich_html(renderer.convert(body)), campaign.slug)

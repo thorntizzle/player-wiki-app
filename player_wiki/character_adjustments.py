@@ -30,6 +30,7 @@ ABILITY_SCORE_ALIASES = {
 }
 RECOVERABLE_PENALTY_KIND_MAX_HP = "max_hp"
 RECOVERABLE_PENALTY_KIND_ABILITY_SCORE = "ability_score"
+RECOVERABLE_HP_APPLICATION_EFFECTIVE = "effective"
 
 
 def normalize_manual_stat_adjustments(payload: Any) -> dict[str, int]:
@@ -65,6 +66,8 @@ def normalize_recoverable_penalties(payload: Any) -> list[dict[str, Any]]:
             "notes": str(raw_entry.get("notes") or "").strip(),
         }
         if kind == RECOVERABLE_PENALTY_KIND_MAX_HP:
+            if raw_entry.get("application") == RECOVERABLE_HP_APPLICATION_EFFECTIVE:
+                entry["application"] = RECOVERABLE_HP_APPLICATION_EFFECTIVE
             penalties.append(entry)
             continue
         if kind != RECOVERABLE_PENALTY_KIND_ABILITY_SCORE:
@@ -92,14 +95,10 @@ def apply_manual_stat_adjustments(stats: dict[str, Any], adjustments: Any) -> di
 def apply_recoverable_stat_penalties(
     stats: dict[str, Any],
     penalties: Any,
-    *,
-    adjust_ability_scores: bool = True,
 ) -> dict[str, Any]:
     return _apply_recoverable_stat_penalties(
         stats,
         normalize_recoverable_penalties(penalties),
-        include_metadata=True,
-        adjust_ability_scores=adjust_ability_scores,
     )
 
 
@@ -127,9 +126,8 @@ def strip_recoverable_stat_penalties(
         _apply_recoverable_stat_penalties(
             base_stats,
             penalties,
-            include_metadata=False,
             reverse=True,
-            adjust_ability_scores=restore_ability_scores,
+            restore_ability_scores=restore_ability_scores,
         ),
         penalties,
     )
@@ -206,38 +204,37 @@ def _apply_recoverable_stat_penalties(
     stats: dict[str, Any],
     penalties: list[dict[str, Any]],
     *,
-    include_metadata: bool,
     reverse: bool = False,
-    adjust_ability_scores: bool,
+    restore_ability_scores: bool = False,
 ) -> dict[str, Any]:
     adjusted = deepcopy(stats or {})
     if not penalties:
-        if include_metadata:
+        if not reverse:
             adjusted.pop("recoverable_penalties", None)
         return adjusted
 
-    max_hp_delta = _recoverable_max_hp_penalty_total(penalties)
+    # Older rows already changed the saved number. Effective-only rows live
+    # alongside the authorized number without participating in its inverse.
+    max_hp_delta = sum(entry["amount"] for entry in penalties
+                       if entry["kind"] == RECOVERABLE_PENALTY_KIND_MAX_HP
+                       and entry.get("application") != RECOVERABLE_HP_APPLICATION_EFFECTIVE)
     if max_hp_delta:
         direction = 1 if reverse else -1
         adjusted["max_hp"] = max(int(adjusted.get("max_hp") or 0) + (direction * max_hp_delta), 0)
-    if adjust_ability_scores:
+    if reverse and restore_ability_scores:
         from .character_ability_inputs import effective_scores, input_records, write_inputs
 
         records = input_records(adjusted)
         current_scores = effective_scores(adjusted)
-        old_totals = _recoverable_ability_score_penalty_totals(adjusted.get("recoverable_penalties"))
         totals = _recoverable_ability_score_penalty_totals(penalties)
-        # Direct application knows the pre-penalty input. Record it before a
-        # clamp can destroy information; subsequent calls use that same input.
         for key, total in totals.items():
-            if total and key not in records and not old_totals[key] and not reverse:
-                records[key] = {"stage": "pre_penalty", "score": current_scores[key], "pre_penalty": current_scores[key], "layers": {"bonus": 0, "minimum": 0}, "provenance": "direct_penalty_application"}
-            elif total and key not in records and reverse and current_scores[key] == 0:
-                records[key] = {"stage": "unresolved", "effective": 0, "penalty": total, "provenance": "legacy_lossy_output"}
-        adjusted["ability_scores"] = _apply_recoverable_ability_score_payloads(
-            adjusted.get("ability_scores"),
-            penalties,
-            reverse=reverse,
+            if total and key not in records and current_scores[key] == 0:
+                records[key] = {
+                    "stage": "unresolved", "effective": 0, "penalty": total,
+                    "provenance": "legacy_lossy_output",
+                }
+        adjusted["ability_scores"] = _restore_recoverable_ability_score_payloads(
+            adjusted.get("ability_scores"), penalties,
         )
         for key, row in records.items():
             if not totals.get(key):
@@ -246,8 +243,6 @@ def _apply_recoverable_stat_penalties(
                 target = current_scores[key]
             elif "pre_penalty" in row:
                 target = int(row["pre_penalty"])
-                if not reverse:
-                    target = max(target - totals[key], 0)
             else:
                 continue
             payloads = adjusted["ability_scores"]
@@ -260,17 +255,20 @@ def _apply_recoverable_stat_penalties(
                     payloads[payload_key] = target
         if records:
             write_inputs(adjusted, records)
-    if include_metadata:
+    if not reverse:
         adjusted["recoverable_penalties"] = [dict(entry) for entry in penalties]
     return adjusted
 
 
-def _recoverable_max_hp_penalty_total(penalties: Any) -> int:
-    return sum(
-        int(entry.get("amount") or 0)
-        for entry in normalize_recoverable_penalties(penalties)
-        if str(entry.get("kind") or "").strip() == RECOVERABLE_PENALTY_KIND_MAX_HP
-    )
+def effective_recoverable_max_hp(stats: dict[str, Any], maximum: int) -> int:
+    """Apply new definition-owned HP penalties to a qualified maximum."""
+    penalties = stats.get("recoverable_penalties")
+    if not isinstance(penalties, (list, tuple)) or not penalties:
+        return maximum
+    reduction = sum(entry["amount"] for entry in normalize_recoverable_penalties(penalties)
+                    if entry["kind"] == RECOVERABLE_PENALTY_KIND_MAX_HP
+                    and entry.get("application") == RECOVERABLE_HP_APPLICATION_EFFECTIVE)
+    return max(0, maximum - reduction) if reduction else maximum
 
 
 def _recoverable_ability_score_penalty_totals(penalties: Any) -> dict[str, int]:
@@ -285,12 +283,7 @@ def _recoverable_ability_score_penalty_totals(penalties: Any) -> dict[str, int]:
     return totals
 
 
-def _apply_recoverable_ability_score_payloads(
-    payload: Any,
-    penalties: Any,
-    *,
-    reverse: bool,
-) -> dict[str, Any]:
+def _restore_recoverable_ability_score_payloads(payload: Any, penalties: Any) -> dict[str, Any]:
     adjusted = deepcopy(payload or {})
     totals = _recoverable_ability_score_penalty_totals(penalties)
     if not totals:
@@ -302,15 +295,14 @@ def _apply_recoverable_ability_score_payloads(
         amount = int(totals.get(ability_key) or 0)
         if not amount:
             continue
-        delta = amount if reverse else -amount
         if isinstance(value, dict):
-            adjusted[key] = _adjust_ability_score_payload(value, delta)
+            adjusted[key] = _adjust_ability_score_payload(value, amount)
             continue
         try:
             score = int(value or 0)
         except (TypeError, ValueError):
             continue
-        adjusted[key] = max(score + delta, 0)
+        adjusted[key] = max(score + amount, 0)
     return adjusted
 
 

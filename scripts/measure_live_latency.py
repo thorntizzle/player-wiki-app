@@ -8,17 +8,17 @@ import math
 import os
 from pathlib import Path
 import statistics
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlencode, urljoin
 
 
 DEFAULT_SAMPLE_COUNTS = {
-    "local": {"warmup": 1, "cold": 8, "steady": 12, "cold_apply": 6, "preview": 12},
-    "fly": {"warmup": 1, "cold": 4, "steady": 6, "cold_apply": 3, "preview": 6},
+    "local": {"warmup": 1, "cold": 8, "steady": 12, "cold_apply": 6},
+    "fly": {"warmup": 1, "cold": 4, "steady": 6, "cold_apply": 3},
 }
 
 LEGACY_REQUESTS_PER_MINUTE = {
-    "combat": 60.0,
     "combat_dm_status": 60.0,
     "combat_dm_controls": 60.0,
     "combat_character": 60.0,
@@ -48,11 +48,11 @@ SURFACE_SPECS = (
         actor="player",
     ),
     SurfaceSpec(
-        name="combat",
-        page_path_template="/campaigns/{campaign}/combat",
-        root_selector="[data-combat-live-root]",
-        metric_view="combat",
-        kind="live",
+        name="play_combat",
+        page_path_template="/campaigns/{campaign}/play?view=combat",
+        root_selector='[data-session-shell-pane="combat"][data-play-combat-url]',
+        metric_view="play-combat",
+        kind="play_combat",
         actor="player",
     ),
     SurfaceSpec(
@@ -154,7 +154,7 @@ def summarize_numeric(values: list[float]) -> dict[str, float | None]:
 
 def summarize_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
     request_ms = [float(sample.get("requestMs", 0.0) or 0.0) for sample in samples]
-    apply_ms = [float(sample.get("applyMs", 0.0) or 0.0) for sample in samples]
+    apply_ms = [float(sample["applyMs"]) for sample in samples if sample.get("applyMs") is not None]
     payload_bytes = [float(sample.get("payloadBytes", 0.0) or 0.0) for sample in samples]
     query_count = [float(sample.get("queryCount", 0.0) or 0.0) for sample in samples]
     query_time_ms = [float(sample.get("queryTimeMs", 0.0) or 0.0) for sample in samples]
@@ -194,7 +194,6 @@ def build_checklist_evaluation(surface_reports: dict[str, dict[str, Any]]) -> di
     tracked_surfaces = (
         "session",
         "session_dm",
-        "combat",
         "combat_dm_status",
         "combat_dm_controls",
         "combat_character",
@@ -284,6 +283,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "Changed %",
             "p50 Request ms",
             "p95 Request ms",
+            "p95 Server ms",
+            "p95 DB Queries",
             "p50 DB ms",
             "p95 DB ms",
             "p50 Render ms",
@@ -291,6 +292,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             "p50 Apply ms",
             "p95 Apply ms",
             "p50 Payload bytes",
+            "p95 Payload bytes",
         ]
     ]
     for surface_name, surface_report in report["surfaces"].items():
@@ -304,13 +306,16 @@ def render_markdown_report(report: dict[str, Any]) -> str:
                     str(summary["changed_ratio"]),
                     str(summary["request_ms"]["p50"]),
                     str(summary["request_ms"]["p95"]),
+                    str(summary["total_ms"]["p95"]),
+                    str(summary["query_count"]["p95"]),
                     str(summary["db_ms"]["p50"]),
                     str(summary["db_ms"]["p95"]),
                     str(summary["render_ms"]["p50"]),
                     str(summary["render_ms"]["p95"]),
-                    str(summary["apply_ms"]["p50"]),
-                    str(summary["apply_ms"]["p95"]),
+                    str(summary["apply_ms"]["p50"]) if summary["apply_ms"]["p50"] is not None else "—",
+                    str(summary["apply_ms"]["p95"]) if summary["apply_ms"]["p95"] is not None else "—",
                     str(summary["payload_bytes"]["p50"]),
+                    str(summary["payload_bytes"]["p95"]),
                 ]
             )
     lines.extend([format_table(latency_rows), "", "## Pressure Projection", ""])
@@ -417,8 +422,10 @@ def normalize_sample(sample: dict[str, Any], *, scenario: str, surface_name: str
     normalized["surface"] = surface_name
     normalized["scenario"] = scenario
     normalized["serverTimingParsed"] = parse_server_timing(str(normalized.get("serverTiming", "") or ""))
-    for key in ("requestMs", "applyMs", "queryTimeMs", "requestTimeMs"):
+    for key in ("requestMs", "queryTimeMs", "requestTimeMs"):
         normalized[key] = round_metric(float(normalized.get(key, 0.0) or 0.0)) or 0.0
+    if normalized.get("applyMs") is not None:
+        normalized["applyMs"] = round_metric(float(normalized["applyMs"]))
     for key in ("payloadBytes", "queryCount", "liveRevision"):
         try:
             normalized[key] = int(float(normalized.get(key, 0) or 0))
@@ -459,16 +466,37 @@ def build_pressure_projection(surface_name: str, dataset: dict[str, str], scenar
     return result
 
 
-def write_artifacts(output_dir: Path, report: dict[str, Any]) -> tuple[Path, Path]:
+def write_report_pair(
+    output_dir: Path, *, prefix: str, json_text: str, markdown_text: str, directory_mode: int = 0o777
+) -> tuple[Path, Path]:
+    """Publish the two reports together under a unique run directory."""
+    if prefix not in {"local", "fly", "play-combat"}:
+        raise ValueError(f"Unsupported timing report prefix: {prefix!r}")
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = output_dir / f"{report['mode']}-{timestamp}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    json_path = run_dir / "samples.json"
-    markdown_path = run_dir / "summary.md"
-    json_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
-    markdown_path.write_text(render_markdown_report(report), encoding="utf-8")
-    return json_path, markdown_path
+    while True:
+        with TemporaryDirectory(prefix=f".{prefix}-{timestamp}-", dir=output_dir) as temporary:
+            reservation = Path(temporary)
+            run_dir = output_dir / reservation.name[1:]
+            # Keep the reservation until publication and cleanup have both
+            # finished. A later allocator must not reuse a published name.
+            if os.path.lexists(run_dir):
+                continue
+            staged_pair = reservation / "report"
+            staged_pair.mkdir(mode=directory_mode)
+            (staged_pair / "samples.json").write_text(json_text, encoding="utf-8")
+            (staged_pair / "summary.md").write_text(markdown_text, encoding="utf-8")
+            staged_pair.rename(run_dir)
+            return run_dir / "samples.json", run_dir / "summary.md"
+
+
+def write_artifacts(output_dir: Path, report: dict[str, Any]) -> tuple[Path, Path]:
+    return write_report_pair(
+        output_dir,
+        prefix=report["mode"],
+        json_text=json.dumps(report, indent=2, sort_keys=True),
+        markdown_text=render_markdown_report(report),
+    )
 
 
 def sign_in(page, base_url: str, email: str, password: str) -> None:
@@ -546,6 +574,59 @@ def run_surface_samples(page, metric_view: str, scenario: str, count: int, *, fo
     return samples
 
 
+def collect_play_combat_scenarios(page, selector: str, counts: dict[str, int]) -> dict[str, dict[str, Any]]:
+    page.wait_for_function("typeof window.__playerWikiPlayCombat?.activate === 'function'")
+    # Isolate the diagnostic requests from the scheduled browser polls.
+    page.evaluate("window.__playerWikiPlayCombat.activate(false)")
+    scenarios = {}
+    for scenario in ("cold", "steady"):
+        samples = []
+        for _ in range(counts[scenario]):
+            sample = page.locator(selector).evaluate(
+                """async (pane, conditional) => {
+                    const headers = {"X-Requested-With": "XMLHttpRequest"};
+                    if (conditional) {
+                      const board = pane.querySelector("[data-play-combat-reference]");
+                      if (!board?.dataset.liveRevision || !board.dataset.liveViewToken) {
+                        throw new Error("Missing revision or token on the Play Combat board.");
+                      }
+                      headers["X-Live-Revision"] = board.dataset.liveRevision;
+                      headers["X-Live-View-Token"] = board.dataset.liveViewToken;
+                    }
+                    const started = performance.now();
+                    const response = await fetch(pane.dataset.playCombatUrl, {
+                      headers, cache: "no-store", credentials: "same-origin",
+                      signal: AbortSignal.timeout(10000),
+                    });
+                    if (!response.ok || response.redirected) {
+                      throw new Error("Play Combat poll returned HTTP " + response.status);
+                    }
+                    const payload = await response.json();
+                    const metric = (name) => response.headers.get(name);
+                    if (metric("X-Live-View") !== "play-combat"
+                      || metric("X-Live-Request-Time-Ms") === null || metric("X-Live-Query-Count") === null) {
+                      throw new Error("Enable live diagnostics on a server with Play Combat timing support.");
+                    }
+                    if (typeof payload.changed !== "boolean" || (!conditional && !payload.changed)) {
+                      throw new Error("Unexpected Play Combat poll shape.");
+                    }
+                    return {
+                      requestMs: performance.now() - started,
+                      serverTiming: metric("Server-Timing"), changed: payload.changed,
+                      liveRevision: payload.live_revision,
+                      payloadBytes: metric("X-Live-Payload-Bytes"),
+                      queryCount: metric("X-Live-Query-Count"),
+                      queryTimeMs: metric("X-Live-Query-Time-Ms"),
+                      requestTimeMs: metric("X-Live-Request-Time-Ms"),
+                    };
+                }""",
+                scenario == "steady",
+            )
+            samples.append(normalize_sample(sample, scenario=scenario, surface_name="play_combat"))
+        scenarios[scenario] = {"samples": samples, "summary": summarize_samples(samples)}
+    return scenarios
+
+
 def collect_surface_report(
     page,
     base_url: str,
@@ -565,23 +646,15 @@ def collect_surface_report(
         return None
 
     dataset = collect_dataset(page, spec.root_selector)
-    if dataset.get("liveDiagnosticsEnabled") != "1":
-        raise RuntimeError(
-            f"Live diagnostics are disabled on {page_path}. Enable PLAYER_WIKI_LIVE_DIAGNOSTICS=1 on the target app first."
-        )
-    wait_for_sampler(page, spec.metric_view)
-
-    scenarios: dict[str, dict[str, Any]] = {}
-    if spec.kind == "builder":
-        preview_samples = [
-            normalize_sample(sample, scenario="preview", surface_name=spec.name)
-            for sample in run_surface_samples(page, spec.metric_view, "preview", sample_counts["preview"])
-        ]
-        scenarios["preview"] = {
-            "samples": preview_samples,
-            "summary": summarize_samples(preview_samples),
-        }
+    if spec.kind == "play_combat":
+        scenarios = collect_play_combat_scenarios(page, spec.root_selector, sample_counts)
     else:
+        if dataset.get("liveDiagnosticsEnabled") != "1":
+            raise RuntimeError(
+                f"Live diagnostics are disabled on {page_path}. Enable PLAYER_WIKI_LIVE_DIAGNOSTICS=1 on the target app first."
+            )
+        wait_for_sampler(page, spec.metric_view)
+        scenarios = {}
         if sample_counts["warmup"] > 0:
             run_surface_samples(page, spec.metric_view, "steady", sample_counts["warmup"])
         for scenario_name, force_apply in (("cold", False), ("steady", False), ("cold_apply", True)):
@@ -626,7 +699,10 @@ def collect_measurements(
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
-        raise RuntimeError("Playwright is not installed. Run `pip install -r requirements-dev.txt` first.") from exc
+        raise RuntimeError(
+            "Install Playwright through the CPW development lock. "
+            "Run the configured CPW Python with `-m pip install --require-hashes -r requirements-dev.lock`."
+        ) from exc
 
     sample_counts = DEFAULT_SAMPLE_COUNTS[mode]
     notes: list[str] = []

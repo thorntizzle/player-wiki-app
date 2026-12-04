@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from flask import Blueprint, current_app, jsonify, request, url_for
 
+from .system_policy import XIANXIA_MECHANICS_PAUSED_MESSAGE, character_mechanics_paused
 from .character_path_safety import CharacterPathSafetyError
 from .system_policy import CHARACTER_ROUTE_LANE_XIANXIA
 
@@ -44,7 +45,9 @@ def register_character_xianxia_manual_import_api_routes(
             getattr(campaign, "system", "")
         ) != CHARACTER_ROUTE_LANE_XIANXIA:
             return dependencies.json_error(
-                "Manual Xianxia character import is only available for Xianxia campaigns.",
+                XIANXIA_MECHANICS_PAUSED_MESSAGE
+                if character_mechanics_paused(campaign.system)
+                else "Manual Xianxia character import is only available for Xianxia campaigns.",
                 400,
                 code="unsupported_campaign_system",
             )
@@ -78,7 +81,9 @@ def register_character_xianxia_manual_import_api_routes(
             getattr(campaign, "system", "")
         ) != CHARACTER_ROUTE_LANE_XIANXIA:
             return dependencies.json_error(
-                "Manual Xianxia character import is only available for Xianxia campaigns.",
+                XIANXIA_MECHANICS_PAUSED_MESSAGE
+                if character_mechanics_paused(campaign.system)
+                else "Manual Xianxia character import is only available for Xianxia campaigns.",
                 400,
                 code="unsupported_campaign_system",
             )

@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict
-from datetime import datetime
 from hashlib import sha256
 import hmac
 import json
@@ -11,6 +10,8 @@ from time import perf_counter
 
 from flask import abort, current_app, g, jsonify, request, url_for
 
+from . import campaign_combat_service as _combat_service_module
+from . import combat_models as _combat_models_module
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth import (
     can_access_campaign_scope, can_access_own_character, can_manage_campaign_combat,
@@ -64,13 +65,17 @@ def _recipes(kind, *names):
 
 
 _SERVICE = _recipes(CampaignCombatService,
-    "sync_player_character_snapshots", "_build_player_character_snapshot",
+    "_build_player_character_snapshot", "_current_turn_order", "_refresh_combatant_turn_resources",
     "get_tracker", "list_combatants", "get_live_revision", "advance_turn",
     "list_conditions_by_combatant", "list_resource_counters_by_combatant", "list_resource_notes_by_combatant")
 _STORE = _recipes(CampaignCombatStore,
     "get_tracker", "list_combatants", "_map_tracker", "_map_combatant",
     "list_conditions", "_map_condition", "list_resource_counters", "list_resource_notes",
     "_map_resource_counter", "_map_resource_note")
+_TURN_PROJECTION = (
+    (_combat_service_module, _recipes(_combat_service_module, "project_player_combatant", "build_character_combat_snapshot")),
+    (_combat_models_module, _recipes(_combat_models_module, "combat_turn_order_key")),
+)
 
 
 def _stock(receiver, kind, recipes):
@@ -84,6 +89,8 @@ def _native(service):
     e = current_app.extensions
     return (_stock(service, CampaignCombatService, _SERVICE)
             and _stock(service.store, CampaignCombatStore, _STORE)
+            and all(_function_recipe_matches(recipe, vars(module).get(name))
+                    for module, recipes in _TURN_PROJECTION for name, recipe in recipes)
             and service is e["campaign_combat_service"]
             and service.store is e["campaign_combat_store"]
             and service.character_repository is e["character_repository"]
@@ -162,7 +169,7 @@ def _order_token(campaign_slug, tracker, combatants, order):
         if row.is_player_character:
             fact = order[row.character_slug]
             if row.display_name != fact.name or row.dexterity_modifier != fact.dexterity_modifier:
-                raise _Unavailable("order-drift")
+                raise _Compatibility("order-drift")
     principal = get_current_user()
     browser_session = get_current_session_record()
     key = current_app.secret_key
@@ -210,7 +217,7 @@ def _poll(connection, campaign_slug, deps, service, requested_id, detail_header,
     if tracker is None:
         if combatants:
             raise _Unavailable("tracker-missing")
-        tracker = CampaignCombatTrackerRecord(campaign_slug, 1, None, 0, datetime.min, None)
+        tracker = CampaignCombatTrackerRecord.empty(campaign_slug)
     selected = next((row for row in combatants if row.id == requested_id), None)
     if selected is None and combatants:
         selected = next((row for row in combatants if row.id == tracker.current_combatant_id), combatants[0])
@@ -230,7 +237,7 @@ def _poll(connection, campaign_slug, deps, service, requested_id, detail_header,
             raise _Unavailable("movement")
         speed = parse_combat_movement_total(quick.speed)
         if selected.movement_total != speed or selected.movement_remaining > speed:
-            raise _Unavailable("movement-drift")
+            raise _Compatibility("movement-drift")
     order_token = _order_token(campaign_slug, tracker, combatants, order)
     selected_id = selected.id if selected else None
     can_link = selected_slug is not None and (
@@ -294,7 +301,7 @@ def _poll(connection, campaign_slug, deps, service, requested_id, detail_header,
     )
     payload = deps.build_campaign_combat_dm_live_state(
         campaign_slug, selected_combatant_id=selected_id, combat_dm_view="status", live_revision=revision,
-        live_view_token=state_token, sync_player_character_snapshots=False, context=context,
+        live_view_token=state_token, context=context,
         include_selected_detail=not should_skip_selected_combatant_detail_render(
             requested_detail_state_token=detail_header, selected_detail_state_token=detail_token,
         ),

@@ -255,7 +255,7 @@ def attach_character_read_diagnostics(
     response.headers["X-Character-Read-Query-Time-Ms"] = f"{query_time_ms:.2f}"
     response.headers["X-Character-Read-Response-Bytes"] = str(response_bytes)
     for component, duration_ms in values.items():
-        header_component = component.title().replace("-", "-")
+        header_component = component.title()
         response.headers[f"X-Character-Read-{header_component}-Ms"] = f"{duration_ms:.2f}"
     for component in CHARACTER_READ_COMPONENTS:
         header_component = component.title()

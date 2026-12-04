@@ -12,6 +12,7 @@ from typing import Any
 import markdown
 from flask import g, has_app_context, has_request_context
 
+from .character_adjustments import effective_recoverable_max_hp
 from .character_builder import (
     SKILL_ABILITY_KEYS,
     DAMAGE_TYPE_LABELS,
@@ -20,8 +21,13 @@ from .character_builder import (
     _load_phb_armor_profiles,
     _load_phb_weapon_profiles,
     _spell_access_badge_label,
-    _spellcasting_mode_for_class,
 )
+from .character_builder_foundation import (
+    _load_phb_class_progression,
+    _spellcasting_mode_for_class,
+    _spellcasting_mode_from_progression,
+)
+from . import character_numeric_presentation as _numeric_presentation
 from .character_feature_values import is_current_family_member
 from .character_feature_capacities import assignment_kind
 from .character_mechanics_projection import (
@@ -32,6 +38,7 @@ from .character_mechanics_projection import (
     normalize_feature_name,
     normalize_page_ref_slug,
     present_arcane_armor_state,
+    present_xianxia_rule_references,
     project_spell_action_state,
     resolve_projected_item_metadata,
 )
@@ -40,20 +47,23 @@ from .character_page_companion import blocks_page_companion_heuristics
 from .character_hit_dice import hit_dice_summary_from_state
 from .character_profile import (
     profile_class_level_text,
+    profile_class_row_by_id,
     profile_primary_class_ref,
     profile_primary_subclass_name,
     profile_primary_subclass_ref,
 )
+from .character_spell_grants import GrantContractError, _exact_entry as _exact_spellcasting_entry
 from .character_spell_slots import normalize_spell_slot_lane_id, spell_slot_lanes_from_spellcasting
 from .models import Campaign, WikiLinkIndex
-from .repository import build_alias_index, normalize_lookup, render_obsidian_links
+from .repository import build_alias_index, normalize_campaign_markdown_hrefs, normalize_lookup, wiki_markdown_renderer
 from .rich_text import sanitize_rich_html
-from .system_policy import is_dnd_5e_system
+from .system_policy import is_dnd_5e_system, is_xianxia_system
 from .xianxia_systems_seed import (
     XIANXIA_HOMEBREW_SOURCE_ID,
     XIANXIA_MARTIAL_ART_RANK_KEYS,
 )
 from .xianxia_character_model import (
+    _REALM_LABELS,
     XIANXIA_ATTRIBUTE_KEYS,
     XIANXIA_ATTRIBUTE_LABELS,
     XIANXIA_DAO_IMMOLATING_INSIGHT_COST,
@@ -499,6 +509,30 @@ def _presented_spell_remove_label(*, mode: str, is_cantrip: bool, is_prepared: b
     return "Remove spell"
 
 
+_XIANXIA_STOCK_CLASS_LABELS = frozenset(f"{realm} Xianxia Character" for realm in _REALM_LABELS.values())
+
+
+def _present_character_class_level_text(definition: CharacterDefinition, *, default: str = "Character") -> str:
+    profile = definition.profile
+    if is_xianxia_system(definition.system):
+        stored = profile.get("class_level_text")
+        if isinstance(stored, str) and stored.strip() and stored not in _XIANXIA_STOCK_CLASS_LABELS:
+            return stored
+        realm = definition.xianxia.get("realm")
+        if realm in _REALM_LABELS.values():
+            return f"{realm} Xianxia Character"
+    return profile_class_level_text(profile, default=default)
+
+
+def character_roster_search_text(definition: CharacterDefinition) -> str:
+    profile = definition.profile
+    parts = (
+        definition.name, _present_character_class_level_text(definition, default=""),
+        str(profile.get("species") or ""), str(profile.get("background") or ""),
+    )
+    return " ".join(part for part in parts if part).lower()
+
+
 def present_character_directory(records: list[CharacterRecord]) -> list[dict[str, str]]:
     """Identity-only directory; mechanics and diagnostics belong to the opened sheet."""
     return present_character_definition_directory([record.definition for record in records])
@@ -509,18 +543,16 @@ def present_character_definition_directory(definitions: list[CharacterDefinition
     cards = []
     for definition in definitions:
         profile = definition.profile
-        class_level_text = profile_class_level_text(profile)
+        class_level_text = _present_character_class_level_text(definition)
         species = str(profile.get("species") or "")
         background = str(profile.get("background") or "")
-        search_parts = [definition.name, profile_class_level_text(profile, default=""),
-                        species, background]
         cards.append({
             "slug": definition.character_slug,
             "name": definition.name,
             "class_level_text": class_level_text,
             "species": species,
             "background": background,
-            "search_text": " ".join(part for part in search_parts if part).lower(),
+            "search_text": character_roster_search_text(definition),
         })
     return cards
 
@@ -635,6 +667,8 @@ def _present_character_roster_card(record, *, activated, campaign=None,
                 definition.stats.get("max_hp") if definition.stats.get("max_hp") is not None else "—",
                 hp_status,
             )
+    elif is_dnd_5e_system(definition.system):
+        max_hp = effective_recoverable_max_hp(definition.stats, max_hp)
 
     resources = sorted(
         [row for row in record.state_record.state.get("resources") or []
@@ -693,18 +727,11 @@ def _present_character_roster_card(record, *, activated, campaign=None,
             ) or "--",
         }
 
-    search_parts = [
-        definition.name,
-        profile_class_level_text(profile, default=""),
-        str(profile.get("species") or ""),
-        str(profile.get("background") or ""),
-    ]
-
     return (
         {
             "slug": definition.character_slug,
             "name": definition.name,
-            "class_level_text": profile_class_level_text(profile),
+            "class_level_text": _present_character_class_level_text(definition),
             "species": str(profile.get("species") or ""),
             "background": str(profile.get("background") or ""),
             "current_hp": int(vitals.get("current_hp") or 0),
@@ -718,7 +745,7 @@ def _present_character_roster_card(record, *, activated, campaign=None,
                 "current_source_authority" if authority is not None
                 else "historical_table" if needs_authority else "saved_character"
             ),
-            "search_text": " ".join(part for part in search_parts if part).lower(),
+            "search_text": character_roster_search_text(definition),
         }
     )
 
@@ -730,6 +757,8 @@ def present_character_detail(
     include_player_notes_section: bool = True,
     systems_service: Any | None = None,
     campaign_page_records: list[Any] | None = None,
+    include_operator_systems_references: bool = False,
+    xianxia_read_section: str | None = None,
 ) -> dict[str, Any]:
     return _present_character_detail(
         campaign,
@@ -737,6 +766,8 @@ def present_character_detail(
         include_player_notes_section=include_player_notes_section,
         systems_service=systems_service,
         campaign_page_records=campaign_page_records,
+        include_operator_systems_references=include_operator_systems_references,
+        xianxia_read_section=xianxia_read_section,
     )
 
 
@@ -999,6 +1030,59 @@ def _count_projected_dnd_item_actions(
     return count
 
 
+def _display_class_spell_rows(
+    campaign: Campaign,
+    definition: CharacterDefinition,
+    spellcasting: dict[str, Any],
+    *,
+    systems_service: Any | None,
+) -> list[dict[str, Any]]:
+    rows = [dict(row) for row in spellcasting.get("class_rows") or [] if isinstance(row, dict)]
+    if not rows and not any(
+        str(dict(row or {}).get("source_row_id") or "").strip()
+        for row in spellcasting.get("source_rows") or []
+    ) and (spellcasting.get("spellcasting_class") or spellcasting.get("spells")):
+        rows.append({
+            "class_row_id": "class-row-1",
+            "class_name": str(spellcasting.get("spellcasting_class") or "").strip() or "Spellcasting",
+            "level": 0,
+            "spellcasting_ability": str(spellcasting.get("spellcasting_ability") or "").strip(),
+            "spell_save_dc": spellcasting.get("spell_save_dc"),
+            "spell_attack_bonus": spellcasting.get("spell_attack_bonus"),
+            "class_ref": profile_primary_class_ref(definition.profile),
+            "subclass_ref": profile_primary_subclass_ref(definition.profile),
+        })
+    for row in rows:
+        row.setdefault("row_kind", "class")
+        if str(row.get("spell_mode") or "").strip():
+            continue
+        saved_profile_row = profile_class_row_by_id(definition.profile, row.get("class_row_id"))
+        class_ref = saved_profile_row.get("systems_ref") or row.get("class_ref")
+        subclass_ref = saved_profile_row.get("subclass_ref") or row.get("subclass_ref")
+        class_name = str(row.get("class_name") or "").strip()
+        row["spell_mode"] = ""
+        if not class_ref and not subclass_ref:
+            # Old sheets need a classification for their saved preparation
+            # marks. This display fallback supplies no progression or grants.
+            row["spell_mode"] = _spellcasting_mode_from_progression(
+                _load_phb_class_progression().get(class_name, {}),
+            )
+        elif class_ref and systems_service is not None:
+            try:
+                selected_class = _exact_spellcasting_entry(systems_service, campaign.slug, class_ref, "class")
+                selected_subclass = (
+                    _exact_spellcasting_entry(systems_service, campaign.slug, subclass_ref)
+                    if subclass_ref else None
+                )
+            except GrantContractError:
+                continue
+            row["spell_mode"] = _spellcasting_mode_for_class(
+                selected_class.title, selected_class=selected_class,
+                selected_subclass=selected_subclass, row_level=int(row.get("level") or 0),
+            )
+    return rows
+
+
 def _count_presented_dnd_spells(
     campaign: Campaign,
     definition: Any,
@@ -1007,23 +1091,7 @@ def _count_presented_dnd_spells(
     source_authority_active: bool = False,
 ) -> int:
     spellcasting = dict(definition.spellcasting or {})
-    class_rows = [
-        dict(row or {})
-        for row in list(spellcasting.get("class_rows") or [])
-        if isinstance(row, dict)
-    ]
-    for row in class_rows:
-        if not str(row.get("spell_mode") or "").strip():
-            class_name = str(row.get("class_name") or "").strip()
-            row["spell_mode"] = (
-                _spellcasting_mode_for_class(
-                    class_name,
-                    row_level=int(row.get("level") or 0),
-                )
-                if class_name
-                else ""
-            )
-        row.setdefault("row_kind", "class")
+    class_rows = _display_class_spell_rows(campaign, definition, spellcasting, systems_service=systems_service)
     source_rows = [
         {
             "class_row_id": str(dict(row or {}).get("source_row_id") or "").strip(),
@@ -1033,21 +1101,6 @@ def _count_presented_dnd_spells(
         for row in list(spellcasting.get("source_rows") or [])
         if str(dict(row or {}).get("source_row_id") or "").strip()
     ]
-    if not class_rows and not source_rows and (
-        spellcasting.get("spellcasting_class") or spellcasting.get("spells")
-    ):
-        class_name = str(spellcasting.get("spellcasting_class") or "Spellcasting").strip()
-        class_rows = [
-            {
-                "class_row_id": "class-row-1",
-                "row_kind": "class",
-                "spell_mode": (
-                    _spellcasting_mode_for_class(class_name, row_level=0)
-                    if class_name
-                    else ""
-                ),
-            }
-        ]
     rows = class_rows + source_rows
     rows_by_id = {
         str(row.get("class_row_id") or "").strip(): row
@@ -1572,6 +1625,8 @@ def _present_character_detail(
     campaign_page_records: list[Any] | None = None,
     dnd_scope: str | None = None,
     _prepared_projection: dict[str, Any] | None = None,
+    include_operator_systems_references: bool = False,
+    xianxia_read_section: str | None = None,
 ) -> dict[str, Any]:
     scope_dependency = (
         DND_SECTION_DEPENDENCY_MANIFEST[dnd_scope]
@@ -1640,24 +1695,12 @@ def _present_character_detail(
     capacity_resource_roles = mechanics_projection.get("capacity_resource_roles", {})
     retired_tracker_ids = set(capacity_resource_roles.get("retired_tracker_ids", []))
 
-    def numeric_status(path: str, *, resource: bool = False) -> dict[str, Any]:
-        if source_authority is None:
-            return {"status": "VERIFIED", "effective": None, "raw": None, "needs_repair": False}
-        if resource:
-            kind, stable_id = path.split(":", 1)
-            row = source_authority.resource_status(kind, stable_id)
-        else:
-            row = source_authority.field_status(path)
-        if not resource and path in mechanics_projection.get("display_numeric_statuses", {}):
-            return deepcopy(mechanics_projection["display_numeric_statuses"][path])
-        status = "NEEDS ATTENTION" if row.status == "CONFLICT" else (
-            "NEEDS REPAIR" if not row.is_effective else row.status
-        )
-        effective = row.effective
-        if not resource and row.is_effective:
-            effective = mechanics_projection.get("display_numeric_values", {}).get(path, effective)
-        return {"status": status, "raw": row.raw, "effective": deepcopy(effective),
-                "needs_repair": not row.is_effective}
+    numeric_sheet = _numeric_presentation.NumericSheetStatus(
+        source_authority,
+        display_values=mechanics_projection.get("display_numeric_values", {}),
+        display_statuses=mechanics_projection.get("display_numeric_statuses", {}),
+    )
+    numeric_status = numeric_sheet.for_path
 
     def numeric_display(path: str, effective: Any, raw: Any, *, signed: bool = False) -> str:
         status = numeric_status(path)
@@ -1666,13 +1709,8 @@ def _present_character_detail(
         label = status["status"]
         return f"Raw {raw} · {label}" if raw is not None else label
 
-    numeric_statuses = {
-        row.path: numeric_status(row.path, resource=row.path.startswith(("resource:", "spell_slot:", "hit_die:", "item_charge:")))
-        for row in (*getattr(source_authority, "field_statuses", ()),
-                    *getattr(source_authority, "resource_statuses", ()))
-    }
-    from .character_numeric_presentation import historical_numeric_rows as render_numeric_history
-    historical_numeric_rows = render_numeric_history(numeric_statuses, retired_tracker_ids)
+    numeric_statuses = numeric_sheet.all_rows()
+    historical_numeric_rows = _numeric_presentation.historical_numeric_rows(numeric_statuses, retired_tracker_ids)
     profile = dict(definition.profile or {})
     is_xianxia_character = bool(mechanics_projection.get("is_xianxia_character"))
     hit_dice = (
@@ -1698,25 +1736,27 @@ def _present_character_detail(
     xianxia_effort_damage = xianxia_projection.get("effort_damage") if is_xianxia_character else None
     xianxia_check_formula = xianxia_projection.get("check_formula") if is_xianxia_character else None
     xianxia_difficulty_states = xianxia_projection.get("difficulty_states") if is_xianxia_character else None
-    xianxia_honor_interactions = xianxia_projection.get("honor_interactions") if is_xianxia_character else None
-    xianxia_skill_use_guardrails = xianxia_projection.get("skill_use_guardrails") if is_xianxia_character else None
-    xianxia_rule_text_references = (
-        list(xianxia_projection.get("rule_text_references") or [])
+    xianxia_references, xianxia_basic_actions, xianxia_basic_action_count = (
+        _present_xianxia_systems_references(
+            campaign, definition.xianxia, state, systems_service=systems_service,
+            include_operator_systems_references=include_operator_systems_references,
+            include_basic_action_details=xianxia_read_section in (None, "techniques"),
+        )
         if is_xianxia_character
-        else []
+        else ({}, [], 0)
     )
-    xianxia_active_state_reminders = (
-        list(xianxia_projection.get("active_state_reminders") or [])
-        if is_xianxia_character
-        else []
-    )
-    xianxia_stance_break = xianxia_projection.get("stance_break") if is_xianxia_character else None
+    xianxia_honor_interactions = xianxia_references.get("honor_interactions")
+    xianxia_skill_use_guardrails = xianxia_references.get("skill_use_guardrails")
+    xianxia_rule_text_references = xianxia_references.get("rule_text_references", [])
+    xianxia_active_state_reminders = xianxia_references.get("active_state_reminders", [])
+    xianxia_stance_break = xianxia_references.get("stance_break")
     xianxia_read_context = (
         present_xianxia_read_context(
             campaign,
             definition.xianxia,
             state,
             systems_service=systems_service,
+            basic_actions=xianxia_basic_actions,
             xianxia_defense=xianxia_defense,
             xianxia_actions=xianxia_actions,
             xianxia_effort_damage=xianxia_effort_damage,
@@ -1731,6 +1771,8 @@ def _present_character_detail(
         if is_xianxia_character
         else None
     )
+    if xianxia_read_context is not None and xianxia_read_section is not None:
+        xianxia_read_context["basic_action_count"] = xianxia_basic_action_count
     notes_payload = dict(state.get("notes") or {})
     resource_lookup = (
         {
@@ -1980,18 +2022,9 @@ def _present_character_detail(
     if build_spellcasting and (spellcasting_payload.get("spells") or slot_lanes or state.get("spell_slot_grants")):
         slot_pools = deepcopy(mechanics_projection["slot_contributions"])
 
-        class_spell_rows = [
-            dict(row or {})
-            for row in list(spellcasting_payload.get("class_rows") or [])
-            if isinstance(row, dict)
-        ]
-        for row in class_spell_rows:
-            if not str(row.get("spell_mode") or "").strip():
-                class_name = str(row.get("class_name") or "").strip()
-                row["spell_mode"] = _spellcasting_mode_for_class(
-                    class_name,
-                    row_level=int(row.get("level") or 0),
-                ) if class_name else ""
+        class_spell_rows = _display_class_spell_rows(
+            campaign, definition, spellcasting_payload, systems_service=systems_service,
+        )
         source_spell_rows = [
             {
                 "class_row_id": str(dict(row or {}).get("source_row_id") or "").strip(),
@@ -2010,23 +2043,6 @@ def _present_character_detail(
             for row in list(spellcasting_payload.get("source_rows") or [])
             if str(dict(row or {}).get("source_row_id") or "").strip()
         ]
-        if not class_spell_rows and not source_spell_rows and (
-            spellcasting_payload.get("spellcasting_class") or spellcasting_payload.get("spells")
-        ):
-            class_spell_rows = [
-                {
-                    "class_row_id": "class-row-1",
-                    "class_name": str(spellcasting_payload.get("spellcasting_class") or "Spellcasting").strip() or "Spellcasting",
-                    "level": 0,
-                    "spellcasting_ability": str(spellcasting_payload.get("spellcasting_ability") or "").strip(),
-                    "spell_save_dc": spellcasting_payload.get("spell_save_dc"),
-                    "spell_attack_bonus": spellcasting_payload.get("spell_attack_bonus"),
-                    "spell_mode": _spellcasting_mode_for_class(
-                        str(spellcasting_payload.get("spellcasting_class") or "").strip(),
-                        row_level=0,
-                    ) if str(spellcasting_payload.get("spellcasting_class") or "").strip() else "",
-                }
-            ]
         spell_rows = class_spell_rows + source_spell_rows
         spell_rows_by_id = {
             str(row.get("class_row_id") or "").strip(): dict(row or {})
@@ -2747,7 +2763,7 @@ def _present_character_detail(
         dict(item or {}) for item in list(mechanics_projection.get("projection_warnings") or [])
     ]
 
-    from .character_item_casting import modes_for_item
+    from .character_item_casting import external_spell_references, modes_for_item
     from .character_item_actions import presentation as noncasting_item_presentation, conditional_notes
     from .character_item_prepared import presentation as prepared_item_presentation
     from .character_item_storage import present_storage
@@ -2755,8 +2771,10 @@ def _present_character_detail(
     from .auth import can_manage_campaign_content
     inventory = []
     capability_entries = {entry["physical_id"]: entry for entry in source_authority.item_capability_entries(record.definition)} if source_authority is not None and build_inventory else {}
-    include_external_choices = (any(entry["capability"].get("storage") for entry in capability_entries.values())
-        and has_request_context() and can_manage_campaign_content(campaign.slug))
+    external_choices = ()
+    if (any(entry["capability"].get("storage") for entry in capability_entries.values())
+            and has_request_context() and can_manage_campaign_content(campaign.slug)):
+        external_choices = external_spell_references(campaign.slug, systems_service)
     from .character_equipment_activation import effective_inventory_rows
     for item in effective_inventory_rows(record.definition, state) if build_inventory else []:
         item_ref = str(item.get("catalog_ref") or item.get("id") or "").strip()
@@ -2823,7 +2841,7 @@ def _present_character_detail(
                     if capability_entry is not None and capability_entry["capability"].get("schema_version") == 2 else []),
                 "spell_storage": (present_storage(
                     state, record.definition, source_authority, capability_entry,
-                    include_external_choices=include_external_choices)
+                    external_choices=external_choices)
                     if capability_entry is not None and capability_entry["capability"].get("storage") else None),
                 "charges_label": (
                     f"{item.get('charges_current')} / {item.get('charges_max')}"
@@ -2878,9 +2896,10 @@ def _present_character_detail(
     )
     subclass_ref = profile_primary_subclass_ref(profile)
     subclass_label = profile_primary_subclass_name(profile)
+    class_level_text = _present_character_class_level_text(definition)
     header_segments = [
         {
-            "text": profile_class_level_text(profile),
+            "text": class_level_text,
             "href": class_level_href,
         }
     ]
@@ -2945,7 +2964,7 @@ def _present_character_detail(
         "personal_background_html": render_campaign_markdown(campaign, personal_background_markdown)
         if personal_background_markdown.strip()
         else "",
-        "class_level_text": profile_class_level_text(profile),
+        "class_level_text": class_level_text,
         "header_segments": [segment for segment in header_segments if str(segment.get("text") or "").strip()],
         "species": str(profile.get("species") or ""),
         "background": str(profile.get("background") or ""),
@@ -3032,6 +3051,7 @@ def present_xianxia_read_context(
     state: dict[str, Any],
     *,
     systems_service: Any | None = None,
+    basic_actions: list[dict[str, str]] | None = None,
     xianxia_defense: dict[str, Any] | None = None,
     xianxia_actions: dict[str, Any] | None = None,
     xianxia_effort_damage: dict[str, Any] | None = None,
@@ -3216,10 +3236,7 @@ def present_xianxia_read_context(
             xianxia.get("generic_techniques"),
             systems_service=systems_service,
         ),
-        "basic_actions": _present_xianxia_basic_action_links(
-            campaign.slug,
-            systems_service=systems_service,
-        ),
+        "basic_actions": list(basic_actions or []),
         "inventory": {
             "enabled": bool(dict(xianxia_state.get("inventory") or {}).get("enabled")),
             "currency": [
@@ -4320,19 +4337,91 @@ def _format_xianxia_rank_ability_resource_costs(value: Any) -> str:
     return "; ".join(parts)
 
 
+def _present_xianxia_systems_references(
+    campaign, definition, state, *, systems_service, include_operator_systems_references,
+    include_basic_action_details: bool,
+):
+    from .auth import campaign_systems_browse_access
+    from .campaign_visibility import VISIBILITY_ORDER
+    from .committed_publication import read_snapshot
+    from .systems_access import select_source_browse_entry_ids
+
+    def without_catalog():
+        return present_xianxia_rule_references(
+            campaign, definition, state, get_rule=lambda key, slug: None,
+        ), [], 0
+
+    actor_request = has_request_context()
+    if systems_service is None or not (actor_request or include_operator_systems_references):
+        return without_catalog()
+
+    campaign_slug = campaign.slug
+    # Materialize the built-in library on legacy first use before pinning the
+    # catalog and the current audience together.
+    systems_service.get_campaign_library_for_character_read(campaign_slug)
+
+    @read_snapshot
+    def present():
+        visible_to = campaign_systems_browse_access(campaign_slug)[0] if actor_request else tuple(VISIBILITY_ORDER)
+        if not visible_to:
+            return without_catalog()
+        states = {
+            state.source.source_id: state
+            for state in systems_service.list_campaign_source_states_for_character_read(campaign_slug)
+        }
+        source = states.get(XIANXIA_HOMEBREW_SOURCE_ID)
+        if source is None or not source.is_enabled or source.source.status != "active":
+            return without_catalog()
+        library_slug = source.source.library_slug
+        rule_ids, _ = select_source_browse_entry_ids(
+            campaign_slug, source, states, systems_service, visible_to, entry_type="rule",
+        )
+        action_ids, _ = select_source_browse_entry_ids(
+            campaign_slug, source, states, systems_service, visible_to, entry_type="basic_action",
+        )
+        rule_ids = set(rule_ids.get("rule", ()))
+        store = systems_service.store
+
+        def has_readable_identity(entry):
+            key = entry.entry_key.strip()
+            return (
+                bool(entry.slug and entry.slug == entry.slug.strip() and key)
+                # Retained keys with whitespace use the Character reader's
+                # normalized enablement lookup in addition to the bulk check.
+                and (key == entry.entry_key
+                     or systems_service.is_entry_enabled_for_character_read(campaign_slug, entry))
+            )
+
+        def get_rule(key, slug):
+            entry = store.get_entry(library_slug, key)
+            if entry is None:
+                entry = store.get_entry_by_slug(library_slug, slug)
+            if entry is not None and entry.id in rule_ids and has_readable_identity(entry):
+                return entry
+            return None
+
+        actions = systems_service.list_entries_for_source_state(
+            campaign_slug, source, entry_type="basic_action", entry_ids=action_ids.get("basic_action", []),
+        )
+        references = present_xianxia_rule_references(campaign, definition, state, get_rule=get_rule)
+        visible_actions = [entry for entry in actions if has_readable_identity(entry)]
+        details = (
+            _present_xianxia_basic_action_links(
+                campaign_slug, systems_service=systems_service, entries=visible_actions,
+            )
+            if include_basic_action_details else []
+        )
+        return references, details, len(visible_actions)
+
+    return present()
+
+
 def _present_xianxia_basic_action_links(
     campaign_slug: str,
     *,
-    systems_service: Any | None = None,
+    systems_service,
+    entries,
 ) -> list[dict[str, str]]:
-    if systems_service is None:
-        return []
-
-    entries = systems_service.list_entries_for_campaign_source(
-        campaign_slug,
-        XIANXIA_HOMEBREW_SOURCE_ID,
-        entry_type="basic_action",
-    )
     entries = sorted(entries, key=_xianxia_catalog_entry_sort_key)
     actions: list[dict[str, str]] = []
     for entry in entries:
@@ -5448,10 +5537,6 @@ def nest_feature_components(
         entry.pop("page_choice_display", None)
 
 
-def nest_armorer_feature_components(entries: list[dict[str, Any]]) -> None:
-    nest_feature_components(entries)
-
-
 def should_hide_empty_armorer_mode_component(
     entry: dict[str, Any],
     entries_by_name: dict[str, list[dict[str, Any]]],
@@ -5707,8 +5792,6 @@ def _render_campaign_markdown_html(
             request_cache = {}
             g._campaign_markdown_html_cache = request_cache
 
-    resolved_links: list[str] = []
-    linked_markdown = render_obsidian_links(clean_text, alias_index, resolved_links)
     renderer_key = (
         str(campaign.slug or ""),
         alias_identity,
@@ -5725,7 +5808,7 @@ def _render_campaign_markdown_html(
             renderer_cache = {}
             g._campaign_markdown_renderer_cache = renderer_cache
     if renderer is None:
-        renderer = markdown.Markdown(extensions=list(_CAMPAIGN_MARKDOWN_EXTENSIONS))
+        renderer = wiki_markdown_renderer(campaign.slug, alias_index)
         if (
             renderer_cache is not None
             and _CAMPAIGN_MARKDOWN_RENDERER_REQUEST_CACHE_MAX_ENTRIES > 0
@@ -5740,7 +5823,7 @@ def _render_campaign_markdown_html(
             renderer_cache[renderer_key] = renderer
     try:
         renderer.reset()
-        html = renderer.convert(linked_markdown)
+        html = renderer.convert(clean_text)
     except BaseException:
         if renderer_cache is not None:
             renderer_cache.pop(renderer_key, None)
@@ -5751,9 +5834,7 @@ def _render_campaign_markdown_html(
         raise
     if renderer_cache is None or renderer_key not in renderer_cache:
         _dispose_campaign_markdown_renderer(renderer)
-    rendered = sanitize_rich_html(
-        html.replace("/campaigns/{campaign_slug}/", f"/campaigns/{campaign.slug}/")
-    )
+    rendered = normalize_campaign_markdown_hrefs(sanitize_rich_html(html), campaign.slug)
     if (
         request_cache is not None
         and _CAMPAIGN_MARKDOWN_REQUEST_CACHE_MAX_ENTRIES > 0

@@ -974,6 +974,138 @@
       "view_as_policy": "campaign_safe_reads_use_effective_actor",
       "denial_mode": "api_401_or_403_or_404",
       "rationale": "The DM Content summary follows scope visibility while management-only counts and records remain permission-filtered."
+    },
+    "play_pane_browser": {
+      "authentication_policy": "optional_identity",
+      "allow": [],
+      "conditional": [
+        "anonymous",
+        "authenticated_outsider",
+        "observer",
+        "unassigned_player",
+        "assigned_player",
+        "campaign_dm",
+        "app_admin"
+      ],
+      "campaign_scope": "none",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "admitted_play_pane",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_not_found",
+      "rationale": "Play admits its selected Session, Character, Combat or NPC pane through the owning access rules. Ordinary Character entry can use an assignment and linked Combat Character entry checks the Combat target. NPCs require Combat or DM Content management and are hidden from ordinary players."
+    },
+    "character_source_manager_browser": {
+      "authentication_policy": "browser_session_required",
+      "allow": [
+        "app_admin"
+      ],
+      "conditional": [
+        "campaign_dm"
+      ],
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_session_manager_with_characters_scope",
+      "view_as_policy": "real_actor_only",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The real manager needs both Characters-scope admission and current Session management. The route requires committed source authority and a qualifying DND-5E target."
+    },
+    "campaign_scope_manager_browser": {
+      "authentication_policy": "browser_session_required",
+      "allow": [
+        "app_admin"
+      ],
+      "conditional": [
+        "campaign_dm"
+      ],
+      "campaign_scope": "campaign",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_manager",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Campaign management requires DM/admin authority and does not become player-visible through scope visibility."
+    },
+    "characters_scope_manager_browser": {
+      "authentication_policy": "browser_session_required",
+      "allow": [
+        "app_admin"
+      ],
+      "conditional": [
+        "campaign_dm"
+      ],
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_character_manager",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Stable-definition authoring and destructive character management require campaign DM/admin authority."
+    },
+    "character_session_action_browser": {
+      "authentication_policy": "browser_session_required",
+      "allow": [
+        "app_admin"
+      ],
+      "conditional": [
+        "campaign_dm",
+        "assigned_player"
+      ],
+      "campaign_scope": "characters",
+      "visibility_policy": "character_scope_with_assignment_override",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Mutable character state is limited to the assigned player, campaign DM, or app admin."
+    },
+    "character_session_action_api": {
+      "authentication_policy": "api_identity_required",
+      "allow": [
+        "app_admin"
+      ],
+      "conditional": [
+        "campaign_dm",
+        "assigned_player"
+      ],
+      "campaign_scope": "none",
+      "visibility_policy": "object_visibility",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "api_401_or_403_or_404",
+      "rationale": "Session Character edit authority protects a visible active Character. A campaign DM can qualify through effective Characters, Session, or Combat access. A player needs the exact assignment and campaign access."
+    },
+    "combat_scope_character_action_browser": {
+      "authentication_policy": "browser_session_required",
+      "allow": [
+        "app_admin"
+      ],
+      "conditional": [
+        "campaign_dm",
+        "assigned_player"
+      ],
+      "campaign_scope": "combat",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "selected_player_combatant_assignment",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Combat character mutations require the selected tracked-PC relationship plus assignment or campaign-manager authority."
+    },
+    "session_chat_state_browser": {
+      "authentication_policy": "optional_identity",
+      "allow": [
+        "app_admin"
+      ],
+      "conditional": [
+        "anonymous",
+        "authenticated_outsider",
+        "observer",
+        "unassigned_player",
+        "assigned_player",
+        "campaign_dm"
+      ],
+      "campaign_scope": "session",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "visible_session_object",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Access follows the effective Session visibility and campaign privacy floor; unrevealed or management-only objects remain hidden."
     }
   },
   "endpoints": {
@@ -1139,6 +1271,17 @@
       "owning_domain": "characters",
       "system_restriction": "dnd5e_only"
     },
+    "api.character_artificer_assignments": {
+      "profile": "character_session_action_api",
+      "owning_domain": "characters",
+      "rationale": "GET reads the assignment projection for a visible Character with Session Character edit authority. DM admission can use effective Characters, Session, or Combat access. The projection can be empty.",
+      "method_overrides": {
+        "POST": {
+          "system_restriction": "dnd5e_only",
+          "rationale": "The authenticated assigned player or manager can write a qualified assignment on a committed DND-5E target with an exact state revision. DM admission can use effective Characters, Session, or Combat access."
+        }
+      }
+    },
     "api.character_artificer_infusions_update": {
       "profile": "character_owner_or_manager_api",
       "owning_domain": "characters",
@@ -1192,6 +1335,11 @@
     "api.character_feature_state_update": {
       "profile": "character_owner_or_manager_api",
       "owning_domain": "characters"
+    },
+    "api.character_flexible_casting": {
+      "profile": "character_session_action_api",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only"
     },
     "api.character_inventory_update": {
       "profile": "character_owner_or_manager_api",
@@ -1568,6 +1716,11 @@
       "profile": "session_read_api",
       "owning_domain": "live-session"
     },
+    "api.systems_control": {
+      "profile": "systems_manage_api",
+      "owning_domain": "systems",
+      "rationale": "Systems managers can read shared source policy and the selected campaign's own custom entries. Effective View As access follows the selected actor."
+    },
     "api.systems_custom_entry_archive": {
       "profile": "systems_manage_api",
       "owning_domain": "systems"
@@ -1682,6 +1835,12 @@
       "owning_domain": "combat",
       "system_restriction": "combat_capable_system"
     },
+    "campaign_combat_character_flexible_casting": {
+      "profile": "combat_scope_character_action_browser",
+      "owning_domain": "combat",
+      "system_restriction": "dnd5e_only",
+      "rationale": "Combat access, a selected tracked PC, and assignment or management gate the DND-5E Flexible Casting action."
+    },
     "campaign_combat_character_item_action_use": {
       "profile": "combat_character_edit_browser",
       "owning_domain": "combat",
@@ -1737,17 +1896,17 @@
       "owning_domain": "combat",
       "system_restriction": "combat_capable_system"
     },
-    "campaign_combat_preset_collection": {
-      "profile": "campaign_manage_browser",
-      "owning_domain": "combat",
-      "system_restriction": "combat_capable_system",
-      "rationale": "Manager-only server-rendered encounter preset draft, review, and create workflow; only the save intent persists through the preset service."
-    },
     "campaign_combat_preset_apply": {
       "profile": "campaign_manage_browser",
       "owning_domain": "combat",
       "system_restriction": "combat_capable_system",
       "rationale": "Manager-only CSRF-protected additive encounter preset apply, bound to an authoritative server-rendered review and committed atomically with one tracker revision and audit event."
+    },
+    "campaign_combat_preset_collection": {
+      "profile": "campaign_manage_browser",
+      "owning_domain": "combat",
+      "system_restriction": "combat_capable_system",
+      "rationale": "Manager-only server-rendered encounter preset draft, review, and create workflow; only the save intent persists through the preset service."
     },
     "campaign_combat_preset_delete": {
       "profile": "campaign_manage_browser",
@@ -1924,9 +2083,29 @@
       "profile": "campaign_read_browser",
       "owning_domain": "app-shell"
     },
+    "campaign_manager_tools_view": {
+      "profile": "campaign_manage_browser",
+      "owning_domain": "app-shell",
+      "rationale": "The private read-only manager landing authorizes the effective actor before evaluating each owner-gated capability card."
+    },
     "campaign_picker": {
       "profile": "campaign_catalog_browser",
       "owning_domain": "app-shell"
+    },
+    "campaign_play_combat_reference": {
+      "profile": "combat_read_browser",
+      "owning_domain": "combat",
+      "system_restriction": "combat_capable_system",
+      "rationale": "Effective Combat access and a supported campaign gate the compact board. The same route returns HTML or revision-aware polling JSON. DM commands are role-filtered."
+    },
+    "campaign_play_view": {
+      "profile": "play_pane_browser",
+      "owning_domain": "live-session"
+    },
+    "campaign_rules_settings": {
+      "profile": "campaign_scope_manager_browser",
+      "owning_domain": "systems",
+      "rationale": "Campaign-scope admission and Campaign Content management authorize Rules settings preparation and selection."
     },
     "campaign_session_article_image": {
       "profile": "session_read_browser",
@@ -1935,6 +2114,11 @@
     "campaign_session_character_view": {
       "profile": "session_character_read_browser",
       "owning_domain": "characters"
+    },
+    "campaign_session_chat_state": {
+      "profile": "session_chat_state_browser",
+      "owning_domain": "live-session",
+      "rationale": "Effective Session access and opt-in gate this polling route. Native viewer identity and the current participant or manager audience bind the cursor. A revoked native session can return HTTP 403. View As and other incompatible clients receive a reconciliation hint."
     },
     "campaign_session_clear_revealed_articles": {
       "profile": "campaign_manage_browser",
@@ -2015,6 +2199,11 @@
       "profile": "session_participant_browser",
       "owning_domain": "live-session"
     },
+    "campaign_session_readiness_view": {
+      "profile": "campaign_manage_browser",
+      "owning_domain": "app-shell",
+      "rationale": "The private read-only checklist requires effective-actor Campaign Content and Session management before bounded owner reads."
+    },
     "campaign_session_reveal_article": {
       "profile": "campaign_manage_browser",
       "owning_domain": "live-session"
@@ -2042,16 +2231,6 @@
     "campaign_session_wiki_lookup_search": {
       "profile": "session_read_browser",
       "owning_domain": "live-session"
-    },
-    "campaign_manager_tools_view": {
-      "profile": "campaign_manage_browser",
-      "owning_domain": "app-shell",
-      "rationale": "The private read-only manager landing authorizes the effective actor before evaluating each owner-gated capability card."
-    },
-    "campaign_session_readiness_view": {
-      "profile": "campaign_manage_browser",
-      "owning_domain": "app-shell",
-      "rationale": "The private read-only checklist requires effective-actor Campaign Content and Session management before bounded owner reads."
     },
     "campaign_source_health_view": {
       "profile": "campaign_manage_browser",
@@ -2144,10 +2323,11 @@
       "profile": "campaign_read_browser",
       "owning_domain": "app-shell"
     },
-    "character_divine_avatar_form_update": {
-      "profile": "character_owner_or_manager_browser",
+    "character_artificer_assignments_view": {
+      "profile": "character_session_action_browser",
       "owning_domain": "characters",
-      "system_restriction": "dnd5e_only"
+      "system_restriction": "dnd5e_only",
+      "rationale": "The browser requires Characters admission with an own-character exception, and Session Character edit authority. Assignment writes require a committed DND-5E target and exact current state."
     },
     "character_controls_assignment": {
       "profile": "character_admin_browser",
@@ -2166,10 +2346,21 @@
       "owning_domain": "characters",
       "system_restriction": "campaign_character_authoring_capability"
     },
+    "character_divine_avatar_form_update": {
+      "profile": "character_owner_or_manager_browser",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only"
+    },
     "character_edit_view": {
       "profile": "character_scope_owner_or_manager_browser",
       "owning_domain": "characters",
       "system_restriction": "dnd5e_only"
+    },
+    "character_equipment_activation_repair_view": {
+      "profile": "characters_scope_manager_browser",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only",
+      "rationale": "The route requires effective Characters access, Campaign Content management, and an eligible DND-5E Character."
     },
     "character_equipment_add_campaign_item": {
       "profile": "character_owner_or_manager_browser",
@@ -2206,6 +2397,11 @@
       "owning_domain": "characters",
       "system_restriction": "dnd5e_only"
     },
+    "character_feature_class_association_view": {
+      "profile": "character_source_manager_browser",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only"
+    },
     "character_feature_state_update": {
       "profile": "character_owner_or_manager_browser",
       "owning_domain": "characters"
@@ -2217,6 +2413,11 @@
     },
     "character_level_up_view": {
       "profile": "character_owner_or_manager_browser",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only"
+    },
+    "character_managed_resource_restoration_view": {
+      "profile": "character_source_manager_browser",
       "owning_domain": "characters",
       "system_restriction": "dnd5e_only"
     },
@@ -2237,19 +2438,9 @@
       "owning_domain": "characters",
       "system_restriction": "dnd5e_only"
     },
-    "character_update_preview_view": {
-      "profile": "character_manager_browser",
-      "owning_domain": "characters",
-      "system_restriction": "dnd5e_only"
-    },
     "character_read_view": {
       "profile": "character_read_browser",
       "owning_domain": "characters"
-    },
-    "character_xianxia_dying_rounds": {
-      "profile": "character_owner_or_manager_browser",
-      "owning_domain": "characters",
-      "system_restriction": "xianxia_only"
     },
     "character_retraining_view": {
       "profile": "character_scope_owner_or_manager_browser",
@@ -2263,6 +2454,11 @@
     "character_session_currency": {
       "profile": "character_owner_or_manager_browser",
       "owning_domain": "characters"
+    },
+    "character_session_flexible_casting": {
+      "profile": "character_session_action_browser",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only"
     },
     "character_session_inventory": {
       "profile": "character_owner_or_manager_browser",
@@ -2322,6 +2518,11 @@
       "owning_domain": "characters",
       "system_restriction": "xianxia_only"
     },
+    "character_source_repair_view": {
+      "profile": "character_source_manager_browser",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only"
+    },
     "character_spell_add": {
       "profile": "character_owner_or_manager_browser",
       "owning_domain": "characters",
@@ -2342,6 +2543,11 @@
       "owning_domain": "characters",
       "system_restriction": "dnd5e_only"
     },
+    "character_update_preview_view": {
+      "profile": "character_manager_browser",
+      "owning_domain": "characters",
+      "system_restriction": "dnd5e_only"
+    },
     "character_xianxia_cultivation_view": {
       "profile": "cultivation_manager_browser",
       "owning_domain": "characters",
@@ -2353,6 +2559,11 @@
       "system_restriction": "xianxia_only"
     },
     "character_xianxia_dao_immolating_use_request": {
+      "profile": "character_owner_or_manager_browser",
+      "owning_domain": "characters",
+      "system_restriction": "xianxia_only"
+    },
+    "character_xianxia_dying_rounds": {
       "profile": "character_owner_or_manager_browser",
       "owning_domain": "characters",
       "system_restriction": "xianxia_only"

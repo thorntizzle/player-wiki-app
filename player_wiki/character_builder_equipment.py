@@ -26,7 +26,6 @@ from .character_builder_foundation import (
     _extract_campaign_page_ref,
     _systems_ref_slug,
 )
-from .character_builder_spells import _merge_name_candidates
 from .character_campaign_options import (
     collect_mechanic_effect_legacy_keys,
     normalize_campaign_mechanic_effects,
@@ -180,12 +179,19 @@ __all__ = [
 
 
 def _extract_character_effect_keys(features: list[dict[str, Any]] | None) -> list[str]:
+    from .character_feat_mechanics import FEAT_STAT_EFFECTS, feat_effect_keys
+
     results: list[str] = []
+    feat_keys: list[str] = []
     for feature in list(features or []):
         if not isinstance(feature, dict) or feature.get("mechanics_suppressed"):
             continue
         results.extend(_effect_keys_for_feature(feature))
-    return _dedupe_preserve_order(results)
+        ref = feature.get("systems_ref")
+        if isinstance(ref, dict) and ref.get("entry_type") == "feat":
+            feat_keys.extend(feat_effect_keys(feature.get(FEAT_STAT_EFFECTS)))
+    # Equal amounts from separate qualified feats are separate contributions.
+    return [*_dedupe_preserve_order(results), *feat_keys]
 
 
 def _campaign_option_mechanic_effect_rows(
@@ -1038,24 +1044,16 @@ def _resolve_item_entry(
         return None
     if not item_catalog:
         return None
-    by_entry_key = catalog_index(item_catalog, "by_entry_key")
-    by_title = catalog_index(item_catalog, "by_title")
-    by_slug = catalog_index(item_catalog, "by_slug")
-    candidate_titles: list[str] = []
     if isinstance(item, dict):
         systems_ref = dict(item.get("systems_ref") or {})
         entry_key = str(systems_ref.get("entry_key") or "").strip()
         slug = str(systems_ref.get("slug") or "").strip()
         if not entry_key and not slug:
             return None
-        if entry_key:
-            entry = by_entry_key.get(entry_key)
-            if not isinstance(entry, SystemsEntryRecord):
-                return None
-        else:
-            entry = by_slug.get(slug)
-            if not isinstance(entry, SystemsEntryRecord):
-                return None
+        index_name, identity = ("by_entry_key", entry_key) if entry_key else ("by_slug", slug)
+        entry = catalog_index(item_catalog, index_name).get(identity)
+        if not isinstance(entry, SystemsEntryRecord):
+            return None
         if entry.entry_type != "item" or any(
             str(systems_ref.get(field) or "").strip()
             and str(systems_ref.get(field) or "").strip() != str(getattr(entry, field) or "").strip()
@@ -1066,16 +1064,11 @@ def _resolve_item_entry(
         ):
             return None
         return entry
-    else:
-        raw_reference = str(item or "").strip()
-        if raw_reference:
-            candidate_titles.extend(
-                [
-                    raw_reference.split("|", 1)[0].strip(),
-                    _humanize_item_reference(raw_reference),
-                ]
-            )
-    for title in candidate_titles:
+    raw_reference = str(item or "").strip()
+    if not raw_reference:
+        return None
+    by_title = catalog_index(item_catalog, "by_title")
+    for title in (raw_reference.split("|", 1)[0].strip(), _humanize_item_reference(raw_reference)):
         if not title:
             continue
         for candidate_key in _merge_name_candidates(title):
@@ -1197,8 +1190,8 @@ def describe_equipment_state_support(
         }
 
     resolved_catalog = catalog_snapshot(item_catalog)
-    resolved_entry = entry if isinstance(entry, SystemsEntryRecord) else _resolve_item_entry(item, resolved_catalog)
-    campaign_item_support = None
+    exact_entry = _resolve_item_entry(item, resolved_catalog)
+    resolved_entry = entry if isinstance(entry, SystemsEntryRecord) else exact_entry
     trusted_kind = ""
     if trusted_source is not None:
         trusted_kind, trusted_identity = trusted_source
@@ -1213,14 +1206,12 @@ def describe_equipment_state_support(
                 and isinstance(resolved_entry, SystemsEntryRecord)
                 and getattr(resolved_entry, reference_key, None) == trusted_identity
             )
-            campaign_item_support = None
         elif trusted_kind == "intrinsic":
             source_is_valid = bool(
                 not page_ref and not systems_ref and not source_kind
                 and normalize_lookup(str(item.get("name") or "")) == trusted_identity
             )
             resolved_entry = None
-            campaign_item_support = None
         if not source_is_valid:
             return {
                 "supports_equipped_state": False,
@@ -1232,26 +1223,19 @@ def describe_equipment_state_support(
                 "supports_weapon_wield_mode": False,
                 "weapon_wield_modes": [],
             }
-    metadata = _resolve_item_support_metadata(
-        item,
-        resolved_catalog,
-        entry=resolved_entry,
-        campaign_item_support=campaign_item_support,
-    )
-    weapon_profile = _resolve_weapon_profile(
-        item,
-        resolved_catalog,
-        entry=resolved_entry,
-        metadata=metadata,
-        trusted_source_kind=trusted_kind,
-    )
-    armor_profile = _resolve_armor_profile(
-        item,
-        resolved_catalog,
-        entry=resolved_entry,
-        metadata=metadata,
-        trusted_source_kind=trusted_kind,
-    )
+    # All three consumers use the same proved entry for this equipment row.
+    metadata = {}
+    weapon_profile = armor_profile = None
+    if isinstance(resolved_entry, SystemsEntryRecord) and resolved_entry == exact_entry:
+        metadata = _item_support_metadata_from_entry(resolved_entry)
+        weapon_profile = _weapon_profile_from_resolved_item(
+            item, resolved_catalog, resolved_entry, metadata=metadata,
+            trusted_source_kind=trusted_kind,
+        )
+        armor_profile = _armor_profile_from_resolved_item(
+            item, resolved_catalog, resolved_entry, metadata=metadata,
+            trusted_source_kind=trusted_kind,
+        )
     requires_attunement = _metadata_requires_attunement(metadata.get("attunement"))
     is_magic_item = _metadata_is_magic_item(metadata)
     supports_equipped_state = bool(weapon_profile is not None or armor_profile is not None or is_magic_item)
@@ -1849,9 +1833,14 @@ def _effect_keys_for_feature(feature: dict[str, Any]) -> list[str]:
     systems_ref = dict(feature.get("systems_ref") or {})
     campaign_option = dict(feature.get("campaign_option") or {})
     feature_name = str(feature.get("name") or systems_ref.get("title") or "").strip()
+    is_feat = feature.get("category") == "feat" or systems_ref.get("entry_type") == "feat"
     effect_keys: list[str] = []
     if feature_name and not blocks_page_companion_heuristics(feature):
-        effect_keys.append(feature_name)
+        name_parts = _split_effect_key(feature_name)
+        if len(name_parts) < 2 or normalize_lookup(name_parts[0]) not in {
+            "initiativebonus", "initiativebonusability", "speedbonus", "passivebonus", "halfproficiency", "skillbonus",
+        }:
+            effect_keys.append(feature_name)
         normalized_name = normalize_lookup(feature_name)
         normalized_slug = normalize_lookup(str(systems_ref.get("slug") or "").strip())
         source_id = str(systems_ref.get("source_id") or feature.get("source") or "").strip().upper()
@@ -1861,24 +1850,13 @@ def _effect_keys_for_feature(feature: dict[str, Any]) -> list[str]:
             effect_keys.append("grappler-xphb" if source_id == "XPHB" else "grappler-phb")
         if normalized_name == normalize_lookup("Mounted Combatant"):
             effect_keys.append("mounted-combatant-xphb" if source_id == "XPHB" else "mounted-combatant-phb")
-        if normalized_name == normalize_lookup("Alert"):
-            effect_keys.append("initiative-bonus:5")
-        if normalized_name == normalize_lookup("Mobile"):
-            effect_keys.append("speed-bonus:10")
         if normalized_name == normalize_lookup("Powerful Build"):
             effect_keys.append("carrying-capacity-multiplier:2")
-        if normalized_name == normalize_lookup("Observant"):
-            effect_keys.extend(
-                [
-                    "passive-bonus:Perception:5",
-                    "passive-bonus:Investigation:5",
-                ]
-            )
-        if normalized_name == normalize_lookup("Jack of All Trades"):
+        if not is_feat and normalized_name == normalize_lookup("Jack of All Trades"):
             effect_keys.append("half-proficiency:all")
-        if normalized_name == normalize_lookup("Remarkable Athlete"):
+        if not is_feat and normalized_name == normalize_lookup("Remarkable Athlete"):
             effect_keys.append("half-proficiency:abilities:str,dex,con")
-        if normalized_name == normalize_lookup("Temporal Awareness"):
+        if not is_feat and normalized_name == normalize_lookup("Temporal Awareness"):
             effect_keys.append("initiative-bonus-ability:int")
         if normalized_slug == normalize_lookup("phb-feat-medium-armor-master") or (
             not normalized_slug and normalized_name == normalize_lookup("Medium Armor Master")
@@ -2316,6 +2294,20 @@ def _qualified_dual_wielder_ac_bonus(
     return int(sorted(hands) == sorted([WEAPON_WIELD_MODE_MAIN_HAND, WEAPON_WIELD_MODE_OFF_HAND]))
 
 
+def _profile_item_entry(
+    item: Any,
+    item_catalog: dict[str, Any] | None,
+    entry: SystemsEntryRecord | None | object,
+) -> SystemsEntryRecord | None:
+    if entry is _UNRESOLVED_ITEM_ENTRY:
+        return _resolve_item_entry(item, item_catalog)
+    if not isinstance(entry, SystemsEntryRecord):
+        return None
+    if isinstance(item, dict) and _resolve_item_entry(item, item_catalog) != entry:
+        return None
+    return entry
+
+
 def _resolve_weapon_profile(
     item: dict[str, Any],
     item_catalog: dict[str, Any],
@@ -2324,22 +2316,30 @@ def _resolve_weapon_profile(
     metadata: dict[str, Any] | None = None,
     trusted_source_kind: str = "",
 ) -> dict[str, Any] | None:
-    resolved_entry = (
-        _resolve_item_entry(item, item_catalog)
-        if entry is _UNRESOLVED_ITEM_ENTRY
-        else entry
-    )
-    if not isinstance(resolved_entry, SystemsEntryRecord) or (
-        isinstance(item, dict) and _resolve_item_entry(item, item_catalog or {}) != resolved_entry
-    ):
+    resolved_entry = _profile_item_entry(item, item_catalog, entry)
+    if resolved_entry is None:
         return None
+    return _weapon_profile_from_resolved_item(
+        item, item_catalog, resolved_entry, metadata=metadata,
+        trusted_source_kind=trusted_source_kind,
+    )
+
+
+def _weapon_profile_from_resolved_item(
+    item: dict[str, Any],
+    item_catalog: dict[str, Any] | None,
+    resolved_entry: SystemsEntryRecord,
+    *,
+    metadata: dict[str, Any] | None,
+    trusted_source_kind: str,
+) -> dict[str, Any] | None:
     entry_metadata = dict(resolved_entry.metadata or {})
     if is_campaign_item_mechanics_metadata(entry_metadata) and not campaign_item_mechanics_is_approved(entry_metadata):
         return None
     resolved_metadata = (
         dict(metadata)
         if metadata is not None
-        else _resolve_item_support_metadata(item, item_catalog, entry=resolved_entry)
+        else _item_support_metadata_from_entry(resolved_entry)
     )
     base_item = str(resolved_metadata.get("base_item") or "").split("|", 1)[0].strip()
     if trusted_source_kind in {"page", "systems_key", "systems_slug"}:
@@ -2427,11 +2427,15 @@ def _resolve_item_support_metadata(
     if isinstance(item, dict) and (exact_entry is None or resolved_entry != exact_entry):
         return {}
     if isinstance(resolved_entry, SystemsEntryRecord):
-        entry_metadata = dict(resolved_entry.metadata or {})
-        if is_campaign_item_mechanics_metadata(entry_metadata):
-            return campaign_item_character_metadata(entry_metadata)
-        return entry_metadata
+        return _item_support_metadata_from_entry(resolved_entry)
     return {}
+
+
+def _item_support_metadata_from_entry(entry: SystemsEntryRecord) -> dict[str, Any]:
+    metadata = dict(entry.metadata or {})
+    if is_campaign_item_mechanics_metadata(metadata):
+        return campaign_item_character_metadata(metadata)
+    return metadata
 
 
 def _item_effect_metadata(
@@ -2685,22 +2689,17 @@ def _resolve_weapon_bonus_from_metadata(
     *,
     fallback_bonus: int = 0,
 ) -> tuple[int, int]:
-    shared_bonus = (
-        _parse_optional_int_value(metadata.get("bonus_weapon"))
-        or _parse_optional_int_value(metadata.get("bonus"))
-        or fallback_bonus
-    )
-    attack_bonus = (
-        _parse_optional_int_value(metadata.get("bonus_weapon_attack"))
-        or _parse_optional_int_value(metadata.get("bonus_attack_rolls"))
-        or shared_bonus
-    )
-    damage_bonus = (
-        _parse_optional_int_value(metadata.get("bonus_weapon_damage"))
-        or _parse_optional_int_value(metadata.get("bonus_damage_rolls"))
-        or shared_bonus
-    )
-    return int(attack_bonus or 0), int(damage_bonus or 0)
+    def first_bonus(*keys: str, fallback: int) -> int:
+        for key in keys:
+            value = _parse_optional_int_value(metadata.get(key))
+            if value is not None:
+                return value
+        return fallback
+
+    shared_bonus = first_bonus("bonus_weapon", "bonus", fallback=fallback_bonus)
+    attack_bonus = first_bonus("bonus_weapon_attack", "bonus_attack_rolls", fallback=shared_bonus)
+    damage_bonus = first_bonus("bonus_weapon_damage", "bonus_damage_rolls", fallback=shared_bonus)
+    return attack_bonus, damage_bonus
 
 
 def _resolve_armor_profile(
@@ -2711,16 +2710,24 @@ def _resolve_armor_profile(
     metadata: dict[str, Any] | None = None,
     trusted_source_kind: str = "",
 ) -> dict[str, Any] | None:
-    infusion_bonus_ac = active_infusion_armor_class_bonus(item)
-    resolved_entry = (
-        _resolve_item_entry(item, item_catalog)
-        if entry is _UNRESOLVED_ITEM_ENTRY
-        else entry
-    )
-    if not isinstance(resolved_entry, SystemsEntryRecord) or (
-        isinstance(item, dict) and _resolve_item_entry(item, item_catalog or {}) != resolved_entry
-    ):
+    resolved_entry = _profile_item_entry(item, item_catalog, entry)
+    if resolved_entry is None:
         return None
+    return _armor_profile_from_resolved_item(
+        item, item_catalog, resolved_entry, metadata=metadata,
+        trusted_source_kind=trusted_source_kind,
+    )
+
+
+def _armor_profile_from_resolved_item(
+    item: dict[str, Any],
+    item_catalog: dict[str, Any] | None,
+    resolved_entry: SystemsEntryRecord,
+    *,
+    metadata: dict[str, Any] | None,
+    trusted_source_kind: str,
+) -> dict[str, Any] | None:
+    infusion_bonus_ac = active_infusion_armor_class_bonus(item)
     entry_metadata = dict(resolved_entry.metadata or {})
     if is_campaign_item_mechanics_metadata(entry_metadata) and not campaign_item_mechanics_is_approved(entry_metadata):
         return None
@@ -2740,11 +2747,7 @@ def _resolve_armor_profile(
     resolved_metadata = (
         dict(metadata)
         if metadata is not None
-        else _resolve_item_support_metadata(
-            item,
-            item_catalog,
-            entry=resolved_entry,
-        )
+        else _item_support_metadata_from_entry(resolved_entry)
     )
     bonus_ac = _parse_optional_int_value(resolved_metadata.get("bonus_ac")) or 0
     base_item = str(resolved_metadata.get("base_item") or "").split("|", 1)[0].strip()
@@ -3876,3 +3879,37 @@ def _dedupe_preserve_order(values: list[str]) -> list[str]:
 _CURRENT_INPUT_RECIPE = tuple((name, globals()[name]) for name in (
     '_systems_ref_from_entry',
 ))
+
+
+_MERGE_NAME_ALIASES = {
+    "chain mail": "chain mail armor",
+    "chain mail armor": "chain mail armor",
+    "crossbow, light": "light crossbow",
+    "light crossbow": "light crossbow",
+    "crossbow bolts": "crossbow bolts (20)",
+    "crossbow bolts (20)": "crossbow bolts (20)",
+    "rope, hempen (50 feet)": "hempen rope (50 feet)",
+    "hempen rope (50 feet)": "hempen rope (50 feet)",
+    "rations": "rations (1 day)",
+    "rations (1 day)": "rations (1 day)",
+}
+
+
+def _merge_name_candidates(name: Any) -> list[str]:
+    cleaned_name = str(name or "").strip()
+    if not cleaned_name:
+        return []
+    candidates = [cleaned_name]
+    if "," in cleaned_name:
+        parts = [part.strip() for part in cleaned_name.split(",", 1)]
+        if len(parts) == 2 and all(parts):
+            candidates.append(f"{parts[1]} {parts[0]}")
+    alias_variants = [_MERGE_NAME_ALIASES.get(candidate.lower(), "") for candidate in list(candidates)]
+    candidates.extend(alias for alias in alias_variants if alias)
+
+    normalized_candidates: list[str] = []
+    for candidate in candidates:
+        normalized = normalize_lookup(candidate)
+        if normalized and normalized not in normalized_candidates:
+            normalized_candidates.append(normalized)
+    return normalized_candidates

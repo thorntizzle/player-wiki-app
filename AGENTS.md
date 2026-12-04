@@ -33,6 +33,10 @@ exact toolchain requirements where applicable. CPW's former automated suite
 and candidate gate are retired. Use `./local.ps1` or the configured shared
 Python environment for local diagnostics.
 
+For new goals and other authorized local work, the operating model's
+[candidate repair rules](docs/workflows/agent-operating-model.md#assembled-freeze-and-candidate-budgets)
+let evidence-backed repairs continue within the original scope and authority.
+
 ## Ownership and authority
 
 - Before tracked changes or implementation validation, inspect

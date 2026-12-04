@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from .repository import normalize_lookup
@@ -38,7 +38,7 @@ def _committed_visible_records(page_store: Any, campaign_slug: str, *, include_b
             record = mapper(row, include_body=include_body)
             page = getattr(record, "page", None)
             if (page is None or not page.published or page.is_deprecated_wiki_overview
-                    or page.reveal_after_session > int(settings["current_session"])):
+                    or page.reveal_after_session > int(settings.get("current_session", 0))):
                 continue
             source = current(campaign_slug, "page", record.page_ref)
             if source is None:
@@ -97,6 +97,23 @@ def list_visible_character_page_records(
         and campaign.is_page_visible(page_record.page)
         and str(page_record.page.section or "").strip() not in ignored_sections
     ]
+
+
+def list_character_source_page_records(
+    page_store: Any,
+    campaign_slug: str,
+    campaign: Any,
+    *,
+    visible_page_reader: Callable[..., list[object]],
+) -> list[object]:
+    """Apply the Character source policy using the transport's visible page reader."""
+    return visible_page_reader(
+        page_store,
+        campaign_slug,
+        campaign,
+        include_body=True,
+        excluded_sections={"Sessions"},
+    )
 
 
 _ACTIVE_ITEM_BODY_SECTIONS = frozenset(
@@ -314,7 +331,7 @@ def materialize_dnd_character_read_page_records(
                 if (page is None or page.committed_config_revision != settings_source["revision"]
                         or not page.committed_revision or not page.published
                         or page.is_deprecated_wiki_overview
-                        or page.reveal_after_session > int(settings["current_session"])):
+                        or page.reveal_after_session > int(settings.get("current_session", 0))):
                     return []
                 proved = page_row(campaign_slug, record.page_ref)
                 source = current(campaign_slug, "page", record.page_ref)

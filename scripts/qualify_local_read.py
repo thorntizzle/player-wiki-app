@@ -84,7 +84,7 @@ def worker(run_dir: Path) -> int:
             if response.status_code != 200 or not isinstance(body, dict) or body.get("status") != "ready":
                 raise QualificationError("Fixed readiness read did not pass")
             if body.get("checks") != {name: {"status": "ok"}
-                                      for name in ("database", "migrations", "campaigns")}:
+                                      for name in ("database", "migrations", "campaigns", "authority")}:
                 raise QualificationError("Unexpected readiness checks")
             if response.headers.getlist("Set-Cookie"):
                 raise QualificationError("Credential-free readiness unexpectedly set a cookie")

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Callable
 from copy import deepcopy
 import re
 from typing import Any
@@ -307,9 +309,7 @@ def normalize_campaign_character_option(
         "stat_adjustments": normalize_manual_stat_adjustments(
             grants.get("stat_adjustments") if "stat_adjustments" in grants else raw_option.get("stat_adjustments")
         ),
-        "spells": _normalize_spell_grants(
-            grants.get("spells") if "spells" in grants else raw_option.get("spells")
-        ),
+        "spells": _normalize_spell_grants(_raw_option_spell_grants(raw_option)),
     }
     base_rule_refs = normalize_campaign_base_rule_refs(
         raw_option.get("base_rule_refs", raw_option.get("baseRuleRefs"))
@@ -462,6 +462,18 @@ def collect_campaign_option_proficiency_grants(option_payloads: list[Any]) -> di
     return grants
 
 
+def campaign_option_spell_grant_flags(grant: dict[str, Any]) -> tuple[bool, bool]:
+    # Presence matters: an explicit false, null, or invalid flag takes precedence
+    # over a legacy alias and cannot add a mechanical benefit.
+    prepared = grant.get("always_prepared", grant.get("alwaysPrepared", grant.get("prepared")))
+    ritual = grant.get("ritual", grant.get("is_ritual"))
+    if isinstance(prepared, str):
+        prepared = prepared.strip().casefold() in {"1", "true", "yes", "always", "prepared", "always prepared"}
+    if isinstance(ritual, str):
+        ritual = ritual.strip().casefold() in {"1", "true", "yes"}
+    return prepared == 1, ritual == 1
+
+
 def collect_campaign_option_spell_grants(option_payloads: list[Any]) -> list[dict[str, Any]]:
     spell_grants: list[dict[str, Any]] = []
     seen_values: set[tuple[str, str, bool, bool]] = set()
@@ -478,21 +490,18 @@ def collect_campaign_option_spell_grants(option_payloads: list[Any]) -> list[dic
         ).strip()
         if not value:
             return
-        marker = (
-            value.casefold(),
-            str(grant.get("mark") or "").strip().casefold(),
-            bool(grant.get("always_prepared") or grant.get("alwaysPrepared")),
-            bool(grant.get("ritual")),
-        )
+        always_prepared, ritual = campaign_option_spell_grant_flags(grant)
+        mark = str(grant.get("mark") or "").strip()
+        marker = (value.casefold(), mark.casefold(), always_prepared, ritual)
         if marker in seen_values:
             return
         seen_values.add(marker)
         spell_grants.append(
             {
                 "value": value,
-                "mark": str(grant.get("mark") or "").strip(),
-                "always_prepared": bool(grant.get("always_prepared") or grant.get("alwaysPrepared")),
-                "ritual": bool(grant.get("ritual")),
+                "mark": mark,
+                "always_prepared": always_prepared,
+                "ritual": ritual,
             }
         )
 
@@ -930,7 +939,79 @@ def _has_explicit_mechanic_effect_rows(value: Any) -> bool:
     return False
 
 
-def _normalize_spell_grants(value: Any) -> list[dict[str, Any]]:
+def _raw_option_spell_grants(option: dict[str, Any]) -> Any:
+    grants = option.get("grants")
+    if isinstance(grants, dict) and "spells" in grants:
+        return grants["spells"]
+    return option.get("spells")
+
+
+def _historical_spell_grant_flags(grant: dict[str, Any]) -> tuple[bool, bool]:
+    return bool(grant.get("always_prepared") or grant.get("prepared")), bool(grant.get("ritual") or grant.get("is_ritual"))
+
+
+def campaign_page_option_with_historical_spell_flags(
+    record: Any, option: dict[str, Any],
+) -> dict[str, Any]:
+    """Rebuild only the former spell flags for an exact historical option proof."""
+    raw = getattr(record, "metadata", {}).get("character_option")
+    if not isinstance(raw, dict):
+        return option
+    return {**option, "spells": _normalize_spell_grants(
+        _raw_option_spell_grants(raw), read_flags=_historical_spell_grant_flags,
+    )}
+
+
+def retain_page_feature_spell_flag_history(
+    prior_features: list[dict[str, Any]],
+    derived_features: list[dict[str, Any]],
+    page_records: list[Any] | tuple[Any, ...],
+) -> list[dict[str, Any]]:
+    """Retain the exact option when authoring merely reprojects the spell flags."""
+    tracked = {
+        row["id"]: row for row in prior_features
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]
+        and row.get("tracker_ref") == f"campaign-option-tracker:{row['id']}"
+        and row.get("page_ref") and isinstance(row.get("campaign_option"), dict)
+        and row["campaign_option"].get("spells")
+    }
+    if not tracked:
+        return derived_features
+    prior_counts = Counter(row["id"] for row in prior_features
+                           if isinstance(row, dict) and isinstance(row.get("id"), str))
+    derived_counts = Counter(row["id"] for row in derived_features
+                             if isinstance(row, dict) and isinstance(row.get("id"), str))
+    retained = []
+    for row in derived_features:
+        feature_id = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(feature_id, str):
+            retained.append(row)
+            continue
+        original = tracked.get(feature_id)
+        current_option = row.get("campaign_option")
+        if (original is not None and prior_counts[feature_id] == derived_counts[feature_id] == 1
+                and isinstance(current_option, dict) and original["campaign_option"] != current_option
+                and original == {**row, "campaign_option": original["campaign_option"]}):
+            records = [record for record in page_records
+                       if getattr(record, "page_ref", None) == original["page_ref"]]
+            if len(records) == 1:
+                record = records[0]
+                page = getattr(record, "page", None)
+                revision = getattr(page, "committed_revision", None)
+                if (getattr(page, "published", False) and page.section == "Mechanics"
+                        and type(revision) is int and revision > 0
+                        and current_option == build_campaign_page_character_option(record, default_kind="feature")
+                        and original["campaign_option"] == campaign_page_option_with_historical_spell_flags(
+                            record, current_option,
+                        )):
+                    row = deepcopy(original)
+        retained.append(row)
+    return retained
+
+
+def _normalize_spell_grants(
+    value: Any, *, read_flags: Callable[[dict[str, Any]], tuple[bool, bool]] = campaign_option_spell_grant_flags,
+) -> list[dict[str, Any]]:
     raw_items = list(value or []) if isinstance(value, list) else []
     grants: list[dict[str, Any]] = []
     for raw_item in raw_items:
@@ -957,12 +1038,13 @@ def _normalize_spell_grants(value: Any) -> list[dict[str, Any]]:
         ).strip()
         if not clean_value:
             continue
+        always_prepared, ritual = read_flags(raw_item)
         grants.append(
             {
                 "value": clean_value,
                 "mark": str(raw_item.get("mark") or "").strip(),
-                "always_prepared": bool(raw_item.get("always_prepared") or raw_item.get("prepared")),
-                "ritual": bool(raw_item.get("ritual") or raw_item.get("is_ritual")),
+                "always_prepared": always_prepared,
+                "ritual": ritual,
             }
         )
     return grants

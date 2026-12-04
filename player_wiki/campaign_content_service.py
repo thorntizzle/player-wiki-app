@@ -2,16 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from io import BytesIO
 import mimetypes
 from pathlib import Path, PurePosixPath
-from struct import error as StructError
 from typing import Any
-import warnings
 
 import yaml
 from flask import current_app, has_app_context
-from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from .auth_store import AuthStore, isoformat, utcnow
 from .campaign_page_store import CampaignPageRecord, CampaignPageStore
@@ -21,13 +17,14 @@ from .character_repository import load_campaign_character_config
 from .character_service import build_initial_state, merge_state_with_definition
 from .character_store import CharacterStateConflictError, CharacterStateStore
 from .db import get_db
-from .file_publication import atomic_write_bytes, atomic_write_text
+from .file_publication import atomic_write_bytes
 from .input_limits import (
     MAX_INGRESS_FILE_BYTES,
     validate_json_markdown_fields,
     validate_markdown_value,
 )
 from .models import Campaign, Page, is_deprecated_wiki_identity, page_sort_key
+from .raster_media import CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION, validated_raster_media_type
 from .repository import slugify
 from .rich_text import sanitize_rich_markdown, sanitize_selected_markdown_fields
 from .system_policy import default_systems_library_slug, is_dnd_5e_system, is_xianxia_system, normalize_system_code
@@ -68,6 +65,7 @@ class CampaignConfigRecord:
     config_path: Path
     config: dict[str, Any]
     updated_at: str
+    committed_revision: int | None = None
 
 
 @dataclass(slots=True)
@@ -79,6 +77,8 @@ class CampaignPageFileRecord:
     body_markdown: str
     page: Page
     updated_at: str
+    committed_revision: int | None = None
+    committed_visibility: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,28 +123,6 @@ class DeletedCharacterContent:
     deleted_state: bool
     deleted_assignment: bool
     deleted_assets: bool
-
-
-CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".webp": "image/webp",
-}
-
-CAMPAIGN_ASSET_FORMAT_BY_EXTENSION = {
-    ".png": "PNG",
-    ".jpg": "JPEG",
-    ".jpeg": "JPEG",
-    ".gif": "GIF",
-    ".webp": "WEBP",
-}
-
-MAX_CAMPAIGN_ASSET_FRAME_PIXELS = 16_000_000
-MAX_CAMPAIGN_ASSET_TOTAL_PIXELS = 64_000_000
-MAX_CAMPAIGN_ASSET_FRAMES = 256
-MAX_GIF_EXTENSION_BYTES = 65_536
 
 
 def _timestamp_from_path(path: Path) -> str:
@@ -246,7 +224,9 @@ def get_campaign_config_file(campaigns_dir: Path, campaign_slug: str) -> Campaig
     from .committed_publication import active, config
     if active():
         row, value = config(campaign_slug)
-        return CampaignConfigRecord(campaign_slug, config_path, value, row["committed_at"])
+        return CampaignConfigRecord(
+            campaign_slug, config_path, value, row["committed_at"], int(row["revision"]),
+        )
     if not config_path.exists():
         raise FileNotFoundError(f"Campaign config not found: {config_path}")
     return _load_campaign_config_record(config_path)
@@ -259,14 +239,11 @@ def update_campaign_config_file(
     updates: dict[str, Any],
 ) -> CampaignConfigRecord:
     from .committed_publication import active, publish_config
-    if active():
-        return publish_config(campaigns_dir, campaign_slug, updates)
-    record = get_campaign_config_file(campaigns_dir, campaign_slug)
-    normalized_updates = _normalize_campaign_config_updates(updates)
-    updated_config = dict(record.config)
-    updated_config.update(normalized_updates)
-    record.config_path.write_text(_dump_yaml(updated_config) + "\n", encoding="utf-8")
-    return _load_campaign_config_record(record.config_path)
+    if not active():
+        raise CampaignContentError(
+            "Campaign Config updates require committed storage. Run ops.py prepare-runtime on the stopped installation."
+        )
+    return publish_config(campaigns_dir, campaign_slug, updates)
 
 
 def build_campaign_page_file_record(
@@ -373,6 +350,29 @@ def prepare_campaign_page_write(
         except (ValueError, TypeError) as exc:
             raise CampaignContentError(str(exc)) from exc
 
+    from .committed_publication import active, revision
+    bind_progression = ("character_progression" in normalized_metadata
+                        and is_dnd_5e_system(campaign.system) and active())
+    if bind_progression:
+        from copy import deepcopy
+        from .character_campaign_progression import stabilize_campaign_progression_ids
+        from .committed_publication import current, read_snapshot
+        from .repository import parse_frontmatter
+
+        @read_snapshot
+        def progression_basis():
+            source = current(campaign.slug, "page", normalized_page_ref, allow_tombstone=True)
+            previous = (parse_frontmatter(source["primary_bytes"].decode("utf-8"))[0]
+                        if source is not None and not source["tombstone"] else {})
+            return previous, source["revision"] if source is not None else None
+
+        previous_metadata, committed_revision = progression_basis()
+        normalized_metadata["character_progression"] = deepcopy(normalized_metadata["character_progression"])
+        try:
+            stabilize_campaign_progression_ids(normalized_metadata, previous_metadata, page_ref=normalized_page_ref)
+        except ValueError as exc:
+            raise CampaignContentError(str(exc)) from exc
+
     page_payload = page_store.validate_page_upsert(
         campaign.slug,
         normalized_page_ref,
@@ -383,8 +383,8 @@ def prepare_campaign_page_write(
         normalized_metadata,
         normalized_body_markdown,
     ).encode("utf-8")
-    from .committed_publication import active, revision
-    committed_revision = revision(campaign.slug, "page", normalized_page_ref) if active() else None
+    if not bind_progression:
+        committed_revision = revision(campaign.slug, "page", normalized_page_ref) if active() else None
     config_revision = revision(campaign.slug, "config") if active() else None
     return PreparedCampaignPageWrite(
         campaign_slug=campaign.slug,
@@ -401,105 +401,6 @@ def prepare_campaign_page_write(
     )
 
 
-def write_campaign_page_file(
-    campaign: Campaign,
-    page_ref: str,
-    *,
-    metadata: dict[str, Any],
-    body_markdown: str,
-    page_store: CampaignPageStore,
-) -> CampaignPageFileRecord:
-    from .committed_publication import active
-    if active():
-        raise CampaignContentError("Use committed page reconciliation for this publication.")
-    prepared = prepare_campaign_page_write(
-        campaign,
-        page_ref,
-        metadata=metadata,
-        body_markdown=body_markdown,
-        page_store=page_store,
-    )
-    connection = get_db()
-    content_dir = Path(campaign.player_content_dir)
-    previous_contents = (
-        prepared.file_path.read_text(encoding="utf-8")
-        if prepared.file_path.exists()
-        else None
-    )
-
-    try:
-        page_store.upsert_page(
-            campaign.slug,
-            prepared.page_ref,
-            metadata=prepared.metadata,
-            body_markdown=prepared.body_markdown,
-            commit=False,
-        )
-        prepared.file_path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_bytes(prepared.file_path, prepared.rendered_markdown)
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        try:
-            if previous_contents is None:
-                if prepared.file_path.exists():
-                    prepared.file_path.unlink()
-                    _prune_empty_parent_dirs(prepared.file_path.parent, stop_dir=content_dir)
-            else:
-                prepared.file_path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(prepared.file_path, previous_contents, encoding="utf-8")
-        except OSError:
-            pass
-        raise
-
-    record = page_store.get_page_record(
-        campaign.slug,
-        prepared.page_ref,
-        include_body=True,
-    )
-    if record is None:
-        raise RuntimeError("Campaign page was not readable after writing.")
-    return build_campaign_page_file_record(campaign, record)
-
-
-def delete_campaign_page_file(
-    campaign: Campaign,
-    page_ref: str,
-    *,
-    page_store: CampaignPageStore,
-) -> CampaignPageFileRecord | None:
-    from .committed_publication import active
-    if active():
-        raise CampaignContentError("Use committed page reconciliation for this deletion.")
-    existing = get_campaign_page_file(campaign, page_ref, page_store=page_store)
-    if existing is None:
-        return None
-
-    connection = get_db()
-    previous_contents = (
-        existing.file_path.read_text(encoding="utf-8")
-        if existing.file_path.exists()
-        else None
-    )
-    try:
-        page_store.delete_page(campaign.slug, existing.page_ref, commit=False)
-        if existing.file_path.exists():
-            existing.file_path.unlink()
-            _prune_empty_parent_dirs(existing.file_path.parent, stop_dir=Path(campaign.player_content_dir))
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        try:
-            if previous_contents is not None and not existing.file_path.exists():
-                existing.file_path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_text(existing.file_path, previous_contents, encoding="utf-8")
-        except OSError:
-            pass
-        raise
-
-    return existing
-
-
 def guess_campaign_asset_media_type(file_path: Path) -> str:
     media_type, _ = mimetypes.guess_type(file_path.name)
     if media_type is None:
@@ -507,146 +408,15 @@ def guess_campaign_asset_media_type(file_path: Path) -> str:
     return media_type or "application/octet-stream"
 
 
-def _gif_within_decode_limits(data_blob: bytes) -> bool:
-    """Bound GIF canvas growth and frame traversal before Pillow seeks frames."""
-    data = memoryview(data_blob)
-    size = len(data)
-    if size < 13 or bytes(data[:6]) not in {b"GIF87a", b"GIF89a"}:
-        return False
-
-    canvas_width = int.from_bytes(data[6:8], "little")
-    canvas_height = int.from_bytes(data[8:10], "little")
-    if not canvas_width or not canvas_height or canvas_width * canvas_height > MAX_CAMPAIGN_ASSET_FRAME_PIXELS:
-        return False
-
-    offset = 13
-    if data[10] & 0x80:
-        palette_bytes = 3 << ((data[10] & 0x07) + 1)
-        if palette_bytes > size - offset:
-            return False
-        offset += palette_bytes
-
-    def skip_sub_blocks(position: int, *, max_end: int | None = None) -> int | None:
-        while position < size:
-            if max_end is not None and position >= max_end:
-                return None
-            block_size = data[position]
-            position += 1
-            if block_size == 0:
-                return position
-            if block_size > size - position or (max_end is not None and block_size > max_end - position):
-                return None
-            position += block_size
-        return None
-
-    frame_count = 0
-    total_pixels = 0
-    extension_bytes = 0
-    while offset < size:
-        marker = data[offset]
-        offset += 1
-        if marker == 0x3B:  # trailer
-            return frame_count > 0
-        if marker == 0x21:  # extension and its data sub-blocks
-            if offset >= size:
-                return False
-            extension_start = offset - 1
-            offset = skip_sub_blocks(
-                offset + 1,
-                max_end=extension_start + MAX_GIF_EXTENSION_BYTES - extension_bytes,
-            )
-            if offset is None:
-                return False
-            extension_bytes += offset - extension_start
-            continue
-        if marker != 0x2C or size - offset < 9:  # image descriptor
-            return False
-
-        left = int.from_bytes(data[offset : offset + 2], "little")
-        top = int.from_bytes(data[offset + 2 : offset + 4], "little")
-        width = int.from_bytes(data[offset + 4 : offset + 6], "little")
-        height = int.from_bytes(data[offset + 6 : offset + 8], "little")
-        descriptor_flags = data[offset + 8]
-        offset += 9
-        frame_count += 1
-        if not width or not height or frame_count > MAX_CAMPAIGN_ASSET_FRAMES:
-            return False
-
-        canvas_width = max(canvas_width, left + width)
-        canvas_height = max(canvas_height, top + height)
-        canvas_pixels = canvas_width * canvas_height
-        disposal_pixels = width * height
-        total_pixels += canvas_pixels
-        if (
-            canvas_pixels > MAX_CAMPAIGN_ASSET_FRAME_PIXELS
-            or disposal_pixels > MAX_CAMPAIGN_ASSET_FRAME_PIXELS
-            or total_pixels > MAX_CAMPAIGN_ASSET_TOTAL_PIXELS
-        ):
-            return False
-
-        if descriptor_flags & 0x80:
-            palette_bytes = 3 << ((descriptor_flags & 0x07) + 1)
-            if palette_bytes > size - offset:
-                return False
-            offset += palette_bytes
-        if offset >= size:  # LZW minimum code size
-            return False
-        offset = skip_sub_blocks(offset + 1)
-        if offset is None:
-            return False
-    return False
-
-
 def validated_campaign_asset_media_type(file_path: Path, *, data_blob: bytes | None = None) -> str | None:
-    """Return an inline MIME only for matching raster bytes within decode limits."""
+    """Validate an asset name and either its selected bytes or a bounded file read."""
     extension = file_path.suffix.lower()
-    expected_format = CAMPAIGN_ASSET_FORMAT_BY_EXTENSION.get(extension)
-    if expected_format is None:
+    if extension not in CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION:
         return None
-    if data_blob is not None and (not data_blob or len(data_blob) > MAX_INGRESS_FILE_BYTES):
-        return None
-
     if data_blob is None:
         with file_path.open("rb") as asset_stream:
             data_blob = asset_stream.read(MAX_INGRESS_FILE_BYTES + 1)
-        if not data_blob or len(data_blob) > MAX_INGRESS_FILE_BYTES:
-            return None
-    is_gif = data_blob.startswith((b"GIF87a", b"GIF89a"))
-    if expected_format == "GIF":
-        if not is_gif or not _gif_within_decode_limits(data_blob):
-            return None
-    elif is_gif:
-        return None
-    elif expected_format == "PNG" and not data_blob.startswith(b"\x89PNG\r\n\x1a\n"):
-        return None
-    elif expected_format == "JPEG" and not data_blob.startswith(b"\xff\xd8\xff"):
-        return None
-    elif expected_format == "WEBP" and not (data_blob.startswith(b"RIFF") and data_blob[8:12] == b"WEBP"):
-        return None
-
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(BytesIO(data_blob)) as image:
-                if image.format != expected_format:
-                    return None
-                total_pixels = 0
-                for frame_number, frame in enumerate(ImageSequence.Iterator(image), start=1):
-                    if frame_number > MAX_CAMPAIGN_ASSET_FRAMES:
-                        return None
-                    frame_pixels = frame.width * frame.height
-                    total_pixels += frame_pixels
-                    if (
-                        frame_pixels > MAX_CAMPAIGN_ASSET_FRAME_PIXELS
-                        or total_pixels > MAX_CAMPAIGN_ASSET_TOTAL_PIXELS
-                    ):
-                        return None
-                    frame.load()
-            with Image.open(BytesIO(data_blob)) as image:
-                image.verify()
-    except (OSError, SyntaxError, ValueError, EOFError, IndexError, StructError, UnidentifiedImageError, Image.DecompressionBombWarning, Image.DecompressionBombError):
-        return None
-    return CAMPAIGN_ASSET_MEDIA_TYPE_BY_EXTENSION[extension]
+    return validated_raster_media_type(extension, data_blob)
 
 
 def _load_asset_file_record(assets_dir: Path, file_path: Path) -> CampaignAssetFileRecord:
@@ -821,6 +591,10 @@ def write_campaign_character_file(
         raise CampaignContentError(str(exc)) from exc
 
     config = load_campaign_character_config(campaigns_dir, campaign_slug)
+    from .system_policy import character_mechanics_paused, XIANXIA_MECHANICS_PAUSED_MESSAGE
+
+    if character_mechanics_paused(config.system):
+        raise CampaignContentError(XIANXIA_MECHANICS_PAUSED_MESSAGE)
     from .character_reconciliation import (
         CharacterPublicationConflict,
         is_character_reconciliation_protected,
@@ -856,6 +630,8 @@ def write_campaign_character_file(
     if not normalized_definition_payload.get("name"):
         normalized_definition_payload["name"] = slugify(character_slug).replace("-", " ").title()
     definition = CharacterDefinition.from_dict(normalized_definition_payload)
+    if definition.system != config.system:
+        raise CampaignContentError("Character ruleset must match its campaign.")
 
     default_import_payload = (
         existing_record.import_metadata.to_dict()

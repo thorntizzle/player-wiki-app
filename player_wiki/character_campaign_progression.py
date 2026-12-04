@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from hashlib import sha256
+import json
+import re
 from typing import Any
 
 from .auth_store import utcnow
@@ -8,11 +11,12 @@ from .character_campaign_options import (
     extend_campaign_base_rule_modification_summary,
     normalize_campaign_character_option,
 )
-from .repository import slugify
+from .repository import slugify, title_from_slug
 from .systems_models import SystemsEntryRecord
 
 CAMPAIGN_PAGE_SOURCE_ID = "Campaign"
 VALID_CAMPAIGN_PROGRESSION_KINDS = {"class", "subclass"}
+PROGRESSION_IDENTITY_VERSION = "cpw_character_progression_identity"
 
 
 def build_campaign_page_progression_entries(record: Any) -> list[SystemsEntryRecord]:
@@ -35,7 +39,8 @@ def build_campaign_page_progression_entries(record: Any) -> list[SystemsEntryRec
         getattr(page, "summary", "") or ""
     ).strip()
     entries: list[SystemsEntryRecord] = []
-    seen_keys: set[tuple[str, str, str, str, int, str]] = set()
+    seen_keys: set[tuple[str, str, str, str, str, int, str]] = set()
+    seen_ids: set[str] = set()
     for index, raw_item in enumerate(raw_items, start=1):
         normalized = _normalize_campaign_progression_item(
             raw_item,
@@ -45,26 +50,118 @@ def build_campaign_page_progression_entries(record: Any) -> list[SystemsEntryRec
         )
         if normalized is None:
             continue
-        marker = (
-            str(normalized.get("kind") or "").strip(),
-            str(normalized.get("class_name") or "").strip().casefold(),
-            str(normalized.get("class_source") or "").strip().upper(),
-            str(normalized.get("subclass_name") or "").strip().casefold(),
-            int(normalized.get("level") or 0),
-            str(dict(normalized.get("campaign_option") or {}).get("feature_name") or "").strip().casefold(),
-        )
-        if marker in seen_keys:
+        marker = _progression_marker(normalized, display_name=True)
+        identifier = _progression_identifier(metadata, raw_item, index)
+        if identifier is None or marker in seen_keys or identifier in seen_ids:
             continue
         seen_keys.add(marker)
+        seen_ids.add(identifier)
         entry = _build_campaign_progression_entry(
             normalized,
             page_ref=page_ref,
             page_title=page_title,
-            index=index,
+            identifier=identifier,
         )
         if entry is not None:
             entries.append(entry)
     return entries
+
+
+def _progression_marker(normalized, *, display_name=False):
+    name = (normalized["campaign_option"].get("feature_name")
+            if display_name else normalized["declared_feature_name"])
+    return (
+        normalized["kind"],
+        normalized["class_name"].casefold(),
+        normalized["class_source"],
+        normalized["subclass_name"].casefold(),
+        normalized["subclass_source"],
+        normalized["level"],
+        str(name or "").strip().casefold(),
+    )
+
+
+def _uses_saved_identities(metadata):
+    version = metadata.get(PROGRESSION_IDENTITY_VERSION)
+    return type(version) is int and version == 1
+
+
+def _progression_identifier(metadata, raw_item, index):
+    if _uses_saved_identities(metadata):
+        value = raw_item.get("progression_id")
+        if isinstance(value, str) and re.fullmatch(r"(?:[1-9][0-9]{0,8}|p-[0-9a-f]{24})", value):
+            return value
+        return None
+    return str(index)
+
+
+def stabilize_campaign_progression_ids(metadata, prior_metadata, *, page_ref):
+    """Carry accepted page-local identities across a normal publication."""
+    def declarations(page):
+        progression = page.get("character_progression")
+        rows = [progression] if isinstance(progression, dict) else progression
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+    def normalize(page, raw_item):
+        return _normalize_campaign_progression_item(raw_item, page_ref=page_ref,
+            page_title=str(page.get("title") or title_from_slug(page_ref)).strip() or page_ref,
+            default_description="")
+
+    def canonical_declaration(raw_item):
+        return json.dumps({key: value for key, value in raw_item.items() if key != "progression_id"},
+                          sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+    old_owners = {}
+    occupied = {}
+    old_display_owners = set()
+    ambiguous_markers = set()
+    for index, raw_item in enumerate(declarations(prior_metadata), start=1):
+        normalized = normalize(prior_metadata, raw_item)
+        if normalized is None:
+            continue
+        marker = _progression_marker(normalized)
+        identifier = _progression_identifier(prior_metadata, raw_item, index)
+        if identifier is None:
+            raise ValueError("A saved progression declaration has no supported identity.")
+        if identifier in occupied and occupied[identifier] != marker:
+            raise ValueError("A saved progression identity has multiple owners. Reconcile the source page.")
+        occupied[identifier] = marker
+        display_marker = _progression_marker(normalized, display_name=True)
+        if marker in old_owners or display_marker in old_display_owners:
+            if _uses_saved_identities(prior_metadata):
+                raise ValueError("The saved page has duplicate progression declarations.")
+            if marker in old_owners:
+                ambiguous_markers.add(marker)
+            continue
+        old_display_owners.add(display_marker)
+        old_owners[marker] = identifier, raw_item
+
+    new_owners = set()
+    new_display_owners = set()
+    for raw_item in declarations(metadata):
+        normalized = normalize(metadata, raw_item)
+        if normalized is None:
+            continue
+        marker = _progression_marker(normalized)
+        display_marker = _progression_marker(normalized, display_name=True)
+        if marker in new_owners or display_marker in new_display_owners:
+            raise ValueError("Progression declarations with the same feature and rules source are ambiguous.")
+        if marker in old_owners:
+            identifier, prior_declaration = old_owners[marker]
+            if (marker in ambiguous_markers
+                    and canonical_declaration(raw_item) != canonical_declaration(prior_declaration)):
+                raise ValueError("A retained progression key has more than one historical declaration. Reconcile the saved page.")
+        else:
+            encoded = json.dumps(marker, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            identifier = "p-" + sha256(encoded).hexdigest()[:24]
+        requested = raw_item.get("progression_id", identifier)
+        if requested != identifier or (identifier in occupied and occupied[identifier] != marker):
+            raise ValueError("A progression identity does not match its saved declaration.")
+        occupied[identifier] = marker
+        new_owners.add(marker)
+        new_display_owners.add(display_marker)
+        raw_item["progression_id"] = identifier
+    metadata[PROGRESSION_IDENTITY_VERSION] = 1
 
 
 def _normalize_campaign_progression_item(
@@ -107,7 +204,7 @@ def _normalize_campaign_progression_item(
     if not raw_option:
         raw_option = {
             "kind": "feature",
-            "name": payload.get("name") or payload.get("feature_name") or page_title,
+            "name": payload.get("name") or payload.get("feature_name"),
             "description_markdown": payload.get("description_markdown") or payload.get("description") or default_description,
             "activation_type": payload.get("activation_type"),
         }
@@ -150,6 +247,7 @@ def _normalize_campaign_progression_item(
         "subclass_name": subclass_name,
         "subclass_source": str(payload.get("subclass_source") or target.get("subclass_source") or "").strip().upper(),
         "level": level,
+        "declared_feature_name": raw_option.get("name"),
         "campaign_option": campaign_option,
     }
 
@@ -159,7 +257,7 @@ def _build_campaign_progression_entry(
     *,
     page_ref: str,
     page_title: str,
-    index: int,
+    identifier: str,
 ) -> SystemsEntryRecord | None:
     kind = str(normalized.get("kind") or "").strip().lower()
     if kind not in VALID_CAMPAIGN_PROGRESSION_KINDS:
@@ -200,9 +298,9 @@ def _build_campaign_progression_entry(
         id=0,
         library_slug="campaign-pages",
         source_id=CAMPAIGN_PAGE_SOURCE_ID,
-        entry_key=f"campaign-page|{entry_type}|{page_ref}|{level}|{index}",
+        entry_key=f"campaign-page|{entry_type}|{page_ref}|{level}|{identifier}",
         entry_type=entry_type,
-        slug=f"campaign-page-{slugify(page_ref)}-{entry_type}-{level}-{index}",
+        slug=f"campaign-page-{slugify(page_ref)}-{entry_type}-{level}-{identifier}",
         title=feature_name,
         source_page="",
         source_path=page_ref,

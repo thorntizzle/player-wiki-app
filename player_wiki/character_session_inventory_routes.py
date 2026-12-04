@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import request, abort
+from flask import request
 
 from .auth import campaign_scope_access_required
+from .character_session_mutations import apply_inventory_mutation
 
 
 @dataclass(frozen=True)
@@ -27,64 +28,12 @@ def register_character_session_inventory_route(
         item_id: str,
     ):
         def update_inventory(record, expected_revision, user_id):
-            from .character_item_actions import OPERATION, request_confirmation
-            if OPERATION in request.form.getlist("operation"):
-                confirmed = request_confirmation(request.form, html=True)
-                return dependencies.get_character_state_service().use_item_action(
-                    record, item_id, expected_revision=expected_revision,
-                    confirm_attack=confirmed, updated_by_user_id=user_id)
-            from .character_item_actions import REACTION_OPERATION, reaction_values
-            if REACTION_OPERATION in request.form.getlist("operation"):
-                values = reaction_values(request.form, html=True)
-                return dependencies.get_character_state_service().use_item_action(
-                    record, item_id, expected_revision=expected_revision,
-                    reaction_values=values, updated_by_user_id=user_id)
-            from .character_item_prepared import OPERATIONS as PREPARED_OPERATIONS, request_values as prepared_values
-            if any(value in PREPARED_OPERATIONS for value in request.form.getlist("operation")):
-                values = prepared_values(request.form, html=True)
-                manager = dependencies.can_manage_campaign_content(campaign_slug)
-                if request.form["operation"] == "prepared_observe" and not manager:
-                    abort(403)
-                return dependencies.get_character_state_service().prepared_item_action(
-                    record, item_id, operation=request.form["operation"], expected_revision=expected_revision,
-                    values=values, manager_authorized=manager, updated_by_user_id=user_id)
-            from .character_item_casting import OPERATIONS, request_values
-            if request.form.get("operation") in OPERATIONS:
-                manager = dependencies.can_manage_campaign_content(campaign_slug)
-                if request.form["operation"] in {"storage_initialize", "storage_external"} and not manager:
-                    abort(403)
-                return dependencies.get_character_state_service().item_spell_action(
-                    record, item_id, operation=request.form["operation"], expected_revision=expected_revision,
-                    values=request_values(request.form, html=True),
-                    manager_authorized=manager,
-                    updated_by_user_id=user_id)
-            if request.form.get("operation") == "item_uses":
-                confirm = request.form.get("confirm_unrecorded") == "yes"
-                manager = dependencies.can_manage_campaign_content(campaign_slug)
-                if confirm and not manager:
-                    abort(403)
-                return dependencies.get_character_state_service().update_item_uses(
-                    record, item_id, expected_revision=expected_revision,
-                    current=request.form.get("current"), confirm_unrecorded=confirm,
-                    manager_authorized=manager, updated_by_user_id=user_id)
-            if request.form.get("operation") not in (None, "", "quantity"):
-                raise ValueError("Choose a supported inventory operation.")
-            if dependencies.is_xianxia_system(record.definition.system):
-                return dependencies.get_character_state_service().update_xianxia_inventory_quantity(
-                    record,
-                    item_id,
-                    expected_revision=expected_revision,
-                    quantity=request.form.get("quantity"),
-                    delta=request.form.get("delta"),
-                    updated_by_user_id=user_id,
-                )
-            return dependencies.get_character_state_service().update_inventory_quantity(
-                record,
-                item_id,
-                expected_revision=expected_revision,
-                quantity=request.form.get("quantity"),
-                delta=request.form.get("delta"),
-                updated_by_user_id=user_id,
+            return apply_inventory_mutation(
+                record, item_id, request.form, campaign_slug=campaign_slug,
+                expected_revision=expected_revision, user_id=user_id,
+                get_character_state_service=dependencies.get_character_state_service,
+                can_manage_campaign_content=dependencies.can_manage_campaign_content,
+                is_xianxia_system=dependencies.is_xianxia_system, html=True,
             )
 
         return dependencies.run_session_mutation(

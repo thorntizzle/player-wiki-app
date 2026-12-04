@@ -1113,11 +1113,6 @@ def active_divine_avatar_transient_effects(
     return source_authority._numeric_context(definition, state, formula_scope="current")["effects"]
 
 
-def project_active_divine_avatar_form(definition: Any, state: dict[str, Any]) -> Any:
-    """Compatibility shim; projection is performed by the shared derivation pipeline."""
-    return definition
-
-
 def divine_avatar_action_success_message(action: str) -> str:
     normalized_action = _clean_token(action).replace("-", "_").casefold()
     return DIVINE_AVATAR_ACTION_SUCCESS_MESSAGES.get(

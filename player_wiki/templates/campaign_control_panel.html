@@ -19,12 +19,17 @@
         {% for row in visibility_rows %}
           <label class="field">
             <span>{{ row.label }}</span>
-            <select name="{{ row.scope }}_visibility">
-              {% for choice in row.choices %}
-                <option value="{{ choice.value }}" {% if row.selected_visibility == choice.value %}selected{% endif %}>
-                  {{ choice.label }}
-                </option>
-              {% endfor %}
+            {% set private_locked = row.selected_visibility == 'private' and not can_set_private_visibility %}
+            <select name="{{ row.scope }}_visibility" {% if private_locked %}disabled{% endif %}>
+              {% if private_locked %}
+                <option value="private" selected>{{ row.selected_visibility_label }}</option>
+              {% else %}
+                {% for choice in row.choices %}
+                  <option value="{{ choice.value }}" {% if row.selected_visibility == choice.value %}selected{% endif %}>
+                    {{ choice.label }}
+                  </option>
+                {% endfor %}
+              {% endif %}
             </select>
           </label>
           <p class="meta">
@@ -57,7 +62,7 @@
         <p class="meta">Campaign-level visibility acts as a floor for every campaign section.</p>
         <p class="meta">Systems also apply source-level and article-level access rules on top of the systems scope.</p>
         {% if not can_set_private_visibility %}
-          <p class="meta">Private visibility is reserved for admins even though admins can still access everything.</p>
+          <p class="meta">Only app admins can set or change Private visibility.</p>
         {% endif %}
       </section>
     </aside>

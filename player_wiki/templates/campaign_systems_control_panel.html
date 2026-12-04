@@ -3,6 +3,49 @@
 {% block title %}Systems Settings | {{ campaign.title }}{% endblock %}
 
 {% block content %}
+  {% if systems_replacement_review %}
+  <section class="card">
+    <h1>Review Systems replacement</h1>
+    {% if replacement_error %}
+      <p role="alert">{{ replacement_error }}</p>
+    {% endif %}
+    {% if replacement_preview %}
+      <p>Replace {{ replacement_preview.entry_types | join(", ") }} in {{ replacement_preview.source_id }}.</p>
+      <p class="meta">Entries come from {{ replacement_preview.source_files | join(", ") }}.</p>
+      <h2>{{ replacement_preview.removed_entries | length }} entries to remove</h2>
+      <ul class="plain-list">
+        {% for entry in replacement_preview.removed_entries %}
+          <li>{{ entry.title }} ({{ entry.entry_key }}){% if entry.source_path %} · {{ entry.source_path }}{% endif %}</li>
+        {% endfor %}
+      </ul>
+      <h2>{{ replacement_preview.removed_links | length }} links to remove</h2>
+      <ul class="plain-list">
+        {% for link in replacement_preview.removed_links %}
+          <li>{{ link.from_entry_key }} → {{ link.to_entry_key }} ({{ link.relation_type }})</li>
+        {% endfor %}
+      </ul>
+      <form method="post" enctype="multipart/form-data" class="stack-form"
+            action="{{ url_for('campaign_systems_control_panel_import_dnd5e', campaign_slug=campaign.slug) }}">
+        {{ csrf_input() }}
+        {% if return_to_dm_content_systems %}
+          <input type="hidden" name="return_to" value="dm-content-systems">
+        {% endif %}
+        <input type="hidden" name="source_ids" value="{{ replacement_preview.source_id }}">
+        {% for family in replacement_preview.entry_types %}
+          <input type="hidden" name="entry_types" value="{{ family }}">
+        {% endfor %}
+        <input type="hidden" name="import_version" value="{{ import_version }}">
+        <input type="hidden" name="replacement_confirmation" value="{{ replacement_preview.confirmation }}">
+        <label class="field">
+          <span>Choose the same ZIP to confirm</span>
+          <input type="file" name="systems_import_archive" accept=".zip,application/zip,application/x-zip-compressed" required>
+        </label>
+        <button type="submit" name="import_action" value="replace">Confirm replacement</button>
+      </form>
+    {% endif %}
+    <a href="{{ replacement_back }}">Return to Systems imports</a>
+  </section>
+  {% else %}
   <section class="hero compact">
     <p class="eyebrow">Systems control panel</p>
     <h1>Systems Settings</h1>
@@ -24,4 +67,5 @@
 
     </aside>
   </div>
+  {% endif %}
 {% endblock %}

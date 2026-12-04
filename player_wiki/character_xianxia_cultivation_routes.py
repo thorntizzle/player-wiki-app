@@ -5,6 +5,7 @@ from typing import Any, Callable
 
 from flask import abort, current_app, flash, redirect, render_template, request, url_for
 
+from .system_policy import XIANXIA_MECHANICS_PAUSED_MESSAGE, character_mechanics_paused
 from .auth import campaign_scope_access_required
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError
@@ -70,7 +71,9 @@ def register_character_xianxia_cultivation_route(
             )
         ):
             flash(
-                "Cultivation is only available for Xianxia character sheets.",
+                XIANXIA_MECHANICS_PAUSED_MESSAGE
+                if character_mechanics_paused(campaign.system)
+                else "Cultivation is only available for Xianxia character sheets.",
                 "error",
             )
             return redirect(

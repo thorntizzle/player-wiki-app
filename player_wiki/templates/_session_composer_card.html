@@ -10,6 +10,7 @@
       aria-describedby="session-chat-compose-feedback"
     >
       {{ csrf_input() }}
+      <input type="hidden" name="expected_session_id" value="{{ active_session_id }}">
       <div id="session-chat-compose-feedback" data-session-form-feedback></div>
       <label class="field">
         <span>Audience</span>

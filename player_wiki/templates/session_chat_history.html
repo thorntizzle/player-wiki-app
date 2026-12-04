@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+
+{% block title %}Chat history | {{ campaign.title }}{% endblock %}
+
+{% block content %}
+  <section class="hero compact">
+    <h1>Chat history</h1>
+    <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='session') }}">Back to live chat</a>
+  </section>
+  <article class="card session-chat-card">
+    {% set empty_feed_message = "No chat entries on this page." %}
+    {% include "_session_feed.html" %}
+    {% if before_id or oldest_message_id %}
+      <nav class="hero-actions" aria-label="Chat history pages">
+        {% if before_id %}
+          <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id) }}">Latest entries</a>
+        {% endif %}
+        {% if oldest_message_id %}
+          <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id, before=oldest_message_id) }}">Older entries</a>
+        {% endif %}
+      </nav>
+    {% endif %}
+  </article>
+{% endblock %}

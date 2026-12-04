@@ -2,6 +2,7 @@
   "version": "2026-04-12.1",
   "source_id": "RULES",
   "source_title": "Character Rules Reference",
+  "sentinel_rule_key": "character-math-overview",
   "entries": [
     {
       "rule_key": "character-math-overview",

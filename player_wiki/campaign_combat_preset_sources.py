@@ -35,7 +35,7 @@ from .combat_preset_models import (
     CampaignCombatPresetSourceInspection,
 )
 from .db import get_db
-from .system_policy import default_systems_library_slug
+from .system_policy import resolve_systems_library_slug, supports_combat_tracker
 from .source_health import (
     SourceHealthAccessContext,
     SourceHealthReference,
@@ -761,7 +761,7 @@ class CampaignCombatPresetSourceResolver:
             if library_slug
             else None
         )
-        if library is None:
+        if library is None or library.status != "active" or not supports_combat_tracker(library.system_code):
             for source_ref in refs:
                 resolutions[(COMBAT_SOURCE_KIND_SYSTEMS_MONSTER, source_ref)] = (
                     _SourceResolution(SOURCE_STATUS_MISSING)
@@ -855,16 +855,16 @@ class CampaignCombatPresetSourceResolver:
         from .committed_publication import active, config as committed_config
         if active():
             _, payload = committed_config(campaign_slug)
-            library_slug = default_systems_library_slug(
-                payload.get("systems_library") or payload.get("system")
-            )
+            if not supports_combat_tracker(payload.get("system")):
+                return "", {}
+            library_slug = resolve_systems_library_slug(payload.get("system"), payload.get("systems_library"))
             seed_by_id = {}
             for item in payload.get("systems_sources") or []:
                 if isinstance(item, dict):
                     source_id = str(item.get("source_id") or "").strip()
                     if source_id:
                         seed_by_id[source_id] = dict(item)
-            return library_slug, seed_by_id
+            return library_slug or "", seed_by_id
         try:
             campaigns_root = Path(self.character_repository.campaigns_dir).resolve()
             config_path = campaigns_root / campaign_slug / "campaign.yaml"
@@ -882,9 +882,7 @@ class CampaignCombatPresetSourceResolver:
             or str(payload.get("slug") or campaign_slug) != campaign_slug
         ):
             return "", {}
-        library_slug = default_systems_library_slug(
-            payload.get("systems_library") or payload.get("system")
-        )
+        library_slug = resolve_systems_library_slug(payload.get("system"), payload.get("systems_library"))
         seed_by_id: dict[str, dict[str, object]] = {}
         for item in list(payload.get("systems_sources") or []):
             if not isinstance(item, dict):
@@ -892,7 +890,7 @@ class CampaignCombatPresetSourceResolver:
             source_id = str(item.get("source_id") or "").strip()
             if source_id:
                 seed_by_id[source_id] = dict(item)
-        return library_slug, seed_by_id
+        return library_slug or "", seed_by_id
 
     def _build_resolved_seed(
         self,

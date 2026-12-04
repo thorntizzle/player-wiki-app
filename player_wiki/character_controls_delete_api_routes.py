@@ -59,6 +59,15 @@ def register_character_controls_delete_api_route(
                     or type(expected_state_revision) is not int or expected_state_revision < 1):
                 return dependencies.json_error("Character committed proof needs manager repair.", 409,
                                                code="state_conflict")
+            if (
+                "expected_definition_revision" not in payload
+                or ("expected_state_revision" not in payload and "revision" not in payload)
+            ):
+                return dependencies.json_error(
+                    "Send the definition and state revisions from the reviewed Character.",
+                    400,
+                    code="validation_error",
+                )
             for name, observed in (
                 ("expected_definition_revision", expected_definition_revision),
                 ("expected_state_revision", expected_state_revision),

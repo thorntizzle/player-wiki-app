@@ -5,6 +5,8 @@ from typing import Callable
 
 from flask import Blueprint
 
+from .character_session_mutations import read_character_edit_flag
+
 
 @dataclass(frozen=True)
 class CharacterVitalsApiDependencies:
@@ -39,10 +41,10 @@ def register_character_vitals_api_route(
                 hit_dice_current=dependencies.optional_json_hit_dice_current(payload),
                 hp_delta=payload.get("hp_delta"),
                 temp_hp_delta=payload.get("temp_hp_delta"),
-                clear_temp_hp=bool(payload.get("clear_temp_hp")),
+                clear_temp_hp=read_character_edit_flag(payload, "clear_temp_hp", default=False),
                 updated_by_user_id=user_id,
+                refresh_live_views=True,
             ),
-            invalidate_live_views=True,
         )
 
     api.add_url_rule(

@@ -8,6 +8,7 @@ import sqlite3
 from .migrations import MigrationError, inspect_migration_ledger
 
 
+HEALTH_PROBE_ENDPOINTS = frozenset({"health", "liveness", "readiness"})
 READINESS_DATABASE_TIMEOUT_SECONDS = 0.25
 
 
@@ -37,7 +38,7 @@ def readiness_payload(
 ) -> tuple[dict[str, object], int]:
     """Inspect required dependencies without creating or mutating application data."""
 
-    database_check, migration_check = _inspect_database(
+    database_check, migration_check, authority_check = _inspect_database(
         Path(database_path),
         timeout_seconds=database_timeout_seconds,
     )
@@ -46,12 +47,13 @@ def readiness_payload(
         "database": database_check.to_payload(),
         "migrations": migration_check.to_payload(),
         "campaigns": campaigns_check.to_payload(),
+        "authority": authority_check.to_payload(),
     }
 
     failed_reason = next(
         (
             check.reason
-            for check in (database_check, migration_check, campaigns_check)
+            for check in (database_check, migration_check, campaigns_check, authority_check)
             if check.status == "fail"
         ),
         "",
@@ -69,62 +71,54 @@ def _inspect_database(
     database_path: Path,
     *,
     timeout_seconds: float,
-) -> tuple[DependencyCheck, DependencyCheck]:
+) -> tuple[DependencyCheck, DependencyCheck, DependencyCheck]:
+    from .character_operation_holds import matches_legacy_journals
+    from .committed_publication import CommittedSourceConflict, active
+
+    database_ok = DependencyCheck("ok")
+    skipped = DependencyCheck("skipped", "database_unavailable")
+    authority_skipped = DependencyCheck("skipped", "migration_ledger_unavailable")
     try:
         if not database_path.exists():
-            return (
-                DependencyCheck("fail", "database_missing"),
-                DependencyCheck("skipped", "database_unavailable"),
-            )
+            return DependencyCheck("fail", "database_missing"), skipped, skipped
         if not database_path.is_file():
-            return (
-                DependencyCheck("fail", "database_not_file"),
-                DependencyCheck("skipped", "database_unavailable"),
-            )
+            return DependencyCheck("fail", "database_not_file"), skipped, skipped
     except OSError:
-        return (
-            DependencyCheck("fail", "database_unavailable"),
-            DependencyCheck("skipped", "database_unavailable"),
-        )
+        return DependencyCheck("fail", "database_unavailable"), skipped, skipped
 
     timeout_seconds = min(max(float(timeout_seconds), 0.0), 1.0)
     connection: sqlite3.Connection | None = None
     try:
         database_uri = f"{database_path.absolute().as_uri()}?mode=ro"
         connection = sqlite3.connect(
-            database_uri,
-            uri=True,
-            timeout=timeout_seconds,
-            isolation_level=None,
+            database_uri, uri=True, timeout=timeout_seconds, isolation_level=None,
         )
         connection.execute("PRAGMA query_only = ON")
         connection.execute(f"PRAGMA busy_timeout = {int(timeout_seconds * 1000)}")
+        connection.execute("BEGIN")
         inspection = inspect_migration_ledger(connection)
+        if not inspection.ledger_exists:
+            return database_ok, DependencyCheck("fail", "migration_ledger_missing"), authority_skipped
+        if not inspection.is_current:
+            return database_ok, DependencyCheck("fail", "migration_ledger_outdated"), authority_skipped
+        migration_ok = DependencyCheck("ok")
+        try:
+            activated = active(connection)
+        except CommittedSourceConflict:
+            return database_ok, migration_ok, DependencyCheck("fail", "committed_source_proof_unavailable")
+        if activated and not matches_legacy_journals(connection):
+            return database_ok, migration_ok, DependencyCheck("fail", "character_operation_hold_mismatch")
+        authority = (DependencyCheck("ok") if activated else
+                     DependencyCheck("fail", "runtime_preparation_required"))
+        return database_ok, migration_ok, authority
     except MigrationError:
-        return (
-            DependencyCheck("ok"),
-            DependencyCheck("fail", "migration_ledger_invalid"),
-        )
+        return database_ok, DependencyCheck("fail", "migration_ledger_invalid"), authority_skipped
     except (OSError, sqlite3.Error, ValueError):
-        return (
-            DependencyCheck("fail", "database_unavailable"),
-            DependencyCheck("skipped", "database_unavailable"),
-        )
+        return DependencyCheck("fail", "database_unavailable"), skipped, skipped
     finally:
         if connection is not None:
             connection.close()
 
-    if not inspection.ledger_exists:
-        return (
-            DependencyCheck("ok"),
-            DependencyCheck("fail", "migration_ledger_missing"),
-        )
-    if not inspection.is_current:
-        return (
-            DependencyCheck("ok"),
-            DependencyCheck("fail", "migration_ledger_outdated"),
-        )
-    return DependencyCheck("ok"), DependencyCheck("ok")
 
 
 def _inspect_campaigns_dir(campaigns_dir: Path) -> DependencyCheck:

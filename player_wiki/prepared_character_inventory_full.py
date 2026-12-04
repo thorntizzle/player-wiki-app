@@ -11,6 +11,7 @@ from types import CodeType, FunctionType
 from urllib.parse import urlsplit
 
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from ._prepared_character_stock_recipes import INVENTORY_DISPLAY_RECIPES
 from .committed_publication import CommittedSourceConflict
 from .prepared_character_live import LiveOverlayUnavailable, _plain, _same
 from . import prepared_character_inventory as _inventory
@@ -199,7 +200,7 @@ def check_section(section):
         raise UnsupportedFullInventory("unsupported_full_inventory_display") from None
 
 
-def build_section(record, projection, inventory_section, manager):
+def build_section(record, projection, inventory_section, manager, *, systems_service):
     """Wrap actual Session facts and native manager with real external sources."""
     try:
         _require(native_policy() and type(projection) is dict)
@@ -214,6 +215,7 @@ def build_section(record, projection, inventory_section, manager):
         lookup = {entry["physical_id"]: entry for entry in entries}
         _require(len(lookup) == len(entries))
         external = []
+        spell_references = None
         for row, plan in zip(inventory["presentation"]["inventory"], inventory["rows"]):
             baseline = row["spell_storage"]
             if baseline is None:
@@ -224,8 +226,11 @@ def build_section(record, projection, inventory_section, manager):
             _require(type(rule) is dict and type(plan["storage"]) is dict
                      and rule["minimum_level"] == plan["storage"]["minimum"]
                      and rule["maximum_level"] == plan["storage"]["maximum"])
+            if spell_references is None:
+                spell_references = _casting.external_spell_references(record.definition.campaign_slug, systems_service)
             actual = _detach(_storage.present_storage(state, record.definition, authority, entry,
-                                                       include_external_choices=True))
+                                                       external_choices=spell_references,
+                                                       include_store_choices=False))
             _require(type(actual) is dict)
             spells = actual.pop("external_spell_options")
             actual["external_spell_options"] = []
@@ -266,10 +271,10 @@ def overlay(section, metadata, *, include_external_choices=False):
 # checked separately by the app owner; no request or provider is forged here.
 _RECIPE_NAMES = (
     (_inventory, ("native_policy", "check_section", "overlay")),
-    (_storage, ("present_storage", "qualified_ledger", "_valid_ledger", "_valid_metrics", "load_checkpoints")),
-    (_casting, ("context", "slot_options", "bind_context")),
-    (_activation, ("effective_definition", "effective_inventory_rows", "analyze_activation",
-                   "activation_marker_kind", "activation_value_issue", "require_activation_values")),
+    (_casting, ("external_spell_references",)),
+    (_activation, ("effective_definition", "analyze_activation",
+                   "activation_value_issue", "require_activation_values",
+                   "inventory_row_has_item")),
     (_projection, ("build_character_inventory_item_ref",)),
     (_equipment, ("_normalize_equipment_payloads", "_recover_equipment_link_payloads",
         "_normalize_page_ref_payload", "_normalize_equipment_quantity", "_normalize_merge_text",
@@ -279,7 +284,9 @@ _RECIPE_NAMES = (
         "describe_equipment_state_support", "_resolve_weapon_bonus_from_metadata", "_resolve_item_entry",
         "_metadata_requires_attunement", "_metadata_is_magic_item", "_split_magic_item_name",
         "_humanize_item_reference", "_humanize_words", "_parse_optional_int_value",
-        "_build_armor_profile", "_armor_profile_from_entry", "_materialize_builtin_profile_value")),
+        "_build_armor_profile", "_armor_profile_from_entry", "_materialize_builtin_profile_value",
+        "_profile_item_entry", "_item_support_metadata_from_entry", "_weapon_profile_from_resolved_item",
+        "_armor_profile_from_resolved_item", "_equipped_armor_profiles")),
     (_foundation, ("_extract_campaign_page_ref", "_systems_ref_slug")),
     (_builder_spells, ("_merge_name_candidates",)),
     (_repository, ("normalize_lookup", "slugify")),
@@ -290,11 +297,14 @@ _RECIPE_NAMES = (
         "_attach_campaign_item_page_support", "_build_campaign_item_page_support",
         "_build_campaign_item_support_metadata", "_campaign_item_page_support_metadata",
         "_merge_campaign_item_support_metadata", "_resolve_campaign_item_weapon_title",
-        "_list_campaign_enabled_entries", "_builder_service_cache_identity", "_builder_cache_context",
+        "_list_campaign_enabled_entries", "_first_entries_by_builder_key",
+        "_builder_service_cache_identity", "_builder_cache_context",
         "_builder_cache_get", "_builder_request_cache", "_cache_key_is_current")),
 )
-_RECIPES = tuple((owner, name, _capture_function_recipe(vars(owner).get(name)))
-                 for owner, names in _RECIPE_NAMES for name in names)
+_RECIPES = INVENTORY_DISPLAY_RECIPES + tuple(
+    (owner, name, _capture_function_recipe(vars(owner).get(name)))
+    for owner, names in _RECIPE_NAMES for name in names
+)
 _MODULES = tuple((name, globals()[name]) for name in (
     "_inventory", "_storage", "_casting", "_authority", "_activation", "_equipment",
     "_projection", "_foundation", "_builder_spells", "_repository", "_assets", "_catalogs", "_pages"))

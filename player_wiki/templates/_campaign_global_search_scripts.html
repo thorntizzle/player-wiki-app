@@ -36,6 +36,7 @@
     let searchAbortController = null;
     let previewAbortController = null;
     let searchTimerId = 0;
+    let resultsTerm = null;
     presentationController.init(root);
 
     const setStatus = (message) => {
@@ -55,7 +56,8 @@
     };
 
     const resetResults = (message = "") => {
-      resultsRoot.innerHTML = "";
+      resultsTerm = null;
+      resultsRoot.replaceChildren();
       hideResults();
       setStatus(message);
     };
@@ -65,13 +67,12 @@
       previewRoot.innerHTML = '<p class="meta">Loading reference preview...</p>';
     };
 
-    const renderResults = (results, message) => {
+    const renderResults = (term, results, message) => {
       if (!Array.isArray(results) || !results.length) {
         resetResults(message || "No visible wiki pages or Systems entries matched that search.");
         return;
       }
 
-      resultsRoot.innerHTML = "";
       const list = document.createElement("div");
       list.className = "campaign-global-search-result-list";
       for (const result of results) {
@@ -94,26 +95,20 @@
 
         list.append(button);
       }
-      resultsRoot.append(list);
+      resultsRoot.replaceChildren(list);
+      resultsTerm = term;
       showResults();
       setStatus(message || `Found ${results.length} matching references.`);
     };
 
-    const runSearch = async () => {
-      const query = queryInput.value.trim();
-      if (searchAbortController) {
-        searchAbortController.abort();
-      }
-      if (query.length < 2) {
-        resetResults(query ? "Type at least 2 letters to search." : "");
-        return;
-      }
+    const searchFailure = "Could not search campaign references right now.";
 
-      const controller = new AbortController();
-      searchAbortController = controller;
-      setStatus("Searching...");
+    const runSearch = async (term, controller) => {
+      const ownsResults = () => searchAbortController === controller && root.isConnected
+        && queryInput.value.trim() === term;
       try {
-        const response = await fetch(`${searchUrl}?q=${encodeURIComponent(query)}`, {
+        if (!ownsResults()) return;
+        const response = await fetch(searchUrl + "?q=" + encodeURIComponent(term), {
           headers: {
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json",
@@ -122,17 +117,42 @@
           credentials: "same-origin",
           signal: controller.signal,
         });
-        const payload = await response.json();
-        renderResults(payload.results || [], payload.message || "");
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
+        if (!ownsResults()) return;
+        if (!response.ok) {
+          resetResults(searchFailure);
           return;
         }
-        resetResults("Could not search campaign references right now.");
+        const { results, message } = await response.json();
+        if (ownsResults()) {
+          renderResults(term, results, message);
+        }
+      } catch (error) {
+        if (ownsResults() && error?.name !== "AbortError") {
+          resetResults(searchFailure);
+        }
       } finally {
         if (searchAbortController === controller) {
           searchAbortController = null;
         }
+      }
+    };
+
+    const startSearch = (debounce) => {
+      window.clearTimeout(searchTimerId);
+      searchAbortController?.abort();
+      searchAbortController = null;
+      const term = queryInput.value.trim();
+      if (term.length < 2) {
+        resetResults(term ? "Type at least 2 letters to search." : "");
+        return;
+      }
+      resetResults("Searching...");
+      const controller = new AbortController();
+      searchAbortController = controller;
+      if (debounce) {
+        searchTimerId = window.setTimeout(() => runSearch(term, controller), 250);
+      } else {
+        void runSearch(term, controller);
       }
     };
 
@@ -148,6 +168,8 @@
 
       const controller = new AbortController();
       previewAbortController = controller;
+      const ownsPreview = () => previewAbortController === controller
+        && root.isConnected && dialog.hasAttribute("open");
       try {
         const response = await fetch(`${previewUrl}?result_id=${encodeURIComponent(resultId)}`, {
           headers: {
@@ -158,15 +180,16 @@
           credentials: "same-origin",
           signal: controller.signal,
         });
+        if (!ownsPreview()) return;
         const payload = await response.json();
+        if (!ownsPreview()) return;
         previewRoot.innerHTML = typeof payload.preview_html === "string"
           ? payload.preview_html
           : '<p class="meta">Could not load that reference right now.</p>';
       } catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
-          return;
+        if (ownsPreview() && error?.name !== "AbortError") {
+          previewRoot.innerHTML = '<p class="meta">Could not load that reference right now.</p>';
         }
-        previewRoot.innerHTML = '<p class="meta">Could not load that reference right now.</p>';
       } finally {
         if (previewAbortController === controller) {
           previewAbortController = null;
@@ -175,30 +198,27 @@
       }
     };
 
+    dialog.addEventListener("close", () => {
+      if (dialog.hasAttribute("open")) return;
+      previewAbortController?.abort();
+      previewAbortController = null;
+      setPreviewBusy(false);
+      previewRoot.replaceChildren();
+    });
+
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      window.clearTimeout(searchTimerId);
-      runSearch();
+      startSearch(false);
     });
 
-    queryInput.addEventListener("input", () => {
-      window.clearTimeout(searchTimerId);
-      searchTimerId = window.setTimeout(runSearch, 250);
-    });
-
-    queryInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        window.clearTimeout(searchTimerId);
-        runSearch();
-      }
-    });
+    queryInput.addEventListener("input", () => startSearch(true));
 
     resultsRoot.addEventListener("click", (event) => {
       const button = event.target instanceof Element
         ? event.target.closest("[data-campaign-global-search-result-id]")
         : null;
-      if (!(button instanceof HTMLElement)) {
+      if (!(button instanceof HTMLElement) || !resultsRoot.contains(button) || resultsRoot.hidden
+          || resultsTerm !== queryInput.value.trim()) {
         return;
       }
       loadPreview(button.dataset.campaignGlobalSearchResultId || "", button);

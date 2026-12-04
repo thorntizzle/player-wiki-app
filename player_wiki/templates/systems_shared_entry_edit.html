@@ -3,6 +3,13 @@
 {% block title %}Edit Shared Systems Entry | {{ campaign.title }}{% endblock %}
 
 {% block content %}
+  {% if reopen_shared_entry_url %}
+    <section class="card">
+      <h1>Shared Systems entry changed</h1>
+      <p>The shared entry or its source changed while you were editing. Reopen the editor to review the current entry before making your changes.</p>
+      <a class="ghost-button" href="{{ reopen_shared_entry_url }}">Reopen shared entry editor</a>
+    </section>
+  {% else %}
   <section class="hero compact">
     <p class="eyebrow">Shared/core Systems editor</p>
     <h1>{{ entry.title }}</h1>
@@ -42,7 +49,6 @@
               value="1"
               form="shared-entry-edit-form"
               required
-              {% if shared_systems_entry_form.mechanics_impact_acknowledged %}checked{% endif %}
             >
             I reviewed this impact inventory and understand this save will not repair existing characters, combat trackers, session references, or source data.
           </label>
@@ -64,6 +70,8 @@
           class="stack-form"
         >
           {{ csrf_input() }}
+          <input type="hidden" name="shared_entry_preimage" value="{{ shared_entry_preimage }}">
+          <input type="hidden" name="shared_entry_mechanics_review" value="{{ shared_entry_mechanics_review }}">
           <div class="builder-field-grid">
             <label class="field">
               <span>Title</span>
@@ -138,4 +146,5 @@
       </section>
     </aside>
   </div>
+  {% endif %}
 {% endblock %}

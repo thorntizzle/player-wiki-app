@@ -30,6 +30,7 @@ from .character_store import CharacterStateConflictError
 from .character_update_apply import canonical_digest
 from .csrf import CSRF_FIELD_NAME
 from .committed_publication import CommittedSourceConflict, active
+from .character_review_receipts import find_character_review_receipts
 from .db import get_db, SourceReadConnectionFatal
 from .item_spell_support import parse_item_spell_support
 
@@ -833,19 +834,16 @@ def _numeric_status_delta(before: object, after: object) -> list[dict[str, str]]
 def _audit_outcome(review_digest: str, claims: dict[str, Any], record: Any,
                    source_digest: str) -> tuple[bool, bool]:
     """Distinguish a historical token from its exact current committed outcome."""
-    rows = get_db().execute(
-        """SELECT actor_user_id,metadata_json FROM auth_audit_log
-           WHERE event_type = 'character_update_applied'
-             AND campaign_slug = ? AND character_slug = ?""",
-        (claims["campaign"], claims["character"]),
-    ).fetchall()
+    rows = find_character_review_receipts(
+        get_db(), review_digest, character_scope=(claims["campaign"], claims["character"]),
+    )
     matching = []
     for row in rows:
         try:
             metadata = json.loads(row["metadata_json"] or "{}")
-            if metadata.get("review_digest") == review_digest:
+            if type(metadata) is dict and metadata.get("review_digest") == review_digest:
                 matching.append((row["actor_user_id"], metadata))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             continue
     if not matching:
         return False, False

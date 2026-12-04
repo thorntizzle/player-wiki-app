@@ -228,78 +228,6 @@ def build_xianxia_effort_definitions() -> list[dict[str, Any]]:
     return [dict(effort) for effort in _XIANXIA_EFFORT_DEFINITIONS]
 
 
-def get_xianxia_effort_definition(effort_key: str) -> dict[str, Any] | None:
-    normalized_key = _normalize_identifier(effort_key)
-    definition = _XIANXIA_EFFORT_LOOKUP.get(normalized_key)
-    return dict(definition) if definition is not None else None
-
-
-def build_xianxia_martial_art_rank_definitions() -> list[dict[str, Any]]:
-    return [dict(rank) for rank in _XIANXIA_MARTIAL_ART_RANK_DEFINITIONS]
-
-
-def get_xianxia_martial_art_rank_definition(rank_key: str) -> dict[str, Any] | None:
-    normalized_key = _normalize_identifier(rank_key)
-    definition = _XIANXIA_MARTIAL_ART_RANK_LOOKUP.get(normalized_key)
-    return dict(definition) if definition is not None else None
-
-
-def build_xianxia_martial_art_rank_resource_grants() -> dict[str, dict[str, dict[str, int]]]:
-    return {
-        martial_art_key: {
-            rank_key: dict(grants)
-            for rank_key, grants in rank_grants.items()
-        }
-        for martial_art_key, rank_grants in _XIANXIA_MARTIAL_ART_RANK_RESOURCE_GRANTS.items()
-    }
-
-
-def build_xianxia_martial_art_rank_ability_grants() -> dict[str, dict[str, list[dict[str, Any]]]]:
-    return {
-        martial_art_key: {
-            rank_key: [dict(grant) for grant in grants]
-            for rank_key, grants in rank_grants.items()
-        }
-        for martial_art_key, rank_grants in _XIANXIA_MARTIAL_ART_RANK_ABILITY_GRANTS.items()
-    }
-
-
-def build_xianxia_martial_art_rank_ability_effects() -> dict[str, dict[str, dict[str, dict[str, Any]]]]:
-    return {
-        martial_art_key: {
-            rank_key: {
-                ability_key: {
-                    key: (
-                        [dict(item) for item in value]
-                        if key == "resource_costs"
-                        else list(value)
-                        if key in {"range_tags", "damage_effort_tags", "duration_tags"}
-                        else value
-                    )
-                    for key, value in effect.items()
-                }
-                for ability_key, effect in rank_effects.items()
-            }
-            for rank_key, rank_effects in rank_effects_by_art.items()
-        }
-        for martial_art_key, rank_effects_by_art in _XIANXIA_MARTIAL_ART_RANK_ABILITY_EFFECTS.items()
-    }
-
-
-def build_xianxia_generic_technique_details() -> dict[str, dict[str, Any]]:
-    return {
-        generic_technique_key: _copy_generic_technique_detail(detail)
-        for generic_technique_key, detail in _XIANXIA_GENERIC_TECHNIQUE_DETAILS.items()
-    }
-
-
-def build_xianxia_basic_action_details() -> dict[str, dict[str, Any]]:
-    return {
-        basic_action_key: _copy_basic_action_detail(detail)
-        for basic_action_key, detail in _XIANXIA_BASIC_ACTION_DETAILS.items()
-    }
-
-
 def build_xianxia_systems_seed_entries() -> list[dict[str, Any]]:
     payload = _load_xianxia_systems_seed_payload()
     entries: list[dict[str, Any]] = []
@@ -2470,16 +2398,6 @@ def _format_ability_costs(value: object) -> str:
     return "; ".join(parts)
 
 
-def _format_ability_metadata_tags(grant: dict[str, Any]) -> str:
-    tag_groups = [
-        ("Costs", _format_resource_costs(grant.get("resource_costs"))),
-        ("Ranges", _format_string_tags(grant.get("range_tags"))),
-        ("Damage/Effort", _format_string_tags(grant.get("damage_effort_tags"))),
-        ("Duration", _format_string_tags(grant.get("duration_tags"))),
-    ]
-    return "; ".join(f"{label}: {value}" for label, value in tag_groups if value)
-
-
 def _render_text_block(value: object) -> str:
     if not isinstance(value, str):
         return ""
@@ -2986,24 +2904,12 @@ def _generic_technique_details_for(generic_technique_key: str) -> dict[str, Any]
     return _copy_generic_technique_detail(details)
 
 
-def _basic_action_details_for(basic_action_key: str) -> dict[str, Any]:
-    details = _XIANXIA_BASIC_ACTION_DETAILS.get(basic_action_key)
-    if details is None:
-        raise ValueError(
-            f"Xianxia Basic Action {basic_action_key!r} is missing details metadata."
-        )
-    return _copy_basic_action_detail(details)
-
-
 _XIANXIA_SYSTEMS_SEED_PAYLOAD = _load_xianxia_systems_seed_payload()
 XIANXIA_SYSTEMS_SEED_SOURCE_TITLE = str(_XIANXIA_SYSTEMS_SEED_PAYLOAD["source_title"])
 XIANXIA_SYSTEMS_SEED_VERSION = str(_XIANXIA_SYSTEMS_SEED_PAYLOAD["version"])
 _XIANXIA_EFFORT_DEFINITIONS = tuple(
     dict(effort) for effort in _XIANXIA_SYSTEMS_SEED_PAYLOAD["efforts"]
 )
-_XIANXIA_EFFORT_LOOKUP = {
-    str(effort["key"]): dict(effort) for effort in _XIANXIA_EFFORT_DEFINITIONS
-}
 _XIANXIA_MARTIAL_ART_RANK_DEFINITIONS = tuple(
     dict(rank) for rank in _XIANXIA_SYSTEMS_SEED_PAYLOAD["martial_art_ranks"]
 )

@@ -38,7 +38,7 @@ _HELPERS = tuple((module, _capture(module, names)) for module, names in (
         "slot_pool_identity_conflicts", "_base_slot_pool_identities", "_is_slot_grant_status",
         "normalize_spell_slot_lane_id", "normalize_spell_slot_progression",
         "spell_slot_lanes_from_spellcasting", "spell_slot_lane_title_map",
-        "spell_slot_contributions", "spell_slot_totals")),
+        "bind_class_slot_observations", "spell_slot_contributions", "spell_slot_totals")),
     (character_item_capabilities, ("known_counter", "item_counter_rule",
         "qualified_hit_die_recovery_bonus", "qualified_item_capabilities", "active_clause",
         "_physical_rows", "_qualified_capability_physical_row", "_text", "_keys",

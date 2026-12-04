@@ -1,4 +1,4 @@
-"""Deterministic phase-closeout lifecycle evidence anchoring.
+"""Anchor and verify historical suite-based phase closeout evidence.
 
 The tool copies one explicitly accepted, sanitized, ignored lifecycle record to
 one explicitly bound canonical worktree and updates exactly one tracked ledger
@@ -1480,7 +1480,7 @@ def build_parser() -> argparse.ArgumentParser:
     render.add_argument("--source-path", required=True)
     render.add_argument("--canonical-path", required=True)
     render.add_argument("--ledger-path", required=True)
-    render.add_argument("--frozen-identity", required=True)
+    render.add_argument("--frozen-identity", required=True, help="Original suite-based frozen identity receipt.")
     render.add_argument("--classification-receipt", required=True)
     render.add_argument("--phase", required=True)
     render.add_argument("--finalized-utc", required=True)

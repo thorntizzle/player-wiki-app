@@ -57,7 +57,6 @@ SOURCE_HEALTH_BROWSER_ADAPTER_ROSTER = (
     "presets",
 )
 SOURCE_HEALTH_ERROR_MESSAGE = "Source Health could not complete. Refresh to retry."
-SOURCE_HEALTH_STALE_MESSAGE = "This Source Health report is advisory because its source snapshot changed. Refresh to recheck."
 
 SOURCE_HEALTH_CLASSIFICATION_LABELS = MappingProxyType(
     {
@@ -1180,7 +1179,7 @@ class SourceHealthService:
         inventory_adapters: tuple[tuple[str, InventoryAdapter], ...],
         resolver: ResolutionAdapter,
         character_resolver: CharacterResolutionAdapter,
-        cursor_codec: SourceHealthCursorCodec,
+        cursor_codec: SourceHealthCursorCodec | SourceHealthBrowserCursorCodec,
         character_epoch_reader: Callable[[str], str] | None = None,
         fingerprint_resolver: FingerprintResolutionAdapter | None = None,
         character_fingerprint_resolver: CharacterFingerprintAdapter | None = None,
@@ -1666,15 +1665,6 @@ class SourceHealthService:
             )
         except Exception:
             return self._error_report(context)
-
-
-def mark_source_health_report_stale(report: SourceHealthReport) -> SourceHealthReport:
-    return replace(
-        report,
-        state="report_stale",
-        complete=False,
-        message=SOURCE_HEALTH_STALE_MESSAGE,
-    )
 
 
 def serialize_source_health_report(report: SourceHealthReport) -> bytes:

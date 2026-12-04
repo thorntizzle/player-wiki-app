@@ -18,7 +18,7 @@ import time
 from flask import has_request_context
 
 from . import prepared_character_store as store
-from .prepared_character_signing import producer_identity_available
+from .prepared_character_signing import producer_identity_available, recipe_identity
 
 
 def configured_targets(app) -> tuple[tuple[str, str], ...]:
@@ -89,8 +89,8 @@ def _worker_id(value):
 def run_worker(app, *, worker_id: str, stop_event: threading.Event) -> None:
     """Round-robin native attempts with token-bound stale backoff, in this child."""
     from .db import get_db
-    from .prepared_character_compiler import drain_pending, _native_services
-    from .prepared_campaign_availability import campaign_token, prepare_summary, read_summary
+    from .prepared_campaign_availability import RECIPE_VERSION as CAMPAIGN_RECIPE_VERSION
+    from .prepared_character_compiler import CampaignSummaryRetry, _attempt_pending_head, _native_services
 
     if has_request_context():
         raise RuntimeError("Prepared workers cannot run in an HTTP request.")
@@ -111,46 +111,62 @@ def run_worker(app, *, worker_id: str, stop_event: threading.Event) -> None:
     with app.app_context():
         connection = get_db()
         _native_services(app)
-        campaign_schedule = {}
+        summary_retry = CampaignSummaryRetry()
         campaigns = tuple(dict.fromkeys(campaign for campaign, _ in targets))
+        verified_campaigns = set()
+        previous_observation = None
         while not stop_event.is_set():
-            # A failed numerical head must not prevent current campaign facts
-            # and the independent identity directory from becoming available.
+            # data_version sees other connections. Schema and own writes also
+            # discard the scheduling hint before the next use.
+            revision = connection.execute(
+                "SELECT data_version,schema_version FROM pragma_data_version, pragma_schema_version"
+            ).fetchone()
+            observation = (*tuple(revision), connection.total_changes, recipe_identity(CAMPAIGN_RECIPE_VERSION))
+            if observation != previous_observation:
+                verified_campaigns.clear()
+                previous_observation = observation
+            # An unavailable numerical head still needs an independent campaign directory.
             for campaign in campaigns:
                 if stop_event.is_set():
                     break
-                token = campaign_token(connection, campaign)
-                old_token, delay, due = campaign_schedule.get(campaign, (None, 0.0, 0.0))
-                if token != old_token:
-                    delay, due = 0.0, 0.0
-                if time.monotonic() >= due:
-                    ready = read_summary(connection, campaign) is not None or prepare_summary(app, campaign)
-                    delay = 0.5 if ready else min(30.0, max(2.0, delay * 2.0))
-                    campaign_schedule[campaign] = token, delay, time.monotonic() + delay
-            for campaign, character in targets:
+                if campaign not in verified_campaigns and summary_retry.prepare(app, connection, campaign):
+                    verified_campaigns.add(campaign)
+            if stop_event.is_set():
+                break
+            ready_targets = tuple(target for target in targets if target[0] in verified_campaigns)
+            heads = store.observe_worker_heads(connection, ready_targets)
+            refresh_remaining = False
+            for target in ready_targets:
                 if stop_event.is_set():
                     break
-                target = campaign, character
-                token = store.current_token(connection, campaign, character)
+                # Once real work has run, refresh each later target as reached.
+                # Its inputs may have changed during the preceding attempt.
+                if refresh_remaining:
+                    heads = store.observe_worker_heads(connection, (target,))
+                campaign, character = target
+                token, pending = heads.get(target, (None, False))
                 old_token, delay, due = schedule.get(target, (None, 0.0, 0.0))
                 if token != old_token:
+                    schedule.pop(target, None)
                     delay, due = 0.0, 0.0
-                if time.monotonic() < due:
+                if not pending or time.monotonic() < due:
                     continue
-                result = drain_pending(app, limit=1, campaign_slug=campaign,
-                    character_slugs=(character,), worker_id=worker_id)
-                # Delays cache scheduling only, never a positive source proof.
-                # Every admitted attempt rechecks the complete native token.
-                if result["stale"]:
-                    delay = min(30.0, 2.0 if not delay else delay * 2.0)
+                # A scheduler observation is a hint. Recheck the summary and
+                # use the ordinary claim and publication proofs for a real attempt.
+                outcome = "skipped"
+                _native_services(app)
+                if summary_retry.prepare(app, connection, campaign):
+                    outcome = _attempt_pending_head(app, connection, campaign, character, token, worker_id)
                 else:
-                    delay = 0.0
+                    verified_campaigns.discard(campaign)
+                refresh_remaining = True
+                delay = min(30.0, 2.0 if not delay else delay * 2.0) if outcome == "stale" else 0.0
                 schedule[target] = token, delay, time.monotonic() + (delay or 0.5)
-                if result["examined"]:
-                    print(json.dumps({"event": "prepared_character_batch", **{
-                        name: result[name] for name in
-                        ("examined", "claimed", "published", "stale", "failed", "skipped")
-                    }}, sort_keys=True), flush=True)
+                result = dict.fromkeys(("stale", "failed", "published", "skipped"), 0)
+                result[outcome] = 1
+                print(json.dumps({"event": "prepared_character_batch", "examined": 1,
+                                  "claimed": int(outcome != "skipped"), **result},
+                                 sort_keys=True), flush=True)
             stop_event.wait(0.5)
 
 
@@ -177,7 +193,7 @@ def head_status(app) -> dict[str, int]:
                     token = store.current_token(connection, campaign, character)
                     if token is not None:
                         head = connection.execute("""SELECT input_token,failed_token,
-                            lease_owner,lease_until,unixepoch('now')
+                            lease_owner,lease_until,unixepoch('now'),error_code
                             FROM main.prepared_character_heads
                             WHERE campaign_slug=? AND character_slug=?""",
                             (campaign, character)).fetchone()
@@ -187,7 +203,7 @@ def head_status(app) -> dict[str, int]:
                                 and metadata.get("recipe_version") == store.RECIPE_VERSION):
                             kind = "current_metadata"
                         elif head is not None and head[0] != token:
-                            if head[1] == token:
+                            if head[1] == token and head[5] != store.CAMPAIGN_PREREQUISITE_ERROR:
                                 kind = "failed"
                             elif type(head[2]) is str and type(head[3]) is int and head[3] > head[4]:
                                 kind = "building"

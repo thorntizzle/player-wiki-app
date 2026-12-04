@@ -5,6 +5,8 @@ from typing import Callable
 
 from flask import Blueprint
 
+from .character_session_mutations import read_character_json_revision
+
 
 @dataclass(frozen=True)
 class CharacterSheetEditApiDependencies:
@@ -25,7 +27,7 @@ def register_character_sheet_edit_api_route(
             character_slug,
             lambda record, payload, user_id: dependencies.get_character_state_service().save_character_sheet_edit(
                 record,
-                expected_revision=int(payload.get("expected_revision")),
+                expected_revision=read_character_json_revision(payload.get("expected_revision")),
                 vitals=payload.get("vitals"),
                 resources=payload.get("resources"),
                 spell_slots=payload.get("spell_slots"),

@@ -5,6 +5,8 @@ from typing import Callable
 
 from flask import Blueprint
 
+from .character_session_mutations import read_character_edit_text
+
 
 @dataclass(frozen=True)
 class CharacterNotesApiDependencies:
@@ -25,7 +27,7 @@ def register_character_notes_api_route(
             lambda record, payload, user_id: dependencies.get_character_state_service().update_player_notes(
                 record,
                 expected_revision=int(payload.get("expected_revision")),
-                notes_markdown=str(payload.get("player_notes_markdown") or ""),
+                notes_markdown=read_character_edit_text(payload, "player_notes_markdown"),
                 updated_by_user_id=user_id,
             ),
         )

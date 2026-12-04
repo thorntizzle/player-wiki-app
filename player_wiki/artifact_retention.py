@@ -24,6 +24,10 @@ CLASS_IDS = (
     "protected_unknown",
 )
 ROOT_KINDS = ("data", "archive", "scratch")
+_UNAVAILABLE_ARCHIVE_ASSESSMENTS = frozenset({
+    "ordinary_verified_archives",
+    "pre_restore_pre_sync_evidence",
+})
 
 _MIGRATION_RE = re.compile(
     r"^pre-migration-v(?P<from>\d{4})-to-v(?P<to>\d{4})(?:\.\d+)?\.sqlite3$",
@@ -518,27 +522,42 @@ def _build_alerts(
     )
     rows = []
     for class_id, threshold_id, age_days, newest, byte_limit in definitions:
-        selected = [item for item in artifacts if item.class_id == class_id]
-        old_count = sum(
-            1
-            for item in selected
-            if as_of_seconds - item.modified_seconds >= age_days * DAY_SECONDS
-        )
-        per_group_excess = False
-        if class_id == "migration_snapshots":
-            groups: dict[str, int] = {}
-            for item in selected:
-                groups[item.group] = groups.get(item.group, 0) + 1
-            per_group_excess = any(value > 2 for value in groups.values())
-        byte_excess = byte_limit is not None and (
-            int(classes[class_id]["apparent_bytes"]) > byte_limit
-        )
-        count_excess = len(selected) > newest
+        # ZIP metadata alone supplies no evidence for either verified archive class.
+        available = class_id not in _UNAVAILABLE_ARCHIVE_ASSESSMENTS
+        triggered_by = []
+        if available:
+            selected = [item for item in artifacts if item.class_id == class_id]
+            age_excess = any(
+                as_of_seconds - item.modified_seconds >= age_days * DAY_SECONDS
+                for item in selected
+            )
+            per_group_excess = False
+            if class_id == "migration_snapshots":
+                groups: dict[str, int] = {}
+                for item in selected:
+                    groups[item.group] = groups.get(item.group, 0) + 1
+                per_group_excess = any(value > 2 for value in groups.values())
+            byte_excess = byte_limit is not None and (
+                int(classes[class_id]["apparent_bytes"]) > byte_limit
+            )
+            count_excess = len(selected) > newest
+            triggered_by = sorted(
+                key
+                for key, value in {
+                    "age": age_excess,
+                    "apparent_bytes": byte_excess,
+                    "global_count": count_excess,
+                    "per_transition_count": per_group_excess,
+                }.items()
+                if value
+            )
         rows.append(
             {
                 "actionable": False,
                 "advisory": True,
-                "assessment_blocked": blocked
+                "assessment_status": "assessed" if available else "unavailable",
+                "assessment_blocked": not available
+                or blocked
                 or int(classes[class_id]["protected_count"]) > 0,
                 "class_id": class_id,
                 "threshold": {
@@ -550,19 +569,8 @@ def _build_alerts(
                     ),
                 },
                 "threshold_id": threshold_id,
-                "triggered": bool(
-                    old_count or byte_excess or count_excess or per_group_excess
-                ),
-                "triggered_by": sorted(
-                    key
-                    for key, value in {
-                        "age": old_count > 0,
-                        "apparent_bytes": byte_excess,
-                        "global_count": count_excess,
-                        "per_transition_count": per_group_excess,
-                    }.items()
-                    if value
-                ),
+                "triggered": bool(triggered_by),
+                "triggered_by": triggered_by,
             }
         )
     return rows

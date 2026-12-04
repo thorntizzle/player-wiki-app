@@ -11,14 +11,8 @@ NATIVE_CHARACTER_TOOLS_UNSUPPORTED_MESSAGE = (
     "and Controls. Native DND-5E builder, edit, level-up, repair, retraining, PDF-import, "
     "and spellcasting tools are not implemented for this campaign system."
 )
-XIANXIA_NATIVE_CHARACTER_CREATE_UNSUPPORTED_MESSAGE = (
-    "Xianxia is recognized as its own character lane, but its native character builder is not "
-    "implemented yet. Use the roster and existing read/session sheets for now."
-)
-XIANXIA_CHARACTER_ADVANCEMENT_UNSUPPORTED_MESSAGE = (
-    "Xianxia advancement and cultivation use their own character lane. Use the Xianxia "
-    "Cultivation page instead of DND-5E level-up, repair, or retraining routes; remaining "
-    "unmodeled advancement workflows should be added there."
+XIANXIA_MECHANICS_PAUSED_MESSAGE = (
+    "Xianxia character mechanics are paused. Existing campaigns and sheets remain available to read."
 )
 DND5E_CHARACTER_PDF_IMPORT_UNSUPPORTED_MESSAGE = (
     f"PDF character import is currently only supported for {DND_5E_SYSTEM_CODE} campaigns."
@@ -46,6 +40,7 @@ class SystemCodePolicy:
     supports_native_character_tools: bool = False
     supports_native_character_create: bool = False
     supports_native_character_advancement: bool = False
+    character_mechanics_paused: bool = False
     native_character_create_lane: str = ""
     character_read_lane: str = CHARACTER_ROUTE_LANE_SHARED
     character_session_lane: str = CHARACTER_ROUTE_LANE_SHARED
@@ -55,7 +50,6 @@ class SystemCodePolicy:
     character_advancement_unsupported_message: str = NATIVE_CHARACTER_TOOLS_UNSUPPORTED_MESSAGE
     supports_dnd5e_character_pdf_import: bool = False
     supports_dnd5e_character_spellcasting_tools: bool = False
-    supports_dnd5e_systems_import: bool = False
     supports_divine_avatar_forms: bool = False
 
 
@@ -65,8 +59,6 @@ def _normalize_system_key(value: object) -> str:
 
 _SYSTEM_CODE_BY_KEY = {
     _normalize_system_key(DND_5E_SYSTEM_CODE): DND_5E_SYSTEM_CODE,
-    _normalize_system_key("DND 5E"): DND_5E_SYSTEM_CODE,
-    _normalize_system_key("DND5E"): DND_5E_SYSTEM_CODE,
     _normalize_system_key(XIANXIA_SYSTEM_CODE): XIANXIA_SYSTEM_CODE,
 }
 
@@ -87,7 +79,6 @@ _SYSTEM_POLICIES = {
         character_advancement_lane=CHARACTER_ADVANCEMENT_LANE_DND5E_LEVEL_UP,
         supports_dnd5e_character_pdf_import=True,
         supports_dnd5e_character_spellcasting_tools=True,
-        supports_dnd5e_systems_import=True,
         supports_divine_avatar_forms=True,
     ),
     XIANXIA_SYSTEM_CODE: SystemCodePolicy(
@@ -97,12 +88,13 @@ _SYSTEM_POLICIES = {
         default_campaign_visibility_by_scope=(("systems", "dm"),),
         supports_native_character_create=True,
         native_character_create_lane=CHARACTER_ROUTE_LANE_XIANXIA,
+        character_mechanics_paused=True,
         character_read_lane=CHARACTER_ROUTE_LANE_XIANXIA,
         character_session_lane=CHARACTER_ROUTE_LANE_XIANXIA,
         character_controls_lane=CHARACTER_ROUTE_LANE_SHARED,
         character_advancement_lane=CHARACTER_ADVANCEMENT_LANE_XIANXIA_CULTIVATION,
-        native_character_create_unsupported_message=XIANXIA_NATIVE_CHARACTER_CREATE_UNSUPPORTED_MESSAGE,
-        character_advancement_unsupported_message=XIANXIA_CHARACTER_ADVANCEMENT_UNSUPPORTED_MESSAGE,
+        native_character_create_unsupported_message=XIANXIA_MECHANICS_PAUSED_MESSAGE,
+        character_advancement_unsupported_message=XIANXIA_MECHANICS_PAUSED_MESSAGE,
     ),
 }
 
@@ -128,16 +120,26 @@ def system_policy_for_code(value: object) -> SystemCodePolicy:
     )
 
 
-def system_policy_for_campaign(campaign: object) -> SystemCodePolicy:
-    return system_policy_for_code(getattr(campaign, "system", ""))
-
-
 def system_label(value: object) -> str:
     return system_policy_for_code(value).label
 
 
 def default_systems_library_slug(value: object) -> str:
     return system_policy_for_code(value).default_systems_library_slug
+
+
+def resolve_systems_library_slug(system: object, configured_library: object) -> str | None:
+    """Select a library identity, or return no identity for an incompatible binding."""
+    system_code = normalize_system_code(system)
+    library_slug = default_systems_library_slug(configured_library) or default_systems_library_slug(system_code)
+    if library_slug in KNOWN_SYSTEM_CODES and library_slug != system_code:
+        return None
+    return library_slug or None
+
+
+def systems_library_matches_ruleset(system: object, library_system: object) -> bool:
+    system_code = normalize_system_code(system)
+    return bool(system_code) and normalize_system_code(library_system) == system_code
 
 
 def is_dnd_5e_system(value: object) -> bool:
@@ -168,8 +170,18 @@ def supports_native_character_tools(value: object) -> bool:
     return system_policy_for_code(value).supports_native_character_tools
 
 
+def character_mechanics_paused(value: object) -> bool:
+    return system_policy_for_code(value).character_mechanics_paused
+
+
+def require_character_mechanics_write(value: object) -> None:
+    if character_mechanics_paused(value):
+        raise ValueError(XIANXIA_MECHANICS_PAUSED_MESSAGE)
+
+
 def supports_native_character_create(value: object) -> bool:
-    return system_policy_for_code(value).supports_native_character_create
+    policy = system_policy_for_code(value)
+    return policy.supports_native_character_create and not policy.character_mechanics_paused
 
 
 def supports_native_character_advancement(value: object) -> bool:
@@ -177,7 +189,8 @@ def supports_native_character_advancement(value: object) -> bool:
 
 
 def native_character_create_lane(value: object) -> str:
-    return system_policy_for_code(value).native_character_create_lane
+    policy = system_policy_for_code(value)
+    return "" if policy.character_mechanics_paused else policy.native_character_create_lane
 
 
 def character_read_lane(value: object) -> str:
@@ -193,7 +206,8 @@ def character_controls_lane(value: object) -> str:
 
 
 def character_advancement_lane(value: object) -> str:
-    return system_policy_for_code(value).character_advancement_lane
+    policy = system_policy_for_code(value)
+    return "" if policy.character_mechanics_paused else policy.character_advancement_lane
 
 
 def supports_character_read_routes(value: object) -> bool:

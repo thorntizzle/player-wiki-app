@@ -4,11 +4,13 @@ import hashlib
 import json
 import secrets
 import sqlite3
+from collections import defaultdict
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable, Iterator
 
-from .db import get_db
+from .db import get_db, open_readonly_request_database
 from .runtime_security import sanitize_audit_metadata
 from .themes import DEFAULT_THEME_KEY, normalize_theme_key
 
@@ -59,6 +61,11 @@ VALID_SESSION_CHAT_ORDERS = frozenset(
     }
 )
 VALID_FRONTEND_MODES = frozenset({FRONTEND_MODE_FLASK})
+_RETIRED_ACCOUNT_LABEL = "Deleted account"
+_ACCOUNT_ACCESS_TABLES = (
+    "campaign_memberships", "character_assignments", "user_preferences",
+    "invite_tokens", "password_reset_tokens", "sessions", "api_tokens",
+)
 
 
 def utcnow() -> datetime:
@@ -120,10 +127,31 @@ class UserAccount:
     auth_version: int
     created_at: datetime
     updated_at: datetime
+    retired_at: datetime | None = None
 
     @property
     def is_active(self) -> bool:
         return self.status == "active"
+
+
+class AccountDisableDenied(Exception):
+    """The originating Admin authority changed before the account write."""
+
+
+class AccountAdminValidationError(ValueError):
+    """The requested account operation no longer matches its current state."""
+
+
+class AccountAdminTargetMissing(LookupError):
+    """The target account is no longer present."""
+
+
+class AccountAdminDenied(Exception):
+    """The current credential no longer has app-admin authority."""
+
+
+class CredentialIssueConflict(Exception):
+    """The account changed before its verified credential could be issued."""
 
 
 class UserDeletionConfirmationConflict(Exception):
@@ -265,6 +293,7 @@ class AuthStore:
         is_admin: bool = False,
         status: str = "invited",
         password_hash: str | None = None,
+        commit: bool = True,
     ) -> UserAccount:
         normalized_email = normalize_email(email)
         now = isoformat(utcnow())
@@ -293,19 +322,25 @@ class AuthStore:
                 now,
             ),
         )
-        connection.commit()
+        if commit:
+            connection.commit()
         return self.get_user_by_id(int(cursor.lastrowid))
 
-    def get_user_by_email(self, email: str) -> UserAccount | None:
-        row = get_db().execute(
-            "SELECT * FROM users WHERE email = ?",
+    def get_user_by_email(self, email: str, *, connection=None) -> UserAccount | None:
+        connection = get_db() if connection is None else connection
+        row = connection.execute(
+            "SELECT * FROM users WHERE email = ? AND retired_at IS NULL",
             (normalize_email(email),),
         ).fetchone()
         return self._map_user(row)
 
     def get_user_by_id(self, user_id: int) -> UserAccount | None:
-        row = get_db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        row = get_db().execute("SELECT * FROM users WHERE id = ? AND retired_at IS NULL", (user_id,)).fetchone()
         return self._map_user(row)
+
+    def get_user_display_name_for_history(self, user_id: int) -> str | None:
+        row = get_db().execute("SELECT display_name FROM users WHERE id = ?", (user_id,)).fetchone()
+        return str(row["display_name"]) if row is not None else None
 
     def get_user_with_preferences_row(
         self, user_id: int,
@@ -330,7 +365,7 @@ class AuthStore:
                 user_preferences.updated_at AS preferences_updated_at
             FROM users
             LEFT JOIN user_preferences ON user_preferences.user_id = users.id
-            WHERE users.id = ?
+            WHERE users.id = ? AND users.retired_at IS NULL
             """,
             (user_id,),
         ).fetchone()
@@ -349,7 +384,7 @@ class AuthStore:
         return self._map_user_preferences(preferences, user_id=user_id)
 
     def list_users(self) -> list[UserAccount]:
-        rows = get_db().execute("SELECT * FROM users ORDER BY email ASC").fetchall()
+        rows = get_db().execute("SELECT * FROM users WHERE retired_at IS NULL ORDER BY email ASC").fetchall()
         return [self._map_user(row) for row in rows]
 
     def get_user_preferences(self, user_id: int) -> UserPreferences:
@@ -363,7 +398,7 @@ class AuthStore:
         ).fetchone()
         return self._map_user_preferences(row, user_id=user_id)
 
-    def set_user_theme_key(self, user_id: int, theme_key: str) -> UserPreferences:
+    def set_user_theme_key(self, user_id: int, theme_key: str, *, commit: bool = True) -> UserPreferences:
         normalized_theme_key = normalize_theme_key(theme_key)
         now = isoformat(utcnow())
         connection = get_db()
@@ -383,10 +418,11 @@ class AuthStore:
             """,
             (user_id, normalized_theme_key, DEFAULT_SESSION_CHAT_ORDER, DEFAULT_FRONTEND_MODE, now),
         )
-        connection.commit()
+        if commit:
+            connection.commit()
         return self.get_user_preferences(user_id)
 
-    def set_user_session_chat_order(self, user_id: int, session_chat_order: str) -> UserPreferences:
+    def set_user_session_chat_order(self, user_id: int, session_chat_order: str, *, commit: bool = True) -> UserPreferences:
         normalized_order = normalize_session_chat_order(session_chat_order)
         now = isoformat(utcnow())
         connection = get_db()
@@ -406,30 +442,8 @@ class AuthStore:
             """,
             (user_id, DEFAULT_THEME_KEY, normalized_order, DEFAULT_FRONTEND_MODE, now),
         )
-        connection.commit()
-        return self.get_user_preferences(user_id)
-
-    def set_user_frontend_mode(self, user_id: int, frontend_mode: str) -> UserPreferences:
-        normalized_mode = normalize_frontend_mode(frontend_mode)
-        now = isoformat(utcnow())
-        connection = get_db()
-        connection.execute(
-            """
-            INSERT INTO user_preferences (
-                user_id,
-                theme_key,
-                session_chat_order,
-                frontend_mode,
-                updated_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                frontend_mode = excluded.frontend_mode,
-                updated_at = excluded.updated_at
-            """,
-            (user_id, DEFAULT_THEME_KEY, DEFAULT_SESSION_CHAT_ORDER, normalized_mode, now),
-        )
-        connection.commit()
+        if commit:
+            connection.commit()
         return self.get_user_preferences(user_id)
 
     def list_recent_audit_events(
@@ -448,6 +462,24 @@ class AuthStore:
             event_type=event_type,
             campaign_slug=campaign_slug,
         )
+
+    @contextmanager
+    def open_audit_export(
+        self,
+        *,
+        query: str | None = None,
+        event_type: str | None = None,
+        campaign_slug: str | None = None,
+        actor_or_target_user_id: int | None = None,
+    ) -> Iterator[Iterator[AuditEventRecord]]:
+        with open_readonly_request_database() as connection, closing(self._select_audit_events(
+            connection,
+            query=query,
+            event_type=event_type,
+            campaign_slug=campaign_slug,
+            actor_or_target_user_id=actor_or_target_user_id,
+        )) as cursor:
+            yield (self._map_audit_event(row) for row in iter(cursor.fetchone, None))
 
     def count_recent_audit_events(
         self,
@@ -496,45 +528,47 @@ class AuthStore:
             actor_or_target_user_id=user_id,
         )
 
-    def activate_user(self, user_id: int, *, display_name: str, password_hash: str) -> UserAccount:
-        now = isoformat(utcnow())
+    def disable_user(
+        self, user_id: int, *, actor_user_id: int | None, source: str,
+        authorize: Callable[[], bool] | None = None,
+    ) -> UserAccount | None:
+        """Commit the account status, credential revocations, and audit together."""
         connection = get_db()
-        connection.execute(
-            """
-            UPDATE users
-            SET display_name = ?, status = 'active', password_hash = ?, auth_version = auth_version + 1, updated_at = ?
-            WHERE id = ?
-            """,
-            (display_name.strip(), password_hash, now, user_id),
-        )
-        connection.commit()
-        return self.get_user_by_id(user_id)
+        if connection.in_transaction:
+            raise RuntimeError("Account disable requires its own transaction.")
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if authorize is not None and not authorize():
+                raise AccountDisableDenied()
+            now = isoformat(utcnow())
+            updated = connection.execute(
+                "UPDATE users SET status = 'disabled', auth_version = auth_version + 1, updated_at = ? WHERE id = ?",
+                (now, user_id),
+            )
+            if updated.rowcount == 0:
+                return None
+            self._revoke_user_credentials(connection, user_id, now)
+            user = self.get_user_by_id(user_id)
+            if user is None:
+                raise RuntimeError("Failed to read disabled user.")
+            self.insert_audit_event(
+                event_type="user_disabled", actor_user_id=actor_user_id, target_user_id=user_id,
+                metadata={"source": source}, commit=False,
+            )
+        return user
 
-    def set_password(self, user_id: int, password_hash: str) -> UserAccount:
-        now = isoformat(utcnow())
-        connection = get_db()
+    @staticmethod
+    def _revoke_user_credentials(connection, user_id: int, timestamp: str) -> None:
         connection.execute(
-            """
-            UPDATE users
-            SET password_hash = ?, auth_version = auth_version + 1, updated_at = ?
-            WHERE id = ?
-            """,
-            (password_hash, now, user_id),
+            "UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+            (timestamp, user_id),
         )
-        connection.commit()
-        return self.get_user_by_id(user_id)
-
-    def disable_user(self, user_id: int) -> UserAccount:
-        now = isoformat(utcnow())
-        connection = get_db()
         connection.execute(
-            "UPDATE users SET status = 'disabled', auth_version = auth_version + 1, updated_at = ? WHERE id = ?",
-            (now, user_id),
+            "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
+            (timestamp, user_id),
         )
-        connection.commit()
-        return self.get_user_by_id(user_id)
 
-    def enable_user(self, user_id: int) -> UserAccount:
+    def enable_user(self, user_id: int, *, commit: bool = True) -> UserAccount:
         user = self.get_user_by_id(user_id)
         if user is None:
             raise RuntimeError("Cannot enable a missing user.")
@@ -546,11 +580,134 @@ class AuthStore:
             "UPDATE users SET status = ?, auth_version = auth_version + 1, updated_at = ? WHERE id = ?",
             (restored_status, now, user_id),
         )
-        connection.commit()
+        if commit:
+            connection.commit()
         enabled_user = self.get_user_by_id(user_id)
         if enabled_user is None:
             raise RuntimeError("Failed to re-enable user.")
         return enabled_user
+
+    @contextmanager
+    def _account_mutation(self, authorize: Callable[[], bool] | None = None):
+        connection = get_db()
+        if connection.in_transaction:
+            raise RuntimeError("Account mutations require their own transaction.")
+        connection.execute("BEGIN IMMEDIATE")
+        with connection:
+            if authorize is not None and not authorize():
+                raise AccountAdminDenied()
+            yield connection
+
+    def _require_account(self, user_id: int) -> UserAccount:
+        user = self.get_user_by_id(user_id)
+        if user is None:
+            raise AccountAdminTargetMissing()
+        return user
+
+    def change_account_membership(
+        self, user_id: int, campaign_slug: str, *, actor_user_id: int | None, source: str,
+        role: str | None = None, status: str = "removed", authorize: Callable[[], bool] | None = None,
+    ) -> CampaignMembership:
+        """Save membership and its audit. An omitted role removes an existing membership."""
+        with self._account_mutation(authorize):
+            self._require_account(user_id)
+            previous = self.get_membership(user_id, campaign_slug, statuses=None)
+            if role is None:
+                if previous is None:
+                    raise AccountAdminValidationError("Choose a valid membership to remove.")
+                if previous.status == "removed":
+                    raise AccountAdminValidationError("That membership is already removed.")
+                role = previous.role
+                status = "removed"
+            membership = self.upsert_membership(user_id, campaign_slug, role=role, status=status, commit=False)
+            if previous is None or previous.status == "removed":
+                event_type = "membership_created"
+            elif membership.status == "removed":
+                event_type = "membership_removed"
+            else:
+                event_type = "membership_role_changed"
+            self.insert_audit_event(
+                event_type=event_type, actor_user_id=actor_user_id, target_user_id=user_id,
+                campaign_slug=campaign_slug,
+                metadata={"role": membership.role, "status": membership.status, "source": source},
+            )
+            return membership
+
+    def create_invited_account(
+        self, email: str, display_name: str, *, is_admin: bool, expires_in: timedelta,
+        actor_user_id: int | None, source: str, campaign_slug: str | None = None,
+        campaign_role: str | None = None, authorize: Callable[[], bool] | None = None,
+    ) -> tuple[UserAccount, str]:
+        with self._account_mutation(authorize):
+            if self.get_user_by_email(email) is not None:
+                raise AccountAdminValidationError(f"User already exists: {email}")
+            user = self.create_user(email, display_name, is_admin=is_admin, status="invited", commit=False)
+            token = self.issue_invite_token(
+                user.id, expires_in=expires_in, created_by_user_id=actor_user_id, commit=False,
+            )
+            self.insert_audit_event(
+                event_type="user_created", actor_user_id=actor_user_id, target_user_id=user.id,
+                metadata={"is_admin": is_admin, "source": source},
+            )
+            self.insert_audit_event(
+                event_type="user_invited", actor_user_id=actor_user_id, target_user_id=user.id,
+                metadata={"source": source},
+            )
+            if campaign_slug is not None and campaign_role is not None:
+                membership = self.upsert_membership(user.id, campaign_slug, role=campaign_role, commit=False)
+                self.insert_audit_event(
+                    event_type="membership_created", actor_user_id=actor_user_id, target_user_id=user.id,
+                    campaign_slug=campaign_slug,
+                    metadata={"role": membership.role, "status": membership.status, "source": source},
+                )
+            return user, token
+
+    def issue_account_access_link(
+        self, user_id: int, *, invite: bool, expires_in: timedelta, actor_user_id: int | None,
+        source: str, authorize: Callable[[], bool] | None = None,
+    ) -> str:
+        with self._account_mutation(authorize):
+            user = self._require_account(user_id)
+            if invite:
+                if user.status != "invited":
+                    raise AccountAdminValidationError("Invite links are only available for invited users.")
+                issue, event = self.issue_invite_token, "user_invited"
+            else:
+                if not user.is_active:
+                    raise AccountAdminValidationError("Password resets are only available for active users.")
+                issue, event = self.issue_password_reset_token, "password_reset_issued"
+            token = issue(user.id, expires_in=expires_in, created_by_user_id=actor_user_id, commit=False)
+            self.insert_audit_event(
+                event_type=event, actor_user_id=actor_user_id, target_user_id=user.id,
+                metadata={"source": source},
+            )
+            return token
+
+    def reenable_account(
+        self, user_id: int, *, actor_user_id: int | None, source: str,
+        authorize: Callable[[], bool] | None = None,
+    ) -> UserAccount:
+        with self._account_mutation(authorize):
+            user = self._require_account(user_id)
+            if user.status != "disabled":
+                raise AccountAdminValidationError("Only disabled users can be re-enabled.")
+            enabled = self.enable_user(user_id, commit=False)
+            self.insert_audit_event(
+                event_type="user_enabled", actor_user_id=actor_user_id, target_user_id=user_id,
+                metadata={"status": enabled.status, "source": source},
+            )
+            return enabled
+
+    def update_user_display_preferences(
+        self, user_id: int, *, theme_key: str | None, session_chat_order: str | None,
+    ) -> UserPreferences:
+        with self._account_mutation():
+            current = self.get_user_preferences(user_id)
+            if theme_key is not None and theme_key != current.theme_key:
+                self.set_user_theme_key(user_id, theme_key, commit=False)
+            if session_chat_order is not None and session_chat_order != current.session_chat_order:
+                self.set_user_session_chat_order(user_id, session_chat_order, commit=False)
+            return self.get_user_preferences(user_id)
 
     def delete_user(
         self,
@@ -558,14 +715,15 @@ class AuthStore:
         *,
         confirm_account: str | None = None,
         confirm_email: str | None = None,
+        actor_user_id: int | None = None,
+        source: str | None = None,
+        authorize: Callable[[], bool] | None = None,
     ) -> UserAccount | None:
-        connection = get_db()
-        with connection:
-            connection.execute("BEGIN IMMEDIATE")
+        with self._account_mutation(authorize) as connection:
             user = self._map_user(
                 connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             )
-            if user is None:
+            if user is None or user.retired_at is not None:
                 return None
             if not matches_user_deletion_confirmation(
                 user,
@@ -574,137 +732,123 @@ class AuthStore:
             ):
                 raise UserDeletionConfirmationConflict()
 
-            connection.execute("DELETE FROM campaign_memberships WHERE user_id = ?", (user_id,))
-            connection.execute("DELETE FROM character_assignments WHERE user_id = ?", (user_id,))
-            connection.execute("DELETE FROM invite_tokens WHERE user_id = ?", (user_id,))
-            connection.execute(
-                "UPDATE invite_tokens SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute("DELETE FROM password_reset_tokens WHERE user_id = ?", (user_id,))
-            connection.execute(
-                "UPDATE password_reset_tokens SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
-            connection.execute("DELETE FROM api_tokens WHERE user_id = ?", (user_id,))
-            connection.execute(
-                "UPDATE api_tokens SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE auth_audit_log SET actor_user_id = NULL WHERE actor_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE auth_audit_log SET target_user_id = NULL WHERE target_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_visibility_settings SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE character_state SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_sessions SET started_by_user_id = NULL WHERE started_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_sessions SET ended_by_user_id = NULL WHERE ended_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_session_states SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_session_articles SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_session_articles SET revealed_by_user_id = NULL WHERE revealed_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_session_messages SET author_user_id = NULL WHERE author_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_dm_statblocks SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_dm_statblocks SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_dm_condition_definitions SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_dm_condition_definitions SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_combatants SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_combatants SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_combat_trackers SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_combat_conditions SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_combatant_resource_counters SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_combatant_resource_counters SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_combatant_resource_notes SET created_by_user_id = NULL WHERE created_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE systems_import_runs SET started_by_user_id = NULL WHERE started_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                """
-                UPDATE campaign_system_policies
-                SET proprietary_acknowledged_by_user_id = NULL
-                WHERE proprietary_acknowledged_by_user_id = ?
-                """,
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_system_policies SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_enabled_sources SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            connection.execute(
-                "UPDATE campaign_entry_overrides SET updated_by_user_id = NULL WHERE updated_by_user_id = ?",
-                (user_id,),
-            )
-            cursor = connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
-            if cursor.rowcount != 1:
-                raise RuntimeError("Failed to delete user.")
+            has_history = self._has_account_history(connection, user_id)
+            for table in _ACCOUNT_ACCESS_TABLES:
+                connection.execute(f"DELETE FROM {table} WHERE user_id = ?", (user_id,))
+            for table in ("invite_tokens", "password_reset_tokens", "api_tokens"):
+                connection.execute(
+                    f"UPDATE {table} SET created_by_user_id = NULL WHERE created_by_user_id = ?",
+                    (user_id,),
+                )
 
-        return user
+            if has_history:
+                now = isoformat(utcnow())
+                cursor = connection.execute(
+                    """
+                    UPDATE users SET email = ?, display_name = ?,
+                        is_admin = 0, status = 'disabled', password_hash = NULL,
+                        auth_version = auth_version + 1, updated_at = ?, retired_at = ?
+                    WHERE id = ? AND retired_at IS NULL
+                    RETURNING *
+                    """,
+                    (
+                        f"retired-{user_id}-{secrets.token_hex(16)}@accounts.invalid",
+                        _RETIRED_ACCOUNT_LABEL, now, now, user_id,
+                    ),
+                )
+                result = self._map_user(cursor.fetchone())
+                cursor.fetchall()
+                if result is None:
+                    raise RuntimeError("Failed to anonymize user.")
+                from .campaign_session_store import CampaignSessionStore
+
+                CampaignSessionStore().anonymize_account_attribution(
+                    user_id, display_name=_RETIRED_ACCOUNT_LABEL, actor_user_id=actor_user_id,
+                )
+            else:
+                cursor = connection.execute("DELETE FROM users WHERE id = ?", (user_id,))
+                if cursor.rowcount != 1:
+                    raise RuntimeError("Failed to delete user.")
+                result = user
+
+            if source is not None:
+                self.insert_audit_event(
+                    event_type="user_deleted",
+                    actor_user_id=actor_user_id,
+                    target_user_id=user_id if has_history else None,
+                    metadata={
+                        "deleted_user_id": user_id,
+                        "status": user.status,
+                        "is_admin": user.is_admin,
+                        "source": source,
+                        "disposition": "anonymized" if has_history else "hard_deleted",
+                    },
+                )
+        return result
+
+    @staticmethod
+    def _has_account_history(connection, user_id: int) -> bool:
+        """Treat references outside account access and preferences as history."""
+        relations = connection.execute(
+            """
+            SELECT schema.name AS table_name, reference.[from] AS column_name
+            FROM sqlite_schema AS schema
+            JOIN pragma_foreign_key_list(schema.name) AS reference
+            WHERE schema.type = 'table' AND reference.[table] = 'users'
+            """
+        ).fetchall()
+        for relation in relations:
+            table, column = relation["table_name"], relation["column_name"]
+            if table in _ACCOUNT_ACCESS_TABLES:
+                continue
+            # Names come from the database schema and are quoted as identifiers.
+            table = '"' + table.replace('"', '""') + '"'
+            column = '"' + column.replace('"', '""') + '"'
+            if connection.execute(f"SELECT 1 FROM {table} WHERE {column} = ? LIMIT 1", (user_id,)).fetchone():
+                return True
+        # Session recipients are identity references without a declared FK.
+        return connection.execute(
+            """
+            SELECT 1 FROM campaign_session_messages
+            WHERE recipient_scope = 'player' AND recipient_user_id = ? LIMIT 1
+            """,
+            (user_id,),
+        ).fetchone() is not None
+
+    def list_admin_user_relationships(
+        self, user_ids: list[int],
+    ) -> tuple[dict[int, list[CampaignMembership]], dict[int, list[CharacterAssignment]]]:
+        memberships: dict[int, list[CampaignMembership]] = defaultdict(list)
+        assignments: dict[int, list[CharacterAssignment]] = defaultdict(list)
+        if not user_ids:
+            return memberships, assignments
+
+        connection = get_db()
+        parameters = (json.dumps(user_ids),)
+        membership_rows = connection.execute(
+            """
+            SELECT * FROM campaign_memberships
+            WHERE user_id IN (SELECT value FROM json_each(?))
+              AND status IN ('active', 'invited', 'removed')
+            ORDER BY user_id, campaign_slug
+            """,
+            parameters,
+        ).fetchall()
+        for row in membership_rows:
+            membership = self._map_membership(row)
+            memberships[membership.user_id].append(membership)
+        assignment_rows = connection.execute(
+            """
+            SELECT * FROM character_assignments
+            WHERE user_id IN (SELECT value FROM json_each(?))
+            ORDER BY user_id, campaign_slug, character_slug
+            """,
+            parameters,
+        ).fetchall()
+        for row in assignment_rows:
+            assignment = self._map_assignment(row)
+            assignments[assignment.user_id].append(assignment)
+        return memberships, assignments
 
     def list_memberships_for_user(
         self,
@@ -825,6 +969,7 @@ class AuthStore:
         *,
         role: str,
         status: str = "active",
+        commit: bool = True,
     ) -> CampaignMembership:
         now = isoformat(utcnow())
         existing = self.get_membership(user_id, campaign_slug, statuses=None)
@@ -853,7 +998,8 @@ class AuthStore:
                 """,
                 (role, status, now, user_id, campaign_slug),
             )
-        connection.commit()
+        if commit:
+            connection.commit()
         membership = self.get_membership(user_id, campaign_slug, statuses=None)
         if membership is None:
             raise RuntimeError("Failed to persist campaign membership.")
@@ -893,6 +1039,7 @@ class AuthStore:
         *,
         visibility: str,
         updated_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> CampaignVisibilitySetting:
         now = isoformat(utcnow())
         connection = get_db()
@@ -919,7 +1066,8 @@ class AuthStore:
                 updated_by_user_id,
             ),
         )
-        connection.commit()
+        if commit:
+            connection.commit()
         setting = self.get_campaign_visibility_setting(campaign_slug, scope)
         if setting is None:
             raise RuntimeError("Failed to persist campaign visibility setting.")
@@ -938,6 +1086,23 @@ class AuthStore:
             (campaign_slug, character_slug),
         ).fetchone()
         return self._map_assignment(row)
+
+    def list_session_recipient_assignments(self, campaign_slug: str) -> list[tuple[int, str, str | None]]:
+        """Read ordered eligible players and their optional assignment identities."""
+        rows = get_db().execute(
+            """
+            SELECT account.id, account.display_name, assignment.character_slug
+            FROM campaign_memberships AS membership
+            JOIN users AS account ON account.id = membership.user_id
+            LEFT JOIN character_assignments AS assignment
+              ON assignment.campaign_slug = membership.campaign_slug AND assignment.user_id = account.id
+            WHERE membership.campaign_slug = ? AND membership.status = 'active'
+              AND membership.role = 'player' AND account.status = 'active'
+            ORDER BY lower(account.display_name), lower(account.email), assignment.character_slug
+            """,
+            (campaign_slug,),
+        ).fetchall()
+        return [(row["id"], row["display_name"], row["character_slug"]) for row in rows]
 
     def list_character_assignments_for_user(
         self,
@@ -1022,6 +1187,7 @@ class AuthStore:
         character_slug: str,
         *,
         assignment_type: str = "owner",
+        commit: bool = True,
     ) -> CharacterAssignment:
         now = isoformat(utcnow())
         existing = self.get_character_assignment(campaign_slug, character_slug)
@@ -1050,7 +1216,8 @@ class AuthStore:
                 """,
                 (user_id, assignment_type, now, campaign_slug, character_slug),
             )
-        connection.commit()
+        if commit:
+            connection.commit()
         assignment = self.get_character_assignment(campaign_slug, character_slug)
         if assignment is None:
             raise RuntimeError("Failed to persist character assignment.")
@@ -1060,6 +1227,8 @@ class AuthStore:
         self,
         campaign_slug: str,
         character_slug: str,
+        *,
+        commit: bool = True,
     ) -> CharacterAssignment | None:
         assignment = self.get_character_assignment(campaign_slug, character_slug)
         if assignment is None:
@@ -1073,7 +1242,8 @@ class AuthStore:
             """,
             (campaign_slug, character_slug),
         )
-        connection.commit()
+        if commit:
+            connection.commit()
         return assignment
 
     def issue_invite_token(
@@ -1082,12 +1252,14 @@ class AuthStore:
         *,
         expires_in: timedelta,
         created_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> str:
         return self._issue_token(
             "invite_tokens",
             user_id,
             expires_in=expires_in,
             created_by_user_id=created_by_user_id,
+            commit=commit,
         )
 
     def issue_password_reset_token(
@@ -1096,12 +1268,14 @@ class AuthStore:
         *,
         expires_in: timedelta,
         created_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> str:
         return self._issue_token(
             "password_reset_tokens",
             user_id,
             expires_in=expires_in,
             created_by_user_id=created_by_user_id,
+            commit=commit,
         )
 
     def get_valid_invite(
@@ -1131,12 +1305,6 @@ class AuthStore:
         if user is None or not user.is_active:
             return None
         return token_record, user
-
-    def consume_invite(self, token_id: int) -> None:
-        self._consume_token("invite_tokens", token_id)
-
-    def consume_password_reset(self, token_id: int) -> None:
-        self._consume_token("password_reset_tokens", token_id)
 
     def complete_password_reset(self, raw_token: str, *, password_hash: str) -> UserAccount | None:
         return self._complete_account_transition(raw_token, password_hash=password_hash, invite=False)
@@ -1210,14 +1378,7 @@ class AuthStore:
             )
             if updated.rowcount != 1:
                 raise RuntimeError("Failed to update account transition.")
-            connection.execute(
-                "UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
-                (timestamp, user_id),
-            )
-            connection.execute(
-                "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
-                (timestamp, user_id),
-            )
+            self._revoke_user_credentials(connection, user_id, timestamp)
             user = self.get_user_by_id(user_id)
             if user is None:
                 raise RuntimeError("Failed to read completed account transition.")
@@ -1241,13 +1402,15 @@ class AuthStore:
         expires_in: timedelta,
         user_agent: str | None = None,
         ip_address: str | None = None,
+        expected_auth_version: int | None = None,
     ) -> tuple[str, SessionRecord]:
         raw_token = generate_token()
         token_hash = hash_token(raw_token)
         now = utcnow()
         expires_at = now + expires_in
         connection = get_db()
-        cursor = connection.execute(
+        self._insert_account_credential(
+            connection,
             """
             INSERT INTO sessions (
                 user_id,
@@ -1259,19 +1422,21 @@ class AuthStore:
                 user_agent,
                 ip_address
             )
-            VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
+            SELECT id, ?, ?, ?, ?, NULL, ?, ?
+            FROM users
+            WHERE id = ? AND status = 'active' AND auth_version = COALESCE(?, auth_version)
             """,
             (
-                user_id,
                 token_hash,
                 isoformat(now),
                 isoformat(now),
                 isoformat(expires_at),
                 user_agent,
                 ip_address,
+                user_id,
+                expected_auth_version,
             ),
         )
-        connection.commit()
         session_record = self.get_active_session(raw_token)
         if session_record is None:
             raise RuntimeError("Failed to persist session.")
@@ -1311,15 +1476,6 @@ class AuthStore:
         )
         connection.commit()
 
-    def revoke_all_user_sessions(self, user_id: int) -> None:
-        now = isoformat(utcnow())
-        connection = get_db()
-        connection.execute(
-            "UPDATE sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
-            (now, user_id),
-        )
-        connection.commit()
-
     def create_api_token(
         self,
         user_id: int,
@@ -1327,6 +1483,7 @@ class AuthStore:
         label: str,
         expires_in: timedelta | None = None,
         created_by_user_id: int | None = None,
+        expected_auth_version: int | None = None,
     ) -> tuple[str, ApiTokenRecord]:
         normalized_label = label.strip()
         if not normalized_label:
@@ -1337,7 +1494,8 @@ class AuthStore:
         now = utcnow()
         expires_at = now + expires_in if expires_in is not None else None
         connection = get_db()
-        cursor = connection.execute(
+        cursor = self._insert_account_credential(
+            connection,
             """
             INSERT INTO api_tokens (
                 user_id,
@@ -1349,30 +1507,43 @@ class AuthStore:
                 revoked_at,
                 created_by_user_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+            SELECT id, ?, ?, ?, ?, ?, NULL, ?
+            FROM users
+            WHERE id = ? AND status = 'active' AND auth_version = COALESCE(?, auth_version)
             """,
             (
-                user_id,
                 normalized_label,
                 token_hash,
                 isoformat(now),
                 isoformat(now),
                 isoformat(expires_at) if expires_at is not None else None,
                 created_by_user_id,
+                user_id,
+                expected_auth_version,
             ),
         )
-        connection.commit()
         token_record = self.get_api_token_by_id(int(cursor.lastrowid))
         if token_record is None:
             raise RuntimeError("Failed to persist API token.")
         return raw_token, token_record
 
+    @staticmethod
+    def _insert_account_credential(connection, sql: str, parameters: tuple):
+        if connection.in_transaction:
+            raise RuntimeError("Account credentials require their own transaction.")
+        with connection:
+            inserted = connection.execute(sql, parameters)
+            if inserted.rowcount != 1:
+                raise CredentialIssueConflict()
+        return inserted
+
     def get_api_token_by_id(self, token_id: int) -> ApiTokenRecord | None:
         row = get_db().execute("SELECT * FROM api_tokens WHERE id = ?", (token_id,)).fetchone()
         return self._map_api_token(row)
 
-    def list_api_tokens_for_user(self, user_id: int) -> list[ApiTokenRecord]:
-        rows = get_db().execute(
+    def list_api_tokens_for_user(self, user_id: int, *, connection=None) -> list[ApiTokenRecord]:
+        connection = get_db() if connection is None else connection
+        rows = connection.execute(
             """
             SELECT *
             FROM api_tokens
@@ -1418,15 +1589,6 @@ class AuthStore:
         connection.commit()
         return self.get_api_token_by_id(token_id)
 
-    def revoke_all_user_api_tokens(self, user_id: int) -> None:
-        now = isoformat(utcnow())
-        connection = get_db()
-        connection.execute(
-            "UPDATE api_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE user_id = ?",
-            (now, user_id),
-        )
-        connection.commit()
-
     def write_audit_event(
         self,
         *,
@@ -1462,7 +1624,7 @@ class AuthStore:
 
         sanitized_metadata = self._sanitize_audit_metadata(metadata or {})
         connection = get_db()
-        connection.execute(
+        cursor = connection.execute(
             """
             INSERT INTO auth_audit_log (
                 actor_user_id,
@@ -1485,6 +1647,9 @@ class AuthStore:
                 isoformat(utcnow()),
             ),
         )
+        from .character_item_receipts import ITEM_EVENTS, classify_inserted_receipt
+        if event_type in ITEM_EVENTS:
+            classify_inserted_receipt(connection, cursor.lastrowid)
         if commit:
             connection.commit()
 
@@ -1503,30 +1668,55 @@ class AuthStore:
         campaign_slug: str | None = None,
         actor_or_target_user_id: int | None = None,
     ) -> list[AuditEventRecord]:
+        with closing(self._select_audit_events(
+            get_db(),
+            limit=limit,
+            offset=offset,
+            query=query,
+            event_type=event_type,
+            campaign_slug=campaign_slug,
+            actor_or_target_user_id=actor_or_target_user_id,
+        )) as cursor:
+            return [self._map_audit_event(row) for row in cursor.fetchall()]
+
+    def _select_audit_events(
+        self,
+        connection,
+        *,
+        limit: int | None = None,
+        offset: int = 0,
+        query: str | None = None,
+        event_type: str | None = None,
+        campaign_slug: str | None = None,
+        actor_or_target_user_id: int | None = None,
+    ):
         where_clause, parameters = self._build_audit_filter_clause(
             query=query,
             event_type=event_type,
             campaign_slug=campaign_slug,
             actor_or_target_user_id=actor_or_target_user_id,
         )
-        rows = get_db().execute(
+        window = ""
+        if limit is not None:
+            window = "LIMIT ? OFFSET ?"
+            parameters.extend((limit, max(0, offset)))
+        return connection.execute(
             f"""
             SELECT
                 log.*,
                 actor.display_name AS actor_display_name,
-                actor.email AS actor_email,
+                CASE WHEN actor.retired_at IS NULL THEN actor.email END AS actor_email,
                 target.display_name AS target_display_name,
-                target.email AS target_email
+                CASE WHEN target.retired_at IS NULL THEN target.email END AS target_email
             FROM auth_audit_log AS log
             LEFT JOIN users AS actor ON actor.id = log.actor_user_id
             LEFT JOIN users AS target ON target.id = log.target_user_id
             {where_clause}
             ORDER BY log.created_at DESC, log.id DESC
-            LIMIT ? OFFSET ?
+            {window}
             """,
-            (*parameters, limit, max(0, offset)),
-        ).fetchall()
-        return [self._map_audit_event(row) for row in rows]
+            parameters,
+        )
 
     def _count_audit_events(
         self,
@@ -1581,9 +1771,9 @@ class AuthStore:
                     OR LOWER(COALESCE(log.campaign_slug, '')) LIKE ?
                     OR LOWER(COALESCE(log.character_slug, '')) LIKE ?
                     OR LOWER(COALESCE(actor.display_name, '')) LIKE ?
-                    OR LOWER(COALESCE(actor.email, '')) LIKE ?
+                    OR (actor.retired_at IS NULL AND LOWER(COALESCE(actor.email, '')) LIKE ?)
                     OR LOWER(COALESCE(target.display_name, '')) LIKE ?
-                    OR LOWER(COALESCE(target.email, '')) LIKE ?
+                    OR (target.retired_at IS NULL AND LOWER(COALESCE(target.email, '')) LIKE ?)
                     OR LOWER(COALESCE(log.metadata_json, '')) LIKE ?
                 )
                 """
@@ -1610,6 +1800,7 @@ class AuthStore:
         *,
         expires_in: timedelta,
         created_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> str:
         raw_token = generate_token()
         now = utcnow()
@@ -1638,7 +1829,8 @@ class AuthStore:
                 isoformat(now),
             ),
         )
-        connection.commit()
+        if commit:
+            connection.commit()
         return raw_token
 
     def _get_valid_token_row(self, table_name: str, raw_token: str) -> sqlite3.Row | None:
@@ -1654,14 +1846,6 @@ class AuthStore:
             return None
         return row
 
-    def _consume_token(self, table_name: str, token_id: int) -> None:
-        connection = get_db()
-        connection.execute(
-            f"UPDATE {table_name} SET used_at = COALESCE(used_at, ?) WHERE id = ?",
-            (isoformat(utcnow()), token_id),
-        )
-        connection.commit()
-
     def _map_user(self, row: sqlite3.Row | None) -> UserAccount | None:
         if row is None:
             return None
@@ -1675,6 +1859,7 @@ class AuthStore:
             auth_version=int(row["auth_version"]),
             created_at=parse_timestamp(row["created_at"]) or utcnow(),
             updated_at=parse_timestamp(row["updated_at"]) or utcnow(),
+            retired_at=parse_timestamp(row["retired_at"]) if "retired_at" in row.keys() else None,
         )
 
     def _map_membership(self, row: sqlite3.Row | None) -> CampaignMembership | None:

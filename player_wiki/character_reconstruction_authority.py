@@ -869,8 +869,9 @@ class PendingNativeReconstruction:
 def issue_reconstruction(*, record, candidate, systems_service, campaign_page_records,
                          actor_id: int, action_id: str, input_digest: str,
                          refresh: Callable[[], Any]) -> PendingNativeReconstruction:
-    from .committed_publication import active
+    from .committed_publication import active, reconstruction_snapshot_systems_identities
     from .character_hp_recipe import recipe_for_source
+    from .systems_service import ordinary_reconstruction_systems_service
     from .character_source_authority import (
         build_reconciled_source_authority, numeric_target_values,
         native_baseline_target, native_advancement_input_target,
@@ -994,16 +995,24 @@ def issue_reconstruction(*, record, candidate, systems_service, campaign_page_re
         payload = add_numeric_authorization(payload, marker)
         pending.append({"authorization": marker, "source_basis_digest": basis})
     candidate = CharacterDefinition.from_dict(payload)
+    source_snapshot = reconstruction_snapshot_systems_identities(candidate.campaign_slug)
+    stock_source = source_snapshot is not None and ordinary_reconstruction_systems_service(systems_service)
     authority = authority_for(candidate, pending)
     from .divine_avatar_forms import _current_divine_avatar_feature_frame
     for mapping in feature_source_mappings:
         selected = next(row for row in candidate.features if row["id"] == mapping["feature_id"])
         if _current_divine_avatar_feature_frame(selected, authority) is None:
             raise SourceRepairError("The selected feature needs its exact verified current grant.")
-    candidate = reconstruct_source_row_formulas(candidate, authority, systems_service)
-    payload = deepcopy(candidate.to_dict())
-    values = numeric_target_values(candidate, state)
-    authority = authority_for(candidate, pending)
+    with_formulas = reconstruct_source_row_formulas(candidate, authority, systems_service)
+    payload = deepcopy(with_formulas.to_dict())
+    values = numeric_target_values(with_formulas, state)
+    # Formula resolution returns the input unchanged when it produces no
+    # proposals. Only that exact model may keep this preparation's authority.
+    if (with_formulas is not candidate or not stock_source
+            or source_snapshot is not reconstruction_snapshot_systems_identities(candidate.campaign_slug)
+            or not ordinary_reconstruction_systems_service(systems_service)):
+        authority = authority_for(with_formulas, pending)
+    candidate = with_formulas
     validate_native_managed_resource_templates(candidate, state, authority=authority,
         systems_service=systems_service, campaign_page_records=campaign_page_records,
         prior_definition=record.definition)

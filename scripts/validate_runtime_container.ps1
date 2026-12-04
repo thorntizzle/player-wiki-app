@@ -11,7 +11,10 @@ $projectRoot = Split-Path $PSScriptRoot -Parent
 $token = [Guid]::NewGuid().ToString("N").ToLowerInvariant()
 $imageTag = "campaign-player-wiki-runtime-check:$token"
 $containerName = "campaign-player-wiki-runtime-check-$token"
+$fixtureName = "$containerName-fixture"
+$volumeName = "$containerName-data"
 $containerCreated = $false
+$dockerTargetArguments = @()
 
 function Resolve-DockerExecutable {
     if (-not [string]::IsNullOrWhiteSpace($DockerPath)) {
@@ -49,14 +52,16 @@ function Invoke-Docker {
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $output = @(& $script:dockerExecutable @Arguments 2>&1)
+        $nativeArguments = $script:dockerTargetArguments + $Arguments
+        $output = @(& $script:dockerExecutable @nativeArguments 2>&1)
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousErrorActionPreference
     }
     if ($exitCode -ne 0 -and -not $AllowFailure) {
         $detail = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
-        throw "Docker command failed (exit $exitCode): docker $($Arguments -join ' ')`n$detail"
+        $displayArguments = $Arguments -replace '^PLAYER_WIKI_SECRET_KEY=.*$', 'PLAYER_WIKI_SECRET_KEY=[redacted]'
+        throw "Docker command failed (exit $exitCode): docker $($displayArguments -join ' ')`n$detail"
     }
     return $output
 }
@@ -73,14 +78,16 @@ function Invoke-DockerWithInput {
     $previousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = "Continue"
-        $output = @($InputText | & $script:dockerExecutable @Arguments 2>&1)
+        $nativeArguments = $script:dockerTargetArguments + $Arguments
+        $output = @($InputText | & $script:dockerExecutable @nativeArguments 2>&1)
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousErrorActionPreference
     }
     if ($exitCode -ne 0 -and -not $AllowFailure) {
         $detail = ($output | ForEach-Object { $_.ToString() }) -join [Environment]::NewLine
-        throw "Docker command failed (exit $exitCode): docker $($Arguments -join ' ')`n$detail"
+        $displayArguments = $Arguments -replace '^PLAYER_WIKI_SECRET_KEY=.*$', 'PLAYER_WIKI_SECRET_KEY=[redacted]'
+        throw "Docker command failed (exit $exitCode): docker $($displayArguments -join ' ')`n$detail"
     }
     return $output
 }
@@ -105,13 +112,20 @@ function Write-ContainerLogs {
 }
 
 $dockerExecutable = Resolve-DockerExecutable
+$dockerEndpoint = @(Invoke-Docker -Arguments @("context", "inspect", "--format", "{{.Endpoints.docker.Host}}"))
+$localSocketPattern = '\A(?:unix:///(?!/)[^\x00\r\n]+|npipe:////\./pipe/[A-Za-z0-9._-]+)\z'
+if ($dockerEndpoint.Count -ne 1 -or $dockerEndpoint[0] -notmatch $localSocketPattern) {
+    throw "Runtime validation requires a local Docker Unix socket or Windows named pipe. No image was built."
+}
+$dockerTargetArguments = @("--host", $dockerEndpoint[0])
 
 # Check the server before build/run so an unavailable engine cannot create or
 # mutate any local image or container state.
 $previousErrorActionPreference = $ErrorActionPreference
 try {
     $ErrorActionPreference = "Continue"
-    $serverProbe = @(& $dockerExecutable info --format "{{.ServerVersion}}" 2>&1)
+    $probeArguments = $dockerTargetArguments + @("info", "--format", "{{.ServerVersion}}")
+    $serverProbe = @(& $dockerExecutable @probeArguments 2>&1)
     $serverExitCode = $LASTEXITCODE
 } finally {
     $ErrorActionPreference = $previousErrorActionPreference
@@ -123,26 +137,61 @@ if ($serverExitCode -ne 0) {
 
 try {
     Write-Host "Building disposable runtime image $imageTag..."
-    $buildOutput = Invoke-Docker -Arguments @(
-        "build",
-        "--pull",
-        "--file", (Join-Path $projectRoot "Dockerfile"),
-        "--tag", $imageTag,
-        $projectRoot
-    )
+    # docker build uses the engine's bundled builder when there is no override.
+    $savedBuildxBuilder = $env:BUILDX_BUILDER
+    try {
+        $env:BUILDX_BUILDER = $null
+        $buildOutput = Invoke-Docker -Arguments @(
+            "build",
+            "--pull",
+            "--file", (Join-Path $projectRoot "Dockerfile"),
+            "--tag", $imageTag,
+            $projectRoot
+        )
+    } finally {
+        $env:BUILDX_BUILDER = $savedBuildxBuilder
+    }
     $buildOutput | ForEach-Object { Write-Host $_ }
 
     $secret = New-DisposableSecret
-    Write-Host "Starting disposable runtime container on an ephemeral localhost port..."
-    $runOutput = Invoke-Docker -Arguments @(
+    Invoke-Docker -Arguments @("volume", "create", $volumeName) | Out-Null
+    $mount = "type=volume,source=$volumeName,target=/data,volume-nocopy"
+    Write-Host "Preparing the runtime fixture in a disposable Docker volume..."
+    $runtimeFixture = @'
+set -eu
+mkdir -p "$PLAYER_WIKI_CAMPAIGNS_DIR/runtime-check/content"
+printf '%s\n' 'title: Runtime Check' 'slug: runtime-check' 'system: DND-5E' > "$PLAYER_WIKI_CAMPAIGNS_DIR/runtime-check/campaign.yaml"
+python - "$PLAYER_WIKI_DB_PATH" <<'PY'
+import sys
+from player_wiki.db import init_database
+
+init_database(sys.argv[1])
+PY
+python ops.py prepare-runtime --db-path "$PLAYER_WIKI_DB_PATH" --campaigns-dir "$PLAYER_WIKI_CAMPAIGNS_DIR" --backup-root /tmp/player-wiki-runtime-check-backups --confirm-target "$PLAYER_WIKI_DB_PATH"
+'@
+    # A final comment absorbs the Windows line ending that PowerShell appends to native stdin.
+    $runtimeFixture = $runtimeFixture.Replace([string][char]13, '') + "`n#"
+    $fixtureOutput = Invoke-DockerWithInput -Arguments @(
         "run",
         "--rm",
+        "-i",
+        "--name", $fixtureName,
+        "--mount", $mount,
+        "--env", "PLAYER_WIKI_SECRET_KEY=$secret",
+        "--entrypoint", "sh",
+        $imageTag, "-s"
+    ) -InputText $runtimeFixture
+    $fixtureOutput | ForEach-Object { Write-Host $_ }
+    Write-Host "Fixture preparation completed."
+
+    Write-Host "Starting disposable runtime container with the image default command on an ephemeral localhost port..."
+    $runOutput = Invoke-Docker -Arguments @(
+        "run",
         "--detach",
         "--name", $containerName,
         "--publish", "127.0.0.1::8080",
+        "--mount", $mount,
         "--env", "PLAYER_WIKI_SECRET_KEY=$secret",
-        "--env", "PLAYER_WIKI_DB_PATH=/tmp/player-wiki-runtime-check.sqlite3",
-        "--env", "PLAYER_WIKI_CAMPAIGNS_DIR=/tmp/player-wiki-runtime-check-campaigns",
         $imageTag
     )
     $containerCreated = $true
@@ -193,8 +242,22 @@ try {
 
     $healthResponse = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 5
     $health = $healthResponse.Content | ConvertFrom-Json
-    if ($healthResponse.StatusCode -ne 200 -or $health.status -ne "ok") {
+    if ($healthResponse.StatusCode -ne 200 -or $health.status -ne "ok" -or
+        @($health.PSObject.Properties).Count -ne 2 -or
+        @($health.app.PSObject.Properties).Count -ne 2) {
         throw "The legacy health compatibility probe failed."
+    }
+
+    $appMetadataResponse = Invoke-WebRequest -Uri "$baseUrl/api/v1/app" -UseBasicParsing -TimeoutSec 5
+    $appMetadata = $appMetadataResponse.Content | ConvertFrom-Json
+    if ($appMetadataResponse.StatusCode -ne 200 -or $appMetadata.ok -ne $true -or
+        @($appMetadata.PSObject.Properties).Count -ne 2 -or
+        @($appMetadata.app.PSObject.Properties).Count -ne 2 -or
+        [string]::IsNullOrWhiteSpace($appMetadata.app.version) -or
+        [string]::IsNullOrWhiteSpace($appMetadata.app.build_id) -or
+        $health.app.version -cne $appMetadata.app.version -or
+        $health.app.build_id -cne $appMetadata.app.build_id) {
+        throw "The public app metadata probe failed."
     }
 
     $metadataProbe = @'
@@ -288,9 +351,10 @@ print("unready_liveness=ok unready_readiness=503 reason=campaigns_missing self_h
     throw
 } finally {
     if ($KeepArtifacts) {
-        Write-Host "Keeping disposable artifacts by request: container=$containerName image=$imageTag"
+        Write-Host "Keeping disposable artifacts by request: container=$containerName image=$imageTag volume=$volumeName"
     } else {
-        Invoke-Docker -Arguments @("rm", "--force", $containerName) -AllowFailure | Out-Null
+        Invoke-Docker -Arguments @("rm", "--force", $containerName, $fixtureName) -AllowFailure | Out-Null
+        Invoke-Docker -Arguments @("volume", "rm", $volumeName) -AllowFailure | Out-Null
         Invoke-Docker -Arguments @("image", "rm", "--force", $imageTag) -AllowFailure | Out-Null
     }
 }

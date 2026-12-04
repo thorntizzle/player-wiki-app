@@ -10,10 +10,15 @@ from typing import Any
 
 from .repository import normalize_lookup, slugify
 from .item_spell_support import SpellSupportRecord, parse_item_spell_support
-from .character_item_capabilities import normalize_item_capabilities, validate_capability_spell_support
+from .character_item_capabilities import (
+    normalize_item_capabilities as _normalize_item_capabilities,
+    validate_capability_spell_support,
+)
 from .character_spell_properties import normalize_item_spell_properties as _normalize_item_spell_properties
 
 CAMPAIGN_ITEM_MECHANICS_VERSION = "2026-06-25"
+
+_ITEM_CAPABILITY_SHAPE_ERROR = "Item capability clauses must use supported field types."
 
 CAMPAIGN_ITEM_REVIEW_DRAFT = "draft"
 CAMPAIGN_ITEM_REVIEW_APPROVED = "approved"
@@ -102,7 +107,8 @@ def normalize_weapon_extra_damage(value: Any, *, strict: bool = False) -> list[d
         else:
             return valid
     if strict:
-        raise ValueError("Weapon extra damage needs at most four unconditional dice/type records.")
+        from .systems_service import SystemsPolicyValidationError
+        raise SystemsPolicyValidationError("Weapon extra damage needs at most four unconditional dice/type records.")
     return []
 
 
@@ -320,11 +326,17 @@ def build_campaign_item_mechanics_metadata(
         if any(record.source_row_id in legacy_ids for record in records):
             _raise_spell_support_conflict("Clear the superseded item spell grant before adopting its conditional modifier.")
     if "item_capabilities" in mechanics_metadata:
-        mechanics_metadata["item_capabilities"] = normalize_item_capabilities(mechanics_metadata["item_capabilities"])
+        capabilities = _systems_item_capabilities(mechanics_metadata["item_capabilities"])
+        mechanics_metadata["item_capabilities"] = capabilities
         if normalized_review == CAMPAIGN_ITEM_REVIEW_APPROVED:
-            validate_capability_spell_support(mechanics_metadata["item_capabilities"], mechanics_metadata.get("spell_support", []))
             from .character_item_capabilities import validate_capability_source
-            validate_capability_source(mechanics_metadata["item_capabilities"], mechanics_metadata)
+            try:
+                validate_capability_spell_support(capabilities, mechanics_metadata.get("spell_support", []))
+                validate_capability_source(capabilities, mechanics_metadata)
+            except (ValueError, TypeError) as exc:
+                from .systems_service import SystemsPolicyValidationError
+                message = _ITEM_CAPABILITY_SHAPE_ERROR if isinstance(exc, TypeError) else str(exc)
+                raise SystemsPolicyValidationError(message) from exc
     if mechanics_metadata.get("weapon_extra_damage"):
         flags = [flag for flag in flags if flag.get("code") != "extra_damage"]
 
@@ -440,6 +452,15 @@ def interpret_campaign_item_mechanics(
 
     _append_unsupported_flags(flags, body_text, metadata)
     return metadata, provenance, flags
+
+
+def _systems_item_capabilities(value):
+    try:
+        return _normalize_item_capabilities(value)
+    except (ValueError, TypeError) as exc:
+        from .systems_service import SystemsPolicyValidationError
+        message = _ITEM_CAPABILITY_SHAPE_ERROR if isinstance(exc, TypeError) else str(exc)
+        raise SystemsPolicyValidationError(message) from exc
 
 
 def normalize_item_spell_properties(value):
@@ -728,7 +749,7 @@ def _extract_supported_page_metadata(value: dict[str, Any] | None) -> dict[str, 
         key: (normalize_weapon_extra_damage(payload[key], strict=True)
               if key == "weapon_extra_damage" else
               normalize_item_spell_properties(payload[key]) if key == "spell_property_modifiers" else
-              normalize_item_capabilities(payload[key]) if key == "item_capabilities" else deepcopy(payload[key]))
+              _systems_item_capabilities(payload[key]) if key == "item_capabilities" else deepcopy(payload[key]))
         for key in CAMPAIGN_ITEM_METADATA_KEYS
         if key in payload and payload[key] not in (None, "", [], {})
     }
@@ -781,7 +802,7 @@ def _raise_spell_support_conflict(message: str) -> None:
 
 
 def _strict_spell_records(blocks: Any, *, origin: str) -> tuple[SpellSupportRecord, ...]:
-    parsed = parse_item_spell_support(blocks, strict=True, origin=origin)
+    parsed = parse_item_spell_support(blocks, origin=origin)
     if parsed.diagnostics or any(record.invalid for record in parsed.records):
         _raise_spell_support_conflict("Item spell support needs review before approval.")
     return parsed.records
@@ -877,8 +898,8 @@ def _canonical_spell_block(record: SpellSupportRecord) -> dict[str, Any]:
         grant["always_prepared"] = True
     if record.ritual:
         grant["ritual"] = True
-    if record.bonus_known:
-        grant["bonus_known"] = True
+    if record.bonus_known or normalize_lookup(record.mark) in {"known", "cantrip"}:
+        grant["bonus_known"] = record.bonus_known
     if record.access_type:
         grant["access_type"] = record.access_type
         if record.access_type == "free_cast":
@@ -985,7 +1006,7 @@ def _normalize_explicit_value(key: str, value: Any) -> Any:
         parsed = _optional_int(value)
         return parsed if parsed is not None else value
     if key == "item_capabilities":
-        return normalize_item_capabilities(value)
+        return _systems_item_capabilities(value)
     if key == "stealth_disadvantage":
         if isinstance(value, bool):
             return value

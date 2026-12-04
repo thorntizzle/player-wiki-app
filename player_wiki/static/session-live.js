@@ -29,6 +29,7 @@
       const metricName = liveViewName === "dm" ? "session-dm" : "session";
       let activeSessionId = liveRoot.dataset.activeSessionId || "";
       let managerStateToken = liveRoot.dataset.sessionManagerStateToken || "";
+      let managerProjectionToken = "";
       let liveRevision = Number.parseInt(liveRoot.dataset.liveRevision || "0", 10);
       if (!Number.isFinite(liveRevision) || liveRevision < 0) {
         liveRevision = 0;
@@ -48,7 +49,6 @@
         })
         : null;
       const presentationController = window.__playerWikiPresentationController || null;
-      const sessionArticleSourceSearchResetters = new WeakMap();
       let pollTimerId = 0;
       let pollInFlight = false;
       let pendingImmediateRefresh = false;
@@ -368,242 +368,12 @@
 
 
 
-      const updateFileFieldName = (field) => {
-        const input = field.querySelector("[data-session-file-input]");
-        const fileName = field.querySelector("[data-session-file-name]");
-        if (!input || !fileName) {
-          return;
-        }
-        const selectedFile = input.files && input.files.length ? input.files[0] : null;
-        fileName.textContent = selectedFile ? selectedFile.name : "No file selected.";
-      };
-
-      const initializeFileField = (field) => {
-        if (field.dataset.sessionFileInitialized === "1") {
-          updateFileFieldName(field);
-          return;
-        }
-
-        const input = field.querySelector("[data-session-file-input]");
-        const dropzone = field.querySelector("[data-session-file-dropzone]");
-        if (!input || !dropzone) {
-          return;
-        }
-
-        const clearDragging = () => {
-          dropzone.classList.remove("is-dragging");
-        };
-
-        dropzone.addEventListener("keydown", (event) => {
-          if (event.key !== "Enter" && event.key !== " ") {
-            return;
-          }
-          event.preventDefault();
-          input.click();
-        });
-        dropzone.addEventListener("dragenter", (event) => {
-          event.preventDefault();
-          dropzone.classList.add("is-dragging");
-        });
-        dropzone.addEventListener("dragover", (event) => {
-          event.preventDefault();
-          dropzone.classList.add("is-dragging");
-        });
-        dropzone.addEventListener("dragleave", (event) => {
-          if (dropzone.contains(event.relatedTarget)) {
-            return;
-          }
-          clearDragging();
-        });
-        dropzone.addEventListener("drop", (event) => {
-          event.preventDefault();
-          clearDragging();
-          const droppedFiles = event.dataTransfer && event.dataTransfer.files;
-          if (!droppedFiles || !droppedFiles.length) {
-            return;
-          }
-          const transfer = new DataTransfer();
-          transfer.items.add(droppedFiles[0]);
-          input.files = transfer.files;
-          input.dispatchEvent(new Event("change", { bubbles: true }));
-        });
-
-        input.addEventListener("change", () => updateFileFieldName(field));
-        field.dataset.sessionFileInitialized = "1";
-        updateFileFieldName(field);
-      };
-
       const initializeFileFields = (root = liveRoot) => {
-        const fileFields = Array.from(root.querySelectorAll(".session-file-field"));
-        for (const field of fileFields) {
-          initializeFileField(field);
-        }
-      };
-
-      const resetSessionArticleSourceSearch = (form) => {
-        const resetter = sessionArticleSourceSearchResetters.get(form);
-        if (typeof resetter === "function") {
-          resetter();
-        }
+        window.__playerWikiSessionArticleFilePicker?.initialize(root);
       };
 
       const initializeSessionArticleSourceSearch = (root = liveRoot) => {
-        const forms = root instanceof HTMLFormElement
-          ? [root]
-          : Array.from(root.querySelectorAll("[data-session-article-form]"));
-
-        for (const form of forms) {
-          if (!(form instanceof HTMLFormElement)) {
-            continue;
-          }
-
-          const searchInput = form.querySelector("[data-session-article-source-query]");
-          const resultsSelect = form.querySelector("[data-session-article-source-results]");
-          const status = form.querySelector("[data-session-article-source-status]");
-          const searchUrl = form.dataset.sessionArticleSourceSearchUrl || "";
-          const defaultMessage = "Type at least 2 letters to search published wiki pages and Systems entries.";
-
-          if (
-            !(searchInput instanceof HTMLInputElement)
-            || !(resultsSelect instanceof HTMLSelectElement)
-            || !(status instanceof HTMLElement)
-            || !searchUrl
-          ) {
-            continue;
-          }
-
-          if (form.dataset.sessionArticleSourceSearchInitialized === "1") {
-            continue;
-          }
-
-          let searchAbortController = null;
-          let searchTimerId = 0;
-          let searchRequestGeneration = 0;
-
-          const setStatus = (message) => {
-            status.textContent = message;
-          };
-
-          const resetResults = (message = defaultMessage) => {
-            resultsSelect.innerHTML = "";
-            const option = document.createElement("option");
-            option.value = "";
-            option.textContent = "Search to load matching articles";
-            resultsSelect.append(option);
-            resultsSelect.disabled = true;
-            setStatus(message);
-          };
-
-          const renderResults = (results, message) => {
-            if (!Array.isArray(results) || !results.length) {
-              resetResults(message || "No published wiki or Systems articles matched that search.");
-              return;
-            }
-
-            resultsSelect.innerHTML = "";
-            for (const result of results) {
-              const option = document.createElement("option");
-              option.value = String(result.source_ref || "");
-              option.textContent = String(result.select_label || result.title || "");
-              resultsSelect.append(option);
-            }
-            resultsSelect.disabled = false;
-            resultsSelect.selectedIndex = 0;
-            setStatus(message || `Found ${results.length} matching articles.`);
-          };
-
-          const runSearch = async (requestGeneration) => {
-            if (requestGeneration !== searchRequestGeneration) {
-              return;
-            }
-            const query = searchInput.value.trim();
-            if (query.length < 2) {
-              resetResults(defaultMessage);
-              return;
-            }
-
-            setStatus("Searching published wiki pages and Systems entries...");
-            const requestController = new AbortController();
-            searchAbortController = requestController;
-            try {
-              const response = await fetch(`${searchUrl}?q=${encodeURIComponent(query)}`, {
-                headers: {
-                  "X-Requested-With": "XMLHttpRequest",
-                  "Accept": "application/json",
-                },
-                cache: "no-store",
-                credentials: "same-origin",
-                signal: requestController.signal,
-              });
-              if (
-                requestGeneration !== searchRequestGeneration
-                || searchAbortController !== requestController
-              ) {
-                return;
-              }
-              if (!response.ok) {
-                resetResults("Could not search article sources right now.");
-                return;
-              }
-
-              const payload = await response.json();
-              if (
-                requestGeneration !== searchRequestGeneration
-                || searchAbortController !== requestController
-              ) {
-                return;
-              }
-              renderResults(payload.results, typeof payload.message === "string" ? payload.message : "");
-            } catch (error) {
-              if (error instanceof DOMException && error.name === "AbortError") {
-                return;
-              }
-              if (
-                requestGeneration === searchRequestGeneration
-                && searchAbortController === requestController
-              ) {
-                resetResults("Could not search article sources right now.");
-              }
-            } finally {
-              if (searchAbortController === requestController) {
-                searchAbortController = null;
-              }
-            }
-          };
-
-          searchInput.addEventListener("keydown", (event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-            }
-          });
-          searchInput.addEventListener("input", () => {
-            window.clearTimeout(searchTimerId);
-            searchRequestGeneration += 1;
-            const queuedGeneration = searchRequestGeneration;
-            if (searchAbortController) {
-              searchAbortController.abort();
-              searchAbortController = null;
-            }
-            if (searchInput.value.trim().length < 2) {
-              resetResults(defaultMessage);
-              return;
-            }
-            searchTimerId = window.setTimeout(() => runSearch(queuedGeneration), 250);
-          });
-
-          sessionArticleSourceSearchResetters.set(form, () => {
-            searchRequestGeneration += 1;
-            if (searchAbortController) {
-              searchAbortController.abort();
-              searchAbortController = null;
-            }
-            window.clearTimeout(searchTimerId);
-            searchInput.value = "";
-            resetResults(defaultMessage);
-          });
-          form.dataset.sessionArticleSourceSearchInitialized = "1";
-          resetResults(defaultMessage);
-        }
+        window.__playerWikiSessionArticleSourceSearch?.initialize(root);
       };
 
       const clearSessionArticleForm = (form) => {
@@ -614,7 +384,7 @@
           selectedRadio.checked = true;
         }
         initializeFileFields(form);
-        resetSessionArticleSourceSearch(form);
+        window.__playerWikiSessionArticleSourceSearch?.reset(form);
       };
 
       const scrollToAnchor = (anchor) => {
@@ -712,7 +482,8 @@
           : null;
         const openSessionArticleIds = new Set();
 
-        if (statusCard && !isHiddenDmRegion(statusCard) && typeof payload.status_html === "string") {
+        const statusOnlyDm = liveViewName === "dm" && typeof payload.controls_html !== "string";
+        if (statusCard && (statusOnlyDm || !isHiddenDmRegion(statusCard)) && typeof payload.status_html === "string") {
           replaceRegion(statusCard, payload.status_html);
         }
         if (chatCard && typeof payload.chat_html === "string") {
@@ -720,9 +491,13 @@
         }
 
         const nextActiveSessionId = payload.active_session_id ? String(payload.active_session_id) : "";
-        const nextManagerStateToken = payload.manager_state_token ? String(payload.manager_state_token) : "";
+        const nextManagerStateToken = typeof payload.manager_state_token === "string"
+          ? payload.manager_state_token : managerStateToken;
+        const nextManagerProjectionToken = typeof payload.manager_projection_token === "string"
+          ? payload.manager_projection_token : managerProjectionToken;
         const sessionChanged = nextActiveSessionId !== activeSessionId;
-        const managerChanged = nextManagerStateToken !== managerStateToken;
+        const managerChanged = nextManagerStateToken !== managerStateToken
+          || nextManagerProjectionToken !== managerProjectionToken;
 
         if (
           !preserveComposer
@@ -814,8 +589,12 @@
 
         activeSessionId = nextActiveSessionId;
         managerStateToken = nextManagerStateToken;
+        managerProjectionToken = nextManagerProjectionToken;
         liveRoot.dataset.activeSessionId = activeSessionId;
         liveRoot.dataset.sessionManagerStateToken = managerStateToken;
+        if (liveViewName === "dm") {
+          liveRoot.dataset.sessionManagerProjectionToken = managerProjectionToken;
+        }
         if (sessionChanged) {
           liveRoot.dispatchEvent(new CustomEvent("playerWiki:session-state-changed", {
             bubbles: true,
@@ -886,10 +665,14 @@
             credentials: "same-origin",
             signal: readTicket?.signal,
           };
-          const readNative = (conditional) => fetch(pollUrl, {
-            ...options,
-            headers: conditional ? buildLiveHeaders() : { "X-Requested-With": "XMLHttpRequest" },
-          });
+          const readNative = (conditional) => {
+            const headers = conditional ? buildLiveHeaders() : { "X-Requested-With": "XMLHttpRequest" };
+            if (liveViewName === "dm") {
+              headers["X-Session-Manager-State"] = conditional && !forceManager && managerProjectionToken
+                ? managerProjectionToken : "refresh";
+            }
+            return fetch(pollUrl, { ...options, headers });
+          };
           let chatRead = Boolean(chatUrl && activeSessionId && activeSessionId !== nativeOnlySession
             && readTicket && allowShortCircuit && !bypassGuards && !forceManager && !forceComposer
             && reschedule && leanReads < 2);

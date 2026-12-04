@@ -10,7 +10,7 @@ import stat
 
 from .campaign_content_service import CampaignContentError
 from .db import get_db
-from .models import DEPRECATED_WIKI_PAGE_TYPES, DEPRECATED_WIKI_SECTIONS
+from .models import Campaign, Page, DEPRECATED_WIKI_PAGE_TYPES, DEPRECATED_WIKI_SECTIONS
 
 
 MANAGED_WIKI_IMAGE_ROOT = "wiki-managed"
@@ -36,6 +36,27 @@ def is_managed_wiki_asset_target(assets_dir: str | Path, asset_ref: str) -> bool
     except (OSError, RuntimeError, ValueError):
         # An unresolvable alias must not fall through to legacy asset handling.
         return True
+
+
+def committed_wiki_page_image(campaign: Campaign, page: Page) -> tuple[bool, str | None]:
+    """Return whether committed authority applies and the proved media type."""
+    from .committed_publication import CommittedSourceConflict, active, page_image_media_type
+
+    if not page.image_path or not is_managed_wiki_asset_target(campaign.assets_dir, page.image_path):
+        return False, None
+    try:
+        if not active():
+            return False, None
+        prefix = f"db://{campaign.slug}/"
+        if not page.source_path.startswith(prefix):
+            return True, None
+        media_type = page_image_media_type(
+            campaign.slug, page.source_path[len(prefix):], page.committed_revision,
+            page.committed_config_revision, page.image_path,
+        )
+        return True, media_type
+    except CommittedSourceConflict:
+        return True, None
 
 
 def _checked_lexical_path(path: Path) -> Path:

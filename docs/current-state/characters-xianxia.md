@@ -8,20 +8,43 @@ Last updated: 2026-10-05
 
 ## Current User-Facing Behavior
 
+Xianxia sheets are read-only while mechanics are paused. Existing Campaign,
+Wiki, Session, Character and Systems reads keep their access rules. Character
+creation, manual import, sheet edits, deletion and Cultivation are paused in both
+browser and API. Authorized account assignment remains available. Backup and
+restore preserve the exact ruleset, definition, state and references.
+
+The data and mechanics sections below describe the retained Xianxia model.
+
 - Xianxia character detail subpages: `Quick Reference`, `Martial Arts`, `Techniques`, `Resources`, `Skills`, `Equipment`, `Inventory`, `Portrait`, `Personal`, `Notes`, and `Controls`.
-- Xianxia omits DND-5E Spellcasting and Features routes.
-- Session Character uses the same Xianxia read-sheet subpage slugs and labels except `Controls`, which remains on the full Character page. Its Portrait tab displays the exact-character image or a no-portrait state.
-- Quick Reference shows Defense, Realm action count, Effort damage, check formula, EASY/Normal/HARD reminders, Honor reminders, Skills guardrails, Stance Break when relevant, active Stance/Aura reminder cards, and linked rule-text references.
+- Xianxia omits DND-5E Spellcasting and Features routes. The shared Play
+  Character panel uses the archived Xianxia read sections for Xianxia and
+  selects the dedicated DND-5E workspace for DND-5E sheets.
+- Play Character uses the archived Xianxia read sections and labels. The
+  Portrait tab displays that Character's image or a no-portrait state. The
+  standalone Character page retains its own Controls subpage.
+- The Character roster and sheet display the saved Xianxia Realm for blank
+  labels and exact stock labels such as `Mortal Xianxia Character`. Custom
+  labels keep their saved text. The same display rule applies in Play and
+  uses the top-level Xianxia data without changing the saved profile or state.
+- The standalone sheet and Play Character show the same read-only Quick Reference cards. These include Defense, Realm action count, Effort damage, check formula, EASY/Normal/HARD reminders, Honor reminders, Skills guardrails, Stance Break when relevant, active Stance/Aura reminders, and linked rule-text references.
 - Xianxia Quick Reference rule reminders are projected from structured Systems `xianxia_rule_facets` such as `guardrails`, `break_reference`, `active_state_reminders`, and `quick_reference`; the presenter does not keyword-scan rule prose for those cards.
+- Basic Action details and Systems-backed Quick Reference text, titles and links use the current viewer's Systems entry access in standalone Character, Play and the Character API. Saved Character observations and local derivations, including current Honor and zero Stance, remain readable when a Systems entry is unavailable.
 - Martial Arts shows linked arts, rank-progress ladders, learned rank-granted abilities, Systems links, and intentional incomplete-draft markers.
-- In the integrated committed-source path, an updated Character must prove each new or retargeted exact Systems/page link before publication; an unchanged link at the same row may remain on an unrelated edit after its source is disabled. Player Martial Art and Generic Technique presentation shows linked Systems text, rank metadata, and Systems hrefs only when the claimed entry belongs to the selected active library and exact active source row, its campaign source is enabled, and it is visible to the current viewer. Stored Character names and notes remain available when a linked entry is inaccessible.
-- Techniques shows known Generic Techniques, Basic Actions, approval status groups, optional prepared Dao Immolating notes, use-request forms, and approved-use recording when authorized.
+- Player Martial Art and Generic Technique presentation shows linked Systems text, rank metadata, and Systems hrefs only when the claimed entry belongs to the selected active library and exact active source row, its campaign source is enabled, and it is visible to the current viewer. Stored Character names and notes remain available when a linked entry is inaccessible.
+- Techniques shows known Generic Techniques, Basic Actions, approval history,
+  and any prepared Dao Immolating notes. The standalone sheet and Play render
+  Basic Action details on Techniques. Play keeps the visible action count in
+  navigation across panes. The full Character API includes visible Basic Action
+  details.
 - Resources shows current/max HP, Stance, Jing/Qi/Shen, Yin/Yang, Dao, Insight, and active Stance/Aura names.
-- Full Character Resources also displays manual Dying Rounds: `Not recorded` or an integer 0–6 rounds remaining. Authorized Character editors can explicitly Save or Clear; View As and other readers have no edit controls. The forms work without JavaScript. Session Character and Combat do not expose this card or its mutation flow.
+- Full Character Resources displays the stored Dying Rounds value as
+  `Not recorded` or zero to six rounds remaining. Save and Clear are paused.
 - Dying Rounds never roll, decrement, reset, or infer death automatically. Zero is a recorded zero, distinct from blank; HP, healing, rests, and Session events preserve the value.
 - Equipment shows necessary weapons/tools, equipped inventory, and Defense breakdown. Equipped Armor is presentation-only and does not drive Defense yet.
 - Inventory supports modeled Xianxia item rows plus Coin, Supply, and Spirit Stones.
-- Portrait displays the current portrait and supports upload/remove for authorized users. Personal remains for physical description/background reference text.
+- Portrait displays the current portrait. Personal displays the stored physical
+  description and background.
 
 ## Current Data Contract
 
@@ -32,7 +55,7 @@ Last updated: 2026-10-05
 - Mutable fields include current HP/temp HP, current Stance/temp Stance, Jing/Qi/Shen, Yin/Yang, current Dao, active Stance/Aura, Coin/Supply/Spirit Stones, modeled inventory rows, and player notes.
 - Shared top-level HP/temp HP, inventory, and notes stay synchronized for existing state-store compatibility. DND currency and spell/resource state stay separate.
 
-## Current Create And Import Contract
+## Paused Create And Import Workflows
 
 - Native Xianxia create dispatches through `player_wiki/system_policy.py` and `player_wiki/xianxia_character_builder.py`.
 - Create validates six Attributes with exactly 6 total points and max 3 each, five Efforts with exactly 5 total points and max 3 each, Jing/Qi/Shen maxima with exactly 3 total points, exactly three trained skills, and a starting Martial Art package of either one Novice plus one Initiate or three Initiates.
@@ -42,7 +65,9 @@ Last updated: 2026-10-05
 - Generic Techniques default to none. Starting Generic Techniques are recorded only when a DM/GM explicitly selects enabled `generic_technique` Systems rows as GM grants.
 - Manual existing-character import at `/campaigns/<slug>/characters/import/xianxia-manual` accepts loose copied values, previews before writing, writes normal Xianxia definition/state files, imports maxima rather than current/temp resource values, initializes current pools from maxima, initializes temp HP/Stance to 0, initializes current Dao to 0, and keeps Active Stance/Aura blank.
 
-## Current Cultivation And Advancement Contract
+## Paused Cultivation And Advancement Workflows
+
+The following sections describe the retained mechanics for future reactivation.
 
 - Cultivation is Xianxia-only at `/campaigns/<slug>/characters/<characterSlug>/cultivation`.
 - DM/admin users can record Insight counter adjustments, Gathering Insight downtime gains, direct Cultivation Energy spends, Meditation Yin/Yang spends, Conditioning HP/Effort spends, Training Stance/Attribute spends, Martial Art rank spends, Generic Technique purchases, approved Dao Immolating use recording, Realm Ascension review/reset/rebuild, and final GM confirmation.
@@ -53,7 +78,7 @@ Last updated: 2026-10-05
 ## Realm Ascension
 
 - Realm Ascension review starts by verifying the current Stat-max prerequisite and recording pending GM-review details while preserving current definition/state.
-- Reset clears only stable Attributes and Efforts after pending review and records a pre-ascension stable-definition snapshot. A matching reset without its later rebuild temporarily blocks Attribute and Effort spending before charge or history changes. HP Conditioning and Stance Training remain available.
+- Reset clears only stable Attributes and Efforts after pending review and records a pre-ascension stable-definition snapshot. A matching reset without its later rebuild temporarily blocks Attribute and Effort spending before charge or history changes. The retained model permits HP Conditioning and Stance Training in this intermediate state.
 - Mortal-to-Immortal rebuild validates 15 Attribute/Effort points, max 6 per Stat, promotes Realm to Immortal, derives action count 3, supports legal HP/Stance trades, and records pre/post snapshots.
 - Immortal-to-Divine rebuild validates 25 Attribute/Effort points, max 12 per Stat, promotes Realm to Divine, derives action count 4, supports legal HP/Stance trades, and records pre/post snapshots.
 - Final GM confirmation requires a note, marks the rebuild confirmed, records `realm_ascension_gm_confirmation_recorded`, and blocks another Realm review while a rebuild remains unconfirmed.

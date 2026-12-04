@@ -2,16 +2,13 @@ from __future__ import annotations
 
 from .character_ability_inputs import require_resolved_ability_inputs, mechanics_changed, recovery_rows, input_records, AbilityInputRecoveryRequired
 
-import base64
-import binascii
 from collections import defaultdict
 from functools import wraps
 from pathlib import Path
-import re
-from datetime import timedelta
 from typing import Any
 
 from flask import Blueprint, abort, current_app, g, jsonify, redirect, request, url_for
+from .api_errors import API_V1_PREFIX, json_error
 from .incident_diagnostics import access_decision
 
 from .admin_audit import (
@@ -37,9 +34,12 @@ from .admin_context import (
 from .admin_api_routes import AdminApiDependencies, register_admin_api_routes
 from .campaign_visibility_routes import (
     CampaignVisibilityApiDependencies,
+    campaign_control_visibility_row,
     register_campaign_visibility_api_routes,
 )
+from .asset_delivery import resolve_campaign_asset_file, stream_asset_file_record
 from .auth import (
+    can_access_campaign_route_scope,
     can_access_campaign_scope,
     campaign_integrity_unavailable_response,
     can_access_own_character,
@@ -53,7 +53,6 @@ from .auth import (
     can_manage_campaign_session,
     can_manage_campaign_systems,
     can_post_campaign_session_messages,
-    clear_campaign_visibility_cache,
     clear_requested_view_as_user_id,
     get_accessible_campaign_entries,
     get_authenticated_user,
@@ -65,10 +64,12 @@ from .auth import (
     get_current_user_preferences,
     get_current_memberships,
     get_current_user,
+    get_owned_character_slugs,
     get_requested_view_as_user,
     get_effective_campaign_visibility,
     get_public_campaign_entries,
     get_repository,
+    get_repository_store,
     has_session_mode_access,
     set_requested_view_as_user_id,
 )
@@ -98,7 +99,6 @@ from .auth_store import (
     normalize_session_chat_order,
     isoformat,
 )
-from .campaign_combat_service import CampaignCombatRevisionConflictError, CampaignCombatValidationError
 from .committed_publication import CommittedSourceConflict
 from .campaign_content_service import (
     CampaignContentError,
@@ -116,48 +116,36 @@ from .campaign_content_service import (
     update_campaign_config_file,
     write_campaign_asset_file,
     write_campaign_character_file,
-    write_campaign_page_file,
 )
 from .campaign_item_mechanics import campaign_item_review_for_metadata
-from .campaign_dm_content_service import (
-    CampaignDMContentValidationError,
-    build_statblock_parser_feedback,
-)
 from .campaign_wiki_safety import build_dm_player_wiki_removal_safety_index
-from .managed_wiki_images import is_managed_wiki_asset_target
-from .campaign_session_service import CampaignSessionValidationError
+from .managed_wiki_images import committed_wiki_page_image, is_managed_wiki_asset_target
 from .campaign_visibility import (
     CAMPAIGN_VISIBILITY_SCOPES,
-    CAMPAIGN_VISIBILITY_SCOPE_LABELS,
     VISIBILITY_LABELS,
-    VISIBILITY_PRIVATE,
-    is_valid_visibility,
     list_visibility_choices,
-    normalize_visibility_choice,
 )
 from .character_builder import (
     CAMPAIGN_ITEMS_SECTION,
     CAMPAIGN_MECHANICS_SECTION,
     _build_spell_catalog,
     _list_campaign_enabled_entries,
-    CharacterBuildError,
-    apply_imported_progression_repairs,
-    build_imported_progression_repair_context,
     build_level_one_builder_context,
     build_level_one_character_definition,
-    build_native_level_up_character_definition,
-    build_native_level_up_context,
-    native_level_up_readiness,
     normalize_definition_to_native_model,
     resolve_weapon_wield_mode,
     weapon_wield_mode_label,
 )
+from .character_builder_progression import (
+    build_imported_progression_repair_context,
+    build_native_level_up_character_definition,
+    build_native_level_up_context,
+    native_level_up_readiness,
+)
 from .character_assets import (
     build_character_item_catalog as build_shared_character_item_catalog,
-    build_character_portrait_asset_ref,
     character_portrait_profile,
     prepare_character_portrait_file,
-    update_character_portrait_profile,
     validate_character_portrait_text,
 )
 from .character_api_routes import (
@@ -272,7 +260,7 @@ from .character_rest_api_routes import (
     CharacterRestApiDependencies,
     register_character_rest_api_route,
 )
-from .character_builder_equipment import recover_character_equipment_links
+from .character_portrait import CharacterPortraitUpload
 from .character_portrait_mutation_api_routes import (
     CharacterPortraitMutationApiDependencies,
     register_character_portrait_mutation_api_routes,
@@ -299,13 +287,13 @@ from .character_vitals_api_routes import (
 )
 from .character_page_records import (
     list_builder_campaign_page_records as list_builder_campaign_page_records_for_store,
+    list_character_source_page_records,
     list_visible_character_page_records as list_visible_character_page_records_for_store,
 )
 from .character_editor import (
     CharacterEditValidationError,
     apply_artificer_infusion_state_edit,
     apply_native_character_retraining,
-    apply_native_character_edits,
     build_linked_feature_authoring_support,
     build_managed_character_import_metadata,
     build_native_character_edit_context,
@@ -315,7 +303,6 @@ from .character_equipment_state import (
     build_equipment_state_update_result as build_shared_equipment_state_update_result,
     build_record_equipment_support_lookup,
 )
-from .character_workspace_sections import build_combat_character_workspace_sections_payload
 from .character_artificer_infusions import (
     ENHANCED_DEFENSE_INFUSION_KEY,
     artificer_infusion_active_capacity,
@@ -325,10 +312,7 @@ from .character_artificer_infusions import (
     item_active_infusions,
     known_artificer_infusions,
 )
-from .character_importer import write_yaml
 from .character_path_safety import (
-    CharacterPathSafetyError,
-    resolve_character_path,
     validate_character_slug,
 )
 from .character_mechanics_projection import (
@@ -336,10 +320,8 @@ from .character_mechanics_projection import (
     build_character_inventory_item_ref,
     find_item_use_action,
     parse_item_action_slot_selection,
-    present_arcane_armor_state,
 )
 from .character_models import CharacterRecord, CharacterStateRecord
-from .character_profile import profile_class_level_text
 from .character_presenter import (
     build_character_entry_href,
     present_character_detail,
@@ -350,47 +332,30 @@ from .themes import get_theme_preset, is_valid_theme_key, list_theme_presets
 from .character_service import CharacterStateValidationError, build_initial_state, merge_state_with_definition
 from .character_store import CharacterStateConflictError
 from .character_reconciliation import CharacterPublicationConflict
-from .character_repository import load_campaign_character_config
-from .combat_presenter import DND_5E_CONDITION_OPTIONS, present_combat_tracker
-from .combat_npc_resources import (
-    build_npc_resource_seeds_from_markdown,
-    build_npc_resource_seeds_from_systems_entry,
-)
-from .combat_api_routes import (
-    CombatApiReadDependencies,
-    CombatCombatantDeleteApiDependencies,
-    CombatConditionApiDependencies,
-    CombatCustomNpcCreateApiDependencies,
-    CombatNpcResourcesUpdateApiDependencies,
-    CombatTurnControlApiDependencies,
-    register_combat_api_read_routes,
-    register_combat_combatant_delete_api_route,
-    register_combat_condition_api_routes,
-    register_combat_custom_npc_create_api_route,
-    register_combat_npc_resources_update_api_route,
-    register_combat_turn_control_api_routes,
-)
+from .combat_api import register_combat_api
+from .character_advancement import prepare_native_level_up_context
+from .character_editor import load_native_edit_catalogs
+from .character_structured_edit import prepare_native_edit_context
+from .character_progression_repair import prepare_progression_repair_context, prepare_progression_repair_display
+from .dm_content_api import register_dm_content_api
 from .models import section_sort_key, subsection_sort_key
 from .player_wiki_reconciliation import (
     PlayerWikiStalePageConflict,
     capture_page_publication_snapshot,
 )
 from .input_limits import (
-    IngressLimitError,
     MAX_INGRESS_FILE_BYTES,
     decode_bounded_base64_to_spool,
     decode_bounded_base64,
     read_bounded_file,
     validate_json_markdown_fields,
 )
-from .player_choices import build_active_player_choices
-from .repository import slugify
+from .player_choices import build_active_player_choices, build_session_message_recipient_player_choices
+from .repository import hydrate_campaign, load_campaign_config, normalize_campaign_markdown_hrefs, slugify
 from .session_models import (
     session_article_base_token,
     SESSION_ARTICLE_SOURCE_KIND_PAGE,
     SESSION_ARTICLE_SOURCE_KIND_SYSTEMS,
-    build_session_article_page_source_ref,
-    build_session_article_systems_source_ref,
     parse_session_article_source_ref,
 )
 from .session_article_publisher import list_published_pages_for_session_articles
@@ -401,7 +366,6 @@ from .session_source_presenter import (
     get_pullable_session_wiki_page_record as get_shared_pullable_session_wiki_page_record,
 )
 from .live_presenter import (
-    build_combat_live_view_token as build_shared_combat_live_view_token,
     build_session_live_view_token as build_shared_session_live_view_token,
     should_short_circuit_live_response as should_short_circuit_shared_live_response,
 )
@@ -415,7 +379,6 @@ from .session_api_routes import (
 )
 from .systems_importer import Dnd5eSystemsImporter, SUPPORTED_ENTRY_TYPES
 from .systems_ingest import (
-    SystemsIngestError,
     configured_systems_archive_limits,
     extracted_systems_archive,
 )
@@ -425,10 +388,9 @@ from .systems_labels import (
     systems_entry_type_choice_labels,
     systems_entry_type_sort_key,
 )
-from .systems_access import (
-    filter_accessible_systems_entries as filter_shared_accessible_systems_entries,
-)
-from .systems_service import LICENSE_CLASS_LABELS, SystemsPolicyValidationError
+from .systems_presenter import present_systems_index, read_systems_management_catalog
+from .systems_service import LICENSE_CLASS_LABELS
+from .systems_import_upload import normalize_import_values
 from .systems_api_routes import (
     SystemsApiMutationDependencies,
     SystemsApiReadDependencies,
@@ -441,17 +403,17 @@ from .system_policy import (
     CHARACTER_ROUTE_LANE_XIANXIA,
     character_advancement_lane,
     character_advancement_unsupported_message,
+    character_mechanics_paused,
     native_character_create_lane,
     native_character_create_unsupported_message,
     supports_character_controls_routes,
-    supports_combat_tracker,
     supports_dnd5e_systems_import,
     supports_native_character_create,
     supports_native_character_tools,
     is_dnd_5e_system,
     is_xianxia_system,
 )
-from .version import build_app_metadata
+from .version import build_app_metadata, build_public_app_metadata
 from .xianxia_advancement import (
     advance_xianxia_martial_art_rank_definition,
     apply_xianxia_divine_realm_rebuild_definition,
@@ -483,43 +445,38 @@ from .xianxia_import_presenter import (
 )
 from .xianxia_character_model import (
     XIANXIA_ATTRIBUTE_KEYS,
-    XIANXIA_ATTRIBUTE_LABELS,
     XIANXIA_EFFORT_KEYS,
-    XIANXIA_EFFORT_LABELS,
-    XIANXIA_ENERGY_KEYS,
 )
 
 
-def register_api(app) -> None:
-    api = Blueprint("api", __name__, url_prefix="/api/v1")
+from .repository_store import public_wiki_pages, public_wiki_read
 
-    def json_error(
-        message: str,
-        status_code: int,
-        *,
-        code: str = "error",
-        details: dict[str, Any] | None = None,
-    ):
-        payload: dict[str, Any] = {
-            "ok": False,
-            "error": {
-                "code": code,
-                "message": message,
-            },
-        }
-        if details:
-            payload["error"]["details"] = details
-        return jsonify(payload), status_code
+_WIKI_API_REPOSITORY = get_repository
+
+
+def register_api(app) -> None:
+    api = Blueprint("api", __name__, url_prefix=API_V1_PREFIX)
 
     def serialize_datetime(value) -> str | None:
         if value is None:
             return None
         return isoformat(value)
 
-    def load_json_object() -> dict[str, Any]:
+    def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in payload:
+                raise ValueError("Request body must not contain repeated JSON keys.")
+            payload[key] = value
+        return payload
+
+    def load_json_object(*, reject_duplicate_keys: bool = False) -> dict[str, Any]:
         if not request.data:
             return {}
-        payload = request.get_json(silent=True)
+        if reject_duplicate_keys and request.is_json:
+            payload = current_app.json.loads(request.data, object_pairs_hook=unique_json_object)
+        else:
+            payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             raise ValueError("Request body must be a JSON object.")
         validate_json_markdown_fields(payload)
@@ -529,8 +486,7 @@ def register_api(app) -> None:
         payload: object,
         *,
         label: str,
-        require_media_type: bool = False,
-        max_decoded_bytes: int | None = None,
+        max_decoded_bytes: int,
     ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError(f"{label} must be an object.")
@@ -540,22 +496,14 @@ def register_api(app) -> None:
         media_type = str(payload.get("media_type") or "").strip() or None
         if not filename:
             raise ValueError(f"{label} filename is required.")
-        if require_media_type and not media_type:
-            raise ValueError(f"{label} media_type is required.")
         if not data_base64:
             raise ValueError(f"{label} data_base64 is required.")
 
-        if max_decoded_bytes is not None:
-            data_blob = decode_bounded_base64(
-                data_base64,
-                max_decoded_bytes=max_decoded_bytes,
-                message=f"{label} data_base64 must be valid base64 and stay under 8 MB.",
-            )
-        else:
-            try:
-                data_blob = base64.b64decode(str(data_base64).strip(), validate=True)
-            except (binascii.Error, ValueError) as exc:
-                raise ValueError(f"{label} data_base64 must be valid base64.") from exc
+        data_blob = decode_bounded_base64(
+            data_base64,
+            max_decoded_bytes=max_decoded_bytes,
+            message=f"{label} data_base64 must be valid base64 and stay under 8 MB.",
+        )
 
         return {
             "filename": filename,
@@ -600,12 +548,11 @@ def register_api(app) -> None:
                         access_decision("deny", "missing", scope=scope)
                         abort(404)
 
-                    character_slug = kwargs.get("character_slug")
-                    allowed = can_access_campaign_scope(campaign_slug, scope) or (
-                        own_character
-                        and scope == "characters"
-                        and isinstance(character_slug, str)
-                        and can_access_own_character(campaign_slug, character_slug)
+                    allowed = can_access_campaign_route_scope(
+                        campaign_slug, scope, own_character=own_character,
+                        character_slug=kwargs.get("character_slug"),
+                        scope_access=lambda slug, scope: can_access_campaign_scope(slug, scope),
+                        character_access=lambda slug, character: can_access_own_character(slug, character),
                     )
                 except CommittedSourceConflict:
                     return campaign_integrity_unavailable_response()
@@ -623,65 +570,40 @@ def register_api(app) -> None:
 
         return decorator
 
-    def api_campaign_content_management_required(view):
-        @wraps(view)
-        def wrapped(*args, **kwargs):
-            campaign_slug = kwargs.get("campaign_slug")
-            if not isinstance(campaign_slug, str) or get_repository().get_campaign(campaign_slug) is None:
-                access_decision("deny", "missing", scope="content")
-                abort(404)
+    def api_campaign_management_required(scope, can_manage, forbidden_message):
+        def decorator(view):
+            @wraps(view)
+            def wrapped(*args, **kwargs):
+                campaign_slug = kwargs.get("campaign_slug")
+                if not isinstance(campaign_slug, str) or get_repository().get_campaign(campaign_slug) is None:
+                    access_decision("deny", "missing", scope=scope)
+                    abort(404)
 
-            if can_manage_campaign_content(campaign_slug):
-                access_decision("allow", scope="content")
-                return view(*args, **kwargs)
+                if can_manage(campaign_slug):
+                    access_decision("allow", scope=scope)
+                    return view(*args, **kwargs)
 
-            if get_current_user() is None:
-                access_decision("deny", "authentication_required", scope="content")
-                return json_error("Authentication required.", 401, code="auth_required")
-            access_decision("deny", "forbidden", scope="content")
-            return json_error("You do not have permission to manage campaign content.", 403, code="forbidden")
+                if get_current_user() is None:
+                    access_decision("deny", "authentication_required", scope=scope)
+                    return json_error("Authentication required.", 401, code="auth_required")
+                access_decision("deny", "forbidden", scope=scope)
+                return json_error(forbidden_message, 403, code="forbidden")
 
-        return wrapped
+            return wrapped
+        return decorator
 
-    def api_campaign_systems_management_required(view):
-        @wraps(view)
-        def wrapped(*args, **kwargs):
-            campaign_slug = kwargs.get("campaign_slug")
-            if not isinstance(campaign_slug, str) or get_repository().get_campaign(campaign_slug) is None:
-                access_decision("deny", "missing", scope="systems")
-                abort(404)
-
-            if can_manage_campaign_systems(campaign_slug):
-                access_decision("allow", scope="systems")
-                return view(*args, **kwargs)
-
-            if get_current_user() is None:
-                access_decision("deny", "authentication_required", scope="systems")
-                return json_error("Authentication required.", 401, code="auth_required")
-            access_decision("deny", "forbidden", scope="systems")
-            return json_error("You do not have permission to manage systems.", 403, code="forbidden")
-
-        return wrapped
-
-    def api_campaign_visibility_management_required(view):
-        @wraps(view)
-        def wrapped(*args, **kwargs):
-            campaign_slug = kwargs.get("campaign_slug")
-            if not isinstance(campaign_slug, str) or get_repository().get_campaign(campaign_slug) is None:
-                access_decision("deny", "missing", scope="visibility")
-                abort(404)
-
-            if can_manage_campaign_visibility(campaign_slug):
-                access_decision("allow", scope="visibility")
-                return view(*args, **kwargs)
-
-            if get_current_user() is None:
-                access_decision("deny", "authentication_required", scope="visibility")
-                return json_error("Authentication required.", 401, code="auth_required")
-            access_decision("deny", "forbidden", scope="visibility")
-            return json_error("You do not have permission to manage campaign visibility.", 403, code="forbidden")
-
-        return wrapped
+    api_campaign_content_management_required = api_campaign_management_required(
+        "content", lambda slug: can_manage_campaign_content(slug),
+        "You do not have permission to manage campaign content.",
+    )
+    api_campaign_systems_management_required = api_campaign_management_required(
+        "systems", lambda slug: can_manage_campaign_systems(slug),
+        "You do not have permission to manage systems.",
+    )
+    api_campaign_visibility_management_required = api_campaign_management_required(
+        "visibility", lambda slug: can_manage_campaign_visibility(slug),
+        "You do not have permission to manage campaign visibility.",
+    )
 
     def api_campaign_systems_source_access_required(view):
         @wraps(view)
@@ -814,7 +736,7 @@ def register_api(app) -> None:
         display_name: str | None,
         email: str | None,
     ) -> dict[str, str] | None:
-        if user_id is None or email is None:
+        if user_id is None:
             return None
         return build_user_reference_payload(
             user_id,
@@ -851,8 +773,6 @@ def register_api(app) -> None:
         repository = get_repository()
         users = store.list_users()
         campaign_choices = list_campaign_choices(repository)
-        character_choices = list_character_choices(repository, get_character_repository())
-        assignment_label_lookup = build_character_assignment_label_lookup(character_choices)
         campaign_lookup = build_campaign_lookup(repository)
 
         dashboard_audit_context = load_dashboard_audit_context(
@@ -878,8 +798,8 @@ def register_api(app) -> None:
             "user_cards": build_user_card_summaries(
                 store,
                 users,
-                campaign_lookup,
-                assignment_label_lookup=assignment_label_lookup,
+                repository,
+                get_character_repository(),
                 build_links=lambda user: {
                     "href": url_for("admin_user_detail", user_id=user.id),
                     "flask_href": url_for("admin_user_detail", user_id=user.id),
@@ -1030,39 +950,26 @@ def register_api(app) -> None:
             return f"/campaigns/{campaign_slug}/{suffix}"
         return f"/campaigns/{campaign_slug}"
 
-    def preferred_campaign_href(campaign_slug: str, suffix: str = "", frontend_mode: str = "flask") -> str:
-        return flask_campaign_href(campaign_slug, suffix)
-
-    def preferred_wiki_body_html(campaign_slug: str, body_html: str, frontend_mode: str = "flask") -> str:
-        base = "/campaigns"
-        rewritten = re.sub(
-            rf"(?:/app-next)?/campaigns/{re.escape(campaign_slug)}/(pages|sections)/",
-            rf"{base}/{campaign_slug}/\1/",
-            body_html,
-        )
-        rewritten = rewritten.replace(
-            "/app-next/campaigns/{campaign_slug}/",
-            f"{base}/{campaign_slug}/",
-        )
-        rewritten = rewritten.replace(
-            "/campaigns/{campaign_slug}/",
-            f"{base}/{campaign_slug}/",
-        )
-        return rewritten
-
     def get_public_wiki_page_image(campaign, page) -> dict[str, Any] | None:
         if not page.image_path:
             return None
-        try:
-            asset_record = get_campaign_asset_file_record(campaign, page.image_path)
-        except CampaignContentError:
-            return None
-        if asset_record is None:
-            return None
+        committed_image, media_type = committed_wiki_page_image(campaign, page)
+        asset_ref = page.image_path
+        if committed_image:
+            if media_type is None:
+                return None
+        else:
+            try:
+                asset_record = get_campaign_asset_file_record(campaign, asset_ref)
+            except CampaignContentError:
+                return None
+            if asset_record is None:
+                return None
+            asset_ref, media_type = asset_record.asset_ref, asset_record.media_type
         return {
-            "asset_ref": asset_record.asset_ref,
-            "url": url_for("campaign_asset", campaign_slug=campaign.slug, asset_path=asset_record.asset_ref),
-            "media_type": asset_record.media_type,
+            "asset_ref": asset_ref,
+            "url": url_for("campaign_asset", campaign_slug=campaign.slug, asset_path=asset_ref),
+            "media_type": media_type,
             "alt_text": page.image_alt or page.title,
             "caption": page.image_caption,
         }
@@ -1072,23 +979,20 @@ def register_api(app) -> None:
         page,
         *,
         include_image: bool = False,
-        frontend_mode: str = "flask",
     ) -> dict[str, Any]:
         payload = {
             "page_ref": page.route_slug,
             "title": page.title,
             "route_slug": page.route_slug,
-            "href": preferred_campaign_href(
+            "href": flask_campaign_href(
                 campaign.slug,
                 f"pages/{page.route_slug}",
-                frontend_mode=frontend_mode,
             ),
             "section": page.section,
             "section_slug": slugify(page.section),
-            "section_href": preferred_campaign_href(
+            "section_href": flask_campaign_href(
                 campaign.slug,
                 f"sections/{slugify(page.section)}",
-                frontend_mode=frontend_mode,
             ),
             "subsection": page.subsection,
             "page_type": page.page_type,
@@ -1106,37 +1010,31 @@ def register_api(app) -> None:
         campaign,
         page,
         body_html: str,
-        *,
-        frontend_mode: str = "flask",
     ) -> dict[str, Any]:
         return {
             **serialize_public_wiki_page(
                 campaign,
                 page,
                 include_image=True,
-                frontend_mode=frontend_mode,
             ),
-            "body_html": preferred_wiki_body_html(campaign.slug, body_html, frontend_mode=frontend_mode),
+            "body_html": normalize_campaign_markdown_hrefs(body_html, campaign.slug, prefer_flask=True),
         }
 
     def serialize_public_wiki_section_group(
         campaign,
         section_name: str,
         pages: list[Any],
-        *,
-        frontend_mode: str = "flask",
     ) -> dict[str, Any]:
         return {
             "section_name": section_name,
             "section_slug": slugify(section_name),
-            "href": preferred_campaign_href(
+            "href": flask_campaign_href(
                 campaign.slug,
                 f"sections/{slugify(section_name)}",
-                frontend_mode=frontend_mode,
             ),
             "page_count": len(pages),
             "pages": [
-                serialize_public_wiki_page(campaign, page, frontend_mode=frontend_mode)
+                serialize_public_wiki_page(campaign, page)
                 for page in pages
             ],
         }
@@ -1144,8 +1042,6 @@ def register_api(app) -> None:
     def serialize_public_wiki_section_navigation(
         campaign,
         pages: list[Any],
-        *,
-        frontend_mode: str = "flask",
     ) -> list[dict[str, Any]]:
         grouped_pages_map: dict[str, list[Any]] = defaultdict(list)
         for page in pages:
@@ -1154,10 +1050,9 @@ def register_api(app) -> None:
             {
                 "section_name": section_name,
                 "section_slug": slugify(section_name),
-                "href": preferred_campaign_href(
+                "href": flask_campaign_href(
                     campaign.slug,
                     f"sections/{slugify(section_name)}",
-                    frontend_mode=frontend_mode,
                 ),
                 "page_count": len(grouped_pages_map[section_name]),
             }
@@ -1168,8 +1063,6 @@ def register_api(app) -> None:
         campaign,
         section_name: str,
         pages: list[Any],
-        *,
-        frontend_mode: str = "flask",
     ) -> dict[str, Any]:
         top_level_pages = [page for page in pages if not page.subsection]
         subsection_groups: dict[str, list[Any]] = defaultdict(list)
@@ -1182,7 +1075,7 @@ def register_api(app) -> None:
                 "subsection_name": subsection_name,
                 "page_count": len(subsection_groups[subsection_name]),
                 "pages": [
-                    serialize_public_wiki_page(campaign, page, frontend_mode=frontend_mode)
+                    serialize_public_wiki_page(campaign, page)
                     for page in subsection_groups[subsection_name]
                 ],
             }
@@ -1193,7 +1086,7 @@ def register_api(app) -> None:
         ]
         return {
             "top_level_pages": [
-                serialize_public_wiki_page(campaign, page, frontend_mode=frontend_mode)
+                serialize_public_wiki_page(campaign, page)
                 for page in top_level_pages
             ],
             "subsection_groups": ordered_subsection_groups,
@@ -1201,8 +1094,10 @@ def register_api(app) -> None:
         }
 
     def serialize_page_file_record(campaign_slug: str, record) -> dict[str, Any]:
-        campaign = get_repository().get_campaign(campaign_slug)
-        is_visible = campaign.is_page_visible(record.page) if campaign is not None else False
+        is_visible = record.committed_visibility
+        if is_visible is None:
+            campaign = get_repository().get_campaign(campaign_slug)
+            is_visible = campaign.is_page_visible(record.page) if campaign is not None else False
         return {
             "page_ref": record.page_ref,
             "relative_path": record.relative_path,
@@ -1239,7 +1134,7 @@ def register_api(app) -> None:
             else []
         )
         character_records = (
-            list(character_repository.list_characters(campaign_slug))
+            list(character_repository.list_character_page_reference_records(campaign_slug))
             if character_repository is not None
             else []
         )
@@ -1313,23 +1208,19 @@ def register_api(app) -> None:
         current_visibility = configured_visibility.visibility if configured_visibility is not None else ""
         effective_visibility = get_effective_campaign_visibility(campaign_slug, scope)
         default_visibility = get_campaign_default_scope_visibility(campaign_slug, scope)
-        selected_visibility = current_visibility or default_visibility
-        return {
-            "scope": scope,
-            "label": CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope],
-            "selected_visibility": selected_visibility,
-            "selected_visibility_label": VISIBILITY_LABELS.get(selected_visibility, selected_visibility),
-            "configured_visibility": current_visibility,
-            "configured_visibility_label": VISIBILITY_LABELS.get(current_visibility, "") if current_visibility else "",
-            "default_visibility": default_visibility,
-            "default_visibility_label": VISIBILITY_LABELS.get(default_visibility, default_visibility),
-            "effective_visibility": effective_visibility,
-            "effective_visibility_label": VISIBILITY_LABELS[effective_visibility],
-            "choices": list_visibility_choices(include_private=include_private),
-            "is_overridden_by_campaign": scope != "campaign"
-            and effective_visibility != current_visibility
-            and effective_visibility == get_effective_campaign_visibility(campaign_slug, "campaign"),
-        }
+        campaign_floor = effective_visibility
+        if scope != "campaign" and effective_visibility != current_visibility:
+            campaign_floor = get_effective_campaign_visibility(campaign_slug, "campaign")
+        return campaign_control_visibility_row(
+            scope, current_visibility, default_visibility, effective_visibility, campaign_floor,
+            include_private=include_private,
+        )
+
+    def read_campaign_visibility_receipt(campaign_slug: str) -> dict[str, Any]:
+        # Capture only the compatible campaign metadata within the save reservation.
+        config_path = get_repository_store().campaigns_dir / campaign_slug / "campaign.yaml"
+        spec = load_campaign_config(config_path)
+        return serialize_campaign(hydrate_campaign(config_path, spec, []))
 
     def serialize_session_record(record) -> dict[str, Any]:
         return {
@@ -1548,12 +1439,9 @@ def register_api(app) -> None:
         converted_pages: dict[int, Any] | None = None,
     ) -> dict[str, Any]:
         article = article_lookup.get(message.article_id) if message.article_id is not None else None
-        recipient_user = (
-            get_auth_store().get_user_by_id(message.recipient_user_id)
-            if message.recipient_scope == "player" and message.recipient_user_id
-            else None
-        )
-        recipient_label = str(recipient_user.display_name or "") if recipient_user is not None else ""
+        recipient_label = ""
+        if message.recipient_scope == "player" and message.recipient_user_id:
+            recipient_label = get_auth_store().get_user_display_name_for_history(message.recipient_user_id) or ""
         if not recipient_label and message.recipient_user_id:
             recipient_label = f"User {message.recipient_user_id}"
         if message.recipient_scope == "dm_only":
@@ -1593,55 +1481,11 @@ def register_api(app) -> None:
             "campaigns_dir": str(current_app.config["CAMPAIGNS_DIR"]),
         }
 
-    def refresh_repository_store() -> None:
-        repository_store = current_app.extensions.get("repository_store")
-        if repository_store is not None:
-            repository_store.refresh()
-
     def get_campaign_page_store():
         return current_app.extensions["campaign_page_store"]
 
     def get_campaign_asset_file(campaign, asset_path: str) -> Path | None:
-        normalized_asset_path = str(asset_path or "").strip().replace("\\", "/")
-        if not normalized_asset_path:
-            return None
-
-        assets_root = Path(campaign.assets_dir).resolve()
-        candidate = (assets_root / normalized_asset_path).resolve()
-        if assets_root not in candidate.parents and candidate != assets_root:
-            return None
-        if not candidate.is_file():
-            return None
-        return candidate
-
-    def build_session_message_recipient_player_choices(campaign_slug: str) -> list[dict[str, object]]:
-        store = get_auth_store()
-        character_names_by_user_id: dict[int, list[str]] = {}
-        character_names_by_slug = {
-            record.definition.character_slug: record.definition.name
-            for record in get_character_repository().list_visible_characters(campaign_slug)
-        }
-        for user, _membership in store.list_campaign_user_memberships(
-            campaign_slug,
-            statuses=("active",),
-            roles=("player",),
-            user_statuses=("active",),
-        ):
-            character_names = [
-                character_names_by_slug.get(assignment.character_slug, assignment.character_slug)
-                for assignment in store.list_character_assignments_for_user(
-                    int(user.id),
-                    campaign_slug=campaign_slug,
-                )
-            ]
-            if character_names:
-                character_names_by_user_id[int(user.id)] = character_names
-        return build_active_player_choices(
-            store,
-            campaign_slug,
-            label_mode="character_with_display_name",
-            character_names_by_user_id=character_names_by_user_id,
-        )
+        return resolve_campaign_asset_file(campaign, str(asset_path or ""))
 
     def build_session_payload(campaign_slug: str) -> dict[str, Any]:
         campaign = get_repository().get_campaign(campaign_slug)
@@ -1700,7 +1544,9 @@ def register_api(app) -> None:
             "active_session": serialize_session_record(active_session) if active_session is not None else None,
             "messages": messages,
             "session_message_recipient_player_choices": (
-                build_session_message_recipient_player_choices(campaign_slug)
+                build_session_message_recipient_player_choices(
+                    campaign_slug, get_auth_store(), get_character_repository(),
+                )
                 if can_post_messages
                 else []
             ),
@@ -1739,85 +1585,12 @@ def register_api(app) -> None:
         if show_session_dm_passive_scores:
             payload["session_dm_passive_scores"] = present_session_dm_passive_score_rows(
                 campaign=campaign,
-                records=get_character_repository().list_visible_characters(campaign.slug),
+                records=get_character_repository().list_visible_characters(campaign.slug, omit_held=True),
                 systems_service=current_app.extensions["systems_service"],
                 campaign_page_records=list_visible_character_page_records(campaign.slug, campaign),
             )
 
         return payload
-
-    def serialize_dm_statblock(statblock) -> dict[str, Any]:
-        return {
-            "id": statblock.id,
-            "campaign_slug": statblock.campaign_slug,
-            "title": statblock.title,
-            "body_markdown": statblock.body_markdown,
-            "source_filename": statblock.source_filename,
-            "subsection": statblock.subsection,
-            "armor_class": statblock.armor_class,
-            "max_hp": statblock.max_hp,
-            "speed_text": statblock.speed_text,
-            "movement_total": statblock.movement_total,
-            "initiative_bonus": statblock.initiative_bonus,
-            "parser_feedback": build_statblock_parser_feedback(statblock),
-            "created_at": serialize_datetime(statblock.created_at),
-            "updated_at": serialize_datetime(statblock.updated_at),
-            "created_by_user_id": statblock.created_by_user_id,
-            "updated_by_user_id": statblock.updated_by_user_id,
-        }
-
-    def serialize_condition_definition(definition) -> dict[str, Any]:
-        return {
-            "id": definition.id,
-            "campaign_slug": definition.campaign_slug,
-            "name": definition.name,
-            "description_markdown": definition.description_markdown,
-            "created_at": serialize_datetime(definition.created_at),
-            "updated_at": serialize_datetime(definition.updated_at),
-            "created_by_user_id": definition.created_by_user_id,
-            "updated_by_user_id": definition.updated_by_user_id,
-        }
-
-    def build_dm_content_payload(campaign_slug: str) -> dict[str, Any]:
-        campaign = get_repository().get_campaign(campaign_slug)
-        if campaign is None:
-            abort(404)
-
-        service = current_app.extensions["campaign_dm_content_service"]
-        can_manage_content = can_manage_campaign_content(campaign_slug)
-        can_manage_session = can_manage_campaign_session(campaign_slug)
-        can_manage_systems = can_manage_campaign_systems(campaign_slug)
-        statblocks = service.list_statblocks(campaign_slug)
-        conditions = service.list_condition_definitions(campaign_slug)
-        session_service = _campaign_session_service()
-        systems_service = current_app.extensions.get("systems_service")
-        player_wiki_page_count = len(campaign.pages) if can_manage_content else 0
-        staged_article_count = (
-            len(session_service.list_articles(campaign_slug, statuses=("staged",)))
-            if can_manage_session and session_service is not None
-            else 0
-        )
-        systems_lane_count = (
-            len(systems_service.list_campaign_source_states(campaign_slug))
-            if can_manage_systems and systems_service is not None
-            else 0
-        )
-
-        return {
-            "campaign": serialize_campaign(campaign),
-            "permissions": {
-                "can_manage_dm_content": can_manage_campaign_dm_content(campaign_slug),
-            },
-            "statblocks": [serialize_dm_statblock(statblock) for statblock in statblocks],
-            "conditions": [serialize_condition_definition(definition) for definition in conditions],
-            "subpage_counts": {
-                "statblocks": len(statblocks),
-                "conditions": len(conditions),
-                "player_wiki": player_wiki_page_count,
-                "staged_articles": staged_article_count,
-                "systems": systems_lane_count,
-            },
-        }
 
     def serialize_campaign_config_record(record) -> dict[str, Any]:
         return {
@@ -1846,12 +1619,6 @@ def register_api(app) -> None:
             "url": url_for("campaign_asset", campaign_slug=campaign_slug, asset_path=record.asset_ref),
         }
 
-    def serialize_asset_file_record(campaign_slug: str, record, *, include_data: bool = False) -> dict[str, Any]:
-        payload = serialize_asset_file_summary(campaign_slug, record)
-        if include_data:
-            payload["data_base64"] = base64.b64encode(record.file_path.read_bytes()).decode("ascii")
-        return payload
-
     def serialize_systems_library(library) -> dict[str, Any] | None:
         if library is None:
             return None
@@ -1864,7 +1631,10 @@ def register_api(app) -> None:
             "updated_at": serialize_datetime(library.updated_at),
         }
 
-    def serialize_systems_source_state(campaign_slug: str, state) -> dict[str, Any]:
+    def serialize_systems_source_state(
+        campaign_slug: str, state, *, entry_count: int | None = None,
+        permissions: dict[str, bool] | None = None,
+    ) -> dict[str, Any]:
         systems_service = current_app.extensions["systems_service"]
         return {
             "source_id": state.source.source_id,
@@ -1882,11 +1652,12 @@ def register_api(app) -> None:
             "default_visibility": state.default_visibility,
             "is_configured": state.is_configured,
             "entry_count": (
-                systems_service.count_entries_for_source(campaign_slug, state.source.source_id)
-                if state.is_enabled
-                else 0
+                entry_count if entry_count is not None else (
+                    systems_service.count_entries_for_source(campaign_slug, state.source.source_id)
+                    if state.is_enabled else 0
+                )
             ),
-            "permissions": {
+            "permissions": permissions if permissions is not None else {
                 "can_access": can_access_campaign_systems_source(campaign_slug, state.source.source_id),
                 "can_manage": can_manage_campaign_systems(campaign_slug),
             },
@@ -1910,9 +1681,11 @@ def register_api(app) -> None:
             "updated_at": serialize_datetime(entry.updated_at),
         }
 
-    def serialize_systems_entry_record(campaign_slug: str, entry) -> dict[str, Any]:
+    def serialize_systems_entry_record(
+        campaign_slug: str, entry, *, management_source=None, management_entry_count=None,
+    ) -> dict[str, Any]:
         systems_service = current_app.extensions["systems_service"]
-        source_state = systems_service.get_campaign_source_state(campaign_slug, entry.source_id)
+        source_state = management_source or systems_service.get_campaign_source_state(campaign_slug, entry.source_id)
         override = systems_service.store.get_campaign_entry_override(campaign_slug, entry.entry_key)
         return {
             **serialize_systems_entry_summary(entry),
@@ -1920,7 +1693,7 @@ def register_api(app) -> None:
             "body": entry.body,
             "rendered_html": entry.rendered_html,
             "source_state": (
-                serialize_systems_source_state(campaign_slug, source_state)
+                serialize_systems_source_state(campaign_slug, source_state, entry_count=management_entry_count)
                 if source_state is not None
                 else None
             ),
@@ -1935,42 +1708,6 @@ def register_api(app) -> None:
                 if override is not None
                 else None
             ),
-        }
-
-    def serialize_systems_rules_reference_result(entry) -> dict[str, Any]:
-        metadata = dict(entry.metadata or {})
-        reference_scope = ""
-        if entry.entry_type == "book":
-            scope_parts = [str(metadata.get("section_label") or "").strip()]
-            chapter_title = str(metadata.get("chapter_title") or "").strip()
-            if chapter_title and chapter_title != entry.title:
-                scope_parts.append(chapter_title)
-            reference_scope = " | ".join(part for part in scope_parts if part)
-        elif entry.entry_type == "rule":
-            facets = [
-                str(value).strip()
-                for value in list(metadata.get("rule_facets") or [])
-                if str(value).strip()
-            ]
-            aliases = [
-                str(value).strip()
-                for value in list(metadata.get("aliases") or [])
-                if str(value).strip()
-            ]
-            summary_values = facets or aliases
-            if summary_values:
-                reference_scope = ", ".join(summary_values[:3])
-
-        return {
-            "title": entry.title,
-            "entry_type": entry.entry_type,
-            "entry_type_label": SYSTEMS_ENTRY_TYPE_LABELS.get(
-                entry.entry_type,
-                entry.entry_type.replace("_", " ").title(),
-            ),
-            "source_id": entry.source_id,
-            "slug": entry.slug,
-            "reference_scope": reference_scope,
         }
 
     def serialize_systems_import_run(import_run) -> dict[str, Any]:
@@ -2006,14 +1743,7 @@ def register_api(app) -> None:
             "updated_by_user_id": override.updated_by_user_id,
         }
 
-    def serialize_systems_override_row(campaign_slug: str, library_slug: str, override) -> dict[str, Any]:
-        systems_service = current_app.extensions["systems_service"]
-        entry = systems_service.store.get_entry(library_slug, override.entry_key)
-        source_state = (
-            systems_service.get_campaign_source_state(campaign_slug, entry.source_id)
-            if entry is not None
-            else None
-        )
+    def serialize_systems_override_row(campaign_slug: str, override, entry, source_label: str) -> dict[str, Any]:
         if override.visibility_override:
             visibility_label = VISIBILITY_LABELS.get(override.visibility_override, override.visibility_override)
         else:
@@ -2026,43 +1756,41 @@ def register_api(app) -> None:
             enablement_label = "Disabled"
         return {
             **serialize_systems_override(override),
-            "entry_title": entry.title if entry is not None else "Unknown entry",
-            "entry_type": entry.entry_type if entry is not None else "",
-            "entry_type_label": (
-                systems_entry_type_label(entry.entry_type)
-                if entry is not None
-                else ""
-            ),
-            "entry_slug": entry.slug if entry is not None else "",
+            "entry_title": entry.title,
+            "entry_type": entry.entry_type,
+            "entry_type_label": systems_entry_type_label(entry.entry_type),
+            "entry_slug": entry.slug,
             "entry_href": (
                 url_for(
                     "campaign_systems_entry_detail",
                     campaign_slug=campaign_slug,
                     entry_slug=entry.slug,
                 )
-                if entry is not None and can_access_campaign_systems_entry(campaign_slug, entry.slug)
+                if can_access_campaign_systems_entry(campaign_slug, entry.slug)
                 else ""
             ),
-            "source_id": entry.source_id if entry is not None else "",
-            "source_label": (
-                f"{source_state.source.title} ({source_state.source.source_id})"
-                if source_state is not None
-                else (entry.source_id if entry is not None else "")
-            ),
+            "source_id": entry.source_id,
+            "source_label": source_label,
             "visibility_label": visibility_label,
             "enablement_label": enablement_label,
         }
 
     def serialize_custom_systems_entry(campaign_slug: str, entry) -> dict[str, Any]:
-        from .systems_spell_authoring import spell_profile_for_editor
         systems_service = current_app.extensions["systems_service"]
         override = systems_service.store.get_campaign_entry_override(campaign_slug, entry.entry_key)
-        is_archived = bool(override is not None and override.is_enabled_override is False)
         visibility = (
             override.visibility_override
             if override is not None and override.visibility_override
             else systems_service.get_default_entry_visibility_for_campaign(campaign_slug, entry)
         )
+        return project_custom_systems_entry(
+            campaign_slug, entry, override, visibility, can_access_campaign_systems_entry(campaign_slug, entry.slug),
+        )
+
+    def project_custom_systems_entry(campaign_slug, entry, override, visibility, can_view_entry):
+        from .systems_spell_authoring import spell_profile_for_editor
+
+        is_archived = bool(override is not None and override.is_enabled_override is False)
         metadata = dict(entry.metadata or {})
         body = dict(entry.body or {})
         item_mechanics_review = campaign_item_review_for_metadata(metadata)
@@ -2092,7 +1820,7 @@ def register_api(app) -> None:
                     campaign_slug=campaign_slug,
                     entry_slug=entry.slug,
                 )
-                if can_access_campaign_systems_entry(campaign_slug, entry.slug)
+                if can_view_entry
                 else ""
             ),
             "override": serialize_systems_override(override) if override is not None else None,
@@ -2132,7 +1860,8 @@ def register_api(app) -> None:
         }
 
     def build_dm_content_systems_payload(campaign_slug: str) -> dict[str, Any]:
-        campaign = get_repository().get_campaign(campaign_slug)
+        repository = get_repository()
+        campaign = repository.get_campaign(campaign_slug)
         if campaign is None:
             abort(404)
         if not can_manage_campaign_systems(campaign_slug):
@@ -2146,17 +1875,18 @@ def register_api(app) -> None:
         policy = systems_service.get_campaign_policy(campaign_slug)
         library = systems_service.get_campaign_library(campaign_slug)
         library_slug = policy.library_slug if policy is not None else systems_service.get_campaign_library_slug(campaign_slug)
-        source_states = systems_service.list_campaign_source_states(campaign_slug)
+        catalog = read_systems_management_catalog(campaign_slug, systems_service)
         systems_scope_visibility = get_effective_campaign_visibility(campaign_slug, "systems")
 
         visibility_choices = list_visibility_choices(include_private=include_private)
         source_rows = []
-        for state in source_states:
+        for state in catalog.source_states:
+            source_id = state.source.source_id
+            entry_count = catalog.source_entry_counts[source_id]
             source_rows.append(
                 {
-                    **serialize_systems_source_state(campaign_slug, state),
+                    **serialize_systems_source_state(campaign_slug, state, entry_count=entry_count),
                     "selected_visibility": state.default_visibility,
-                    "entry_count": systems_service.count_entries_for_source(campaign_slug, state.source.source_id),
                     "choices": [
                         {
                             **choice,
@@ -2167,30 +1897,21 @@ def register_api(app) -> None:
                 }
             )
 
-        entry_override_rows = []
-        if library_slug:
-            entry_override_rows = [
-                serialize_systems_override_row(campaign_slug, library_slug, override)
-                for override in systems_service.store.list_campaign_entry_overrides(campaign_slug, library_slug)
-            ]
+        entry_override_rows = [
+            serialize_systems_override_row(campaign_slug, override, entry, source_label)
+            for override, entry, source_label in catalog.entry_overrides
+        ]
 
         custom_entry_source_rows = []
         custom_entry_count = 0
-        for state in source_states:
-            if state.source.license_class != "custom_campaign":
-                continue
-            entries = systems_service.store.list_entries_for_source(
-                state.source.library_slug,
-                state.source.source_id,
-                limit=None,
-            )
+        for state, title, entries in catalog.custom_sources:
             custom_entries = [serialize_custom_systems_entry(campaign_slug, entry) for entry in entries]
             active_entry_count = sum(1 for entry in custom_entries if not entry["is_archived"])
             custom_entry_count += len(custom_entries)
             custom_entry_source_rows.append(
                 {
                     "source_id": state.source.source_id,
-                    "title": state.source.title,
+                    "title": title,
                     "is_enabled": state.is_enabled,
                     "default_visibility": state.default_visibility,
                     "default_visibility_label": VISIBILITY_LABELS.get(
@@ -2204,12 +1925,7 @@ def register_api(app) -> None:
                 }
             )
 
-        import_run_rows = []
-        if library_slug:
-            import_run_rows = [
-                serialize_systems_import_run_review(import_run)
-                for import_run in systems_service.store.list_import_runs(library_slug=library_slug, limit=10)
-            ]
+        import_run_rows = [serialize_systems_import_run_review(run) for run in catalog.import_runs]
 
         entry_type_labels = systems_entry_type_choice_labels(library_slug)
         import_source_choices = [
@@ -2220,10 +1936,9 @@ def register_api(app) -> None:
                     state.source.license_class,
                     state.source.license_class.replace("_", " ").title(),
                 ),
-                "entry_count": systems_service.count_entries_for_source(campaign_slug, state.source.source_id),
+                "entry_count": catalog.source_entry_counts[state.source.source_id],
             }
-            for state in source_states
-            if state.source.source_id != "RULES" and state.source.license_class != "custom_campaign"
+            for state in catalog.import_sources
         ]
 
         return {
@@ -2243,7 +1958,9 @@ def register_api(app) -> None:
             "has_proprietary_sources": any(row["license_class"] == "proprietary_private" for row in source_rows),
             "entry_override_rows": entry_override_rows,
             "entry_override_count": len(entry_override_rows),
-            "campaign_item_page_rows": systems_service.list_campaign_item_page_rows(campaign_slug),
+            "campaign_item_page_rows": systems_service.list_campaign_item_page_rows(
+                campaign_slug, entries_by_page=catalog.item_entries_by_page,
+            ),
             "custom_entry_source_rows": custom_entry_source_rows,
             "custom_entry_count": custom_entry_count,
             "custom_entry_default_visibility": systems_service.get_custom_campaign_entry_default_visibility(campaign_slug),
@@ -2288,8 +2005,7 @@ def register_api(app) -> None:
     def normalize_source_ids(value: object) -> list[str]:
         if not isinstance(value, list):
             raise ValueError("source_ids must be an array of source IDs.")
-        source_ids = [str(item or "").strip().upper() for item in value]
-        source_ids = [item for item in source_ids if item]
+        source_ids = normalize_import_values(value, case=str.upper)
         if not source_ids:
             raise ValueError("At least one source ID is required.")
         return source_ids
@@ -2305,374 +2021,34 @@ def register_api(app) -> None:
             abort(404)
 
         systems_service = current_app.extensions["systems_service"]
-        source_states = [
-            state
-            for state in systems_service.list_campaign_source_states(campaign_slug)
-            if state.is_enabled and can_access_campaign_systems_source(campaign_slug, state.source.source_id)
-        ]
-        search_query = query.strip()
-        include_source_ids = [state.source.source_id for state in source_states]
-        search_results = (
-            [
-                serialize_systems_entry_summary(entry)
-                for entry in filter_shared_accessible_systems_entries(
-                    campaign_slug,
-                    systems_service.search_entries_for_campaign(
-                        campaign_slug,
-                        query=search_query,
-                        include_source_ids=include_source_ids,
-                        limit=250,
-                        visible_to=campaign_systems_search_visibilities(campaign_slug),
-                    ),
-                    can_access_campaign_systems_entry=can_access_campaign_systems_entry,
-                    limit=250,
-                )
-            ]
-            if search_query
-            else []
+        index = present_systems_index(
+            campaign_slug, systems_service=systems_service,
+            query=query, reference_query=reference_query, api_source_cards=True,
         )
-        source_cards = []
-        for state in source_states:
-            rules_reference_entries = filter_shared_accessible_systems_entries(
-                campaign_slug,
-                systems_service.list_rules_reference_entries_for_campaign(
-                    campaign_slug,
-                    include_source_ids=[state.source.source_id],
-                    limit=None,
+        can_manage = index.can_manage
+        def serialize_card(card):
+            return {
+                **serialize_systems_source_state(
+                    campaign_slug, card.state, entry_count=card.enabled_entry_count,
+                    permissions={"can_access": True, "can_manage": can_manage},
                 ),
-                can_access_campaign_systems_entry=can_access_campaign_systems_entry,
-            )
-            source_cards.append(
-                {
-                    **serialize_systems_source_state(campaign_slug, state),
-                    "has_rules_reference_entries": bool(rules_reference_entries),
-                    "rules_reference_search_scope": systems_service.get_rules_reference_search_scope_for_source(
-                        state.source
-                    ),
-                }
-            )
-        global_rules_reference_source_ids = [
-            row["source_id"]
-            for row in source_cards
-            if row["has_rules_reference_entries"] and row["rules_reference_search_scope"] == "global"
-        ]
-        source_scoped_rules_reference_sources = [
-            row
-            for row in source_cards
-            if row["has_rules_reference_entries"] and row["rules_reference_search_scope"] == "source_only"
-        ]
-        rules_reference_query = reference_query.strip()
-        rules_reference_results = (
-            [
-                serialize_systems_rules_reference_result(entry)
-                for entry in filter_shared_accessible_systems_entries(
-                    campaign_slug,
-                    systems_service.search_rules_reference_entries_for_campaign(
-                        campaign_slug,
-                        query=rules_reference_query,
-                        include_source_ids=global_rules_reference_source_ids,
-                        limit=None,
-                    ),
-                    can_access_campaign_systems_entry=can_access_campaign_systems_entry,
-                    limit=100,
-                )
-            ]
-            if rules_reference_query
-            else []
-        )
+                "has_rules_reference_entries": card.has_reference_entries,
+                "rules_reference_search_scope": card.reference_scope,
+            }
 
         return {
             "campaign": serialize_campaign(campaign),
             "library": serialize_systems_library(systems_service.get_campaign_library(campaign_slug)),
-            "query": search_query,
-            "reference_query": rules_reference_query,
-            "sources": source_cards,
-            "search_results": search_results,
-            "has_rules_reference_search": bool(global_rules_reference_source_ids),
-            "rules_reference_results": rules_reference_results,
-            "source_scoped_rules_reference_sources": source_scoped_rules_reference_sources,
-            "permissions": {
-                "can_manage_systems": can_manage_campaign_systems(campaign_slug),
-            },
-        }
-
-    def get_owned_character_slugs(campaign_slug: str) -> set[str]:
-        user = get_current_user()
-        if (
-            user is None
-            or get_campaign_role(campaign_slug) != "player"
-            or not can_access_campaign_scope(campaign_slug, "campaign")
-        ):
-            return set()
-        assignments = get_auth_store().list_character_assignments_for_user(
-            user.id,
-            campaign_slug=campaign_slug,
-        )
-        return {assignment.character_slug for assignment in assignments}
-
-    def require_supported_combat_campaign(campaign_slug: str):
-        campaign = get_repository().get_campaign(campaign_slug)
-        if campaign is None:
-            abort(404)
-        if not supports_combat_tracker(campaign.system):
-            raise CampaignCombatValidationError(
-                f"Combat tracker support for {campaign.system or 'this system'} is not available yet."
-            )
-        return campaign
-
-    def build_combat_payload(campaign_slug: str, *, include_sidebar_choices: bool = True) -> dict[str, Any]:
-        campaign = get_repository().get_campaign(campaign_slug)
-        if campaign is None:
-            abort(404)
-
-        can_manage_combat = can_manage_campaign_combat(campaign_slug)
-        can_access_dm_content = can_access_campaign_scope(campaign_slug, "dm_content")
-        can_access_systems = can_access_campaign_scope(campaign_slug, "systems")
-        can_access_characters = can_access_campaign_scope(campaign_slug, "characters")
-        can_access_session = can_access_campaign_scope(campaign_slug, "session")
-        combat_system_supported = supports_combat_tracker(campaign.system)
-
-        tracker_view: dict[str, Any] = {
-            "round_number": 1,
-            "current_turn_label": "",
-            "has_current_turn": False,
-            "combatant_count": 0,
-            "combatants": [],
-        }
-        available_character_choices: list[dict[str, str]] = []
-        available_statblock_choices: list[dict[str, str]] = []
-        combat_condition_options = list(DND_5E_CONDITION_OPTIONS)
-        live_revision = 0
-        requested_combatant_id: int | None = None
-        selected_combatant: dict[str, Any] | None = None
-        selected_player_character: dict[str, Any] | None = None
-        selected_player_combat_sections: list[dict[str, Any]] = []
-        player_character_targets: list[dict[str, Any]] = []
-        try:
-            requested_combatant_id = int(str(request.args.get("combatant") or "").strip())
-        except ValueError:
-            requested_combatant_id = None
-
-        if combat_system_supported:
-            combat_service = current_app.extensions["campaign_combat_service"]
-            dm_content_service = current_app.extensions["campaign_dm_content_service"]
-            tracker = combat_service.get_tracker(campaign_slug)
-            live_revision = tracker.revision
-            combatants = combat_service.list_combatants(campaign_slug)
-            character_records_by_slug = {}
-            for combatant in combatants:
-                if not combatant.character_slug:
-                    continue
-                record = get_character_repository().get_visible_character(campaign_slug, combatant.character_slug)
-                if record is not None:
-                    character_records_by_slug[combatant.character_slug] = record
-
-            tracker_view = present_combat_tracker(
-                tracker,
-                combatants,
-                combat_service.list_conditions_by_combatant(campaign_slug),
-                combat_service.list_resource_counters_by_combatant(campaign_slug),
-                combat_service.list_resource_notes_by_combatant(campaign_slug),
-                character_records_by_slug=character_records_by_slug,
-                owned_character_slugs=get_owned_character_slugs(campaign_slug),
-                can_manage_combat=can_manage_combat,
-            )
-            combatant_cards = [
-                dict(combatant)
-                for combatant in list(tracker_view.get("combatants") or [])
-                if isinstance(combatant, dict)
-            ]
-            current_combatant = next(
-                (combatant for combatant in combatant_cards if combatant.get("is_current_turn")),
-                None,
-            )
-            if requested_combatant_id is not None:
-                selected_combatant = next(
-                    (
-                        combatant
-                        for combatant in combatant_cards
-                        if int(combatant.get("id") or 0) == requested_combatant_id
-                    ),
-                    None,
-                )
-            if selected_combatant is None:
-                selected_combatant = current_combatant or (combatant_cards[0] if combatant_cards else None)
-
-            owned_character_slugs = get_owned_character_slugs(campaign_slug)
-            player_character_cards = [
-                combatant
-                for combatant in combatant_cards
-                if str(combatant.get("character_slug") or "").strip()
-                and (
-                    can_manage_combat
-                    or str(combatant.get("character_slug") or "").strip() in owned_character_slugs
-                )
-            ]
-            if requested_combatant_id is not None:
-                selected_player_character = next(
-                    (
-                        combatant
-                        for combatant in player_character_cards
-                        if int(combatant.get("id") or 0) == requested_combatant_id
-                    ),
-                    None,
-                )
-            if selected_player_character is None and selected_combatant is not None:
-                selected_combatant_slug = str(selected_combatant.get("character_slug") or "").strip()
-                selected_player_character = next(
-                    (
-                        combatant
-                        for combatant in player_character_cards
-                        if selected_combatant_slug
-                        and str(combatant.get("character_slug") or "").strip() == selected_combatant_slug
-                    ),
-                    None,
-                )
-            if selected_player_character is None:
-                selected_player_character = next(
-                    (combatant for combatant in player_character_cards if combatant.get("is_current_turn")),
-                    None,
-                ) or (player_character_cards[0] if player_character_cards else None)
-            player_character_targets = [
-                {
-                    "combatant_id": combatant.get("id"),
-                    "character_slug": combatant.get("character_slug"),
-                    "name": combatant.get("name"),
-                    "subtitle": combatant.get("subtitle"),
-                    "is_selected": (
-                        selected_player_character is not None
-                        and combatant.get("id") == selected_player_character.get("id")
-                    ),
-                    "href": flask_campaign_href(campaign_slug, f"combat?combatant={combatant.get('id')}"),
-                    "flask_href": url_for(
-                        "campaign_combat_view",
-                        campaign_slug=campaign_slug,
-                        combatant=combatant.get("id"),
-                    ),
-                }
-                for combatant in player_character_cards
-            ]
-            if selected_player_character is not None:
-                selected_player_slug = str(selected_player_character.get("character_slug") or "").strip()
-                selected_player_record = character_records_by_slug.get(selected_player_slug)
-                if selected_player_record is not None:
-                    campaign_page_records = list_visible_character_page_records(campaign_slug, campaign)
-                    selected_player_detail = present_character_detail(
-                        campaign,
-                        selected_player_record,
-                        include_player_notes_section=False,
-                        systems_service=current_app.extensions["systems_service"],
-                        campaign_page_records=campaign_page_records,
-                    )
-                    selected_player_combat_sections = build_combat_character_workspace_sections_payload(
-                        selected_player_detail
-                    )
-
-            if can_manage_combat and include_sidebar_choices:
-                available_character_choices = [
-                    {
-                        "slug": record.definition.character_slug,
-                        "name": record.definition.name,
-                        "subtitle": profile_class_level_text(record.definition.profile).strip(),
-                        "initiative_bonus": str(int(record.definition.stats.get("initiative_bonus") or 0)),
-                    }
-                    for record in combat_service.list_available_player_characters(campaign_slug)
-                ]
-
-                if can_access_dm_content:
-                    available_statblock_choices = [
-                        {
-                            "id": str(statblock.id),
-                            "title": statblock.title,
-                            "subtitle": f"HP {statblock.max_hp} - Speed {statblock.speed_text}",
-                            "initiative_bonus": (
-                                f"+{statblock.initiative_bonus}"
-                                if statblock.initiative_bonus > 0
-                                else str(statblock.initiative_bonus)
-                            ),
-                        }
-                        for statblock in dm_content_service.list_statblocks(campaign_slug)
-                    ]
-
-            combat_condition_options = sorted(
-                {
-                    *DND_5E_CONDITION_OPTIONS,
-                    *[
-                        definition.name
-                        for definition in dm_content_service.list_condition_definitions(campaign_slug)
-                    ],
-                }
-            )
-
-        selected_combatant_id = (
-            int(selected_combatant.get("id"))
-            if selected_combatant is not None and selected_combatant.get("id") is not None
-            else None
-        )
-        live_view_token = build_shared_combat_live_view_token(
-            campaign_slug,
-            "player",
-            selected_combatant_id=selected_combatant_id,
-            can_manage_combat=can_manage_campaign_combat(campaign_slug),
-            owned_character_slugs=get_owned_character_slugs(campaign_slug),
-            include_dm_view_part=False,
-            normalize_hash_parts=True,
-        )
-
-        return {
-            "campaign": serialize_campaign(campaign),
-            "combat_system_supported": combat_system_supported,
-            "changed": True,
-            "live_revision": live_revision,
-            "live_view_token": live_view_token,
-            "tracker": tracker_view,
-            "selected_combatant_id": selected_combatant_id,
-            "selected_combatant": selected_combatant,
-            "selected_player_character": selected_player_character,
-            "selected_player_combat_sections": selected_player_combat_sections,
-            "player_character_targets": player_character_targets,
-            "available_character_choices": available_character_choices,
-            "available_statblock_choices": available_statblock_choices,
-            "combat_condition_options": combat_condition_options,
-            "poll_settings": {
-                "active_interval_ms": 500,
-                "idle_interval_ms": 3000,
-                "idle_threshold_ms": 30000,
-            },
-            "links": {
-                "flask_combat_url": url_for("campaign_combat_view", campaign_slug=campaign_slug),
-                "flask_campaign_url": url_for("campaign_view", campaign_slug=campaign_slug),
-                "flask_characters_url": (
-                    url_for("character_roster_view", campaign_slug=campaign_slug)
-                    if can_access_characters
-                    else ""
-                ),
-                "flask_session_url": (
-                    url_for("campaign_session_view", campaign_slug=campaign_slug)
-                    if can_access_session
-                    else ""
-                ),
-                "flask_dm_status_url": (
-                    url_for("campaign_combat_dm_view", campaign_slug=campaign_slug)
-                    if can_manage_combat
-                    else ""
-                ),
-                "flask_dm_controls_url": (
-                    url_for("campaign_combat_dm_view", campaign_slug=campaign_slug, view="controls")
-                    if can_manage_combat
-                    else ""
-                ),
-                "flask_status_url": (
-                    url_for("campaign_combat_dm_view", campaign_slug=campaign_slug)
-                    if can_manage_combat
-                    else ""
-                ),
-            },
-            "permissions": {
-                "can_manage_combat": can_manage_combat,
-                "can_access_dm_content": can_access_dm_content,
-                "can_access_systems": can_access_systems,
-            },
+            "query": index.query,
+            "reference_query": index.reference_query,
+            "sources": [serialize_card(card) for card in index.cards],
+            "search_results": [serialize_systems_entry_summary(entry) for entry in index.search_results],
+            "has_rules_reference_search": index.has_global_reference_search,
+            "rules_reference_results": index.reference_results,
+            "source_scoped_rules_reference_sources": [
+                serialize_card(card) for card in index.source_only_cards
+            ],
+            "permissions": {"can_manage_systems": can_manage},
         }
 
     def serialize_character_state(state_record: CharacterStateRecord) -> dict[str, Any]:
@@ -2685,7 +2061,7 @@ def register_api(app) -> None:
             "updated_by_user_id": state_record.updated_by_user_id,
         }
 
-    def validate_character_portrait_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    def validate_character_portrait_payload(payload: dict[str, Any]) -> CharacterPortraitUpload:
         portrait_file = decode_embedded_file(
             payload.get("portrait_file"),
             label="portrait_file",
@@ -2699,12 +2075,7 @@ def register_api(app) -> None:
             payload.get("alt_text", ""),
             payload.get("caption", ""),
         )
-        return {
-            "filename": filename,
-            "data_blob": data_blob,
-            "alt_text": alt_text,
-            "caption": caption,
-        }
+        return CharacterPortraitUpload(filename, data_blob, alt_text, caption)
 
     def build_character_portrait_payload(campaign, record: CharacterRecord) -> dict[str, Any] | None:
         portrait = character_portrait_profile(record.definition)
@@ -2927,7 +2298,13 @@ def register_api(app) -> None:
             updated_by_user_id=updated_by_user_id,
         )
 
-    def serialize_character_links(campaign_slug: str, campaign, record: CharacterRecord) -> dict[str, str]:
+    def serialize_character_links(
+        campaign_slug: str,
+        campaign,
+        record: CharacterRecord,
+        *,
+        level_up_readiness: dict[str, Any] | None = None,
+    ) -> dict[str, str]:
         character_slug = record.definition.character_slug
         campaign_system = getattr(campaign, "system", "")
         links = {
@@ -2957,7 +2334,9 @@ def register_api(app) -> None:
                 campaign_slug=campaign_slug,
                 character_slug=character_slug,
             )
-            retraining_availability = character_retraining_availability(campaign_slug, campaign, record)
+            retraining_availability = character_retraining_availability(
+                campaign_slug, campaign, record, level_up_readiness=level_up_readiness,
+            )
             if str(retraining_availability.get("status") or "").strip() == "ready":
                 links["retraining_url"] = flask_campaign_href(
                     campaign_slug,
@@ -2975,12 +2354,13 @@ def register_api(app) -> None:
             and character_advancement_lane(campaign_system) == CHARACTER_ADVANCEMENT_LANE_DND5E_LEVEL_UP
             and supports_native_character_tools(getattr(record.definition, "system", ""))
         ):
-            level_up_readiness = native_level_up_readiness(
-                current_app.extensions["systems_service"],
-                campaign_slug,
-                record.definition,
-                campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
-            )
+            if level_up_readiness is None:
+                level_up_readiness = native_level_up_readiness(
+                    current_app.extensions["systems_service"],
+                    campaign_slug,
+                    record.definition,
+                    campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
+                )
             readiness_status = str(level_up_readiness.get("status") or "").strip()
             if readiness_status == "ready":
                 links["level_up_url"] = flask_campaign_href(
@@ -3019,19 +2399,13 @@ def register_api(app) -> None:
         return links
 
     def normalize_character_editor_values(payload: dict[str, Any]) -> dict[str, str]:
-        raw_values = payload.get("values") if isinstance(payload.get("values"), dict) else {}
-        values: dict[str, str] = {}
-        for key, value in dict(raw_values or {}).items():
-            field_name = str(key or "").strip()
-            if not field_name:
-                continue
-            if isinstance(value, list):
-                values[field_name] = str(value[-1] if value else "")
-            elif value is None:
-                values[field_name] = ""
-            else:
-                values[field_name] = str(value)
-        return values
+        raw_values = payload.get("values")
+        if type(raw_values) is not dict or not raw_values:
+            raise ValueError("Supply a nonempty editor values object.")
+        if any(not field or field.strip() != field or type(value) not in (str, int)
+               for field, value in raw_values.items()):
+            raise ValueError("Editor values must be named form fields with text or integer values.")
+        return {field: str(value) for field, value in raw_values.items()}
 
     def character_advanced_editor_is_supported(campaign, record: CharacterRecord) -> bool:
         return bool(
@@ -3046,8 +2420,6 @@ def register_api(app) -> None:
         *,
         form_values: dict[str, str] | None = None,
     ) -> tuple[dict[str, Any], list[object], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
-        from .character_service import current_inventory_note_values
-
         level_up_readiness = native_level_up_readiness(
             current_app.extensions["systems_service"],
             campaign_slug,
@@ -3058,40 +2430,19 @@ def register_api(app) -> None:
             record.definition,
             readiness=level_up_readiness,
         )
-        campaign_page_records = list_visible_character_page_records_for_store(
-            get_campaign_page_store(), campaign_slug, campaign,
-            include_body=False, excluded_sections={"Sessions"},
+        campaign_page_records, optionalfeature_catalog, spell_catalog, item_catalog = load_native_edit_catalogs(
+            campaign_slug, campaign, page_store=get_campaign_page_store(),
+            get_systems_service=lambda: current_app.extensions["systems_service"],
+            list_enabled_entries=_list_campaign_enabled_entries,
+            build_spell_catalog=_build_spell_catalog, build_item_catalog=build_character_item_catalog,
         )
-        spell_catalog = _build_spell_catalog(
-            _list_campaign_enabled_entries(
-                current_app.extensions["systems_service"],
-                campaign_slug,
-                "spell",
-            )
+        edit_context = prepare_native_edit_context(
+            record, build_context=build_native_character_edit_context,
+            campaign_page_records=campaign_page_records, form_values=form_values,
+            optionalfeature_catalog=optionalfeature_catalog, spell_catalog=spell_catalog,
+            item_catalog=item_catalog, systems_service=current_app.extensions["systems_service"],
+            linked_feature_authoring=linked_feature_authoring,
         )
-        optionalfeature_catalog = {
-            str(entry.slug or "").strip(): entry
-            for entry in _list_campaign_enabled_entries(
-                current_app.extensions["systems_service"],
-                campaign_slug,
-                "optionalfeature",
-            )
-            if str(entry.slug or "").strip()
-        }
-        item_catalog = build_character_item_catalog(campaign_slug)
-        edit_context = build_native_character_edit_context(
-            record.definition,
-            campaign_page_records=campaign_page_records,
-            form_values=form_values,
-            state_notes=dict((record.state_record.state or {}).get("notes") or {}),
-            inventory_notes=current_inventory_note_values(record.definition, record.state_record.state or {}),
-            optionalfeature_catalog=optionalfeature_catalog,
-            spell_catalog=spell_catalog,
-            item_catalog=item_catalog,
-            systems_service=current_app.extensions["systems_service"],
-            linked_feature_authoring_support=linked_feature_authoring,
-        )
-        edit_context["state_revision"] = record.state_record.revision
         return (
             edit_context,
             campaign_page_records,
@@ -3171,12 +2522,6 @@ def register_api(app) -> None:
                 finalize_character_definition_for_write(campaign_slug, definition)
             ),
             get_current_user=lambda: get_current_user(),
-            apply_native_character_edits=lambda *args, **kwargs: apply_native_character_edits(
-                *args, **kwargs
-            ),
-            merge_state_with_definition=lambda *args, **kwargs: merge_state_with_definition(
-                *args, **kwargs
-            ),
             character_publication_coordinator=app.extensions[
                 "character_publication_coordinator"
             ],
@@ -3198,7 +2543,13 @@ def register_api(app) -> None:
                 values[field_name] = str(value)
         return values
 
-    def character_retraining_base_readiness(campaign_slug: str, campaign, record: CharacterRecord) -> dict[str, Any]:
+    def character_retraining_base_readiness(
+        campaign_slug: str,
+        campaign,
+        record: CharacterRecord,
+        *,
+        level_up_readiness: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         campaign_system = getattr(campaign, "system", "")
         if not supports_native_character_tools(campaign_system):
             return {
@@ -3210,12 +2561,13 @@ def register_api(app) -> None:
                 "status": "unsupported",
                 "message": "Retraining is currently available only for DND-5E native character tools.",
             }
-        level_up_readiness = native_level_up_readiness(
-            current_app.extensions["systems_service"],
-            campaign_slug,
-            record.definition,
-            campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
-        )
+        if level_up_readiness is None:
+            level_up_readiness = native_level_up_readiness(
+                current_app.extensions["systems_service"],
+                campaign_slug,
+                record.definition,
+                campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
+            )
         linked_feature_authoring = build_linked_feature_authoring_support(
             record.definition,
             readiness=level_up_readiness,
@@ -3236,28 +2588,12 @@ def register_api(app) -> None:
         }
 
     def character_retraining_catalog_parts(campaign_slug: str, campaign) -> tuple[list[object], dict[str, Any], dict[str, Any], dict[str, Any]]:
-        campaign_page_records = list_visible_character_page_records_for_store(
-            get_campaign_page_store(), campaign_slug, campaign,
-            include_body=False, excluded_sections={"Sessions"},
+        return load_native_edit_catalogs(
+            campaign_slug, campaign, page_store=get_campaign_page_store(),
+            get_systems_service=lambda: current_app.extensions["systems_service"],
+            list_enabled_entries=_list_campaign_enabled_entries,
+            build_spell_catalog=_build_spell_catalog, build_item_catalog=build_character_item_catalog,
         )
-        spell_catalog = _build_spell_catalog(
-            _list_campaign_enabled_entries(
-                current_app.extensions["systems_service"],
-                campaign_slug,
-                "spell",
-            )
-        )
-        optionalfeature_catalog = {
-            str(entry.slug or "").strip(): entry
-            for entry in _list_campaign_enabled_entries(
-                current_app.extensions["systems_service"],
-                campaign_slug,
-                "optionalfeature",
-            )
-            if str(entry.slug or "").strip()
-        }
-        item_catalog = build_character_item_catalog(campaign_slug)
-        return campaign_page_records, optionalfeature_catalog, spell_catalog, item_catalog
 
     def build_character_retraining_context_parts(
         campaign_slug: str,
@@ -3288,8 +2624,11 @@ def register_api(app) -> None:
         record: CharacterRecord,
         *,
         form_values: dict[str, str] | None = None,
+        level_up_readiness: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        readiness = character_retraining_base_readiness(campaign_slug, campaign, record)
+        readiness = character_retraining_base_readiness(
+            campaign_slug, campaign, record, level_up_readiness=level_up_readiness,
+        )
         if str(readiness.get("status") or "").strip() != "candidate":
             return readiness
         try:
@@ -3489,24 +2828,30 @@ def register_api(app) -> None:
                 values[field_name] = str(value)
         return values
 
-    def character_level_up_readiness(campaign_slug: str, campaign, record: CharacterRecord) -> dict[str, Any]:
+    def character_level_up_read_inputs(campaign_slug: str, campaign, record: CharacterRecord) -> tuple[dict[str, Any], list[Any]]:
         campaign_system = getattr(campaign, "system", "")
         if character_advancement_lane(campaign_system) != CHARACTER_ADVANCEMENT_LANE_DND5E_LEVEL_UP:
             return {
                 "status": "unsupported",
                 "message": character_advancement_unsupported_message(campaign_system),
-            }
+            }, []
         if not supports_native_character_tools(getattr(record.definition, "system", "")):
             return {
                 "status": "unsupported",
                 "message": "Level-up is currently available only for DND-5E native character tools.",
-            }
-        return native_level_up_readiness(
+            }, []
+        campaign_page_records = list_builder_campaign_page_records(campaign_slug, campaign)
+        readiness = native_level_up_readiness(
             current_app.extensions["systems_service"],
             campaign_slug,
             record.definition,
-            campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
+            campaign_page_records=campaign_page_records,
         )
+        return readiness, campaign_page_records
+
+    def character_level_up_readiness(campaign_slug: str, campaign, record: CharacterRecord) -> dict[str, Any]:
+        readiness, _ = character_level_up_read_inputs(campaign_slug, campaign, record)
+        return readiness
 
     def character_level_up_is_supported(readiness: dict[str, Any]) -> bool:
         return str(readiness.get("status") or "").strip() == "ready"
@@ -3552,35 +2897,33 @@ def register_api(app) -> None:
         record: CharacterRecord,
         *,
         form_values: dict[str, str] | None = None,
+        campaign_page_records: list[Any] | None = None,
+        preview_readiness: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        from .committed_publication import active
-        from .character_source_repair import load_verified_manual_actions, load_verified_numeric_actions
-        from .character_recorded_advancement import manager_allowed
-        level_up_context = build_native_level_up_context(
-            current_app.extensions["systems_service"],
-            campaign_slug,
-            record.definition,
-            form_values or {},
-            campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
-            state=record.state_record.state or {},
-            state_revision=record.state_record.revision,
+        if campaign_page_records is None:
+            campaign_page_records = list_builder_campaign_page_records(campaign_slug, campaign)
+        return prepare_native_level_up_context(
+            campaign_slug, record.definition.character_slug, record, form_values or {},
+            systems_service=current_app.extensions["systems_service"],
+            campaign_page_records=campaign_page_records,
             authority_page_records=list_visible_character_page_records(campaign_slug, campaign),
-            verified_manual_actions=(load_verified_manual_actions(campaign_slug, record.definition.character_slug) if active() else ()),
-            verified_numeric_actions=(load_verified_numeric_actions(campaign_slug, record.definition.character_slug) if active() else ()),
-            allow_recorded_advancement=manager_allowed(campaign_slug),
+            build_context=build_native_level_up_context,
+            preview_readiness=preview_readiness,
         )
-        level_up_context["state_revision"] = record.state_record.revision
-        return level_up_context
 
     def character_level_up_links(
         campaign_slug: str,
         campaign,
         record: CharacterRecord,
         readiness: dict[str, Any],
+        *,
+        link_readiness: dict[str, Any] | None = None,
     ) -> dict[str, str]:
         character_slug = record.definition.character_slug
         links = {
-            **serialize_character_links(campaign_slug, campaign, record),
+            **serialize_character_links(
+                campaign_slug, campaign, record, level_up_readiness=link_readiness,
+            ),
             "character_url": flask_campaign_href(campaign_slug, f"characters/{character_slug}"),
             "flask_character_url": url_for(
                 "character_read_view",
@@ -3619,12 +2962,17 @@ def register_api(app) -> None:
         readiness: dict[str, Any] | None = None,
         level_up_context: dict[str, Any] | None = None,
         message: str | None = None,
+        preview_error: str | None = None,
     ):
         readiness = readiness or character_level_up_readiness(campaign_slug, campaign, record)
-        readiness_status = str(readiness.get("status") or "").strip() or "unsupported"
-        supported = character_level_up_is_supported(readiness)
+        link_readiness = readiness if request.method in {"GET", "HEAD"} else None
+        response_readiness = readiness if preview_error is None else {"status": "unsupported", "message": preview_error}
+        readiness_status = str(response_readiness.get("status") or "").strip() or "unsupported"
+        supported = character_level_up_is_supported(response_readiness)
         lane = "dnd5e" if supported else ("repairable" if readiness_status == "repairable" else "unsupported")
-        unsupported_message = "" if supported else str(readiness.get("message") or "This character is not ready for level-up.")
+        unsupported_message = "" if supported else str(
+            response_readiness.get("message") or "This character is not ready for level-up."
+        )
         return jsonify(
             {
                 "ok": True,
@@ -3634,13 +2982,15 @@ def register_api(app) -> None:
                 "supported": supported,
                 "message": message,
                 "unsupported_message": unsupported_message,
-                "readiness": make_json_safe(readiness),
+                "readiness": make_json_safe(response_readiness),
                 "level_up": (
                     serialize_character_level_up_context(level_up_context)
                     if level_up_context is not None
                     else None
                 ),
-                "links": character_level_up_links(campaign_slug, campaign, record, readiness),
+                "links": character_level_up_links(
+                    campaign_slug, campaign, record, response_readiness, link_readiness=link_readiness,
+                ),
             }
         )
 
@@ -3663,6 +3013,7 @@ def register_api(app) -> None:
             api_login_required=api_login_required,
             load_character_level_up_target=load_character_level_up_target,
             character_level_up_readiness=character_level_up_readiness,
+            character_level_up_read_inputs=character_level_up_read_inputs,
             character_level_up_is_supported=character_level_up_is_supported,
             serialize_character_level_up_response=serialize_character_level_up_response,
             normalize_character_level_up_values=normalize_character_level_up_values,
@@ -3707,11 +3058,7 @@ def register_api(app) -> None:
                 values[field_name] = str(value)
         return values
 
-    def character_progression_repair_readiness(
-        campaign_slug: str,
-        campaign,
-        record: CharacterRecord,
-    ) -> dict[str, Any]:
+    def character_progression_repair_unsupported(campaign, record: CharacterRecord) -> dict[str, Any] | None:
         campaign_system = getattr(campaign, "system", "")
         if character_advancement_lane(campaign_system) != CHARACTER_ADVANCEMENT_LANE_DND5E_LEVEL_UP:
             return {
@@ -3723,6 +3070,13 @@ def register_api(app) -> None:
                 "status": "unsupported",
                 "message": "Progression repair is currently available only for DND-5E imported character sheets.",
             }
+
+    def character_progression_repair_readiness(
+        campaign_slug: str, campaign, record: CharacterRecord,
+    ) -> dict[str, Any]:
+        unsupported = character_progression_repair_unsupported(campaign, record)
+        if unsupported is not None:
+            return unsupported
         return native_level_up_readiness(
             current_app.extensions["systems_service"],
             campaign_slug,
@@ -3733,6 +3087,18 @@ def register_api(app) -> None:
     def character_progression_repair_is_supported(readiness: dict[str, Any]) -> bool:
         return str(readiness.get("status") or "").strip() == "repairable"
 
+    def build_character_progression_repair_display(
+        campaign_slug: str, campaign, record: CharacterRecord, *, form_values: dict[str, str] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        unsupported = character_progression_repair_unsupported(campaign, record)
+        if unsupported is not None:
+            return unsupported, None
+        return prepare_progression_repair_display(
+            campaign_slug, record, systems_service=current_app.extensions["systems_service"],
+            form_values=form_values, campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
+            read_readiness=native_level_up_readiness, build_context=build_imported_progression_repair_context,
+        )
+
     def build_character_progression_repair_context_parts(
         campaign_slug: str,
         campaign,
@@ -3740,15 +3106,12 @@ def register_api(app) -> None:
         *,
         form_values: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        repair_context = build_imported_progression_repair_context(
-            current_app.extensions["systems_service"],
-            campaign_slug,
-            record.definition,
+        return prepare_progression_repair_context(
+            campaign_slug, record, systems_service=current_app.extensions["systems_service"],
             form_values=form_values,
             campaign_page_records=list_builder_campaign_page_records(campaign_slug, campaign),
+            build_context=build_imported_progression_repair_context,
         )
-        repair_context["state_revision"] = record.state_record.revision
-        return repair_context
 
     def serialize_character_progression_repair_context(repair_context: dict[str, Any]) -> dict[str, Any]:
         keys = (
@@ -3771,10 +3134,15 @@ def register_api(app) -> None:
         campaign,
         record: CharacterRecord,
         readiness: dict[str, Any],
+        *,
+        navigation_readiness: dict[str, Any] | None = None,
     ) -> dict[str, str]:
         character_slug = record.definition.character_slug
         links = {
-            **serialize_character_links(campaign_slug, campaign, record),
+            **serialize_character_links(
+                campaign_slug, campaign, record,
+                level_up_readiness=readiness if navigation_readiness is None else navigation_readiness,
+            ),
             "character_url": flask_campaign_href(campaign_slug, f"characters/{character_slug}"),
             "flask_character_url": url_for(
                 "character_read_view",
@@ -3811,6 +3179,7 @@ def register_api(app) -> None:
         record: CharacterRecord,
         *,
         readiness: dict[str, Any] | None = None,
+        navigation_readiness: dict[str, Any] | None = None,
         repair_context: dict[str, Any] | None = None,
         message: str | None = None,
     ):
@@ -3843,7 +3212,9 @@ def register_api(app) -> None:
                     if repair_context is not None and supported
                     else None
                 ),
-                "links": character_progression_repair_links(campaign_slug, campaign, record, readiness),
+                "links": character_progression_repair_links(
+                    campaign_slug, campaign, record, readiness, navigation_readiness=navigation_readiness,
+                ),
             }
         )
 
@@ -3868,6 +3239,7 @@ def register_api(app) -> None:
             load_character_progression_repair_target=load_character_progression_repair_target,
             character_progression_repair_readiness=character_progression_repair_readiness,
             character_progression_repair_is_supported=character_progression_repair_is_supported,
+            build_character_progression_repair_display=build_character_progression_repair_display,
             serialize_character_progression_repair_response=serialize_character_progression_repair_response,
             normalize_character_progression_repair_values=normalize_character_progression_repair_values,
             build_character_progression_repair_context_parts=build_character_progression_repair_context_parts,
@@ -3880,12 +3252,6 @@ def register_api(app) -> None:
                 finalize_character_definition_for_write(campaign_slug, definition)
             ),
             get_current_user=lambda: get_current_user(),
-            apply_imported_progression_repairs=lambda *args, **kwargs: (
-                apply_imported_progression_repairs(*args, **kwargs)
-            ),
-            merge_state_with_definition=lambda *args, **kwargs: merge_state_with_definition(
-                *args, **kwargs
-            ),
             character_publication_coordinator=app.extensions[
                 "character_publication_coordinator"
             ],
@@ -4295,7 +3661,10 @@ def register_api(app) -> None:
                 else None
             ),
             "can_assign_owner": can_assign_owner,
-            "can_delete_character": can_manage_campaign_content(campaign_slug),
+            "can_delete_character": (
+                not character_mechanics_paused(campaign.system)
+                and can_manage_campaign_content(campaign_slug)
+            ),
             "current_user_is_owner": bool(user and assignment and assignment.user_id == user.id),
             "player_choices": player_choices,
             "links": {
@@ -4397,12 +3766,9 @@ def register_api(app) -> None:
         return action
 
     def list_visible_character_page_records(campaign_slug: str, campaign) -> list[object]:
-        return list_visible_character_page_records_for_store(
-            get_campaign_page_store(),
-            campaign_slug,
-            campaign,
-            include_body=True,
-            excluded_sections={"Sessions"},
+        return list_character_source_page_records(
+            get_campaign_page_store(), campaign_slug, campaign,
+            visible_page_reader=list_visible_character_page_records_for_store,
         )
 
     def build_artificer_infusions_state_payload(
@@ -4754,14 +4120,20 @@ def register_api(app) -> None:
             "portrait": build_character_portrait_payload(campaign, record) if campaign is not None else None,
             "controls": serialize_character_controls(campaign_slug, campaign, record) if campaign is not None else None,
             "permissions": {
-                "can_edit_session": has_session_mode_access(campaign_slug, record.definition.character_slug),
+                "can_edit_session": (
+                    not character_mechanics_paused(record.definition.system)
+                    and has_session_mode_access(campaign_slug, record.definition.character_slug)
+                ),
                 "can_manage_session": can_manage_campaign_session(campaign_slug),
                 "can_use_controls": (
                     campaign is not None
                     and supports_character_controls_routes(getattr(campaign, "system", ""))
                     and has_session_mode_access(campaign_slug, record.definition.character_slug)
                 ),
-                "can_record_xianxia_dao_immolating_use": can_manage_campaign_session(campaign_slug),
+                "can_record_xianxia_dao_immolating_use": (
+                    not character_mechanics_paused(record.definition.system)
+                    and can_manage_campaign_session(campaign_slug)
+                ),
             },
         }
 
@@ -4968,7 +4340,7 @@ def register_api(app) -> None:
 
     @api.get("/app")
     def app_state():
-        return jsonify({"ok": True, "app": serialize_app_state()})
+        return jsonify({"ok": True, "app": build_public_app_metadata(current_app.config)})
 
     @api.get("/campaigns")
     def campaigns():
@@ -5012,18 +4384,12 @@ def register_api(app) -> None:
             get_repository=get_repository,
             get_current_user=get_current_user,
             serialize_campaign=serialize_campaign,
+            read_campaign_receipt=read_campaign_visibility_receipt,
             serialize_campaign_control_visibility_row=serialize_campaign_control_visibility_row,
             flask_campaign_href=flask_campaign_href,
             load_json_object=load_json_object,
             json_error=json_error,
-            get_auth_store=get_auth_store,
-            get_campaign_default_scope_visibility=get_campaign_default_scope_visibility,
-            normalize_visibility_choice=normalize_visibility_choice,
-            is_valid_visibility=is_valid_visibility,
-            clear_campaign_visibility_cache=clear_campaign_visibility_cache,
             campaign_visibility_scopes=CAMPAIGN_VISIBILITY_SCOPES,
-            campaign_visibility_scope_labels=CAMPAIGN_VISIBILITY_SCOPE_LABELS,
-            visibility_private=VISIBILITY_PRIVATE,
         ),
     )
 
@@ -5088,6 +4454,7 @@ def register_api(app) -> None:
         )
 
     @api.get("/campaigns/<campaign_slug>/wiki")
+    @public_wiki_read(lambda: get_repository is _WIKI_API_REPOSITORY)
     @api_campaign_scope_access_required("campaign")
     def campaign_wiki_home(campaign_slug: str):
         repository = get_repository()
@@ -5104,11 +4471,10 @@ def register_api(app) -> None:
         navigation_pages: list[Any] = []
         latest_session_summary = None
         result_count = 0
-        overview_page = None
 
         if can_view_wiki:
-            navigation_pages = repository.search_pages(campaign_slug, "")
-            pages = navigation_pages if not query else repository.search_pages(campaign_slug, query)
+            navigation_pages = public_wiki_pages(repository, campaign_slug, "")
+            pages = navigation_pages if not query else public_wiki_pages(repository, campaign_slug, query)
             grouped_pages_map: dict[str, list[Any]] = defaultdict(list)
             for page in pages:
                 grouped_pages_map[page.section].append(page)
@@ -5117,30 +4483,16 @@ def register_api(app) -> None:
                     campaign,
                     section_name,
                     grouped_pages_map[section_name],
-                    frontend_mode=frontend_mode,
                 )
                 for section_name in sorted(grouped_pages_map, key=section_sort_key)
             ]
             result_count = len(pages)
-            if not query:
-                overview_pages = grouped_pages_map.get("Overview", [])
-                if overview_pages:
-                    body_html = repository.get_page_body_html(campaign_slug, overview_pages[0].route_slug)
-                    if body_html is not None:
-                        overview_page = serialize_public_wiki_page_with_body(
-                            campaign,
-                            overview_pages[0],
-                            body_html,
-                            frontend_mode=frontend_mode,
-                        )
-
             if not query:
                 latest_session_summary_page = repository.get_latest_session_summary_page(campaign_slug)
                 latest_session_summary = (
                     serialize_public_wiki_page(
                         campaign,
                         latest_session_summary_page,
-                        frontend_mode=frontend_mode,
                     )
                     if latest_session_summary_page is not None
                     else None
@@ -5156,7 +4508,7 @@ def register_api(app) -> None:
                 "query": query,
                 "result_count": result_count,
                 "grouped_sections": grouped_sections,
-                "overview_page": overview_page,
+                "overview_page": None,
                 "latest_session_summary": latest_session_summary,
                 "message": (
                     f"The player wiki for this campaign currently requires {wiki_visibility_label} access."
@@ -5167,19 +4519,19 @@ def register_api(app) -> None:
                     serialize_public_wiki_section_navigation(
                         campaign,
                         navigation_pages,
-                        frontend_mode=frontend_mode,
                     )
                     if can_view_wiki
                     else []
                 ),
                 "links": {
                     "flask_campaign_url": url_for("campaign_view", campaign_slug=campaign.slug),
-                    "campaign_url": preferred_campaign_href(campaign.slug, frontend_mode=frontend_mode),
+                    "campaign_url": flask_campaign_href(campaign.slug),
                 },
             }
         )
 
     @api.get("/campaigns/<campaign_slug>/wiki/sections/<section_slug>")
+    @public_wiki_read(lambda: get_repository is _WIKI_API_REPOSITORY)
     @api_campaign_scope_access_required("wiki")
     def campaign_wiki_section(campaign_slug: str, section_slug: str):
         repository = get_repository()
@@ -5193,12 +4545,11 @@ def register_api(app) -> None:
 
         frontend_mode = get_current_user_preferences().frontend_mode
         section_name = pages[0].section
-        navigation_pages = repository.search_pages(campaign_slug, "")
+        navigation_pages = public_wiki_pages(repository, campaign_slug, "")
         split_pages = split_public_wiki_pages_by_subsection(
             campaign,
             section_name,
             pages,
-            frontend_mode=frontend_mode,
         )
         return jsonify(
             {
@@ -5209,14 +4560,13 @@ def register_api(app) -> None:
                 "section_slug": section_slug,
                 "page_count": len(pages),
                 "pages": [
-                    serialize_public_wiki_page(campaign, page, frontend_mode=frontend_mode)
+                    serialize_public_wiki_page(campaign, page)
                     for page in pages
                 ],
                 **split_pages,
                 "section_navigation": serialize_public_wiki_section_navigation(
                     campaign,
                     navigation_pages,
-                    frontend_mode=frontend_mode,
                 ),
                 "links": {
                     "flask_section_url": url_for(
@@ -5224,12 +4574,13 @@ def register_api(app) -> None:
                         campaign_slug=campaign.slug,
                         section_slug=section_slug,
                     ),
-                    "campaign_url": preferred_campaign_href(campaign.slug, frontend_mode=frontend_mode),
+                    "campaign_url": flask_campaign_href(campaign.slug),
                 },
             }
         )
 
     @api.get("/campaigns/<campaign_slug>/wiki/pages/<path:page_slug>")
+    @public_wiki_read(lambda: get_repository is _WIKI_API_REPOSITORY)
     @api_campaign_scope_access_required("wiki")
     def campaign_wiki_page(campaign_slug: str, page_slug: str):
         repository = get_repository()
@@ -5258,7 +4609,7 @@ def register_api(app) -> None:
 
         backlinks = repository.get_backlinks(campaign_slug, page_slug)
         frontend_mode = get_current_user_preferences().frontend_mode
-        navigation_pages = repository.search_pages(campaign_slug, "")
+        navigation_pages = public_wiki_pages(repository, campaign_slug, "")
         return jsonify(
             {
                 "ok": True,
@@ -5268,16 +4619,14 @@ def register_api(app) -> None:
                     campaign,
                     page,
                     body_html,
-                    frontend_mode=frontend_mode,
                 ),
                 "backlinks": [
-                    serialize_public_wiki_page(campaign, backlink, frontend_mode=frontend_mode)
+                    serialize_public_wiki_page(campaign, backlink)
                     for backlink in backlinks
                 ],
                 "section_navigation": serialize_public_wiki_section_navigation(
                     campaign,
                     navigation_pages,
-                    frontend_mode=frontend_mode,
                 ),
                 "links": {
                     "flask_page_url": url_for(
@@ -5285,11 +4634,10 @@ def register_api(app) -> None:
                         campaign_slug=campaign.slug,
                         page_slug=page.route_slug,
                     ),
-                    "campaign_url": preferred_campaign_href(campaign.slug, frontend_mode=frontend_mode),
-                    "section_url": preferred_campaign_href(
+                    "campaign_url": flask_campaign_href(campaign.slug),
+                    "section_url": flask_campaign_href(
                         campaign.slug,
                         f"sections/{slugify(page.section)}",
-                        frontend_mode=frontend_mode,
                     ),
                 },
             }
@@ -5319,9 +4667,7 @@ def register_api(app) -> None:
         except (CampaignContentError, FileNotFoundError, ValueError) as exc:
             return json_error(str(exc), 400, code="validation_error")
 
-        refresh_repository_store()
-        refreshed_record = get_campaign_config_file(current_app.config["CAMPAIGNS_DIR"], campaign_slug)
-        return jsonify({"ok": True, "config_file": serialize_campaign_config_record(refreshed_record or record)})
+        return jsonify({"ok": True, "config_file": serialize_campaign_config_record(record)})
 
     @api.get("/campaigns/<campaign_slug>/content/assets")
     @api_campaign_content_management_required
@@ -5354,7 +4700,10 @@ def register_api(app) -> None:
         if record is None:
             abort(404)
 
-        return jsonify({"ok": True, "asset_file": serialize_asset_file_record(campaign_slug, record, include_data=True)})
+        try:
+            return stream_asset_file_record(record.file_path, serialize_asset_file_summary(campaign_slug, record))
+        except (OSError, RuntimeError):
+            abort(404)
 
     @api.put("/campaigns/<campaign_slug>/content/assets/<path:asset_ref>")
     @api_campaign_content_management_required
@@ -5380,7 +4729,7 @@ def register_api(app) -> None:
         except (CampaignContentError, ValueError) as exc:
             return json_error(str(exc), 400, code="validation_error")
 
-        return jsonify({"ok": True, "asset_file": serialize_asset_file_record(campaign_slug, record)})
+        return jsonify({"ok": True, "asset_file": serialize_asset_file_summary(campaign_slug, record)})
 
     @api.delete("/campaigns/<campaign_slug>/content/assets/<path:asset_ref>")
     @api_campaign_content_management_required
@@ -5498,6 +4847,9 @@ def register_api(app) -> None:
         try:
             payload = load_json_object()
             metadata = payload.get("metadata", {})
+            if (isinstance(metadata, dict) and "published" in metadata
+                    and type(metadata["published"]) is not bool):
+                raise CampaignContentError("metadata.published must be a JSON boolean.")
             guard_page_snapshot = False
             expected_page_snapshot = None
             if isinstance(metadata, dict) and "published" not in metadata:
@@ -5538,30 +4890,44 @@ def register_api(app) -> None:
         except (CampaignContentError, ValueError) as exc:
             return json_error(str(exc), 400, code="validation_error")
 
-        from .committed_publication import active
-        refreshed_record = record if active() else get_campaign_page_file(
-            campaign,
-            page_ref,
-            page_store=get_campaign_page_store(),
-        )
-        if refreshed_record is None:
-            refreshed_record = record
-        page_records = list_campaign_page_files(
-            campaign,
-            page_store=get_campaign_page_store(),
-        )
-        removal_safety = _build_content_page_removal_safety(
-            campaign_slug,
-            campaign,
-            page_records,
-        )
+        from .committed_publication import read_snapshot, revision
+
+        committed = record.committed_revision is not None
+        if not committed:
+            record = get_campaign_page_file(
+                campaign, page_ref, page_store=get_campaign_page_store(),
+            ) or record
+        def read_removal_safety():
+            if committed and revision(campaign_slug, "page", record.page_ref) != record.committed_revision:
+                return None
+            page_records = list_campaign_page_files(campaign, page_store=get_campaign_page_store())
+            return _build_content_page_removal_safety(
+                campaign_slug, campaign, page_records,
+            ).get(record.page_ref)
+
+        try:
+            removal_safety = read_snapshot(read_removal_safety)() if committed else read_removal_safety()
+        except Exception as exc:
+            if not committed:
+                raise
+            current_app.logger.warning(
+                "postcommit_wiki_removal_safety_failed exception_type=%s", type(exc).__name__,
+            )
+            removal_safety = None
+        if committed and removal_safety is None:
+            removal_safety = {
+                "can_hard_delete": False,
+                "hard_delete_blockers": ["Page reference proof is unavailable."],
+                "removal_status_label": "Hard-delete safety unavailable",
+                "removal_guidance": "Reload the page details to check references before deleting.",
+            }
         return jsonify(
             {
                 "ok": True,
                 "page_file": _build_content_page_file_payload(
                     campaign_slug,
-                    refreshed_record,
-                    removal_safety=removal_safety.get(refreshed_record.page_ref),
+                    record,
+                    removal_safety=removal_safety,
                     include_body=True,
                 ),
             }
@@ -5941,7 +5307,6 @@ def register_api(app) -> None:
             serialize_systems_source_state=serialize_systems_source_state,
             serialize_systems_entry_summary=serialize_systems_entry_summary,
             serialize_systems_entry_record=serialize_systems_entry_record,
-            serialize_systems_rules_reference_result=serialize_systems_rules_reference_result,
             serialize_systems_import_run=serialize_systems_import_run,
             json_error=json_error,
         ),
@@ -5949,6 +5314,7 @@ def register_api(app) -> None:
             systems_management_required=api_campaign_systems_management_required,
             login_required=api_login_required,
             admin_required=api_admin_required,
+            load_source_policy_json=lambda: load_json_object(reject_duplicate_keys=True),
             get_current_user=get_current_user,
             load_json_object=load_json_object,
             get_systems_service=lambda: current_app.extensions["systems_service"],
@@ -5958,6 +5324,7 @@ def register_api(app) -> None:
             serialize_systems_source_state=serialize_systems_source_state,
             serialize_systems_entry_record=serialize_systems_entry_record,
             serialize_custom_systems_entry=serialize_custom_systems_entry,
+            project_custom_systems_entry=project_custom_systems_entry,
             normalize_source_ids=normalize_source_ids,
             supported_entry_types=frozenset(SUPPORTED_ENTRY_TYPES),
             get_archive_limits=lambda: configured_systems_archive_limits(
@@ -6059,631 +5426,30 @@ def register_api(app) -> None:
         ),
     )
 
-    @api.get("/campaigns/<campaign_slug>/dm-content")
-    @api_campaign_scope_access_required("dm_content")
-    def dm_content_state(campaign_slug: str):
-        return jsonify({"ok": True, **build_dm_content_payload(campaign_slug)})
-
-    @api.get("/campaigns/<campaign_slug>/dm-content/systems")
-    @api_campaign_scope_access_required("dm_content")
-    @api_login_required
-    def dm_content_systems_state(campaign_slug: str):
-        try:
-            payload = build_dm_content_systems_payload(campaign_slug)
-        except PermissionError:
-            return json_error("Authentication required.", 401, code="auth_required")
-        except RuntimeError as exc:
-            return json_error(str(exc), 403, code="forbidden")
-        return jsonify({"ok": True, **payload})
-
-    @api.post("/campaigns/<campaign_slug>/dm-content/statblocks")
-    @api_campaign_scope_access_required("dm_content")
-    @api_login_required
-    def dm_content_statblock_create(campaign_slug: str):
-        if not can_manage_campaign_dm_content(campaign_slug):
-            return json_error("You do not have permission to manage DM Content.", 403, code="forbidden")
-
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        try:
-            payload = load_json_object()
-        except ValueError as exc:
-            return json_error(str(exc), 400, code="invalid_json")
-
-        try:
-            statblock = current_app.extensions["campaign_dm_content_service"].create_statblock(
-                campaign_slug,
-                filename=str(payload.get("filename") or "").strip(),
-                data_blob=str(payload.get("markdown_text") or "").encode("utf-8"),
-                subsection=str(payload.get("subsection") or "").strip(),
-                created_by_user_id=user.id,
-            )
-        except CampaignDMContentValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, "statblock": serialize_dm_statblock(statblock)})
-
-    @api.put("/campaigns/<campaign_slug>/dm-content/statblocks/<int:statblock_id>")
-    @api_campaign_scope_access_required("dm_content")
-    @api_login_required
-    def dm_content_statblock_update(campaign_slug: str, statblock_id: int):
-        if not can_manage_campaign_dm_content(campaign_slug):
-            return json_error("You do not have permission to manage DM Content.", 403, code="forbidden")
-
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        try:
-            payload = load_json_object()
-        except ValueError as exc:
-            return json_error(str(exc), 400, code="invalid_json")
-
-        has_markdown_text = "markdown_text" in payload
-        has_body_markdown = "body_markdown" in payload
-        has_subsection = "subsection" in payload
-        if not has_markdown_text and not has_body_markdown and not has_subsection:
-            return json_error(
-                "Provide markdown_text, body_markdown, or subsection to update a statblock.",
-                400,
-                code="validation_error",
-            )
-
-        body_value = None
-        if has_markdown_text:
-            body_value = payload.get("markdown_text")
-        elif has_body_markdown:
-            body_value = payload.get("body_markdown")
-        body_markdown = str(body_value or "") if has_markdown_text or has_body_markdown else None
-        subsection = str(payload.get("subsection") or "").strip() if has_subsection else None
-
-        try:
-            statblock = current_app.extensions["campaign_dm_content_service"].update_statblock(
-                campaign_slug,
-                statblock_id,
-                body_markdown=body_markdown,
-                subsection=subsection,
-                updated_by_user_id=user.id,
-            )
-        except CampaignDMContentValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, "statblock": serialize_dm_statblock(statblock)})
-
-    @api.delete("/campaigns/<campaign_slug>/dm-content/statblocks/<int:statblock_id>")
-    @api_campaign_scope_access_required("dm_content")
-    @api_login_required
-    def dm_content_statblock_delete(campaign_slug: str, statblock_id: int):
-        if not can_manage_campaign_dm_content(campaign_slug):
-            return json_error("You do not have permission to manage DM Content.", 403, code="forbidden")
-
-        try:
-            statblock = current_app.extensions["campaign_dm_content_service"].delete_statblock(
-                campaign_slug,
-                statblock_id,
-            )
-        except CampaignDMContentValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, "statblock": serialize_dm_statblock(statblock)})
-
-    @api.post("/campaigns/<campaign_slug>/dm-content/conditions")
-    @api_campaign_scope_access_required("dm_content")
-    @api_login_required
-    def dm_content_condition_create(campaign_slug: str):
-        if not can_manage_campaign_dm_content(campaign_slug):
-            return json_error("You do not have permission to manage DM Content.", 403, code="forbidden")
-
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        try:
-            payload = load_json_object()
-        except ValueError as exc:
-            return json_error(str(exc), 400, code="invalid_json")
-
-        try:
-            definition = current_app.extensions["campaign_dm_content_service"].create_condition_definition(
-                campaign_slug,
-                name=payload.get("name", ""),
-                description_markdown=payload.get("description_markdown", ""),
-                created_by_user_id=user.id,
-            )
-        except CampaignDMContentValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, "condition": serialize_condition_definition(definition)})
-
-    @api.put("/campaigns/<campaign_slug>/dm-content/conditions/<int:condition_definition_id>")
-    @api_campaign_scope_access_required("dm_content")
-    @api_login_required
-    def dm_content_condition_update(campaign_slug: str, condition_definition_id: int):
-        if not can_manage_campaign_dm_content(campaign_slug):
-            return json_error("You do not have permission to manage DM Content.", 403, code="forbidden")
-
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        try:
-            payload = load_json_object()
-        except ValueError as exc:
-            return json_error(str(exc), 400, code="invalid_json")
-
-        has_name = "name" in payload
-        has_description = "description_markdown" in payload
-        if not has_name and not has_description:
-            return json_error(
-                "Provide name or description_markdown to update a custom condition.",
-                400,
-                code="validation_error",
-            )
-
-        try:
-            definition = current_app.extensions["campaign_dm_content_service"].update_condition_definition(
-                campaign_slug,
-                condition_definition_id,
-                name=str(payload.get("name") or "") if has_name else None,
-                description_markdown=(
-                    str(payload.get("description_markdown") or "") if has_description else None
-                ),
-                updated_by_user_id=user.id,
-            )
-        except CampaignDMContentValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, "condition": serialize_condition_definition(definition)})
-
-    @api.delete("/campaigns/<campaign_slug>/dm-content/conditions/<int:condition_definition_id>")
-    @api_campaign_scope_access_required("dm_content")
-    @api_login_required
-    def dm_content_condition_delete(campaign_slug: str, condition_definition_id: int):
-        if not can_manage_campaign_dm_content(campaign_slug):
-            return json_error("You do not have permission to manage DM Content.", 403, code="forbidden")
-
-        try:
-            definition = current_app.extensions["campaign_dm_content_service"].delete_condition_definition(
-                campaign_slug,
-                condition_definition_id,
-            )
-        except CampaignDMContentValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, "condition": serialize_condition_definition(definition)})
-
-    register_combat_api_read_routes(
+    register_dm_content_api(
         api,
-        dependencies=CombatApiReadDependencies(
-            combat_scope_access_required=api_campaign_scope_access_required("combat"),
-            build_combat_payload=build_combat_payload,
-            should_short_circuit_live_response=should_short_circuit_shared_live_response,
-        ),
+        api_campaign_scope_access_required=api_campaign_scope_access_required,
+        api_login_required=api_login_required,
+        json_error=json_error,
+        load_json_object=load_json_object,
+        serialize_campaign=serialize_campaign,
+        serialize_datetime=serialize_datetime,
+        _campaign_session_service=_campaign_session_service,
+        build_dm_content_systems_payload=build_dm_content_systems_payload,
     )
 
-    @api.get("/campaigns/<campaign_slug>/combat/systems-monsters/search")
-    @api_campaign_scope_access_required("combat")
-    @api_login_required
-    def combat_search_systems_monsters(campaign_slug: str):
-        if not can_manage_campaign_combat(campaign_slug):
-            return json_error("You do not have permission to manage combat.", 403, code="forbidden")
-        if not can_access_campaign_scope(campaign_slug, "systems"):
-            return json_error("You do not have access to campaign systems.", 403, code="forbidden")
-
-        query = request.args.get("q", "").strip()
-        if len(query) < 2:
-            return jsonify(
-                {
-                    "ok": True,
-                    "results": [],
-                    "message": "Type at least 2 letters to search the Systems monster list.",
-                }
-            )
-
-        campaign = get_repository().get_campaign(campaign_slug)
-        if campaign is None:
-            abort(404)
-        if not supports_combat_tracker(campaign.system):
-            return jsonify(
-                {
-                    "ok": True,
-                    "results": [],
-                    "message": "Combat tracker support for this campaign system is not available yet.",
-                }
-            )
-
-        systems_service = current_app.extensions["systems_service"]
-        results = []
-        for entry in systems_service.search_monster_entries_for_campaign(
-            campaign_slug,
-            query=query,
-            limit=30,
-        ):
-            seed = systems_service.build_monster_combat_seed(entry)
-            results.append(
-                {
-                    "entry_key": entry.entry_key,
-                    "title": entry.title,
-                    "source_id": entry.source_id,
-                    "subtitle": f"HP {seed.max_hp} - Speed {seed.speed_label or f'{seed.movement_total} ft.'}",
-                    "initiative_bonus": (
-                        f"+{seed.initiative_bonus}"
-                        if seed.initiative_bonus > 0
-                        else str(seed.initiative_bonus)
-                    ),
-                }
-            )
-
-        message = (
-            "Showing the first 30 matching monsters."
-            if len(results) == 30
-            else (
-                f"Found {len(results)} matching monster{'s' if len(results) != 1 else ''}."
-                if results
-                else "No Systems monsters matched that search."
-            )
-        )
-        return jsonify({"ok": True, "results": results, "message": message})
-
-    @api.post("/campaigns/<campaign_slug>/combat/player-combatants")
-    @api_campaign_scope_access_required("combat")
-    @api_login_required
-    def combat_add_player(campaign_slug: str):
-        if not can_manage_campaign_combat(campaign_slug):
-            return json_error("You do not have permission to manage combat.", 403, code="forbidden")
-
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        try:
-            payload = load_json_object()
-            require_supported_combat_campaign(campaign_slug)
-            current_app.extensions["campaign_combat_service"].add_player_character(
-                campaign_slug,
-                character_slug=str(payload.get("character_slug") or "").strip(),
-                turn_value=payload.get("turn_value"),
-                initiative_priority=payload.get("initiative_priority"),
-                created_by_user_id=user.id,
-            )
-        except (CampaignCombatValidationError, ValueError) as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, **build_combat_payload(campaign_slug)})
-
-    register_combat_custom_npc_create_api_route(
+    register_combat_api(
         api,
-        dependencies=CombatCustomNpcCreateApiDependencies(
-            combat_scope_access_required=api_campaign_scope_access_required("combat"),
-            login_required=api_login_required,
-            can_manage_combat=lambda campaign_slug: can_manage_campaign_combat(campaign_slug),
-            get_current_user=lambda: get_current_user(),
-            load_json_object=load_json_object,
-            require_supported_combat_campaign=require_supported_combat_campaign,
-            get_combat_service=lambda: current_app.extensions["campaign_combat_service"],
-            build_combat_payload=build_combat_payload,
-            json_error=json_error,
-        ),
-    )
-
-    @api.post("/campaigns/<campaign_slug>/combat/statblock-combatants")
-    @api_campaign_scope_access_required("combat")
-    @api_login_required
-    def combat_add_statblock_npc(campaign_slug: str):
-        if not can_manage_campaign_combat(campaign_slug):
-            return json_error("You do not have permission to manage combat.", 403, code="forbidden")
-        if not can_access_campaign_scope(campaign_slug, "dm_content"):
-            return json_error("You do not have access to DM Content.", 403, code="forbidden")
-
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        try:
-            payload = load_json_object()
-            require_supported_combat_campaign(campaign_slug)
-            statblock_id = int(payload.get("statblock_id"))
-        except (CampaignCombatValidationError, TypeError, ValueError) as exc:
-            return json_error(str(exc) if str(exc) else "Choose a valid DM Content statblock to add.", 400, code="validation_error")
-
-        dm_content_service = current_app.extensions["campaign_dm_content_service"]
-        statblock = dm_content_service.get_statblock(campaign_slug, statblock_id)
-        if statblock is None:
-            return json_error("Choose a valid DM Content statblock to add.", 400, code="validation_error")
-
-        resource_counter_seeds, resource_note_seeds = build_npc_resource_seeds_from_markdown(
-            statblock.body_markdown,
-            source_label="DM Content",
-        )
-        try:
-            current_app.extensions["campaign_combat_service"].add_npc_combatant(
-                campaign_slug,
-                display_name=str(payload.get("display_name") or "").strip() or statblock.title,
-                turn_value=payload.get("turn_value") if payload.get("turn_value") not in (None, "") else statblock.initiative_bonus,
-                initiative_bonus=statblock.initiative_bonus,
-                dexterity_modifier=dm_content_service.get_statblock_dexterity_modifier(statblock),
-                initiative_priority=payload.get("initiative_priority"),
-                current_hp=statblock.max_hp,
-                max_hp=statblock.max_hp,
-                temp_hp=0,
-                movement_total=statblock.movement_total,
-                source_kind="dm_statblock",
-                source_ref=str(statblock.id),
-                display_name_is_override=bool(str(payload.get("display_name") or "").strip()),
-                turn_value_is_override=bool(str(payload.get("turn_value") or "").strip()),
-                resource_counter_seeds=resource_counter_seeds,
-                resource_note_seeds=resource_note_seeds,
-                created_by_user_id=user.id,
-            )
-        except CampaignCombatValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, **build_combat_payload(campaign_slug)})
-
-    @api.post("/campaigns/<campaign_slug>/combat/systems-monsters")
-    @api_campaign_scope_access_required("combat")
-    @api_login_required
-    def combat_add_systems_monster(campaign_slug: str):
-        if not can_manage_campaign_combat(campaign_slug):
-            return json_error("You do not have permission to manage combat.", 403, code="forbidden")
-        if not can_access_campaign_scope(campaign_slug, "systems"):
-            return json_error("You do not have access to campaign systems.", 403, code="forbidden")
-
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        try:
-            payload = load_json_object()
-            require_supported_combat_campaign(campaign_slug)
-        except (CampaignCombatValidationError, ValueError) as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        entry_key = str(payload.get("entry_key") or "").strip()
-        monster_entry = current_app.extensions["systems_service"].get_entry_for_campaign(campaign_slug, entry_key)
-        if monster_entry is None or monster_entry.entry_type != "monster":
-            return json_error("Choose a valid Systems monster to add.", 400, code="validation_error")
-
-        monster_seed = current_app.extensions["systems_service"].build_monster_combat_seed(monster_entry)
-        resource_counter_seeds, resource_note_seeds = build_npc_resource_seeds_from_systems_entry(
-            monster_entry,
-            source_label=f"Systems {monster_entry.source_id}",
-        )
-        try:
-            current_app.extensions["campaign_combat_service"].add_npc_combatant(
-                campaign_slug,
-                display_name=str(payload.get("display_name") or "").strip() or monster_entry.title,
-                turn_value=payload.get("turn_value") if payload.get("turn_value") not in (None, "") else monster_seed.initiative_bonus,
-                initiative_bonus=monster_seed.initiative_bonus,
-                dexterity_modifier=monster_seed.dexterity_modifier,
-                initiative_priority=payload.get("initiative_priority"),
-                current_hp=monster_seed.max_hp,
-                max_hp=monster_seed.max_hp,
-                temp_hp=0,
-                movement_total=monster_seed.movement_total,
-                source_kind="systems_monster",
-                source_ref=monster_entry.entry_key,
-                display_name_is_override=bool(str(payload.get("display_name") or "").strip()),
-                turn_value_is_override=bool(str(payload.get("turn_value") or "").strip()),
-                resource_counter_seeds=resource_counter_seeds,
-                resource_note_seeds=resource_note_seeds,
-                created_by_user_id=user.id,
-            )
-        except CampaignCombatValidationError as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, **build_combat_payload(campaign_slug)})
-
-    register_combat_turn_control_api_routes(
-        api,
-        dependencies=CombatTurnControlApiDependencies(
-            combat_scope_access_required=api_campaign_scope_access_required("combat"),
-            login_required=api_login_required,
-            can_manage_combat=can_manage_campaign_combat,
-            get_current_user=lambda: get_current_user(),
-            load_json_object=load_json_object,
-            require_supported_combat_campaign=require_supported_combat_campaign,
-            get_combat_service=lambda: current_app.extensions["campaign_combat_service"],
-            build_combat_payload=build_combat_payload,
-            json_error=json_error,
-        ),
-    )
-
-    @api.patch("/campaigns/<campaign_slug>/combat/combatants/<int:combatant_id>/vitals")
-    @api_campaign_scope_access_required("combat")
-    @api_login_required
-    def combat_vitals_update(campaign_slug: str, combatant_id: int):
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        combat_service = current_app.extensions["campaign_combat_service"]
-        combatant = combat_service.get_combatant(campaign_slug, combatant_id)
-        if combatant is None:
-            abort(404)
-
-        try:
-            payload = load_json_object()
-            require_supported_combat_campaign(campaign_slug)
-            if combatant.is_player_character and combatant.character_slug:
-                if not can_manage_campaign_combat(campaign_slug) and combatant.character_slug not in get_owned_character_slugs(campaign_slug):
-                    return json_error("You do not have permission to edit this combatant.", 403, code="forbidden")
-                combat_service.update_player_character_vitals(
-                    campaign_slug,
-                    combatant_id,
-                    expected_revision=int(payload.get("expected_revision")),
-                    current_hp=payload.get("current_hp"),
-                    temp_hp=payload.get("temp_hp"),
-                    updated_by_user_id=user.id,
-                )
-            else:
-                if not can_manage_campaign_combat(campaign_slug):
-                    return json_error("You do not have permission to edit this combatant.", 403, code="forbidden")
-                expected_combatant_revision = payload.get("expected_combatant_revision")
-                combat_service.update_npc_vitals(
-                    campaign_slug,
-                    combatant_id,
-                    expected_revision=(
-                        int(expected_combatant_revision)
-                        if expected_combatant_revision is not None and str(expected_combatant_revision).strip()
-                        else None
-                    ),
-                    current_hp=payload.get("current_hp"),
-                    max_hp=payload.get("max_hp"),
-                    temp_hp=payload.get("temp_hp"),
-                    movement_total=payload.get("movement_total"),
-                    updated_by_user_id=user.id,
-                )
-        except CharacterStateConflictError:
-            return json_error(
-                "This sheet changed in another session. Refresh and try again.",
-                409,
-                code="state_conflict",
-            )
-        except CampaignCombatRevisionConflictError:
-            return json_error(
-                "This combatant changed in another combat view. Refresh and try again.",
-                409,
-                code="state_conflict",
-            )
-        except (CampaignCombatValidationError, CharacterStateValidationError, ValueError) as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, **build_combat_payload(campaign_slug)})
-
-    @api.patch("/campaigns/<campaign_slug>/combat/combatants/<int:combatant_id>/resources")
-    @api_campaign_scope_access_required("combat")
-    @api_login_required
-    def combat_resources_update(campaign_slug: str, combatant_id: int):
-        user = get_current_user()
-        if user is None:
-            return json_error("Authentication required.", 401, code="auth_required")
-
-        combat_service = current_app.extensions["campaign_combat_service"]
-        combatant = combat_service.get_combatant(campaign_slug, combatant_id)
-        if combatant is None:
-            abort(404)
-        if combatant.is_player_character and combatant.character_slug:
-            if not can_manage_campaign_combat(campaign_slug) and combatant.character_slug not in get_owned_character_slugs(
-                campaign_slug
-            ):
-                return json_error("You do not have permission to edit this combatant.", 403, code="forbidden")
-        elif not can_manage_campaign_combat(campaign_slug):
-            return json_error("You do not have permission to manage combat.", 403, code="forbidden")
-
-        try:
-            payload = load_json_object()
-            require_supported_combat_campaign(campaign_slug)
-            movement_changed = False
-            if "movement_remaining" in payload:
-                raw_movement = payload["movement_remaining"]
-                normalized_movement = "" if raw_movement is None else str(raw_movement).strip()
-                if normalized_movement:
-                    try:
-                        parsed_movement = int(normalized_movement)
-                    except ValueError:
-                        pass  # Let update_resources report the invalid value.
-                    else:
-                        movement_changed = (
-                            parsed_movement >= 0
-                            and parsed_movement != combatant.movement_remaining
-                        )
-            if (combatant.is_player_character and combatant.character_slug
-                    and movement_changed):
-                character_record = get_character_repository().get_visible_character(
-                    campaign_slug, combatant.character_slug
-                )
-                if character_record is None:
-                    return json_error("That Character is unavailable.", 404, code="not_found")
-                authority = current_app.extensions["character_state_service"].current_authority(
-                    character_record
-                )
-                if (authority is not None
-                        and not authority.field_status("stats.speed").is_effective):
-                    return json_error(
-                        "Movement needs manager repair before it can change.",
-                        409, code="source_needs_repair",
-                    )
-            expected_combatant_revision = payload.get("expected_combatant_revision")
-            if "expected_combatant_revision" in payload:
-                if (isinstance(expected_combatant_revision, bool)
-                        or not str(expected_combatant_revision).strip().isdigit()):
-                    raise ValueError("Invalid combatant revision. Refresh and try again.")
-                expected_resource_revision = int(expected_combatant_revision)
-            else:
-                from .committed_publication import active
-                expected_resource_revision = (
-                    combatant.revision if active() and combatant.is_player_character
-                    and combatant.character_slug else None
-                )
-            resource_updates = {
-                field: coerce_bool(payload[field], label=field)
-                for field in ("has_action", "has_bonus_action", "has_reaction")
-                if field in payload
-            }
-            if "movement_remaining" in payload:
-                resource_updates["movement_remaining"] = payload["movement_remaining"]
-            combat_service.update_resources(
-                campaign_slug,
-                combatant_id,
-                expected_revision=expected_resource_revision,
-                **resource_updates,
-                updated_by_user_id=user.id,
-            )
-        except CampaignCombatRevisionConflictError:
-            return json_error(
-                "This combatant changed in another combat view. Refresh and try again.",
-                409,
-                code="state_conflict",
-            )
-        except (CampaignCombatValidationError, ValueError) as exc:
-            return json_error(str(exc), 400, code="validation_error")
-
-        return jsonify({"ok": True, **build_combat_payload(campaign_slug)})
-
-    register_combat_npc_resources_update_api_route(
-        api,
-        dependencies=CombatNpcResourcesUpdateApiDependencies(
-            combat_scope_access_required=api_campaign_scope_access_required("combat"),
-            login_required=api_login_required,
-            can_manage_combat=lambda campaign_slug: can_manage_campaign_combat(campaign_slug),
-            get_current_user=lambda: get_current_user(),
-            load_json_object=load_json_object,
-            require_supported_combat_campaign=require_supported_combat_campaign,
-            get_combat_service=lambda: current_app.extensions["campaign_combat_service"],
-            build_combat_payload=build_combat_payload,
-            json_error=json_error,
-        ),
-    )
-
-    register_combat_condition_api_routes(
-        api,
-        dependencies=CombatConditionApiDependencies(
-            combat_scope_access_required=api_campaign_scope_access_required("combat"),
-            login_required=api_login_required,
-            can_manage_combat=can_manage_campaign_combat,
-            get_current_user=get_current_user,
-            load_json_object=load_json_object,
-            require_supported_combat_campaign=require_supported_combat_campaign,
-            get_combat_service=lambda: current_app.extensions["campaign_combat_service"],
-            build_combat_payload=build_combat_payload,
-            json_error=json_error,
-        ),
-    )
-
-    register_combat_combatant_delete_api_route(
-        api,
-        dependencies=CombatCombatantDeleteApiDependencies(
-            combat_scope_access_required=api_campaign_scope_access_required("combat"),
-            login_required=api_login_required,
-            can_manage_combat=can_manage_campaign_combat,
-            require_supported_combat_campaign=require_supported_combat_campaign,
-            get_combat_service=lambda: current_app.extensions["campaign_combat_service"],
-            build_combat_payload=build_combat_payload,
-            json_error=json_error,
-        ),
+        api_campaign_scope_access_required=api_campaign_scope_access_required,
+        api_login_required=api_login_required,
+        json_error=json_error,
+        load_json_object=load_json_object,
+        coerce_bool=coerce_bool,
+        get_owned_character_slugs=get_owned_character_slugs,
+        get_character_repository=get_character_repository,
+        list_visible_character_page_records=list_visible_character_page_records,
+        serialize_campaign=serialize_campaign,
+        flask_campaign_href=flask_campaign_href,
     )
 
     register_character_list_api_route(
@@ -6701,6 +5467,7 @@ def register_api(app) -> None:
             serialize_campaign=serialize_campaign,
             serialize_character_roster_tools=serialize_character_roster_tools,
             serialize_character_roster_links=serialize_character_roster_links,
+            native_definition_search=True,
         ),
     )
 
@@ -6843,7 +5610,8 @@ def register_api(app) -> None:
         api,
         dependencies=CharacterControlsAssignmentApiDependencies(
             api_login_required=api_login_required,
-            load_character_controls_target=load_character_controls_target,
+            load_campaign=lambda campaign_slug: get_repository().get_campaign(campaign_slug),
+            get_character_repository=get_character_repository,
             get_current_user=lambda: get_current_user(),
             json_error=json_error,
             load_json_object=load_json_object,
@@ -6879,35 +5647,12 @@ def register_api(app) -> None:
             load_json_object=load_json_object,
             validate_character_portrait_payload=validate_character_portrait_payload,
             serialize_updated_character=serialize_updated_character,
-            prepare_character_portrait_definition_for_write=lambda campaign_slug, definition: (
-                recover_character_equipment_links(
-                    definition, item_catalog=build_character_item_catalog(campaign_slug),
-                )
-                if supports_native_character_tools(getattr(get_repository().get_campaign(campaign_slug), "system", ""))
-                else definition
-            ),
+            build_item_catalog=build_character_item_catalog,
             has_session_mode_access=lambda campaign_slug, character_slug: has_session_mode_access(
                 campaign_slug, character_slug
             ),
             get_current_user=lambda: get_current_user(),
             get_repository=lambda: get_repository(),
-            build_character_portrait_asset_ref=lambda character_slug, filename: build_character_portrait_asset_ref(
-                character_slug, filename
-            ),
-            update_character_portrait_profile=lambda *args, **kwargs: update_character_portrait_profile(
-                *args, **kwargs
-            ),
-            build_managed_character_import_metadata=lambda *args, **kwargs: build_managed_character_import_metadata(
-                *args, **kwargs
-            ),
-            merge_state_with_definition=lambda *args, **kwargs: merge_state_with_definition(
-                *args, **kwargs
-            ),
-            publish_character_portrait=lambda *args, **kwargs: current_app.extensions[
-                "character_publication_coordinator"
-            ].update_portrait(
-                *args, **kwargs
-            ),
         ),
     )
     register_character_rest_preview_api_route(
@@ -6930,7 +5675,7 @@ def register_api(app) -> None:
         *,
         forbidden_message: str = "You do not have permission to update this character from this view.",
         conflict_message: str = "This sheet changed in another session. Refresh and try again.",
-        invalidate_live_views: bool = False,
+        reject_duplicate_keys: bool = False,
     ):
         record = load_character_record(campaign_slug, character_slug)
         if not has_session_mode_access(campaign_slug, character_slug):
@@ -6941,28 +5686,40 @@ def register_api(app) -> None:
             return json_error("Authentication required.", 401, code="auth_required")
 
         try:
-            payload = load_json_object()
+            payload = load_json_object(reject_duplicate_keys=reject_duplicate_keys)
         except ValueError as exc:
             return json_error(str(exc), 400, code="invalid_json")
 
+        from .db import get_db
+
+        connection = get_db()
+        if connection.in_transaction:
+            raise RuntimeError("Character API actions require their own write transaction.")
         try:
-            action(record, payload, user.id)
+            saved = action(record, payload, user.id)
         except CharacterStateConflictError:
             return json_error(conflict_message, 409, code="state_conflict")
         except (CharacterStateValidationError, TypeError, ValueError) as exc:
             return json_error(str(exc), 400, code="validation_error")
 
-        if invalidate_live_views:
-            current_app.extensions["campaign_combat_service"].mark_character_state_changed(
-                campaign_slug,
-                updated_by_user_id=user.id,
-            )
-            current_app.extensions["campaign_session_service"].bump_live_state_revision(
-                campaign_slug,
-                updated_by_user_id=user.id,
-            )
-
-        return serialize_updated_character(campaign_slug, character_slug)
+        if connection.in_transaction:
+            raise RuntimeError("Character API action returned before closing its transaction.")
+        # The action has completed its state write. A fresh sheet is a second
+        # observation and cannot replace the receipt for this action.
+        revision = saved.revision
+        refresh_status = "not_requested"
+        response = None
+        if request.headers.get("X-Character-Save-Ack") != "state-v1":
+            try:
+                response = serialize_updated_character(campaign_slug, character_slug)
+            except Exception as exc:
+                current_app.logger.warning("Character sheet refresh after save failed (%s).", type(exc).__name__)
+                refresh_status = "unavailable"
+        if response is None:
+            response = jsonify(ok=True, saved_revision=revision, character_refresh=refresh_status)
+            response.headers["X-Character-Save-Ack"] = "state-v1"
+        response.headers["X-Character-Saved-Revision"] = str(revision)
+        return response
 
     def finalize_character_definition_for_write(campaign_slug: str, definition, *, mode: str = "historical"):
         campaign = get_repository().get_campaign(campaign_slug)
@@ -7006,17 +5763,23 @@ def register_api(app) -> None:
         try:
             expected_revision = int(payload.get("expected_revision"))
             if equipment_activation:
+                values = {field: payload[field] for field in
+                          ("is_equipped", "is_attuned", "weapon_wield_mode") if field in payload}
+                if not values:
+                    raise ValueError("Supply an Equipment field to edit.")
+                if "weapon_wield_mode" in values:
+                    mode = values["weapon_wield_mode"]
+                    if not isinstance(mode, str):
+                        raise ValueError("Equipment wielding intent must be text.")
+                    if mode.strip() and values.get("is_equipped") is False:
+                        raise ValueError("An unequipped weapon cannot have a wielding mode.")
                 current_app.extensions["character_publication_coordinator"].update_equipment_activation(
                     record,
-                    lambda current: action(current, payload, user.id),
+                    lambda current: action(current, values, user.id),
                     expected_revision=expected_revision,
                     updated_by_user_id=user.id,
                     item_id=equipment_item_id,
-                    values={
-                        "is_equipped": payload.get("is_equipped", False),
-                        "is_attuned": payload.get("is_attuned", False),
-                        "weapon_wield_mode": payload.get("weapon_wield_mode"),
-                    },
+                    values=values,
                 )
                 return serialize_updated_character(campaign_slug, character_slug)
             finalize_character_definition_for_write(campaign_slug, record.definition)

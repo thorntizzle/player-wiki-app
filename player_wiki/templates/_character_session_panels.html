@@ -37,6 +37,7 @@
       {% if rest_preview.can_apply %}
       <form
         class="session-vitals-form"
+        data-character-rest-confirmation
         method="post"
         action="{{ url_for('character_session_rest', campaign_slug=campaign.slug, character_slug=character.slug, rest_type=rest_preview.rest_type) }}"
       >

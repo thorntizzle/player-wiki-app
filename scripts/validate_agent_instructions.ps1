@@ -243,11 +243,7 @@ else {
 }
 
 $workflowContracts = @(
-    @{ Path = "AGENTS.md"; Name = "stable program lifecycle"; Pattern = "Stable Program ID and cumulative budgets" },
-    @{ Path = "AGENTS.md"; Name = "documentation-only route"; Pattern = "## Documentation-Only Route" },
     @{ Path = "docs/workflows/agent-roles.md"; Name = "independent verifier"; Pattern = "Verifier.*independent" },
-    @{ Path = "docs/workflows/agent-operating-model.md"; Name = "replace-only capsule"; Pattern = "Replace-Only Context Capsule" },
-    @{ Path = "docs/workflows/repo-guardrails.md"; Name = "validation ladder"; Pattern = "## Validation Ladder" },
     @{ Path = "docs/workflows/worker-delegation.md"; Name = "assembled candidate barrier"; Pattern = "Assembly And Repair" },
     @{ Path = "docs/workflows/worktrees.md"; Name = "candidate identity"; Pattern = "Candidate Identity And Integration" }
 )

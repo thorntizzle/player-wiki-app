@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from .campaign_dm_content_store import CampaignDMContentStore
+from .db import get_db
 from .input_limits import MAX_MARKDOWN_BYTES
 from .dm_content_models import (
     CampaignDMConditionDefinitionRecord,
@@ -27,6 +28,10 @@ STATBLOCK_MOVEMENT_VALUE_PATTERN = re.compile(r"(?P<distance>\d+)")
 
 class CampaignDMContentValidationError(ValueError):
     pass
+
+
+class ConditionEditConflictError(CampaignDMContentValidationError):
+    """The saved Condition changed since the browser opened its editor."""
 
 
 @dataclass(slots=True)
@@ -121,8 +126,15 @@ class CampaignDMContentService:
     def __init__(self, store: CampaignDMContentStore) -> None:
         self.store = store
 
+    def count_statblocks(self, campaign_slug: str) -> int:
+        return self.store.count_statblocks(campaign_slug)
+
     def list_statblocks(self, campaign_slug: str) -> list[CampaignDMStatblockRecord]:
         return self.store.list_statblocks(campaign_slug)
+
+    def list_statblock_summaries(self, campaign_slug: str, *, query: str = "") -> list[dict]:
+        return self.store.list_statblock_summaries(campaign_slug, query=query)
+
 
     def get_statblock(self, campaign_slug: str, statblock_id: int) -> CampaignDMStatblockRecord | None:
         return self.store.get_statblock(campaign_slug, statblock_id)
@@ -145,7 +157,7 @@ class CampaignDMContentService:
         upload = self.parse_statblock_markdown_upload(
             filename=filename,
             data_blob=data_blob,
-            subsection_hint=subsection,
+            subsection_hint=subsection or None,
         )
         return self.store.create_statblock(
             campaign_slug,
@@ -168,43 +180,71 @@ class CampaignDMContentService:
         *,
         body_markdown: str | None = None,
         subsection: str | None = None,
+        expected_edit_token: str | None = None,
         updated_by_user_id: int | None = None,
     ) -> CampaignDMStatblockRecord:
         existing = self.store.get_statblock(campaign_slug, statblock_id)
         if existing is None:
             raise CampaignDMContentValidationError("That statblock could not be found.")
 
-        source_filename = existing.source_filename
-        if Path(source_filename or "").suffix.lower() not in ALLOWED_DM_CONTENT_MARKDOWN_EXTENSIONS:
-            source_filename = f"{existing.title or 'statblock'}.md"
+        # Saved parser outputs include upload frontmatter that was not retained
+        # in the displayed body. An unchanged textarea is a subsection edit.
+        replace_body = body_markdown is not None and (
+            expected_edit_token is None
+            or body_markdown.replace("\r\n", "\n").strip()
+            != existing.body_markdown.replace("\r\n", "\n").strip()
+        )
+        # The browser always sends an edit token. Older forms can still submit
+        # a grouping change when their echoed body matches the saved text.
+        if expected_edit_token is not None and (
+            (expected_edit_token and expected_edit_token != existing.edit_token)
+            or (not expected_edit_token and (body_markdown is None or replace_body))
+        ):
+            raise CampaignDMContentValidationError("That statblock changed. Reload it before saving.")
+        next_subsection = existing.subsection if subsection is None else self._normalize_statblock_subsection(subsection)
+        source = existing
+        if replace_body:
+            source_filename = existing.source_filename
+            if Path(source_filename or "").suffix.lower() not in ALLOWED_DM_CONTENT_MARKDOWN_EXTENSIONS:
+                source_filename = f"{existing.title or 'statblock'}.md"
+            source = self.parse_statblock_markdown_upload(
+                filename=source_filename,
+                data_blob=body_markdown.encode("utf-8"),
+                subsection_hint=next_subsection,
+                fallback_title_hint=existing.title,
+            )
+        if source is existing and next_subsection == existing.subsection:
+            return existing
 
-        source_body = existing.body_markdown if body_markdown is None else body_markdown
-        subsection_hint = existing.subsection if subsection is None else subsection
-        upload = self.parse_statblock_markdown_upload(
-            filename=source_filename,
-            data_blob=str(source_body or "").encode("utf-8"),
-            subsection_hint=subsection_hint,
-            fallback_title_hint=existing.title,
-        )
-        return self.store.update_statblock(
-            campaign_slug,
-            statblock_id,
-            title=upload.title,
-            body_markdown=upload.body_markdown,
-            subsection=upload.subsection,
-            armor_class=upload.armor_class,
-            max_hp=upload.max_hp,
-            speed_text=upload.speed_text,
-            movement_total=upload.movement_total,
-            initiative_bonus=upload.initiative_bonus,
-            updated_by_user_id=updated_by_user_id,
-        )
+        # Parse outside the writer reservation, then check the actual prior
+        # fields under the lock. Updated timestamps have one-second precision.
+        with get_db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self.store.get_statblock(campaign_slug, statblock_id) != existing:
+                raise CampaignDMContentValidationError("That statblock changed. Reload it before saving.")
+            return self.store.update_statblock(
+                campaign_slug,
+                statblock_id,
+                title=source.title,
+                body_markdown=source.body_markdown,
+                subsection=next_subsection,
+                armor_class=source.armor_class,
+                max_hp=source.max_hp,
+                speed_text=source.speed_text,
+                movement_total=source.movement_total,
+                initiative_bonus=source.initiative_bonus,
+                updated_by_user_id=updated_by_user_id,
+                commit=False,
+            )
 
     def delete_statblock(self, campaign_slug: str, statblock_id: int) -> CampaignDMStatblockRecord:
         statblock = self.store.delete_statblock(campaign_slug, statblock_id)
         if statblock is None:
             raise CampaignDMContentValidationError("That statblock could not be found.")
         return statblock
+
+    def count_condition_definitions(self, campaign_slug: str) -> int:
+        return self.store.count_condition_definitions(campaign_slug)
 
     def list_condition_definitions(self, campaign_slug: str) -> list[CampaignDMConditionDefinitionRecord]:
         return self.store.list_condition_definitions(campaign_slug)
@@ -227,20 +267,17 @@ class CampaignDMContentService:
         if len(normalized_description) > 4_000:
             raise CampaignDMContentValidationError("Condition descriptions must stay under 4,000 characters.")
 
-        normalized_name_lookup = normalize_lookup(normalized_name)
-        existing_names = {
-            normalize_lookup(condition.name)
-            for condition in self.store.list_condition_definitions(campaign_slug)
-        }
-        if normalized_name_lookup in existing_names:
-            raise CampaignDMContentValidationError("A custom condition with that name already exists.")
-
-        return self.store.create_condition_definition(
-            campaign_slug,
-            name=normalized_name,
-            description_markdown=normalized_description,
-            created_by_user_id=created_by_user_id,
-        )
+        connection = get_db()
+        connection.execute("BEGIN IMMEDIATE")
+        with connection:
+            self._require_unique_condition_name(campaign_slug, normalized_name)
+            return self.store.create_condition_definition(
+                campaign_slug,
+                name=normalized_name,
+                description_markdown=normalized_description,
+                created_by_user_id=created_by_user_id,
+                commit=False,
+            )
 
     def update_condition_definition(
         self,
@@ -249,42 +286,61 @@ class CampaignDMContentService:
         *,
         name: str | None = None,
         description_markdown: str | None = None,
+        expected_edit_token: str | None = None,
         updated_by_user_id: int | None = None,
     ) -> CampaignDMConditionDefinitionRecord:
-        existing = self.store.get_condition_definition(campaign_slug, condition_definition_id)
-        if existing is None:
-            raise CampaignDMContentValidationError("That custom condition could not be found.")
-
-        normalized_name = existing.name if name is None else str(name or "").strip()
-        if not normalized_name:
-            raise CampaignDMContentValidationError("Condition name is required.")
-        if len(normalized_name) > 80:
-            raise CampaignDMContentValidationError("Condition names must stay under 80 characters.")
-
-        normalized_description = (
-            existing.description_markdown
-            if description_markdown is None
-            else sanitize_rich_markdown(description_markdown).strip()
+        submitted_name = None if name is None else str(name or "").strip()
+        submitted_description = (
+            None if description_markdown is None else sanitize_rich_markdown(description_markdown).strip()
         )
-        if len(normalized_description) > 4_000:
-            raise CampaignDMContentValidationError("Condition descriptions must stay under 4,000 characters.")
 
-        normalized_name_lookup = normalize_lookup(normalized_name)
-        existing_names = {
-            normalize_lookup(condition.name)
-            for condition in self.store.list_condition_definitions(campaign_slug)
-            if condition.id != condition_definition_id
-        }
-        if normalized_name_lookup in existing_names:
+        connection = get_db()
+        connection.execute("BEGIN IMMEDIATE")
+        with connection:
+            # Omitted fields must come from the same write snapshot as the name check.
+            existing = self.store.get_condition_definition(campaign_slug, condition_definition_id)
+            if existing is None:
+                if expected_edit_token is not None:
+                    raise ConditionEditConflictError("That custom Condition is no longer available.")
+                raise CampaignDMContentValidationError("That custom condition could not be found.")
+            if expected_edit_token is not None and expected_edit_token != existing.edit_token:
+                raise ConditionEditConflictError("The saved Condition changed after you opened this editor.")
+
+            normalized_name = existing.name if submitted_name is None else submitted_name
+            if not normalized_name:
+                raise CampaignDMContentValidationError("Condition name is required.")
+            if len(normalized_name) > 80:
+                raise CampaignDMContentValidationError("Condition names must stay under 80 characters.")
+
+            normalized_description = (
+                existing.description_markdown if submitted_description is None else submitted_description
+            )
+            if len(normalized_description) > 4_000:
+                raise CampaignDMContentValidationError("Condition descriptions must stay under 4,000 characters.")
+
+            self._require_unique_condition_name(
+                campaign_slug, normalized_name, except_id=condition_definition_id,
+            )
+            return self.store.update_condition_definition(
+                campaign_slug,
+                condition_definition_id,
+                name=normalized_name,
+                description_markdown=normalized_description,
+                previous_updated_at=existing.updated_at,
+                updated_by_user_id=updated_by_user_id,
+                commit=False,
+            )
+
+    def _require_unique_condition_name(
+        self, campaign_slug: str, name: str, *, except_id: int | None = None,
+    ) -> None:
+        """Check normalized custom names while the authoring write is reserved."""
+        lookup = normalize_lookup(name)
+        if any(
+            condition_id != except_id and normalize_lookup(existing_name) == lookup
+            for condition_id, existing_name in self.store.list_condition_names(campaign_slug)
+        ):
             raise CampaignDMContentValidationError("A custom condition with that name already exists.")
-
-        return self.store.update_condition_definition(
-            campaign_slug,
-            condition_definition_id,
-            name=normalized_name,
-            description_markdown=normalized_description,
-            updated_by_user_id=updated_by_user_id,
-        )
 
     def delete_condition_definition(
         self,
@@ -301,7 +357,7 @@ class CampaignDMContentService:
         *,
         filename: str,
         data_blob: bytes,
-        subsection_hint: str = "",
+        subsection_hint: str | None = None,
         fallback_title_hint: str = "",
     ) -> DMStatblockUpload:
         normalized_filename = Path(filename or "").name.strip()
@@ -347,12 +403,9 @@ class CampaignDMContentService:
         if not normalized_title:
             raise CampaignDMContentValidationError("The uploaded statblock needs a name or title.")
 
-        normalized_subsection = self._normalize_statblock_subsection(
-            subsection_hint
-            or metadata.get("subsection")
-            or metadata.get("group")
-            or metadata.get("section")
-        )
+        if subsection_hint is None:
+            subsection_hint = metadata.get("subsection") or metadata.get("group") or metadata.get("section")
+        normalized_subsection = self._normalize_statblock_subsection(subsection_hint)
 
         armor_class = self._parse_optional_int(metadata.get("armor_class") or metadata.get("ac"))
         if armor_class is None:

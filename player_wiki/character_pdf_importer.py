@@ -1,30 +1,45 @@
 from __future__ import annotations
 
 import copy
+import os
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from uuid import uuid4
 
 from pypdf import PdfReader
+import yaml
 
 from .character_importer import (
     CharacterImportError,
+    PdfImportSourceBasis,
     converge_imported_definition,
+    copy_verified_sqlite_inputs,
+    parse_ability_scores,
     parse_character_sheet_text,
-    reconcile_imported_state,
-    write_yaml,
+    parse_core_stats,
+    parse_sheet_summary,
+    publish_imported_character,
+    read_pdf_import_configuration,
+    render_character_yaml,
+    require_current_pdf_import_sources,
+    split_sections,
 )
 from .character_builder_equipment import _normalize_attack_payloads, _normalize_equipment_payloads
 from .character_models import CharacterDefinition, CharacterImportMetadata
 from .character_profile import ensure_profile_class_rows, sync_profile_class_summary
-from .character_repository import load_campaign_character_config
-from .character_service import build_initial_state
-from .character_store import CharacterStateStore
+from .campaign_page_refresh import StaleCampaignRefreshPlan, ancestor_witnesses, validate_witnesses
+from .character_path_safety import CharacterPathSafetyError, resolve_character_path, validate_character_slug
+from .character_repository import campaign_character_config_from_settings, load_campaign_character_config
+from .db import get_db
+from .local_export_output import database_export_input_paths, export_destination, staged_export
 from .repository import normalize_lookup
 from .system_policy import (
     DND5E_CHARACTER_PDF_IMPORT_UNSUPPORTED_MESSAGE,
-    supports_dnd5e_character_pdf_import,
+    default_systems_library_slug, normalize_system_code, supports_dnd5e_character_pdf_import,
 )
 from .systems_models import SystemsEntryRecord
 from .systems_service import SystemsService
@@ -112,6 +127,8 @@ class CharacterPdfArtifacts:
     definition: CharacterDefinition
     import_metadata: CharacterImportMetadata
     systems_links: dict[str, Any]
+    configured_database: Path
+    source_roots: tuple[Path, ...]
 
 
 @dataclass(slots=True)
@@ -433,6 +450,33 @@ def build_pdf_character_markdown(field_values: dict[str, str]) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def _validate_pdf_character_fields(field_values: dict[str, str], markdown: str) -> None:
+    summary = _build_sheet_summary_section(field_values)
+    core_stats = _build_core_stats_section(field_values)
+    ability_scores = _build_ability_scores_section(field_values)
+    sections = split_sections(markdown, "##")
+    # Primary evidence must come from mapped fields and survive the same
+    # section and table parsing that constructs the import candidate.
+    if (
+        sections.get("Sheet Summary") == summary
+        and sections.get("Defenses And Core Stats") == core_stats
+        and sections.get("Ability Scores") == ability_scores
+    ):
+        profile = parse_sheet_summary(summary, warnings=[])
+        stats = parse_core_stats(core_stats, warnings=[])
+        scores = parse_ability_scores(ability_scores)
+        if (
+            any(row["level"] > 0 for row in profile.get("classes", []))
+            or any((stats.get(key) or 0) > 0 for key in ("armor_class", "max_hp"))
+            or any((row["score"] or 0) > 0 for row in scores.values())
+        ):
+            return
+    raise CharacterImportError(
+        "The PDF has no usable DND-5E character sheet fields. "
+        "Export a filled sheet PDF with a class and level, Armor Class, maximum HP, or an ability score."
+    )
+
+
 def _preferred_item_aliases(name: str) -> list[str]:
     aliases = [name]
     if "," in name:
@@ -456,21 +500,6 @@ def _preferred_item_aliases(name: str) -> list[str]:
     return [alias for alias in aliases if alias]
 
 
-def _search_candidates(
-    systems_service: SystemsService,
-    campaign_slug: str,
-    *,
-    query: str,
-    entry_type: str,
-) -> list[SystemsEntryRecord]:
-    return systems_service.search_entries_for_campaign(
-        campaign_slug,
-        query=query,
-        entry_type=entry_type,
-        limit=100,
-    )
-
-
 def _entry_sort_key(entry: SystemsEntryRecord) -> tuple[int, str, str]:
     return (MATCH_TYPE_ORDER.get(entry.entry_type, 999), entry.title.lower(), entry.source_id)
 
@@ -478,33 +507,26 @@ def _entry_sort_key(entry: SystemsEntryRecord) -> tuple[int, str, str]:
 def _score_match(
     entry: SystemsEntryRecord,
     *,
-    target_name: str,
-    class_name: str = "",
-    subclass_name: str = "",
-    alias_query: str = "",
+    target_title: str,
+    alias_titles: frozenset[str],
+    class_name: str,
+    subclass_name: str,
 ) -> int:
-    score = 0
-    target_normalized = normalize_lookup(target_name)
-    entry_normalized = normalize_lookup(entry.title)
-    alias_normalized = normalize_lookup(alias_query) if alias_query else target_normalized
-    if entry_normalized == target_normalized:
-        score += 100
-    elif alias_normalized and entry_normalized == alias_normalized:
-        score += 92
-    elif target_normalized and target_normalized in entry_normalized:
-        score += 60
-    elif alias_normalized and alias_normalized in entry_normalized:
-        score += 54
+    title = normalize_lookup(entry.title)
+    if title == target_title:
+        score = 100
+    elif title in alias_titles:
+        score = 92
+    else:
+        return 0
 
-    metadata = dict(entry.metadata or {})
-    entry_class_name = str(metadata.get("class_name") or "")
-    entry_subclass_name = str(metadata.get("subclass_name") or "")
-    if class_name and normalize_lookup(entry_class_name) == normalize_lookup(class_name):
-        score += 25
-    if subclass_name and normalize_lookup(entry_subclass_name) == normalize_lookup(subclass_name):
-        score += 25
-    if entry.source_id == "PHB":
-        score += 3
+    metadata = entry.metadata or {}
+    for name, field in ((class_name, "class_name"), (subclass_name, "subclass_name")):
+        owner = normalize_lookup(str(metadata.get(field) or ""))
+        if name and owner:
+            if owner != name:
+                return 0
+            score += 25
     return score
 
 
@@ -514,48 +536,21 @@ def _pick_best_match(
     target_name: str,
     class_name: str = "",
     subclass_name: str = "",
-    alias_query: str = "",
+    aliases: tuple[str, ...] = (),
 ) -> tuple[SystemsEntryRecord | None, list[SystemsEntryRecord]]:
-    ranked = sorted(
-        entries,
-        key=lambda entry: (
-            -_score_match(
-                entry,
-                target_name=target_name,
-                class_name=class_name,
-                subclass_name=subclass_name,
-                alias_query=alias_query,
-            ),
-            _entry_sort_key(entry),
-        ),
-    )
-    if not ranked:
-        return None, []
-    top = ranked[0]
-    top_score = _score_match(
-        top,
-        target_name=target_name,
-        class_name=class_name,
-        subclass_name=subclass_name,
-        alias_query=alias_query,
-    )
-    contenders = [
-        entry
-        for entry in ranked
-        if _score_match(
-            entry,
-            target_name=target_name,
-            class_name=class_name,
-            subclass_name=subclass_name,
-            alias_query=alias_query,
-        )
-        == top_score
+    target_title = normalize_lookup(target_name)
+    alias_titles = frozenset(normalize_lookup(alias) for alias in aliases)
+    class_title, subclass_title = normalize_lookup(class_name), normalize_lookup(subclass_name)
+    ranked = [
+        (_score_match(entry, target_title=target_title, alias_titles=alias_titles,
+                      class_name=class_title, subclass_name=subclass_title), entry)
+        for entry in entries
     ]
-    if top_score < 80 and len(contenders) != 1:
-        return None, ranked[:5]
-    if top_score < 60:
-        return None, ranked[:5]
-    return top, ranked[:5]
+    ranked.sort(key=lambda row: (-row[0], _entry_sort_key(row[1])))
+    if not ranked or ranked[0][0] == 0:
+        return None, []
+    strongest = [entry for score, entry in ranked if score == ranked[0][0]]
+    return (strongest[0] if len(strongest) == 1 else None), strongest[:5]
 
 
 def _serialize_match(
@@ -597,43 +592,32 @@ def _resolve_named_entry(
     class_name: str = "",
     subclass_name: str = "",
     aliases: list[str] | None = None,
-    require_exact_title: bool = False,
 ) -> dict[str, Any]:
-    queries = [target_name]
-    if aliases:
-        queries.extend(alias for alias in aliases if alias and alias not in queries)
-    best_candidates: list[SystemsEntryRecord] = []
-    best_query = target_name
-    for query in queries:
-        entries: list[SystemsEntryRecord] = []
-        for entry_type in entry_types:
-            entries.extend(_search_candidates(systems_service, campaign_slug, query=query, entry_type=entry_type))
-        if not entries:
-            continue
-        best, candidates = _pick_best_match(
-            entries,
-            target_name=target_name,
-            class_name=class_name,
-            subclass_name=subclass_name,
-            alias_query=query,
+    queries = tuple(dict.fromkeys(query for query in (target_name, *(aliases or [])) if query))
+    found = [
+        entry for entry_type in entry_types
+        for entry in systems_service.list_enabled_entries_by_identity_for_campaign(
+            campaign_slug, entry_type=entry_type, exact_titles=list(queries),
         )
-        if best is not None:
-            acceptable_titles = {normalize_lookup(value) for value in queries if value}
-            if require_exact_title and normalize_lookup(best.title) not in acceptable_titles:
-                if candidates and not best_candidates:
-                    best_candidates = candidates
-                    best_query = query
-                continue
-            strategy = "exact" if normalize_lookup(best.title) == normalize_lookup(target_name) else "alias"
-            return _serialize_match(best, strategy=strategy, query=query)
-        if candidates and not best_candidates:
-            best_candidates = candidates
-            best_query = query
-    return {
+    ]
+    best, peers = _pick_best_match(
+        found, target_name=target_name,
+        class_name=class_name, subclass_name=subclass_name, aliases=queries[1:],
+    )
+    if best is not None:
+        exact = normalize_lookup(best.title) == normalize_lookup(target_name)
+        query = target_name if exact else next(
+            alias for alias in queries[1:] if normalize_lookup(alias) == normalize_lookup(best.title)
+        )
+        return _serialize_match(best, strategy="exact" if exact else "alias", query=query)
+    result = {
         "status": "unresolved",
-        "query": best_query,
-        "candidates": _serialize_candidates(best_candidates),
+        "query": target_name,
+        "candidates": _serialize_candidates(peers),
     }
+    if peers:
+        result["reason"] = "ambiguous"
+    return result
 
 
 def _feature_name_aliases(name: str) -> list[str]:
@@ -779,28 +763,38 @@ def resolve_definition_campaign_page_links(
     return {"features": feature_links}
 
 
-def _infer_subclass_name(
+def _infer_subclass_match(
     systems_service: SystemsService,
     campaign_slug: str,
     definition: CharacterDefinition,
     *,
     class_name: str,
-) -> str:
-    for feature in list(definition.features or []):
-        name = str(feature.get("name") or "").strip()
-        if not name or name in NON_LINKABLE_FEATURE_TITLES:
+) -> dict[str, Any]:
+    matched = {}
+    candidates = {}
+    ambiguous = False
+    for feature in definition.features:
+        title = str(feature.get("name") or "").strip()
+        if not title or title in NON_LINKABLE_FEATURE_TITLES:
             continue
         match = _resolve_named_entry(
-            systems_service,
-            campaign_slug,
-            target_name=name,
-            entry_types=["subclass"],
-            class_name=class_name,
-            require_exact_title=True,
+            systems_service, campaign_slug, target_name=title,
+            entry_types=["subclass"], class_name=class_name,
         )
-        if match.get("status") == "matched":
-            return str(match.get("title") or "").strip()
-    return ""
+        if match["status"] == "matched":
+            key = match["source_id"], match["entry_key"]
+            matched[key] = match
+            candidates[key] = {name: match[name] for name in ("title", "entry_type", "source_id", "entry_key")}
+        elif match.get("reason") == "ambiguous":
+            ambiguous = True
+            for candidate in match["candidates"]:
+                candidates[(candidate["source_id"], candidate["entry_key"])] = candidate
+    if len(matched) == 1 and not ambiguous:
+        return next(iter(matched.values()))
+    unresolved = {"status": "unresolved", "query": class_name, "candidates": list(candidates.values())[:5]}
+    if ambiguous or len(matched) > 1:
+        unresolved["reason"] = "ambiguous"
+    return unresolved
 
 
 def resolve_definition_systems_links(
@@ -813,13 +807,18 @@ def resolve_definition_systems_links(
     for row in classes:
         class_name = str(row.get("class_name") or dict(row.get("systems_ref") or {}).get("title") or "").strip()
         subclass_name = str(row.get("subclass_name") or dict(row.get("subclass_ref") or {}).get("title") or "").strip()
-        if not subclass_name and class_name:
-            subclass_name = _infer_subclass_name(
-                systems_service,
-                campaign_slug,
-                definition,
-                class_name=class_name,
+        if subclass_name:
+            subclass_match = _resolve_named_entry(
+                systems_service, campaign_slug, target_name=subclass_name, entry_types=["subclass"], class_name=class_name,
             )
+        elif class_name:
+            subclass_match = _infer_subclass_match(
+                systems_service, campaign_slug, definition, class_name=class_name,
+            )
+            if subclass_match["status"] == "matched":
+                subclass_name = subclass_match["title"]
+        else:
+            subclass_match = {"status": "unresolved", "query": "", "candidates": []}
         class_rows.append(
             {
                 "row_id": str(row.get("row_id") or "").strip(),
@@ -833,15 +832,7 @@ def resolve_definition_systems_links(
                 )
                 if class_name
                 else {"status": "unresolved", "query": "", "candidates": []},
-                "subclass": _resolve_named_entry(
-                    systems_service,
-                    campaign_slug,
-                    target_name=subclass_name,
-                    entry_types=["subclass"],
-                    class_name=class_name,
-                )
-                if subclass_name
-                else {"status": "unresolved", "query": "", "candidates": []},
+                "subclass": subclass_match,
             }
         )
     primary_row = dict(class_rows[0] or {}) if class_rows else {}
@@ -868,6 +859,8 @@ def resolve_definition_systems_links(
         else {"status": "unresolved", "query": "", "candidates": []},
     }
 
+    class_name = str(primary_row["class_name"]) if len(class_rows) == 1 else ""
+    subclass_name = str(primary_row["subclass_name"]) if len(class_rows) == 1 else ""
     feature_links: list[dict[str, Any]] = []
     for feature in list(definition.features or []):
         name = str(feature.get("name") or "").strip()
@@ -880,7 +873,6 @@ def resolve_definition_systems_links(
                 campaign_slug,
                 target_name=name,
                 entry_types=["feat"],
-                require_exact_title=True,
             )
         elif category == "species_trait":
             match = {"status": "unresolved", "query": name, "reason": "no-standalone-racefeature-entry"}
@@ -921,7 +913,6 @@ def resolve_definition_systems_links(
                 target_name=str(attack.get("name") or ""),
                 entry_types=["item", "action"],
                 aliases=_preferred_item_aliases(str(attack.get("name") or "")),
-                require_exact_title=True,
             ),
         }
         for attack in list(definition.attacks or [])
@@ -937,7 +928,6 @@ def resolve_definition_systems_links(
                 target_name=str(item.get("name") or ""),
                 entry_types=["item"],
                 aliases=_preferred_item_aliases(str(item.get("name") or "")),
-                require_exact_title=True,
             ),
         }
         for item in list(definition.equipment_catalog or [])
@@ -952,7 +942,6 @@ def resolve_definition_systems_links(
                 campaign_slug,
                 target_name=str(spell.get("name") or ""),
                 entry_types=["spell"],
-                require_exact_title=True,
             ),
         }
         for spell in list((definition.spellcasting or {}).get("spells") or [])
@@ -1004,6 +993,15 @@ def render_systems_links_report(
         "",
         "## Profile Links",
     ]
+    def describe_unresolved(match):
+        reason = match.get("reason")
+        summary = f"unresolved ({reason})" if reason else "unresolved"
+        candidates = ", ".join(
+            f"{row['title']} ({row['entry_type']}, {row['source_id']})"
+            for row in list(match.get("candidates") or [])[:5]
+        )
+        return f"{summary}. Candidates include {candidates}." if candidates else summary
+
     for label in ("class", "subclass", "species", "background"):
         payload = dict(profile.get(label) or {})
         if payload.get("status") == "matched":
@@ -1011,7 +1009,7 @@ def render_systems_links_report(
                 f"- {label.title()}: {payload.get('title')} ({payload.get('entry_type')} {payload.get('source_id')})"
             )
         else:
-            lines.append(f"- {label.title()}: unresolved")
+            lines.append(f"- {label.title()}: {describe_unresolved(payload)}")
 
     def _append_block(title: str, entries: list[dict[str, Any]]) -> None:
         lines.extend(["", f"## {title}"])
@@ -1026,17 +1024,7 @@ def render_systems_links_report(
                     f"- {name}: {match.get('title')} ({match.get('entry_type')} {match.get('source_id')})"
                 )
                 continue
-            reason = match.get("reason")
-            if reason:
-                lines.append(f"- {name}: unresolved ({reason})")
-            elif match.get("candidates"):
-                candidates = ", ".join(
-                    f"{candidate.get('title')} [{candidate.get('entry_type')}]"
-                    for candidate in list(match.get("candidates") or [])[:3]
-                )
-                lines.append(f"- {name}: unresolved; candidates: {candidates}")
-            else:
-                lines.append(f"- {name}: unresolved")
+            lines.append(f"- {name}: {describe_unresolved(match)}")
 
     _append_block("Feature Links", feature_links)
     _append_block("Attack Links", attack_links)
@@ -1073,11 +1061,10 @@ def _page_ref_from_match(match: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def apply_systems_links_to_definition(
+def _attach_pdf_links(
     definition: CharacterDefinition,
     systems_links: dict[str, Any],
     *,
-    existing_definition: CharacterDefinition | None = None,
     campaign_page_links: dict[str, Any] | None = None,
 ) -> CharacterDefinition:
     linked_definition = CharacterDefinition.from_dict(copy.deepcopy(definition.to_dict()))
@@ -1091,11 +1078,6 @@ def apply_systems_links_to_definition(
     species_ref = _systems_ref_from_match(dict(profile_links.get("species") or {}))
     background_ref = _systems_ref_from_match(dict(profile_links.get("background") or {}))
     if row_links and classes:
-        classes_by_row_id = {
-            str(row.get("row_id") or "").strip(): dict(row)
-            for row in classes
-            if str(row.get("row_id") or "").strip()
-        }
         updated_classes: list[dict[str, Any]] = []
         for index, row in enumerate(classes):
             payload = dict(row or {})
@@ -1160,10 +1142,11 @@ def apply_systems_links_to_definition(
         link = dict(feature_links[index] or {}) if index < len(feature_links) else {}
         page_link = dict(feature_page_links[index] or {}) if index < len(feature_page_links) else {}
         feature_payload = dict(feature or {})
-        systems_ref = _systems_ref_from_match(dict(link.get("match") or {}))
+        match = dict(link.get("match") or {})
+        systems_ref = _systems_ref_from_match(match)
         if systems_ref is not None:
             feature_payload["systems_ref"] = systems_ref
-        elif not feature_payload.get("page_ref"):
+        elif not feature_payload.get("page_ref") and not _needs_pdf_link_review(match):
             page_ref = _page_ref_from_match(dict(page_link.get("match") or {}))
             if page_ref is not None:
                 feature_payload["page_ref"] = page_ref
@@ -1206,10 +1189,136 @@ def apply_systems_links_to_definition(
         spellcasting["spells"] = linked_spells
     linked_definition.spellcasting = spellcasting
 
+    return linked_definition
+
+
+def _needs_pdf_link_review(match):
+    return match.get("reason") == "ambiguous"
+
+
+def _pdf_profile_matches(links):
+    profile = links["profile"]
+    return [
+        profile["species"], profile["background"],
+        *(row[key] for row in profile["class_rows"] for key in ("class", "subclass")),
+    ]
+
+
+def apply_systems_links_to_definition(
+    definition: CharacterDefinition,
+    systems_links: dict[str, Any],
+    *,
+    existing_definition: CharacterDefinition | None = None,
+    campaign_page_links: dict[str, Any] | None = None,
+) -> CharacterDefinition:
     return converge_imported_definition(
-        linked_definition,
+        _attach_pdf_links(definition, systems_links, campaign_page_links=campaign_page_links),
         existing_definition=existing_definition,
     )
+
+
+def _read_pdf_sheet(pdf_path):
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"PDF not found: {pdf_path}")
+    fields = extract_pdf_annotation_fields(pdf_path)
+    synthetic_markdown = build_pdf_character_markdown(fields)
+    _validate_pdf_character_fields(fields, synthetic_markdown)
+    return fields, synthetic_markdown
+
+
+class _PdfImportSystemsService(SystemsService):
+    """Keep every legacy import lookup on the same observed settings."""
+
+    def __init__(self, parent: SystemsService, campaign_slug: str, settings_bytes: bytes):
+        super().__init__(parent.store, parent.repository_store)
+        settings = yaml.safe_load(settings_bytes.decode("utf-8")) or {}
+        self._campaign_slug = campaign_slug
+        system = normalize_system_code(settings.get("system", ""))
+        if not supports_dnd5e_character_pdf_import(system):
+            raise CharacterImportError(DND5E_CHARACTER_PDF_IMPORT_UNSUPPORTED_MESSAGE)
+        self._policy = (
+            system, default_systems_library_slug(settings.get("systems_library", "")),
+            tuple(settings.get("systems_sources") or ()), None,
+        )
+
+    def _campaign_policy_inputs(self, campaign_slug: str):
+        return self._policy if campaign_slug == self._campaign_slug else None
+
+
+def _prepare_pdf_matches(app, campaign_slug, pdf_path, character_slug, synthetic_markdown):
+    ensure_campaign_supports_pdf_character_import(app, campaign_slug)
+    definition, import_metadata = parse_character_sheet_text(
+        campaign_slug, synthetic_markdown, source_path=pdf_path,
+        source_type="pdf_character_sheet_annotations", imported_from=pdf_path.name,
+        parser_version=PDF_PARSER_VERSION, character_slug=character_slug,
+    )
+    connection = get_db()
+    configuration, legacy_settings = read_pdf_import_configuration(campaign_slug, connection)
+    systems_service: SystemsService = app.extensions["systems_service"]
+    if legacy_settings is not None:
+        systems_service = _PdfImportSystemsService(systems_service, campaign_slug, legacy_settings)
+    systems_service.get_campaign_library(campaign_slug)
+    revision = systems_service.store.get_durable_revision(connection=connection)
+    basis = PdfImportSourceBasis(campaign_slug, revision, configuration)
+    links = resolve_definition_systems_links(systems_service, campaign_slug, definition)
+    require_current_pdf_import_sources("pdf_import", campaign_slug, basis, connection)
+    all_matches = _pdf_profile_matches(links) + [
+        row["match"] for key in ("features", "attacks", "equipment", "spells") for row in links[key]
+    ]
+    if any(_needs_pdf_link_review(match) for match in all_matches):
+        warning = "Some Systems links need review. Run pdf-pilot to inspect the candidate sources."
+        import_metadata.warnings.append(warning)
+        import_metadata.import_status = "warning"
+    campaign_page_links = resolve_definition_campaign_page_links(
+        app.extensions["repository_store"], app.extensions["campaign_page_store"], campaign_slug, definition,
+    )
+    return definition, import_metadata, links, campaign_page_links, basis, systems_service
+
+
+def _pdf_pilot_campaign_inputs(app, campaign_slug):
+    """Capture the source paths from the settings used for draft matching."""
+    from .committed_publication import active, config, current
+
+    try:
+        validate_character_slug(campaign_slug)
+    except CharacterPathSafetyError as exc:
+        raise CharacterImportError(f"Campaign not found: {campaign_slug}") from exc
+
+    campaigns_dir = Path(app.config["CAMPAIGNS_DIR"])
+    config_path = campaigns_dir / campaign_slug / "campaign.yaml"
+    connection = get_db()
+    if active(connection):
+        if current(campaign_slug, "config", connection=connection) is None:
+            raise CharacterImportError(f"Campaign not found: {campaign_slug}")
+        config_witnesses = ()
+    else:
+        try:
+            config_path = resolve_character_path(campaigns_dir, campaign_slug, "campaign.yaml")
+        except CharacterPathSafetyError as exc:
+            raise CharacterImportError("The campaign settings are unavailable for PDF import.") from exc
+        config_witnesses = ancestor_witnesses(config_path)
+        if config_witnesses[-1].target_identity is None:
+            raise CharacterImportError(f"Campaign not found: {campaign_slug}")
+
+    configuration, legacy_settings = read_pdf_import_configuration(campaign_slug, connection)
+    if legacy_settings is None:
+        _, settings = config(campaign_slug, connection=connection)
+    else:
+        settings = yaml.safe_load(legacy_settings.decode("utf-8")) or {}
+    character_config = campaign_character_config_from_settings(config_path, campaign_slug, settings)
+    campaign_paths = (
+        campaigns_dir, config_path.parent / settings.get("player_content_dir", "content"),
+        config_path.parent / settings.get("asset_dir", "assets"), character_config.characters_dir,
+    )
+    if character_config.source_root != Path("."):
+        campaign_paths += (character_config.source_root,)
+    root_witnesses = tuple(ancestor_witnesses(path) for path in campaign_paths)
+    source_roots = tuple(
+        candidate for group in root_witnesses for candidate in (group[-1].path, group[-1].resolved)
+    )
+    witnesses = (*config_witnesses, *(witness for group in root_witnesses for witness in group))
+    validate_witnesses(witnesses)
+    return configuration, source_roots, witnesses
 
 
 def build_pdf_character_artifacts(
@@ -1219,50 +1328,44 @@ def build_pdf_character_artifacts(
     character_slug: str | None = None,
 ) -> CharacterPdfArtifacts:
     from .app import create_app
+    from .config import Config
     from .db import init_database
+    from .migrations import MigrationError
 
-    if not pdf_path.exists():
-        raise FileNotFoundError(f"PDF not found: {pdf_path}")
-
-    app = create_app()
-    with app.app_context():
-        init_database()
-        ensure_campaign_supports_pdf_character_import(app, campaign_slug)
-
-    field_values = extract_pdf_annotation_fields(pdf_path)
-    synthetic_markdown = build_pdf_character_markdown(field_values)
-
-    with app.app_context():
-        definition, import_metadata = parse_character_sheet_text(
-            campaign_slug,
-            synthetic_markdown,
-            source_path=pdf_path,
-            source_type="pdf_character_sheet_annotations",
-            imported_from=pdf_path.name,
-            parser_version=PDF_PARSER_VERSION,
-            character_slug=character_slug,
-        )
-        systems_service: SystemsService = app.extensions["systems_service"]
-        systems_links = resolve_definition_systems_links(systems_service, campaign_slug, definition)
-        campaign_page_links = resolve_definition_campaign_page_links(
-            app.extensions["repository_store"],
-            app.extensions["campaign_page_store"],
-            campaign_slug,
-            definition,
-        )
-        linked_definition = apply_systems_links_to_definition(
-            definition,
-            systems_links,
-            campaign_page_links=campaign_page_links,
-        )
-
-    return CharacterPdfArtifacts(
-        field_values=field_values,
-        synthetic_markdown=synthetic_markdown,
-        definition=linked_definition,
-        import_metadata=import_metadata,
-        systems_links=systems_links,
-    )
+    captured_pdf = pdf_path.resolve()
+    fields, synthetic_markdown = _read_pdf_sheet(captured_pdf)
+    configured_database = Path(Config.DB_PATH).absolute()
+    database = configured_database.resolve()
+    if not database.is_file():
+        raise CharacterImportError("The PDF pilot requires an existing source database.")
+    # Keep the names of the physical input and its companions even if the
+    # configured database alias changes while the scratch copy is in use.
+    database_paths = (*database_export_input_paths(database), *database_export_input_paths(configured_database))
+    # Even a read-only SQLite connection can create shared-memory files.
+    # Only the private copy is opened by SQLite, including for setup and seeding.
+    try:
+        with TemporaryDirectory(prefix="cpw-pdf-pilot-input-") as workspace:
+            working_db = Path(workspace) / "pilot.sqlite3"
+            copy_verified_sqlite_inputs(database, working_db, allow_rollback_journal=False)
+            init_database(working_db)
+            app = create_app(database_path=working_db)
+            with app.app_context():
+                configuration, campaign_roots, witnesses = _pdf_pilot_campaign_inputs(app, campaign_slug)
+                definition, metadata, links, pages, basis, _ = _prepare_pdf_matches(
+                    app, campaign_slug, pdf_path, character_slug, synthetic_markdown,
+                )
+                if basis.configuration != configuration:
+                    raise StaleCampaignRefreshPlan("config")
+                validate_witnesses(witnesses)
+                linked_definition = apply_systems_links_to_definition(definition, links, campaign_page_links=pages)
+                return CharacterPdfArtifacts(
+                    fields, synthetic_markdown, linked_definition, metadata, links, configured_database,
+                    (*database_paths, *campaign_roots, pdf_path.absolute(), captured_pdf),
+                )
+    except StaleCampaignRefreshPlan as exc:
+        raise CharacterImportError("Campaign sources changed during the PDF pilot. Run it again with stable source paths.") from exc
+    except (OSError, sqlite3.Error, MigrationError) as exc:
+        raise CharacterImportError("Could not prepare a stable database copy for the PDF pilot.") from exc
 
 
 def import_pdf_character(
@@ -1275,110 +1378,24 @@ def import_pdf_character(
     from .app import create_app
     from .db import init_database
 
-    artifacts = build_pdf_character_artifacts(
-        campaign_slug,
-        pdf_path,
-        character_slug=character_slug,
-    )
-
+    _, synthetic_markdown = _read_pdf_sheet(pdf_path)
     app = create_app()
     with app.app_context():
         init_database()
-        state_store: CharacterStateStore = app.extensions["character_state_store"]
-        repository = app.extensions["character_repository"]
-        systems_service = app.extensions["systems_service"]
-        campaign_page_records = list(app.extensions["campaign_page_store"].list_page_records(campaign_slug))
-        campaigns_dir: Path = app.config["CAMPAIGNS_DIR"]
-        config = load_campaign_character_config(campaigns_dir, campaign_slug)
-        character_dir = config.characters_dir / artifacts.definition.character_slug
-        coordinator = app.extensions["character_publication_coordinator"]
-        coordinator.recover_key(campaign_slug, artifacts.definition.character_slug)
-        from .committed_publication import active
-        activated = active()
-        if activated:
-            prior_committed = repository.get_character(campaign_slug, artifacts.definition.character_slug)
-            definition_exists = import_exists = prior_committed is not None
-        else:
-            definition_exists = (character_dir / "definition.yaml").exists()
-            import_exists = (character_dir / "import.yaml").exists()
-        existing_state = state_store.get_state(
-            campaign_slug,
-            artifacts.definition.character_slug,
+        definition, metadata, links, pages, basis, systems_service = _prepare_pdf_matches(
+            app, campaign_slug, pdf_path, character_slug, synthetic_markdown,
         )
-        if (definition_exists, import_exists, existing_state is not None) not in {
-            (False, False, False),
-            (True, True, True),
-        }:
-            raise ValueError(
-                "The character target is incomplete and requires repair before import."
-            )
-        prior_record = None
-        if definition_exists and import_exists and existing_state is not None:
-            prior_record = repository.get_character(
-                campaign_slug,
-                artifacts.definition.character_slug,
-            )
-            if prior_record is None:
-                raise ValueError(
-                    "The character target is incomplete and requires repair before import."
-                )
-        definition = converge_imported_definition(
-            artifacts.definition,
-            existing_definition=(
-                prior_record.definition if prior_record is not None else None
-            ),
-            systems_service=systems_service,
-            campaign_page_records=campaign_page_records,
-        )
-        if not definition_exists and not import_exists and existing_state is None:
-            coordinator.create(
-                definition,
-                artifacts.import_metadata,
-                build_initial_state(definition),
-                operation_kind="pdf_import",
-            )
-            return CharacterPdfImportResult(
-                definition=definition,
-                import_metadata=artifacts.import_metadata,
-                character_dir=character_dir,
-                state_created=True,
-            )
-        if prior_record is None:
-            raise ValueError(
-                "The character target is incomplete and requires repair before import."
-            )
-        try:
-            reimport_authority = (
-                coordinator.numeric_authority_provider(prior_record, definition)
-                if activated and coordinator.numeric_authority_provider is not None else None
-            )
-            desired_state = reconcile_imported_state(
-                definition,
-                prior_record.state_record.state,
-                previous_definition=prior_record.definition,
-                source_authority=reimport_authority,
-            )
-        except ValueError as exc:
+        if any(_needs_pdf_link_review(match) for match in _pdf_profile_matches(links)):
             raise CharacterImportError(
-                "Reimport needs current Character source or state repair. Inspect the Character and repair the affected source links before retrying."
-            ) from exc
-        coordinator.update(
-            prior_record,
-            definition,
-            artifacts.import_metadata,
-            desired_state,
-            expected_revision=prior_record.state_record.revision,
-            updated_by_user_id=None,
-            operation_kind="pdf_import",
-            reconcile_reimport_state=activated,
-            reimport_source_authority=reimport_authority,
+                "PDF import needs an unambiguous Character profile. Run pdf-pilot to review the candidate sources."
+            )
+        config = load_campaign_character_config(Path(app.config["CAMPAIGNS_DIR"]), campaign_slug)
+        linked_definition = _attach_pdf_links(definition, links, campaign_page_links=pages)
+        saved = publish_imported_character(
+            app, config, linked_definition, metadata, operation_kind="pdf_import",
+            pdf_source_basis=basis, systems_service=systems_service,
         )
-        return CharacterPdfImportResult(
-            definition=definition,
-            import_metadata=artifacts.import_metadata,
-            character_dir=character_dir,
-            state_created=False,
-        )
+        return CharacterPdfImportResult(saved.definition, saved.import_metadata, saved.character_dir, saved.state_created)
 
 
 def run_pdf_pilot(
@@ -1389,36 +1406,41 @@ def run_pdf_pilot(
     character_slug: str | None = None,
     output_dir: Path | None = None,
 ) -> CharacterPdfPilotResult:
-    artifacts = build_pdf_character_artifacts(
-        campaign_slug,
-        pdf_path,
-        character_slug=character_slug,
-    )
+    try:
+        artifacts = build_pdf_character_artifacts(campaign_slug, pdf_path, character_slug=character_slug)
+        if output_dir is None:
+            slug = artifacts.definition.character_slug
+            output_dir = project_root / ".local" / "character_pdf_pilots" / f"{slug[:48]}-{uuid4().hex}"
 
-    resolved_output_dir = output_dir or (project_root / ".local" / "character_pdf_pilots" / artifacts.definition.character_slug)
-    resolved_output_dir.mkdir(parents=True, exist_ok=True)
-    fields_path = resolved_output_dir / "annotation_fields.yaml"
-    synthetic_markdown_path = resolved_output_dir / "synthetic_sheet.md"
-    definition_path = resolved_output_dir / "definition.draft.yaml"
-    systems_links_path = resolved_output_dir / "systems_links.yaml"
-    report_path = resolved_output_dir / "pilot_report.md"
-
-    write_yaml(fields_path, artifacts.field_values)
-    synthetic_markdown_path.write_text(artifacts.synthetic_markdown, encoding="utf-8")
-    write_yaml(definition_path, artifacts.definition.to_dict())
-    write_yaml(systems_links_path, artifacts.systems_links)
-    report_path.write_text(
-        render_systems_links_report(artifacts.definition, artifacts.systems_links),
-        encoding="utf-8",
-    )
+        contents = {
+            "annotation_fields.yaml": render_character_yaml("annotation_fields.yaml", artifacts.field_values),
+            "synthetic_sheet.md": artifacts.synthetic_markdown,
+            "definition.draft.yaml": render_character_yaml("definition.draft.yaml", artifacts.definition.to_dict()),
+            "systems_links.yaml": render_character_yaml("systems_links.yaml", artifacts.systems_links),
+            "pilot_report.md": render_systems_links_report(artifacts.definition, artifacts.systems_links),
+        }
+        paths = {"database": artifacts.configured_database, "source_roots": artifacts.source_roots}
+        destination = export_destination(output_dir, **paths)
+        with staged_export(destination, **paths) as stage:
+            expected = {name: content.replace("\n", os.linesep).encode("utf-8") for name, content in contents.items()}
+            for name, payload in expected.items():
+                with (stage / name).open("xb") as output:
+                    output.write(payload)
+            if {path.name for path in stage.iterdir()} != expected.keys() or any(
+                (stage / name).is_symlink() or (stage / name).read_bytes() != payload
+                for name, payload in expected.items()
+            ):
+                raise CharacterImportError("The staged PDF pilot bundle failed verification.")
+    except (OSError, ValueError) as exc:
+        raise CharacterImportError(f"Could not publish the PDF pilot bundle. {exc}") from exc
 
     return CharacterPdfPilotResult(
         definition=artifacts.definition,
         import_metadata=artifacts.import_metadata,
-        output_dir=resolved_output_dir,
-        fields_path=fields_path,
-        synthetic_markdown_path=synthetic_markdown_path,
-        definition_path=definition_path,
-        systems_links_path=systems_links_path,
-        report_path=report_path,
+        output_dir=destination,
+        fields_path=destination / "annotation_fields.yaml",
+        synthetic_markdown_path=destination / "synthetic_sheet.md",
+        definition_path=destination / "definition.draft.yaml",
+        systems_links_path=destination / "systems_links.yaml",
+        report_path=destination / "pilot_report.md",
     )

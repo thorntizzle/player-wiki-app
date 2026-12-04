@@ -17,16 +17,20 @@ import yaml
 from . import committed_source_store as _pair_source_store, pure_observations as _pair_observations
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth_store import serialize_audit_metadata
-from .character_importer import render_character_yaml
+from .character_importer import render_character_yaml, require_current_pdf_import_sources
 from .character_models import CharacterDefinition, CharacterImportMetadata, CharacterRecord
 from .character_path_safety import validate_character_slug
 from .character_store import CharacterStateConflictError, CharacterStateUnavailableError
 from .committed_publication import (
-    CommittedSourceConflict, _phase_page_function_state, _reserve, config, current, read_snapshot,
+    CommittedSourceConflict, _phase_page_function_state, _prove_current_row, _reserve,
+    attempt_mirror_replay, config, current, read_snapshot,
 )
-from .committed_source_store import _now, _record_status, _character_system_code
+from .committed_source_store import _now, _character_system_code, append_publication_rows
 from .db import _InstrumentedConnection, get_db
-from .system_policy import normalize_system_code
+from .system_policy import (
+    XIANXIA_MECHANICS_PAUSED_MESSAGE, character_mechanics_paused, normalize_system_code,
+    require_character_mechanics_write,
+)
 
 
 MAX_PAIR_BYTES = 2 * 1024 * 1024
@@ -39,7 +43,7 @@ class CreateSourceProof:
     config_revision: int
     current_session: int
     systems_token: str
-    library_slug: str
+    library_slug: str | None
     pages: tuple[tuple[str, str, int, str], ...]
     entries: tuple[tuple[str, str, str, str, str, str, str, str], ...]
 
@@ -607,7 +611,7 @@ def _create_source_proof(campaign_slug, pages, entries, *, connection):
     """Select linked source proof through the caller's SQLite snapshot."""
     from .committed_publication import page_row
     from .models import is_deprecated_wiki_identity
-    from .system_policy import default_systems_library_slug
+    from .system_policy import resolve_systems_library_slug
     from .campaign_item_mechanics import (
         campaign_item_mechanics_is_approved, is_campaign_item_mechanics_metadata,
     )
@@ -628,7 +632,7 @@ def _create_source_proof(campaign_slug, pages, entries, *, connection):
     token_row = connection.execute("SELECT token FROM systems_revision WHERE singleton=1").fetchone()
     if token_row is None or not isinstance(token_row["token"], str) or not token_row["token"]:
         raise CommittedSourceConflict("Systems revision proof is unavailable.")
-    library_slug = default_systems_library_slug(settings.get("systems_library") or settings["system"])
+    library_slug = resolve_systems_library_slug(settings["system"], settings.get("systems_library"))
     page_proofs = []
     page_records = {}
     entry_owners = {link.owner for link in entries if link.field_kind == "item"}
@@ -705,6 +709,8 @@ def _create_source_proof(campaign_slug, pages, entries, *, connection):
     entry_proofs = []
     entry_metadata = {}
     if entries:
+        if library_slug is None:
+            raise CommittedSourceConflict("Character Systems library or policy is unavailable.")
         library = connection.execute(
             "SELECT status,system_code FROM systems_libraries WHERE library_slug=?",
             (library_slug,),
@@ -971,11 +977,15 @@ def exact_character(campaign_slug: str, character_slug: str, *, connection=None,
 
 
 def _verified_character_pair(connection, campaign_slug, character_slug, *, allow_tombstone=False):
-    from .committed_source_store import _load_committed_yaml
-
     _reject_journals(connection, campaign_slug, character_slug)
     row = current(campaign_slug, "character", character_slug,
                   connection=connection, allow_tombstone=allow_tombstone)
+    return _prove_character_pair(campaign_slug, character_slug, row)
+
+
+def _prove_character_pair(campaign_slug, character_slug, row):
+    from .committed_source_store import _load_committed_yaml
+
     if row is None:
         return None, None, None
     if row["tombstone"]:
@@ -990,9 +1000,11 @@ def _verified_character_pair(connection, campaign_slug, character_slug, *, allow
         raise CommittedSourceConflict("Committed Character import proof failed; manager repair required.")
     try:
         definition = _load_committed_yaml(row["primary_bytes"])
-        imported = _load_committed_yaml(secondary)
+        imported = _load_committed_yaml(secondary, character_import=True)
     except (UnicodeError, yaml.YAMLError, ValueError, OverflowError, RecursionError) as exc:
         raise CommittedSourceConflict("Committed Character pair is malformed; manager repair required.") from exc
+    if imported is None:
+        raise CharacterImportOwnershipConflict("Committed Character import ownership needs manager repair.")
     if (not isinstance(definition, dict) or not isinstance(imported, dict)
             or definition.get("campaign_slug") != campaign_slug
             or definition.get("character_slug") != character_slug
@@ -1021,17 +1033,16 @@ def portrait_bytes(campaign_slug: str, character_slug: str, *, connection=None):
             connection.rollback()
 
 
-def _portrait_bytes_in_snapshot(campaign_slug: str, character_slug: str, connection):
-    from .committed_source_store import _load_committed_yaml
-
-    source = exact_character(campaign_slug, character_slug, connection=connection)
+def _portrait_bytes_in_snapshot(campaign_slug: str, character_slug: str, connection, *, campaign_dir=None):
+    source, definition, _ = _verified_character_pair(connection, campaign_slug, character_slug)
     if source is None:
         return None
-    definition = _load_committed_yaml(source["primary_bytes"])
-    return _verify_character_portrait(connection, campaign_slug, character_slug, source, definition)
+    return _verify_character_portrait(
+        connection, campaign_slug, character_slug, source, definition, campaign_dir=campaign_dir,
+    )
 
 
-def _verify_character_portrait(connection, campaign_slug, character_slug, source, definition):
+def _verify_character_portrait(connection, campaign_slug, character_slug, source, definition, *, campaign_dir=None):
     profile = definition.get("profile") or {}
     if not isinstance(profile, dict):
         raise CommittedSourceConflict("Character portrait metadata is malformed.")
@@ -1048,10 +1059,14 @@ def _verify_character_portrait(connection, campaign_slug, character_slug, source
     from .character_assets import resolve_character_portrait_asset_path
     from .character_repository import load_campaign_character_config
     from flask import current_app
-    resolve_character_portrait_asset_path(
-        load_campaign_character_config(current_app.config["CAMPAIGNS_DIR"], campaign_slug).campaign_dir,
-        character_slug, ref,
-    )
+    if campaign_dir is None:
+        campaign_dir = load_campaign_character_config(
+            current_app.config["CAMPAIGNS_DIR"], campaign_slug,
+        ).campaign_dir
+    try:
+        resolve_character_portrait_asset_path(campaign_dir, character_slug, ref)
+    except (ValueError, RuntimeError) as exc:
+        raise CommittedSourceConflict("Committed Character portrait path proof failed.") from exc
     if (proof is None or proof["asset_ref"] != ref or not isinstance(proof["image_bytes"], bytes)
             or _sha(proof["image_bytes"]) != proof["sha256"]):
         raise CommittedSourceConflict("Character portrait proof failed; manager repair required.")
@@ -1065,7 +1080,8 @@ _PAIR_PARSER_RECIPES = tuple(
     (module, name, _capture_function_recipe(vars(module)[name]))
     for module, names in (
         (_pair_source_store, ("_load_committed_yaml", "_parse_yaml_bytes_uncached",
-                              "_compact_yaml_mapping", "_restore_compact_yaml", "_yaml_atom", "_yaml_codec_current")),
+                              "_compact_yaml_mapping", "_restore_compact_yaml", "_yaml_atom", "_yaml_codec_current",
+                              "load_character_import_sidecar")),
         (_pair_observations, ("stock_yaml_parser_unchanged",)),
     )
     for name in names
@@ -1130,7 +1146,7 @@ def load_for_write(repository, campaign_slug: str, character_slug: str) -> Chara
         if _character_system_code(definition_payload) != normalize_system_code(settings.get("system")):
             raise CommittedSourceConflict("Character system and committed campaign settings differ.")
         if not reuse_pair:
-            imported = _load_committed_yaml(source["secondary_bytes"])
+            imported = _load_committed_yaml(source["secondary_bytes"], character_import=True)
         state = repository.state_store.get_state(campaign_slug, character_slug)
         if state is None:
             raise CharacterStateUnavailableError("Committed Character has no mutable state; manager repair required.")
@@ -1222,14 +1238,18 @@ def _recorded_advancement_import(prior_record, definition, import_metadata,
     return raw, source["secondary_sha256"], source["revision"]
 
 
+class CharacterImportOwnershipConflict(CommittedSourceConflict):
+    """An admitted Character's import sidecar requires isolated source repair."""
+
+
+class CharacterOperationHeld(CommittedSourceConflict):
+    """An unresolved historical operation protects the selected Character."""
+
+
 def _reject_journals(connection, campaign_slug, character_slug):
-    for table in ("character_reconciliation_operations", "character_deletion_operations"):
-        if connection.execute(
-            f"SELECT 1 FROM {table} WHERE campaign_slug=? AND character_slug=? "
-            "AND state IN ('prepared','repository_pending','conflict') LIMIT 1",
-            (campaign_slug, character_slug),
-        ).fetchone():
-            raise CommittedSourceConflict("Character has an unresolved journal; manager repair required.")
+    from .character_operation_holds import has_character_operation_hold
+    if has_character_operation_hold(connection, campaign_slug, character_slug):
+        raise CharacterOperationHeld("Character has an unresolved journal; manager repair required.")
     if connection.execute(
         "SELECT 1 FROM committed_source_publications WHERE campaign_slug=? "
         "AND object_kind='character' AND object_ref=? AND state IN ('prepared','conflict') LIMIT 1",
@@ -1240,65 +1260,27 @@ def _reject_journals(connection, campaign_slug, character_slug):
 
 def _append(connection, *, campaign_slug, character_slug, previous, primary, secondary,
             portrait, actor, system):
-    prior_revision = int(previous["revision"]) if previous else None
-    number = (prior_revision or 0) + 1
-    now = _now()
-    previous_primary = previous["primary_sha256"] if previous else None
-    previous_secondary = previous["secondary_sha256"] if previous else None
-    connection.execute(
-        """INSERT INTO committed_source_generations
-        (campaign_slug,object_kind,object_ref,revision,system_code,primary_bytes,
-         secondary_bytes,primary_sha256,secondary_sha256,tombstone,actor_user_id,reason,committed_at)
-        VALUES (?,'character',?,?,?,?,?,?,?,?,?,?,?)""",
-        (campaign_slug, character_slug, number, system, primary, secondary,
-         _sha(primary), _sha(secondary), int(primary is None), actor,
-         "deletion" if primary is None else "publication", now),
-    )
+    after_generation = None
     if portrait is not None:
         ref, image = portrait
-        connection.execute(
-            "INSERT INTO committed_character_portraits "
-            "(campaign_slug,character_slug,revision,asset_ref,sha256,image_bytes) VALUES (?,?,?,?,?,?)",
-            (campaign_slug, character_slug, number, ref, _sha(image), image),
-        )
-    connection.execute(
-        "INSERT INTO committed_source_current VALUES (?,'character',?,?) "
-        "ON CONFLICT(campaign_slug,object_kind,object_ref) DO UPDATE SET revision=excluded.revision",
-        (campaign_slug, character_slug, number),
+
+        def after_generation(number):
+            connection.execute(
+                "INSERT INTO committed_character_portraits "
+                "(campaign_slug,character_slug,revision,asset_ref,sha256,image_bytes) VALUES (?,?,?,?,?,?)",
+                (campaign_slug, character_slug, number, ref, _sha(image), image),
+            )
+
+    return append_publication_rows(
+        connection, campaign_slug=campaign_slug, kind="character", ref=character_slug,
+        previous=previous, system=system, primary=primary, secondary=secondary,
+        actor=actor, timestamp=_now(), operation_id=lambda: uuid4().hex,
+        after_generation=after_generation,
     )
-    _record_status(connection, campaign_slug, "character", character_slug,
-                   "admitted", "publication", number)
-    connection.execute(
-        """INSERT INTO committed_source_publications
-        (operation_id,campaign_slug,object_kind,object_ref,state,expected_revision,
-         expected_primary_sha256,expected_secondary_sha256,desired_primary_bytes,
-         desired_secondary_bytes,desired_primary_sha256,desired_secondary_sha256,
-         committed_revision,actor_user_id,created_at,updated_at)
-        VALUES (?,?,'character',?,'committed',?,?,?,?,?,?,?,?,?,?,?)""",
-        (uuid4().hex, campaign_slug, character_slug, prior_revision, previous_primary,
-         previous_secondary, primary, secondary, _sha(primary), _sha(secondary),
-         number, actor, now, now),
-    )
-    pending = connection.execute(
-        "SELECT expected_primary_sha256,expected_secondary_sha256 FROM committed_source_outbox "
-        "WHERE campaign_slug=? AND object_kind='character' AND object_ref=? "
-        "AND state IN ('pending','retry') ORDER BY revision LIMIT 1",
-        (campaign_slug, character_slug),
-    ).fetchone()
-    basis_primary = pending[0] if pending else previous_primary
-    basis_secondary = pending[1] if pending else previous_secondary
-    connection.execute(
-        """INSERT INTO committed_source_outbox
-        (campaign_slug,object_kind,object_ref,revision,expected_primary_sha256,
-         expected_secondary_sha256,state,created_at,updated_at)
-        VALUES (?,'character',?,?,?,?,'pending',?,?)""",
-        (campaign_slug, character_slug, number, basis_primary, basis_secondary, now, now),
-    )
-    return number
 
 
 def publish_create(coordinator, definition, import_metadata, initial_state, *,
-                   operation_kind, updated_by_user_id=None):
+                   operation_kind, updated_by_user_id=None, pdf_source_basis=None):
     coordinator._validate_create_input(definition, import_metadata, operation_kind)
     expected_native_grants = _native_create_grant_source_frame(definition, updated_by_user_id)
     prepared = coordinator.state_store.prepare_initial_state(definition, initial_state)
@@ -1323,7 +1305,9 @@ def publish_create(coordinator, definition, import_metadata, initial_state, *,
         raise CommittedSourceConflict("A new portrait requires verified bytes in the same publication.")
     _reserve(connection)
     try:
+        require_current_pdf_import_sources(operation_kind, definition.campaign_slug, pdf_source_basis, connection)
         locked_config, settings = config(definition.campaign_slug, connection=connection)
+        require_character_mechanics_write(settings["system"])
         locked_source = _create_source_proof(
             definition.campaign_slug, pages, entries, connection=connection,
         )
@@ -1339,6 +1323,19 @@ def publish_create(coordinator, definition, import_metadata, initial_state, *,
             "SELECT revision FROM committed_source_current WHERE campaign_slug=? "
             "AND object_kind='character' AND object_ref=?", (definition.campaign_slug, slug)
         ).fetchone()
+        if operation_kind == "native_create" and pointer is not None:
+            try:
+                existing = exact_character(definition.campaign_slug, slug, connection=connection)
+                saved_state = (coordinator.state_store.get_exact_state(definition.campaign_slug, slug)
+                               if existing is not None else None)
+            except (TypeError, ValueError) as exc:
+                raise CharacterStateConflictError("Character already exists or needs manager repair.") from exc
+            if saved_state is not None:
+                from .character_reconciliation import CharacterPublicationExistsError
+
+                raise CharacterPublicationExistsError(
+                    f"A character with slug '{slug}' already exists in this campaign."
+                )
         if pointer is not None or connection.execute(
             "SELECT 1 FROM character_state WHERE campaign_slug=? AND character_slug=?",
             (definition.campaign_slug, slug),
@@ -1363,7 +1360,7 @@ def publish_create(coordinator, definition, import_metadata, initial_state, *,
         connection.rollback()
         raise
     coordinator.repository.invalidate_character(definition.campaign_slug, definition.character_slug)
-    _replay_after_commit(coordinator.campaigns_dir, definition.campaign_slug)
+    attempt_mirror_replay(coordinator.campaigns_dir, campaign_slug=definition.campaign_slug)
     return result
 
 
@@ -1956,12 +1953,18 @@ def _exact_item_transition_baseline(prior_definition, definition,
                 link = _exact_page_link(item["page_ref"], f"retired.{item_id}.page_ref", "item_reference")
                 proof = _create_source_proof(definition.campaign_slug, (link,), (), connection=get_db())
                 if item.get("campaign_option") not in (None, {}, []):
-                    from .character_campaign_options import build_campaign_page_character_option
+                    from .character_campaign_options import (
+                        build_campaign_page_character_option, campaign_page_option_with_historical_spell_flags,
+                    )
                     page_store = (source_read_phase.page_store() if source_read_phase is not None
                                   else current_app.extensions.get("campaign_page_store"))
                     record = page_store.get_page_record(definition.campaign_slug, source_key) if page_store else None
                     option = build_campaign_page_character_option(record, default_kind="item") if record else None
-                    if option is None or item["campaign_option"] != option:
+                    retained_option = item["campaign_option"]
+                    if option is None or (
+                        retained_option != option
+                        and retained_option != campaign_page_option_with_historical_spell_flags(record, option)
+                    ):
                         raise CharacterStateConflictError("Item page option needs manager repair.")
             elif source_kind or item.get("systems_ref"):
                 raise CharacterStateConflictError("Item reference identity needs manager repair.")
@@ -2570,7 +2573,7 @@ def _activation_preparation_result(prior_record, definition, import_metadata, de
         activation_repair_intent):
     """Capture real prepared bytes in an owned final read snapshot, before reservation."""
     from .character_equipment_activation import activation_frame_digest
-    from .db import rollback_source_read_connection
+    from .source_transaction import rollback_source_read_connection
     if connection.in_transaction:
         raise CharacterStateConflictError("Activation preview requires its own final read snapshot.")
     primary_failure = None
@@ -2700,6 +2703,115 @@ def _native_source_publication_scope(function):
     return wrapped
 
 
+def _qualify_update_portrait(
+    connection, campaign, slug, definition, operation_kind, desired_asset_ref, desired_asset_bytes,
+):
+    """Bind portrait changes to the reserved Character generation."""
+    prior_portrait = portrait_bytes(campaign, slug, connection=connection)
+    ref = str((definition.profile or {}).get("portrait_asset_ref") or "").strip()
+    if operation_kind == "portrait_upsert":
+        if not desired_asset_bytes or ref != desired_asset_ref:
+            raise CommittedSourceConflict("Portrait publication is incomplete.")
+        portrait = (ref, bytes(desired_asset_bytes))
+    elif operation_kind == "portrait_remove":
+        if ref or desired_asset_bytes or desired_asset_ref:
+            raise CommittedSourceConflict("Portrait removal is incomplete.")
+        portrait = None
+    else:
+        if desired_asset_bytes or desired_asset_ref:
+            raise CommittedSourceConflict("Unexpected portrait bytes.")
+        if ref != (prior_portrait[0] if prior_portrait else ""):
+            raise CommittedSourceConflict("Portrait reference requires a portrait publication.")
+        portrait = prior_portrait
+    return portrait
+
+
+def _write_update_state(
+    connection, campaign, slug, expected_revision, prepared, updated_by_user_id, *, ritual_replaced, write_state,
+):
+    """Persist the state change in the publication owner's existing transaction."""
+    if ritual_replaced:
+        # Retraining forms and API callers both use the play-state revision
+        # as their save precondition. Invalidate an older ritual form while
+        # keeping the play-state bytes and attribution exactly as saved.
+        cursor = connection.execute(
+            "UPDATE character_state SET revision=revision+1 "
+            "WHERE campaign_slug=? AND character_slug=? AND revision=?",
+            (campaign, slug, expected_revision),
+        )
+        if cursor.rowcount != 1:
+            raise CharacterStateConflictError("Character state changed before Retraining.")
+    elif write_state:
+        cursor = connection.execute(
+            "UPDATE character_state SET revision=revision+1,state_json=?,updated_at=?,"
+            "updated_by_user_id=? WHERE campaign_slug=? AND character_slug=? AND revision=?",
+            (prepared.state_json, _now(), updated_by_user_id, campaign, slug, expected_revision),
+        )
+        if cursor.rowcount != 1:
+            raise CharacterStateConflictError("Character state changed before publication.")
+
+
+def _write_update_page_feature_witnesses(
+    connection, coordinator, prior_record, definition, desired_state,
+    campaign, slug, operation_kind, audit_event_type, audit_actor_user_id,
+    audit_metadata, markers, number, expected_revision,
+):
+    """Qualify and append feature witnesses inside the same publication reservation."""
+    if (operation_kind != "character_update_apply" or audit_event_type != "character_update_applied"
+            or audit_actor_user_id is None or not isinstance(audit_metadata, dict)):
+        raise CharacterStateConflictError("Page feature grant audit is unavailable.")
+    from .character_source_authority import numeric_target_values, numeric_value_digest
+    from .character_service import build_resource_state
+    values = numeric_target_values(definition, desired_state)
+    prior_resources = list(prior_record.state_record.state.get("resources") or [])
+    desired_resources = list(desired_state.get("resources") or [])
+    if desired_resources[:len(prior_resources)] != prior_resources:
+        raise CharacterStateConflictError("Page feature grant changed existing state.")
+    added_resources = desired_resources[len(prior_resources):]
+    marker_ids = {marker["target_id"].removeprefix("resource:") for marker in
+                  markers}
+    if (len(marker_ids) != len(markers)
+            or {row.get("id") for row in added_resources if isinstance(row, dict)} != marker_ids
+            or len(added_resources) != len(marker_ids)):
+        raise CharacterStateConflictError("Page feature grant state is incomplete.")
+    review_digest = audit_metadata.get("review_digest")
+    candidate_digest = audit_metadata.get("candidate_digest")
+    action_ids = {marker.get("action_id") for marker in
+                  markers}
+    if (len(action_ids) != 1 or not all(isinstance(value, str) and len(value) == 64
+                                        for value in action_ids)
+            or connection.execute(
+                "SELECT 1 FROM auth_audit_log WHERE event_type=? AND campaign_slug=? "
+                "AND character_slug=? AND metadata_json LIKE ?",
+                ("character_page_feature_grant_confirmed", campaign, slug,
+                 f'%"action_id": "{next(iter(action_ids))}"%'),
+            ).fetchone()):
+        raise CharacterStateConflictError("Page feature grant witness was already used.")
+    for marker in markers:
+        key = ("resource", marker["target_id"], "owner_reset")
+        matching = [row for row in added_resources if isinstance(row, dict)
+                    and row.get("id") == marker["target_id"].removeprefix("resource:")]
+        if (key not in values or numeric_value_digest(values[key]) != marker["value_digest"]
+                or len(matching) != 1 or matching[0] != build_resource_state(values[key])):
+            raise CharacterStateConflictError("Page feature grant witness changed.")
+        coordinator.auth_store.insert_audit_event(
+            event_type="character_page_feature_grant_confirmed",
+            actor_user_id=audit_actor_user_id, campaign_slug=campaign,
+            character_slug=slug, metadata={
+                "source": "page_feature_update_confirmed",
+                "numeric_actor_id": audit_actor_user_id,
+                "numeric_authorization": marker,
+                "source_basis_digest": marker["source_basis_digest"],
+                "action_id": marker["action_id"],
+                "review_digest": review_digest,
+                "candidate_digest": candidate_digest,
+                "committed_revision": number,
+                "prior_state_revision": expected_revision,
+                "state_revision": expected_revision + 1,
+            }, commit=False,
+        )
+
+
 @_native_source_publication_scope
 def publish_update(coordinator, prior_record, definition, import_metadata, desired_state, *,
                    expected_revision, updated_by_user_id=None, operation_kind,
@@ -2710,8 +2822,9 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                    native_choice_audit=None,
                    explicit_removed_item_id=None,
                    reconcile_reimport_state=False, reimport_source_authority=None, source_read_owner=None,
-                   activation_repair_intent=None,
-                   _activation_preparation=None):
+                   activation_repair_intent=None, ritual_retraining_proof=None,
+                   _activation_preparation=None, pdf_source_basis=None,
+                   require_structured_editor_access=False):
     from .character_equipment_activation import (validate_activation_repair_intent,
                                                  definition_identity_repair_disposition,
                                                  activation_frame_digest)
@@ -2743,6 +2856,14 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
     coordinator._validate_update_input(prior_record, definition, import_metadata,
                                        expected_revision=expected_revision,
                                        operation_kind=operation_kind)
+    if ritual_retraining_proof is not None:
+        from .character_retraining import RitualRetrainingProof
+        if (type(ritual_retraining_proof) is not RitualRetrainingProof
+                or audit_event_type != "character_native_edited" or audit_actor_user_id != updated_by_user_id
+                or audit_metadata != {"source": "native_edit_confirmed"}):
+            raise CharacterStateConflictError("Ritual Retraining needs its exact native-edit audit and proof.")
+        ritual_retraining_proof.recheck(prior_record, definition, import_metadata, desired_state,
+                                        updated_by_user_id, operation_kind)
     if reviewed_source_proof is not None:
         reviewed_source_proof.require_complete()
     reconstruction = (reviewed_source_proof.native_reconstruction
@@ -2964,8 +3085,10 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
         secondary = recorded_import[0]
         if len(primary) + len(secondary) > MAX_PAIR_BYTES:
             raise CommittedSourceConflict("Character pair exceeds its committed payload bound.")
+    preserve_import_bytes = (external_acquisition or reference_note_edit or identity_disposition is not None
+                             or ritual_retraining_proof is not None)
     maintenance_secondary = None
-    if external_acquisition or reference_note_edit or identity_disposition is not None:
+    if preserve_import_bytes:
         retained = exact_character(definition.campaign_slug, definition.character_slug)
         if (retained is None or retained["revision"] != prior_record.committed_revision
                 or CharacterImportMetadata.from_dict(yaml.safe_load(retained["secondary_bytes"].decode("utf-8"))).to_dict()
@@ -3149,6 +3272,13 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                            or association is not None or restoration is not None or ordinary_item_reads)
     _reserve(connection, source_read_cleanup=scoped_source_reads)
     try:
+        if require_structured_editor_access:
+            from .auth import has_current_structured_character_editor_access
+            if not has_current_structured_character_editor_access(
+                definition.campaign_slug, definition.character_slug, updated_by_user_id,
+            ):
+                raise CharacterStateConflictError("Character editor access changed before publication.")
+        require_current_pdf_import_sources(operation_kind, definition.campaign_slug, pdf_source_basis, connection)
         if scoped_source_reads:
             from .character_source_reads import SourceReadOwner
             source_read_owner = SourceReadOwner._after_publication_reserve(
@@ -3187,6 +3317,7 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                 or activation_frame_digest(loaded_import.to_dict()) != activation_frame_digest(prior_record.import_metadata.to_dict())):
             raise CharacterStateConflictError("Native original typed frame changed before publication.")
         locked_config, settings = config(campaign, connection=connection)
+        require_character_mechanics_write(settings["system"])
         if (locked_config["revision"] != expected_config["revision"]
                 or normalize_system_code(settings.get("system")) != definition.system):
             raise CommittedSourceConflict("Character system changed before publication.")
@@ -3221,7 +3352,10 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
             operation_kind=operation_kind, prior_authority=load_locked_prior_authority, import_metadata=import_metadata)
         if locked_reference_notes != reference_note_edit:
             raise CharacterStateConflictError("Reference-note maintenance changed under reservation.")
-        if external_acquisition or reference_note_edit or identity_disposition is not None:
+        if ritual_retraining_proof is not None:
+            ritual_retraining_proof.recheck(prior_record, definition, import_metadata, desired_state,
+                                            updated_by_user_id, operation_kind)
+        if preserve_import_bytes:
             if source["secondary_bytes"] != maintenance_secondary:
                 raise CharacterStateConflictError("The Character's import history changed under reservation.")
             secondary = maintenance_secondary
@@ -3426,22 +3560,9 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
         )
         if locked_transitions != prospective_transitions:
             raise CharacterStateConflictError("Character transition proof changed before publication.")
-        prior_portrait = portrait_bytes(campaign, slug, connection=connection)
-        ref = str((definition.profile or {}).get("portrait_asset_ref") or "").strip()
-        if operation_kind == "portrait_upsert":
-            if not desired_asset_bytes or ref != desired_asset_ref:
-                raise CommittedSourceConflict("Portrait publication is incomplete.")
-            portrait = (ref, bytes(desired_asset_bytes))
-        elif operation_kind == "portrait_remove":
-            if ref or desired_asset_bytes or desired_asset_ref:
-                raise CommittedSourceConflict("Portrait removal is incomplete.")
-            portrait = None
-        else:
-            if desired_asset_bytes or desired_asset_ref:
-                raise CommittedSourceConflict("Unexpected portrait bytes.")
-            if ref != (prior_portrait[0] if prior_portrait else ""):
-                raise CommittedSourceConflict("Portrait reference requires a portrait publication.")
-            portrait = prior_portrait
+        portrait = _qualify_update_portrait(
+            connection, campaign, slug, definition, operation_kind, desired_asset_ref, desired_asset_bytes,
+        )
         preserve_exact_state = (
             operation_kind in {"markdown_import", "pdf_import", "content_api_update", "character_update_apply"}
             and (activation_frame_digest(desired_state) == activation_frame_digest(prior_record.state_record.state)
@@ -3466,18 +3587,17 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
         if source_read_owner is not None:
             source_read_owner.checkpoint()
             source_read_owner.before_publication_write()
-        if (external_acquisition or reference_note_edit) and prepared.validated_state != prior_record.state_record.state:
+        if ((external_acquisition or reference_note_edit or ritual_retraining_proof is not None)
+                and prepared.validated_state != prior_record.state_record.state):
             raise CharacterStateConflictError("Character maintenance cannot change play state.")
         state_changed = (activation_frame_digest(prepared.validated_state) != activation_frame_digest(prior_record.state_record.state)
                          if native_proof is not None or same_physical_mapping is not None else prepared.validated_state != prior_record.state_record.state)
-        if not preserve_exact_state and state_changed:
-            cursor = connection.execute(
-                "UPDATE character_state SET revision=revision+1,state_json=?,updated_at=?,"
-                "updated_by_user_id=? WHERE campaign_slug=? AND character_slug=? AND revision=?",
-                (prepared.state_json, _now(), updated_by_user_id, campaign, slug, expected_revision),
-            )
-            if cursor.rowcount != 1:
-                raise CharacterStateConflictError("Character state changed before publication.")
+        ritual_replaced = (ritual_retraining_proof is not None
+                           and ritual_retraining_proof.before_digest != ritual_retraining_proof.after_digest)
+        _write_update_state(
+            connection, campaign, slug, expected_revision, prepared, updated_by_user_id,
+            ritual_replaced=ritual_replaced, write_state=not preserve_exact_state and state_changed,
+        )
         number = _append(connection, campaign_slug=campaign, character_slug=slug, previous=source,
                          primary=primary, secondary=secondary, portrait=portrait,
                          actor=updated_by_user_id, system=definition.system)
@@ -3522,59 +3642,11 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                 character_slug=slug, metadata=audit_payload, commit=False,
             )
         if reviewed_source_proof is not None and reviewed_source_proof.page_feature_markers:
-            if (operation_kind != "character_update_apply" or clean_audit[0] != "character_update_applied"
-                    or audit_actor_user_id is None or not isinstance(audit_metadata, dict)):
-                raise CharacterStateConflictError("Page feature grant audit is unavailable.")
-            from .character_source_authority import numeric_target_values, numeric_value_digest
-            from .character_service import build_resource_state
-            values = numeric_target_values(definition, desired_state)
-            prior_resources = list(prior_record.state_record.state.get("resources") or [])
-            desired_resources = list(desired_state.get("resources") or [])
-            if desired_resources[:len(prior_resources)] != prior_resources:
-                raise CharacterStateConflictError("Page feature grant changed existing state.")
-            added_resources = desired_resources[len(prior_resources):]
-            marker_ids = {marker["target_id"].removeprefix("resource:") for marker in
-                          reviewed_source_proof.page_feature_markers}
-            if (len(marker_ids) != len(reviewed_source_proof.page_feature_markers)
-                    or {row.get("id") for row in added_resources if isinstance(row, dict)} != marker_ids
-                    or len(added_resources) != len(marker_ids)):
-                raise CharacterStateConflictError("Page feature grant state is incomplete.")
-            review_digest = audit_metadata.get("review_digest")
-            candidate_digest = audit_metadata.get("candidate_digest")
-            action_ids = {marker.get("action_id") for marker in
-                          reviewed_source_proof.page_feature_markers}
-            if (len(action_ids) != 1 or not all(isinstance(value, str) and len(value) == 64
-                                                for value in action_ids)
-                    or connection.execute(
-                        "SELECT 1 FROM auth_audit_log WHERE event_type=? AND campaign_slug=? "
-                        "AND character_slug=? AND metadata_json LIKE ?",
-                        ("character_page_feature_grant_confirmed", campaign, slug,
-                         f'%"action_id": "{next(iter(action_ids))}"%'),
-                    ).fetchone()):
-                raise CharacterStateConflictError("Page feature grant witness was already used.")
-            for marker in reviewed_source_proof.page_feature_markers:
-                key = ("resource", marker["target_id"], "owner_reset")
-                matching = [row for row in added_resources if isinstance(row, dict)
-                            and row.get("id") == marker["target_id"].removeprefix("resource:")]
-                if (key not in values or numeric_value_digest(values[key]) != marker["value_digest"]
-                        or len(matching) != 1 or matching[0] != build_resource_state(values[key])):
-                    raise CharacterStateConflictError("Page feature grant witness changed.")
-                coordinator.auth_store.insert_audit_event(
-                    event_type="character_page_feature_grant_confirmed",
-                    actor_user_id=audit_actor_user_id, campaign_slug=campaign,
-                    character_slug=slug, metadata={
-                        "source": "page_feature_update_confirmed",
-                        "numeric_actor_id": audit_actor_user_id,
-                        "numeric_authorization": marker,
-                        "source_basis_digest": marker["source_basis_digest"],
-                        "action_id": marker["action_id"],
-                        "review_digest": review_digest,
-                        "candidate_digest": candidate_digest,
-                        "committed_revision": number,
-                        "prior_state_revision": expected_revision,
-                        "state_revision": expected_revision + 1,
-                    }, commit=False,
-                )
+            _write_update_page_feature_witnesses(
+                connection, coordinator, prior_record, definition, desired_state,
+                campaign, slug, operation_kind, clean_audit[0], audit_actor_user_id,
+                audit_metadata, reviewed_source_proof.page_feature_markers, number, expected_revision,
+            )
         _append_transition_renewals(connection, campaign, slug, locked_transitions)
         state = coordinator.state_store.get_state(campaign, slug)
         if state is None:
@@ -3583,11 +3655,14 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                 activation_frame_digest(state.state) != native_proof.desired_state_digest
                 or state.revision != expected_revision + int(state_changed)):
             raise CharacterStateConflictError("Native durable state differs from its complete reviewed frame.")
+        if ritual_retraining_proof is not None and (
+                state.state != desired_state or state.revision != expected_revision + int(ritual_replaced)):
+            raise CharacterStateConflictError("Committed Retraining state differs from its preserved frame.")
         result = CharacterRecord(definition, import_metadata, state, committed_revision=number)
         connection.commit()
     except BaseException as primary:
         if scoped_source_reads:
-            from .db import rollback_source_read_connection
+            from .source_transaction import rollback_source_read_connection
             rollback_source_read_connection(connection, primary=primary)
         else:
             try:
@@ -3599,7 +3674,7 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
         if source_read_owner is not None:
             source_read_owner.close()
     coordinator.repository.invalidate_character(definition.campaign_slug, definition.character_slug)
-    _replay_after_commit(coordinator.campaigns_dir, definition.campaign_slug)
+    attempt_mirror_replay(coordinator.campaigns_dir, campaign_slug=definition.campaign_slug)
     return result
 
 
@@ -3636,6 +3711,8 @@ def publish_delete(coordinator, campaign_slug, character_slug, *, operation_kind
             raise CharacterDeletionConflict("Character definition changed before deletion confirmation.")
         portrait = portrait_bytes(campaign_slug, character_slug, connection=connection)
         _, settings = config(campaign_slug, connection=connection)
+        if character_mechanics_paused(settings["system"]):
+            raise CharacterDeletionConflict(XIANXIA_MECHANICS_PAUSED_MESSAGE)
         state = connection.execute(
             "SELECT revision FROM character_state WHERE campaign_slug=? AND character_slug=?",
             (campaign_slug, character_slug),
@@ -3668,27 +3745,20 @@ def publish_delete(coordinator, campaign_slug, character_slug, *, operation_kind
         connection.rollback()
         raise
     coordinator.repository.invalidate_character(campaign_slug, character_slug)
-    _replay_after_commit(coordinator.campaigns_dir, campaign_slug)
+    attempt_mirror_replay(coordinator.campaigns_dir, campaign_slug=campaign_slug)
     return CharacterDeletionResult(character_slug, True, True, assignment is not None,
                                    portrait is not None)
-
-
-def _replay_after_commit(campaigns_dir, campaign_slug):
-    try:
-        from .committed_publication import replay_mirrors
-        replay_mirrors(campaigns_dir, campaign_slug=campaign_slug)
-    except (OSError, ValueError, RuntimeError, sqlite3.Error):
-        # SQLite is authoritative; a later manager replay can finish mirrors.
-        pass
 
 
 def replay_character_mirror(connection, campaigns_dir, row, source, settings):
     """Compare each file against its own retained basis, then replay this pair."""
     from .committed_publication import _mirror_bytes, _safe_mirror_path
     from .file_publication import atomic_move_file, atomic_write_bytes_no_replace
-    from .character_assets import resolve_character_portrait_asset_path
     from .character_path_safety import resolve_character_definition_import_paths
-    from .character_assets import CHARACTER_PORTRAIT_MAX_BYTES
+    from .character_assets import (
+        CHARACTER_PORTRAIT_MAX_BYTES, resolve_character_portrait_asset_path,
+        validate_character_portrait_asset_ref,
+    )
 
     slug, character_slug = row["campaign_slug"], row["object_ref"]
     source_root = Path(campaigns_dir) / slug
@@ -3698,16 +3768,56 @@ def replay_character_mirror(connection, campaigns_dir, row, source, settings):
             or "\\" in configured_dir):
         raise CommittedSourceConflict("Committed Character mirror root is unsafe.")
     character_root = source_root / configured_dir
-    if not character_root.resolve().is_relative_to(source_root.resolve()):
-        raise CommittedSourceConflict("Committed Character mirror root escapes its campaign.")
-    definition_path, import_path = resolve_character_definition_import_paths(
-        character_root, character_slug,
-    )
+    try:
+        if not character_root.resolve().is_relative_to(source_root.resolve()):
+            raise CommittedSourceConflict("Committed Character mirror root escapes its campaign.")
+        definition_path, import_path = resolve_character_definition_import_paths(character_root, character_slug)
+    except (ValueError, RuntimeError) as exc:
+        raise CommittedSourceConflict("Committed Character pair path proof failed.") from exc
+
+    if source["tombstone"]:
+        portrait = _verify_character_portrait(connection, slug, character_slug, source, {}, campaign_dir=source_root)
+    else:
+        portrait = _portrait_bytes_in_snapshot(slug, character_slug, connection, campaign_dir=source_root)
+
+    old_ref = old_sha = None
+    if source["revision"] > 1:
+        prior = connection.execute(
+            "SELECT * FROM committed_source_generations WHERE campaign_slug=? "
+            "AND object_kind='character' AND object_ref=? AND revision=?",
+            (slug, character_slug, source["revision"] - 1),
+        ).fetchone()
+        prior = _prove_current_row(prior, allow_tombstone=True)
+        if prior is None:
+            raise CommittedSourceConflict("Prior Character generation proof is unavailable.")
+        _, prior_definition, _ = _prove_character_pair(slug, character_slug, prior)
+        old_portrait = _verify_character_portrait(
+            connection, slug, character_slug, prior, prior_definition or {}, campaign_dir=source_root,
+        )
+        if old_portrait is not None:
+            old_ref, old_data = old_portrait
+            old_sha = _sha(old_data)
+
+    def portrait_path(ref):
+        try:
+            parts = validate_character_portrait_asset_ref(character_slug, ref)
+            _safe_mirror_path(source_root / "assets" / Path(*parts))
+            _, path = resolve_character_portrait_asset_path(source_root, character_slug, ref)
+            return path
+        except (ValueError, RuntimeError) as exc:
+            raise CommittedSourceConflict("Committed Character portrait path proof failed.") from exc
+
+    old_path = None
+    if old_ref is not None and (portrait is None or portrait[0] != old_ref):
+        old_path = portrait_path(old_ref)
+    asset_path = portrait_path(portrait[0]) if portrait is not None else None
+
     desired_pair = (source["primary_bytes"], source["secondary_bytes"])
     basis_pair = (row["expected_primary_sha256"], row["expected_secondary_sha256"])
+    paths = (_safe_mirror_path(definition_path), _safe_mirror_path(import_path))
     observed = []
     conflict = False
-    for path, desired, basis in zip((definition_path, import_path), desired_pair, basis_pair):
+    for path, desired, basis in zip(paths, desired_pair, basis_pair):
         path = _safe_mirror_path(path, create_parents=True)
         retained = path.with_name(path.name + f".committed-{row['id']}.draft")
         actual = _mirror_bytes(path)
@@ -3738,15 +3848,6 @@ def replay_character_mirror(connection, campaigns_dir, row, source, settings):
                     local_conflict = True
         conflict = conflict or local_conflict
         observed.append(_mirror_bytes(path))
-    portrait = portrait_bytes(slug, character_slug, connection=connection) if not source["tombstone"] else None
-    old_proof = connection.execute(
-        "SELECT asset_ref,sha256,image_bytes FROM committed_character_portraits "
-        "WHERE campaign_slug=? AND character_slug=? AND revision=?",
-        (slug, character_slug, source["revision"] - 1),
-    ).fetchone()
-    if old_proof is not None and _sha(old_proof["image_bytes"]) != old_proof["sha256"]:
-        raise CommittedSourceConflict("Prior portrait proof failed; manager repair required.")
-
     def asset_bytes(path):
         path = _safe_mirror_path(path, create_parents=True)
         if not path.exists():
@@ -3755,33 +3856,29 @@ def replay_character_mirror(connection, campaigns_dir, row, source, settings):
             raise CommittedSourceConflict("Portrait mirror exceeds its payload bound.")
         return path.read_bytes()
 
-    if not conflict and old_proof is not None and (portrait is None or portrait[0] != old_proof["asset_ref"]):
-        _, old_path = resolve_character_portrait_asset_path(
-            source_root, character_slug, old_proof["asset_ref"],
-        )
+    if not conflict and old_path is not None:
         old_path = _safe_mirror_path(old_path, create_parents=True)
         retained = old_path.with_name(old_path.name + f".committed-{row['id']}.draft")
         old_actual = asset_bytes(old_path)
-        if old_actual is not None and _sha(old_actual) == old_proof["sha256"] and not retained.exists():
+        if old_actual is not None and _sha(old_actual) == old_sha and not retained.exists():
             atomic_move_file(old_path, retained)
         elif (old_actual is not None or not retained.exists()
-              or _sha(asset_bytes(retained)) != old_proof["sha256"]):
+              or _sha(asset_bytes(retained)) != old_sha):
             conflict = True
-    if not conflict and portrait is not None:
+    if not conflict and asset_path is not None:
         ref, image = portrait
-        _, asset_path = resolve_character_portrait_asset_path(source_root, character_slug, ref)
         asset_path = _safe_mirror_path(asset_path, create_parents=True)
         actual_image = asset_bytes(asset_path)
         if _sha(actual_image) != _sha(image):
             retained = asset_path.with_name(asset_path.name + f".committed-{row['id']}.draft")
-            if (old_proof is not None and old_proof["asset_ref"] == ref
-                    and actual_image is not None and _sha(actual_image) == old_proof["sha256"]
+            if (old_ref == ref
+                    and actual_image is not None and _sha(actual_image) == old_sha
                     and not retained.exists()):
                 atomic_move_file(asset_path, retained)
                 actual_image = None
             if (actual_image is not None or
-                    old_proof is not None and old_proof["asset_ref"] == ref
-                    and (not retained.exists() or _sha(asset_bytes(retained)) != old_proof["sha256"])):
+                    old_ref == ref
+                    and (not retained.exists() or _sha(asset_bytes(retained)) != old_sha)):
                 conflict = True
             elif not conflict:
                 try:
@@ -3810,10 +3907,6 @@ def replay_character_mirror(connection, campaigns_dir, row, source, settings):
          observed[0] if conflict else None, observed[1] if conflict else None,
          _sha(observed[0]), _sha(observed[1]), _now()),
     )
-    connection.execute(
-        "UPDATE committed_source_outbox SET state=?,attempt_count=attempt_count+1,updated_at=? WHERE id=?",
-        (state, _now(), row["id"]),
-    )
     return state
 
 
@@ -3821,10 +3914,10 @@ def character_journal_repairs(campaign_slug: str, *, connection=None):
     """Bounded manager-only journal identities, without operation payloads."""
     connection = connection or get_db()
     queries = (
-        ("reconciliation", "SELECT character_slug,state FROM character_reconciliation_operations "
-         "WHERE campaign_slug=? AND state IN ('prepared','repository_pending','conflict')"),
-        ("deletion", "SELECT character_slug,state FROM character_deletion_operations "
-         "WHERE campaign_slug=? AND state IN ('prepared','repository_pending','conflict')"),
+        ("reconciliation", "SELECT character_slug,state FROM character_operation_holds "
+         "WHERE campaign_slug=? AND kind='reconciliation'"),
+        ("deletion", "SELECT character_slug,state FROM character_operation_holds "
+         "WHERE campaign_slug=? AND kind='deletion'"),
         ("publication", "SELECT object_ref AS character_slug,state FROM committed_source_publications "
          "WHERE campaign_slug=? AND object_kind='character' AND state IN ('prepared','conflict')"),
     )
@@ -3955,8 +4048,8 @@ def character_repairs(campaign_slug: str):
         comparison = {}
         committed_proof_valid = False
         deletion_journal = connection.execute(
-            "SELECT state FROM character_deletion_operations WHERE campaign_slug=? "
-            "AND character_slug=? AND state IN ('prepared','repository_pending','conflict') "
+            "SELECT state FROM character_operation_holds WHERE campaign_slug=? "
+            "AND character_slug=? AND kind='deletion' "
             "ORDER BY updated_at DESC LIMIT 1",
             (campaign_slug, ref),
         ).fetchone()

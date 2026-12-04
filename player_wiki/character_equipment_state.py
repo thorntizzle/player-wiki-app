@@ -288,10 +288,19 @@ def build_equipment_state_update_result(
             "That inventory row stays on Inventory because it does not support equipment state."
         )
 
-    value_payload = dict(values or {})
+    current = inventory_by_ref[item_id]
+    supports_wield = bool(target_support.get("supports_weapon_wield_mode"))
+    equip_supplied = "is_equipped" in values
+    wield_supplied = "weapon_wield_mode" in values
+    if wield_supplied and not supports_wield and str(values["weapon_wield_mode"] or "").strip():
+        raise CharacterEditValidationError("That item does not support a wielding mode.")
+    update_equipped = equip_supplied or (supports_wield and wield_supplied)
     weapon_wield_mode = ""
-    if bool(target_support.get("supports_weapon_wield_mode")):
-        raw_wield_mode = value_payload.get("weapon_wield_mode")
+    is_equipped = bool(values.get("is_equipped", current.get("is_equipped")))
+    if supports_wield and update_equipped:
+        raw_wield_mode = values.get("weapon_wield_mode")
+        if not wield_supplied and is_equipped:
+            raw_wield_mode = current.get("weapon_wield_mode")
         weapon_wield_mode = _normalize_weapon_wield_mode_value(raw_wield_mode)
         if str(raw_wield_mode or "").strip() and not weapon_wield_mode:
             raise CharacterEditValidationError("Choose a valid wielding mode for that weapon.")
@@ -305,13 +314,11 @@ def build_equipment_state_update_result(
             if reserved_source_proof:
                 raise CharacterStateConflictError("Equipment wielding support changed. Refresh and try again.")
             raise CharacterEditValidationError("Choose a valid wielding mode for that weapon.")
-        if not weapon_wield_mode and bool(value_payload.get("is_equipped")) and allowed_modes:
+        if not weapon_wield_mode and values.get("is_equipped") is True and allowed_modes:
             weapon_wield_mode = allowed_modes[0]
         is_equipped = bool(weapon_wield_mode)
-    else:
-        is_equipped = bool(value_payload.get("is_equipped"))
 
-    requested_attunement = bool(value_payload.get("is_attuned"))
+    requested_attunement = bool(values.get("is_attuned", current.get("is_attuned")))
     if requested_attunement and not bool(target_support.get("supports_attunement")):
         if reserved_source_proof:
             raise CharacterStateConflictError("Equipment attunement support changed. Refresh and try again.")
@@ -347,9 +354,11 @@ def build_equipment_state_update_result(
     state = deepcopy(record.state_record.state)
     for item in list(state.get("inventory") or []):
         if build_character_inventory_item_ref(item) == item_id:
-            item["is_equipped"] = is_equipped
-            item["is_attuned"] = is_attuned
-            item["weapon_wield_mode"] = weapon_wield_mode
+            if update_equipped:
+                item["is_equipped"] = is_equipped
+                item["weapon_wield_mode"] = weapon_wield_mode
+            if "is_attuned" in values:
+                item["is_attuned"] = is_attuned
             break
     attunement = dict(state.get("attunement") or {})
     attunement["attuned_item_refs"] = [

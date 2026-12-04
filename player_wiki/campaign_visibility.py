@@ -74,10 +74,6 @@ def most_private_visibility(left: str, right: str) -> str:
     return right_visibility
 
 
-def get_default_visibility(scope: str, system_code: object = "") -> str:
-    return build_default_campaign_visibility_by_scope(system_code).get(scope, VISIBILITY_PRIVATE)
-
-
 def list_visibility_choices(*, include_private: bool) -> list[dict[str, str]]:
     choices = [
         {"value": VISIBILITY_PUBLIC, "label": VISIBILITY_LABELS[VISIBILITY_PUBLIC]},

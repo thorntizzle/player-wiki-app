@@ -1,0 +1,226 @@
+{% if character.xianxia_check_formula %}
+  <section class="read-section" id="xianxia-check-formula">
+    <div class="section-heading">
+      <h2>Check formula</h2>
+    </div>
+    <div class="glance-grid">
+      <div class="glance-card">
+        <span class="meta">Check</span>
+        <strong>{{ character.xianxia_check_formula.formula }}</strong>
+      </div>
+      <div class="glance-card">
+        <span class="meta">Spend bonus</span>
+        <strong>{{ character.xianxia_check_formula.spend_bonus }}</strong>
+        <span class="meta">{{ character.xianxia_check_formula.spend_bonus_detail }}</span>
+      </div>
+    </div>
+    <p class="meta">Check formula = {{ character.xianxia_check_formula.summary }}</p>
+  </section>
+{% endif %}
+
+{% if character.xianxia_difficulty_states %}
+  <section class="read-section" id="xianxia-difficulty-states">
+    <div class="section-heading">
+      <h2>Difficulty states</h2>
+    </div>
+    <div class="glance-grid">
+      {% for state in character.xianxia_difficulty_states.states %}
+        <div class="glance-card">
+          <span class="meta">{{ state.label }}</span>
+          <strong>{{ state.adjustment_label }}</strong>
+          <span class="meta">Final DC adjustment</span>
+        </div>
+      {% endfor %}
+    </div>
+    <p class="meta">Difficulty states = {{ character.xianxia_difficulty_states.summary }}.</p>
+    <p class="meta">{{ character.xianxia_difficulty_states.resolution_note }}</p>
+  </section>
+{% endif %}
+
+{% if character.xianxia_honor_interactions %}
+  <section class="read-section" id="xianxia-honor-interactions">
+    <div class="section-heading">
+      <h2>Honor interactions</h2>
+      {% if character.xianxia_honor_interactions.rule_href %}
+        <a class="button-link subtle" href="{{ character.xianxia_honor_interactions.rule_href }}">{{ character.xianxia_honor_interactions.rule_title }} rule</a>
+      {% endif %}
+    </div>
+    <div class="glance-grid">
+      {% for context in character.xianxia_honor_interactions.contexts %}
+        <div class="glance-card">
+          <span class="meta">{{ context.label }}</span>
+          <strong>{{ context.modifier_label }}</strong>
+          <span class="meta">Interaction modifier</span>
+        </div>
+      {% endfor %}
+    </div>
+    <article class="detail-card">
+      <div class="section-heading">
+        <h3>Honor context</h3>
+        <span class="meta">{{ character.xianxia_honor_interactions.status_label }}</span>
+      </div>
+      {% if character.xianxia_honor_interactions.support_label %}
+        <p class="meta">{{ character.xianxia_honor_interactions.support_label }}</p>
+      {% endif %}
+      {% for line in character.xianxia_honor_interactions.reference_lines %}
+        <p>{{ line }}</p>
+      {% endfor %}
+      <p class="meta">Honor interactions = {{ character.xianxia_honor_interactions.summary }}.</p>
+    </article>
+  </section>
+{% endif %}
+
+{% if character.xianxia_skill_use_guardrails %}
+  <section class="read-section" id="xianxia-skill-use-guardrails">
+    <div class="section-heading">
+      <h2>Skill use guardrails</h2>
+      {% if character.xianxia_skill_use_guardrails.rule_href %}
+        <a class="button-link subtle" href="{{ character.xianxia_skill_use_guardrails.rule_href }}">{{ character.xianxia_skill_use_guardrails.rule_title }} rule</a>
+      {% endif %}
+    </div>
+    <article class="detail-card">
+      {% for line in character.xianxia_skill_use_guardrails.reference_lines %}
+        <p>{{ line }}</p>
+      {% endfor %}
+    </article>
+  </section>
+{% endif %}
+
+{% if character.xianxia_rule_text_references %}
+  <section class="read-section" id="xianxia-rule-text-references">
+    <div class="section-heading">
+      <h2>Rules text references</h2>
+    </div>
+    <div class="detail-grid">
+      {% for reference in character.xianxia_rule_text_references %}
+        <article class="detail-card">
+          <div class="section-heading">
+            <h3>{{ reference.title }}</h3>
+            {% if reference.support_label %}
+              <span class="meta">{{ reference.support_label }}</span>
+            {% endif %}
+          </div>
+          {% if reference.rule_href %}
+            <p><a href="{{ reference.rule_href }}">{{ reference.title }} rule</a></p>
+          {% endif %}
+          {% for line in reference.reference_lines %}
+            <p>{{ line }}</p>
+          {% endfor %}
+        </article>
+      {% endfor %}
+    </div>
+  </section>
+{% endif %}
+
+{% if character.xianxia_actions %}
+  <section class="read-section" id="xianxia-action-count">
+    <div class="section-heading">
+      <h2>Action count</h2>
+    </div>
+    <div class="glance-grid">
+      <div class="glance-card">
+        <span class="meta">Realm</span>
+        <strong>{{ character.xianxia_actions.realm }}</strong>
+      </div>
+      <div class="glance-card">
+        <span class="meta">Actions per turn</span>
+        <strong>{{ character.xianxia_actions.actions_per_turn }}</strong>
+      </div>
+    </div>
+    <p class="meta">Actions per turn = {{ character.xianxia_actions.formula }}</p>
+  </section>
+{% endif %}
+
+{% if character.xianxia_defense %}
+  <section class="read-section" id="xianxia-defense-derivation">
+    <div class="section-heading">
+      <h2>Defense calculation</h2>
+    </div>
+    <div class="glance-grid">
+      <div class="glance-card">
+        <span class="meta">Base</span>
+        <strong>{{ character.xianxia_defense.base }}</strong>
+      </div>
+      <div class="glance-card">
+        <span class="meta">Manual armor bonus</span>
+        <strong>{{ character.xianxia_defense.manual_armor_bonus }}</strong>
+      </div>
+      <div class="glance-card">
+        <span class="meta">Constitution</span>
+        <strong>{{ character.xianxia_defense.constitution }}</strong>
+      </div>
+      <div class="glance-card">
+        <span class="meta">Defense</span>
+        <strong>{{ character.xianxia_defense.value }}</strong>
+      </div>
+    </div>
+    <p class="meta">Defense = {{ character.xianxia_defense.formula }}</p>
+  </section>
+{% endif %}
+
+{% if character.xianxia_effort_damage %}
+  <section class="read-section" id="xianxia-effort-damage">
+    <div class="section-heading">
+      <h2>Effort damage</h2>
+    </div>
+    <div class="glance-grid">
+      {% for effort in character.xianxia_effort_damage.entries %}
+        <div class="glance-card">
+          <span class="meta">{{ effort.label }}</span>
+          <strong>{{ effort.damage }}</strong>
+          <span class="meta">Score {{ effort.score }}</span>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+{% endif %}
+
+{% if character.xianxia_active_state_reminders %}
+  <section class="read-section" id="xianxia-active-state-reminders">
+    <div class="section-heading">
+      <h2>Active Stance and Aura</h2>
+    </div>
+    <div class="detail-grid">
+      {% for reminder in character.xianxia_active_state_reminders %}
+        <article class="detail-card">
+          <div class="section-heading">
+            <h3>{{ reminder.title }}</h3>
+            <span class="meta">{{ reminder.status_label }}</span>
+          </div>
+          {% if reminder.rule_href %}
+            <p><a href="{{ reminder.rule_href }}">{{ reminder.title }} rule</a></p>
+          {% endif %}
+          {% if reminder.support_label %}
+            <p class="meta">{{ reminder.support_label }}</p>
+          {% endif %}
+          {% for line in reminder.reference_lines %}
+            <p>{{ line }}</p>
+          {% endfor %}
+        </article>
+      {% endfor %}
+    </div>
+  </section>
+{% endif %}
+
+{% if character.xianxia_stance_break %}
+  <section class="read-section" id="xianxia-stance-break">
+    <div class="section-heading">
+      <h2>Stance Break</h2>
+      {% if character.xianxia_stance_break.rule_href %}
+        <a class="button-link subtle" href="{{ character.xianxia_stance_break.rule_href }}">{{ character.xianxia_stance_break.rule_title }} rule</a>
+      {% endif %}
+    </div>
+    <article class="detail-card">
+      <div class="section-heading">
+        <h3>Current Stance</h3>
+        <span class="meta">{{ character.xianxia_stance_break.status_label }}</span>
+      </div>
+      {% for line in character.xianxia_stance_break.reference_lines %}
+        <p>{{ line }}</p>
+      {% endfor %}
+      {% for line in character.xianxia_stance_break.recovery_lines %}
+        <p class="meta">{{ line }}</p>
+      {% endfor %}
+    </article>
+  </section>
+{% endif %}

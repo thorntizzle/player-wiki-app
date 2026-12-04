@@ -11,6 +11,7 @@ import stat
 from threading import Lock
 from typing import Any, Callable
 
+from .raster_media import validated_raster_media_type
 from .auth_store import AuthStore, isoformat, utcnow
 from .campaign_content_service import (
     CampaignContentError,
@@ -20,7 +21,13 @@ from .campaign_content_service import (
 )
 from .db import get_db
 from .incident_diagnostics import diagnose_operation, emit_incident
-from .file_publication import atomic_move_file, atomic_write_bytes, atomic_write_bytes_no_replace, durable_unlink_file
+from .file_publication import (
+    atomic_move_file,
+    atomic_write_bytes,
+    atomic_write_bytes_no_replace,
+    classify_publication_digest,
+    durable_unlink_file,
+)
 from .input_limits import MAX_CONTENT_LENGTH, MAX_INGRESS_FILE_BYTES
 from .managed_wiki_images import (
     is_canonical_managed_wiki_image_ref,
@@ -165,8 +172,6 @@ class PlayerWikiReconciler:
         self.hooks = hooks or ReconciliationHooks()
         self._locks_guard = Lock()
         self._page_locks: dict[tuple[str, str], Lock] = {}
-        self._conflict_retry_guard = Lock()
-        self._conflict_retry_available = True
 
     @diagnose_operation("wiki_publication")
     def mutate(
@@ -317,22 +322,9 @@ class PlayerWikiReconciler:
             return existing_record
 
     def recover_pending(self, *, limit: int = 8) -> dict[str, int]:
-        from .committed_publication import active, replay_mirrors
+        from .committed_publication import active
         if active():
-            with self._conflict_retry_guard:
-                if not self._conflict_retry_available:
-                    return replay_mirrors(self.repository_store.campaigns_dir, limit=limit)
-                current_conflict = get_db().execute(
-                    "SELECT 1 FROM committed_source_outbox WHERE state='conflict' "
-                    "AND object_kind='page' LIMIT 1"
-                ).fetchone()
-                if current_conflict is None:
-                    self._conflict_retry_available = False
-                    return replay_mirrors(self.repository_store.campaigns_dir, limit=limit)
-                outcome = replay_mirrors(self.repository_store.campaigns_dir, limit=limit, retry_conflicts=True)
-                if outcome.pop("_conflict_retry_selected"):
-                    self._conflict_retry_available = False
-                return outcome
+            return {"recovered": 0, "aborted": 0, "conflict": 0, "pending": 0}
         rows = get_db().execute(
             """
             SELECT operation_id, campaign_slug, page_ref, state
@@ -761,6 +753,8 @@ class PlayerWikiReconciler:
                 )
             if prepared_image.file_path.resolve() != expected_image_path:
                 raise CampaignContentError("Prepared wiki image path is invalid.")
+            if validated_raster_media_type(Path(prepared_image.asset_ref).suffix, prepared_image.data_blob) is None:
+                raise CampaignContentError("Prepared wiki image bytes are invalid.")
             desired_image_digest = _digest_bytes(prepared_image.data_blob)
             previous_image_digest = _digest_file(prepared_image.file_path)
             if desired_image_digest != previous_image_digest:
@@ -1951,13 +1945,7 @@ class PlayerWikiReconciler:
             raise RuntimeError("Player wiki reconciliation conflict transition was not durable.")
         return operation
 
-    @staticmethod
-    def _classify_digest(actual: str, *, previous: str, desired: str) -> str:
-        if actual == desired:
-            return "desired"
-        if actual == previous:
-            return "previous"
-        return "conflict"
+    _classify_digest = staticmethod(classify_publication_digest)
 
     def _event(self, event: str, operation_id: str) -> None:
         if self.hooks.on_event is not None:

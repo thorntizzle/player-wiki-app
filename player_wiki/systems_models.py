@@ -66,6 +66,17 @@ class SystemsEntryRecord:
     updated_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class RulesReferenceEntry:
+    id: int
+    source_id: str
+    entry_type: str
+    slug: str
+    title: str
+    source_page: str
+    metadata: dict[str, Any]
+
+
 @dataclass(slots=True)
 class SystemsSharedEntryEditEventRecord:
     id: int

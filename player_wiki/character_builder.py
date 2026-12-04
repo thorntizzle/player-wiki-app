@@ -1,99 +1,322 @@
 from __future__ import annotations
 
-from .character_catalog_operations import (
-    native_catalog,catalog_snapshot, catalog_index, catalog_aux,
-    catalog_rows, catalog_field, catalog_record, catalog_is_record)
-
-from .character_ability_inputs import advance_inputs, advancement_scores, resolve_inputs, seed_base_inputs, write_inputs
-from .character_language_choices import language_options_for_block
-from .character_source_reads import source_active, phase_of, builder_source_reader
-
+import json
 from copy import deepcopy
 from dataclasses import dataclass
-import json
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
-from .auth_store import isoformat, utcnow
-from .campaign_item_mechanics import (
-    campaign_item_character_metadata,
-    is_campaign_item_mechanics_metadata,
+from . import character_builder_derivation as _character_builder_derivation
+from ._native_read_policy import (
+    _capture_class_recipe,
+    _class_recipe_matches,
 )
-from .character_artificer_infusions import (
-    ENHANCED_DEFENSE_INFUSION_KEY,
-    active_infusion_armor_class_bonus,
-    item_has_active_infusion,
+from .auth_store import (
+    isoformat,
+    utcnow,
+)
+from .character_ability_inputs import (
+    advance_inputs,
+    advancement_scores,
+    resolve_inputs,
+    seed_base_inputs,
+    write_inputs,
 )
 from .character_adjustments import (
-    apply_manual_stat_adjustments,
     apply_recoverable_ability_score_penalties,
-    apply_recoverable_stat_penalties,
-    apply_stat_adjustments,
+    effective_recoverable_max_hp,
     normalize_recoverable_penalties,
-    restore_recoverable_ability_score_penalties,
-    strip_recoverable_stat_penalties,
-    strip_manual_stat_adjustments,
 )
-from .character_campaign_options import (
-    collect_campaign_option_proficiency_grants,
-    collect_campaign_option_spell_grants,
-    collect_campaign_option_stat_adjustments,
-    normalize_campaign_mechanic_effects,
+from .character_builder_catalogs import (
+    _attach_campaign_item_page_support,
+    _build_campaign_page_entry,
+    _build_item_catalog,
+    _build_scoped_spell_catalog,
+    _build_spell_catalog,
+    _build_targeted_item_support_catalog,
+    _class_progression_for_builder,
+    _list_campaign_enabled_entries,
+    _list_subclass_options,
+    _load_phb_level_one_spell_lists,
+    _subclass_progression_for_builder,
 )
-from .character_models import CharacterDefinition, CharacterImportMetadata
-from .character_spell_effects import reconcile_formula_row
-from .character_spell_grants import (
-    ACQUISITION_FIELD, TRUSTED_ACQUISITION_KEY, AcquisitionContext, GrantContractError,
-    build_occurrences, canonical_digest, has_native_grants, publication_identity,
+from .character_builder_choices import (
+    _coerce_ability_scores,
+    _feat_field_name,
+    _resolve_builder_choices,
+    CharacterBuildError,
 )
-from .character_profile import (
-    ensure_profile_class_rows,
-    profile_class_level_text,
-    profile_class_rows,
-    profile_primary_class_name,
-    profile_primary_class_ref,
-    profile_primary_subclass_name,
-    profile_primary_subclass_ref,
-    sync_profile_class_summary,
+from .character_builder_constants import (
+    ABILITY_KEYS,
+    ABILITY_LABELS,
+    ABILITY_SCORE_IMPROVEMENT_NAMES,
+    ATTACK_MODE_WEAPON_OFF_HAND,
+    ATTACK_MODE_WEAPON_TWO_HANDED,
+    CAMPAIGN_ITEMS_SECTION,
+    CAMPAIGN_MECHANICS_SECTION,
+    CAMPAIGN_PAGE_OPTION_PREFIX,
+    CHARACTER_BUILDER_VERSION,
+    COMMON_TOOL_PROFICIENCY_OPTIONS,
+    DAMAGE_TYPE_LABELS,
+    DEFAULT_ABILITY_SCORE,
+    DEFAULT_EXPERIENCE_MODEL,
+    FEATURE_EXPERTISE_TOOL_VALUE_PREFIX,
+    IMPORTED_CHARACTER_SOURCE_TYPES,
+    LEVEL_ONE_BUILDER_STATIC_KEYS,
+    LEVEL_ONE_LIVE_REGION_IDS,
+    LEVEL_ONE_PREVIEW_REGION_IDS,
+    LINKED_CAMPAIGN_PAGE_ALLOWED_KINDS_BY_FIELD_KIND,
+    NATIVE_LEVEL_UP_READY,
+    NATIVE_LEVEL_UP_REPAIRABLE,
+    NATIVE_PROGRESSION_FEATURE_SOURCE_KIND,
+    PROFILE_ENTRY_MATCH_PAGE_REF,
+    PROFILE_ENTRY_MATCH_SYSTEMS_SLUG,
+    REDUNDANT_SPECIES_TRAIT_NAMES,
+    SKILL_ABILITY_KEYS,
+    SKILL_LABELS,
+    SYSTEMS_OPTION_PREFIX,
+    THIEVES_TOOLS_PROFICIENCY,
+    UNRESTRICTED_LANGUAGE_OPTIONS,
+    WEAPON_PROPERTY_LABELS,
+    WEAPON_WIELD_MODE_OFF_HAND,
+    WEAPON_WIELD_MODE_TWO_HANDED,
 )
-from .character_spell_slots import spell_slot_lanes_from_spellcasting
-from .character_source_matrix import PHB_SOURCE_ID
-from .repository import normalize_lookup, slugify
-from .systems_models import SystemsEntryRecord
-from .system_policy import is_dnd_5e_system
-from .character_builder_constants import *  # noqa: F403
-from .character_builder_selected_choices import (
-    _build_selected_campaign_item_specs,
-    _collect_selected_campaign_feature_entries,
-    _resolve_choice_label,
-    _resolve_choice_option,
-    _selected_campaign_choice_options,
-    _selected_campaign_option_payloads,
+from .character_builder_derivation import (
+    _ability_scores_from_definition,
+    _apply_feat_ability_score_bonuses,
+    _apply_feat_expertise_to_skill_proficiency_levels,
+    _apply_feature_expertise_to_skill_proficiency_levels,
+    _apply_item_effect_ability_score_minimums,
+    _apply_item_effect_resource_template_bonuses,
+    _build_level_one_stats,
+    _build_leveled_stats,
+    _build_skills_payload,
+    _build_skills_payload_from_levels,
+    _campaign_option_feat_selected_choices_from_features,
+    _campaign_option_feat_selections_from_features,
+    _class_save_proficiencies,
+    _clean_embedded_text,
+    _definition_size_label,
+    _derive_carrying_capacity_stats,
+    _derive_definition_core_sheet_payloads,
+    _extract_feat_saving_throw_proficiencies,
+    _extract_feat_skill_proficiencies,
+    _extract_size_label,
+    _extract_speed_label,
+    _feat_group_key,
+    _feat_hit_point_bonus,
+    _feat_selected_values,
+    _feature_choice_display_title,
+    _feature_expertise_selected_tool_name,
+    _feature_group_key,
+    _feature_selected_values,
+    _max_skill_proficiency_level,
+    _prepared_spell_count_for_level,
+    _skill_label,
+    _skill_proficiency_levels_from_rows,
+    _skill_targets_for_effect_key,
+    _spell_list_class_name_for_class,
+    _spell_progression_value,
+    _spell_slot_lanes_for_rows,
+    _spell_slot_progression_for_class_level,
+    _spellcasting_ability_name_for_class,
+    _strip_definition_campaign_feat_effects,
+    _structured_ability_score_minimums,
+    _supported_feature_expertise_blocks,
+    DND_DERIVATION_COMPONENTS,
+    FULL_DND_DERIVATION_COMPONENTS,
 )
-from .character_builder_preview import *  # noqa: F403
-from .character_builder_foundation import *  # noqa: F403
-from .character_builder_spells import *  # noqa: F403
-from .character_builder_equipment import *  # noqa: F403
+from .character_builder_equipment import (
+    _ability_modifier,
+    _attack_mode_components,
+    _build_level_one_attacks,
+    _dedupe_preserve_order,
+    _extract_campaign_page_ref,
+    _extract_character_effect_keys,
+    _format_currency_seed,
+    _humanize_words,
+    _infer_attack_mode_key_from_payload,
+    _load_phb_armor_profiles,
+    _load_phb_weapon_profiles,
+    _normalize_equipment_payloads,
+    _normalize_explicit_link_identity,
+    _normalize_page_ref_payload,
+    _systems_ref_from_entry,
+    describe_equipment_state_support,
+    explicit_weapon_wield_mode,
+    resolve_item_equipped_state,
+    resolve_weapon_wield_mode,
+    weapon_wield_mode_label,
+)
 from .character_builder_equipment_catalog import (
     _build_equipment_groups,
     _build_level_one_equipment_catalog as _build_level_one_equipment_catalog_from_specs,
     _collect_currency_seed_from_equipment,
-    _currency_seed_from_cp,
     _describe_equipment_spec,
     _format_weight_value,
 )
-from . import character_builder_derivation as _character_builder_derivation
-from .character_builder_derivation import *  # noqa: F403
-from .character_builder_catalogs import *  # noqa: F403
+from .character_builder_features import (
+    _build_feature_payload,
+    _build_feature_payloads,
+    _continuation_pool_ids,
+    _derive_continuation_tracker_templates,
+    _entry_campaign_option,
+    _entry_page_ref,
+    _extract_existing_feature_choice_map,
+    _merge_feature_payloads,
+    _merge_resource_templates,
+    _merge_selected_choice_maps,
+    _proficiency_bonus_for_level,
+    _profile_class_row_level_map,
+    _summarize_preview_resource,
+)
+from .character_builder_foundation import (
+    _bundled_multiclass_slot_progression,
+    _choice_option,
+    _effective_spellcasting_profile_for_row,
+    _entry_option,
+    _entry_option_label,
+    _entry_option_slug,
+    _entry_option_source_id,
+    _entry_option_title,
+    _entry_selection_value,
+    _normalize_caster_progression,
+    _normalize_selected_choice_value,
+    _resolve_native_character_level,
+    _resolve_profile_entry,
+    _resolve_profile_entry_match,
+    _resolve_selected_entry,
+    _sanitize_entry_selection_value,
+    _spellcasting_mode_for_class,
+    _spellcasting_mode_from_progression,
+    _supports_native_class_entry,
+    _supports_native_subclass_entry,
+    _systems_ref_source_id,
+)
+from .character_builder_preview import (
+    _annotate_builder_choice_sections,
+    _level_one_field_live_preview_metadata,
+)
+from .character_builder_progression_state import (
+    _character_source_type,
+    _class_row_level_text,
+    _native_character_subclass_name,
+    _seed_source_hp_baseline_from_definition,
+    _sync_profile_with_class_rows,
+    _with_native_progression_event,
+)
+from .character_builder_selected_choices import (
+    _build_selected_campaign_item_specs,
+    _collect_selected_campaign_feature_entries,
+    _resolve_choice_label,
+    _selected_campaign_option_payloads,
+)
+from .character_builder_spell_preparation import (
+    _apply_automatic_prepared_spell_flags,
+    _apply_prepared_automatic_prepared_spell_flags,
+    _automatic_prepared_feature_entries,
+    _collect_progression_feature_entries,
+    _dedupe_spell_feature_entries,
+    _prepare_automatic_prepared_spell_lookup_keys,
+    _spell_feature_entries_from_progressions,
+)
+from .character_builder_spells import (
+    _add_bonus_known_spell_to_payloads,
+    _add_spell_to_payloads,
+    _apply_campaign_feature_spell_manager_payloads,
+    _automatic_campaign_feature_spell_manager_grants,
+    _automatic_innate_spell_values,
+    _automatic_known_spell_values,
+    _automatic_prepared_spell_values,
+    _automatic_spell_support_grants,
+    _build_additional_spell_filter_options,
+    _build_campaign_feature_spell_manager_fields,
+    _build_feat_spell_source_field,
+    _build_level_one_spell_payloads,
+    _build_level_up_spell_choice_fields,
+    _build_level_up_spell_payloads,
+    _build_spell_choice_fields,
+    _build_spell_support_choice_fields,
+    _build_spell_support_replacement_fields,
+    _extract_additional_known_choice_specs,
+    _extract_feat_innate_choice_specs,
+    _extract_feat_prepared_choice_specs,
+    _level_up_slot_progression_for_class,
+    _merge_name_candidates,
+    _merge_spell_mark,
+    _normalized_entry_body_text,
+    _resolve_spell_entry,
+    _resolve_spell_payload_entry,
+    _spell_access_badge_label,
+    _spell_entry_level,
+    _spell_entry_matches_class_list,
+    _spell_lookup_key,
+    _spell_options_are_cantrips,
+    _spell_payload_identity_key,
+    _spell_payload_is_always_prepared,
+    _spell_payload_key,
+    _spell_payload_management_row_id,
+    _spell_payload_map_key,
+    _spell_payload_support_kwargs,
+    _spell_selection_values_by_mark,
+    _summarize_level_up_spell_choices,
+    _supported_feat_spell_manager_payload,
+    _values_from_selected_choices,
+)
 from .character_builder_static_bundle import (
+    _build_builder_profile_options,
     _build_campaign_feature_choice_fields,
     _build_campaign_item_choice_fields,
-    _build_campaign_page_choice_options,
     _build_common_builder_static_bundle,
     _campaign_page_option_allowed_for_linked_field,
+    _list_builder_profile_entries,
 )
-from .character_builder_progression import *  # noqa: F403
-from .character_builder_features import *  # noqa: F403
+from .character_campaign_options import collect_campaign_option_proficiency_grants
+from .character_catalog_operations import (
+    catalog_aux,
+    catalog_field,
+    catalog_is_record,
+    catalog_record,
+    catalog_rows,
+    catalog_snapshot,
+    native_catalog,
+)
+from .character_language_choices import language_options_for_block
+from .character_models import (
+    CharacterDefinition,
+    CharacterImportMetadata,
+)
+from .character_profile import (
+    ensure_profile_class_rows,
+    profile_class_rows,
+    profile_primary_class_name,
+    profile_primary_class_ref,
+    profile_primary_subclass_ref,
+    sync_profile_class_summary,
+)
+from .character_source_matrix import PHB_SOURCE_ID
+from .character_source_reads import (
+    builder_source_reader,
+    phase_of,
+    source_active,
+)
+from .character_spell_effects import reconcile_formula_row
+from .character_spell_grants import (
+    ACQUISITION_FIELD,
+    AcquisitionContext,
+    build_occurrences,
+    canonical_digest,
+    GrantContractError,
+    has_native_grants,
+    publication_identity,
+    TRUSTED_ACQUISITION_KEY,
+)
+from .repository import (
+    normalize_lookup,
+    slugify,
+)
+from .system_policy import is_dnd_5e_system
+from .systems_models import SystemsEntryRecord
 
 
 def _derive_definition_core_sheet_payloads(
@@ -113,6 +336,7 @@ def _derive_definition_core_sheet_payloads(
     transient_effects: dict[str, Any] | None = None,
     source_authority: Any | None = None,
     source_read_phase=None, feature_composition=None,
+    authoring_equipment_catalog=None,
 ) -> dict[str, Any]:
     return _character_builder_derivation._derive_definition_core_sheet_payloads(
         definition,
@@ -127,7 +351,9 @@ def _derive_definition_core_sheet_payloads(
         resolved_background=resolved_background,
         resolved_entries=resolved_entries,
         automatic_prepared_spell_flags_func=(
-            automatic_prepared_spell_flags_func
+            _apply_automatic_prepared_spell_flags
+            if automatic_prepared_spell_flags_func is None
+            else automatic_prepared_spell_flags_func
         ),
         transient_effects=transient_effects,
         source_authority=source_authority,
@@ -135,7 +361,8 @@ def _derive_definition_core_sheet_payloads(
         feature_composition=feature_composition,
         resolve_definition_sheet_entries_func=_resolve_definition_sheet_entries,
         effective_item_catalog_for_definition_func=(
-            _selected_read_item_catalog if native_catalog(item_catalog) is not None
+            authoring_equipment_catalog if authoring_equipment_catalog is not None
+            else _selected_read_item_catalog if native_catalog(item_catalog) is not None
             else _effective_item_catalog_for_definition),
         effective_spell_catalog_for_definition_func=(
             _selected_read_spell_catalog if native_catalog(spell_catalog) is not None
@@ -320,7 +547,7 @@ def build_level_one_character_definition(
     selected_species = builder_context.get("selected_species")
     selected_background = builder_context.get("selected_background")
     selected_subclass = builder_context.get("selected_subclass")
-    from .committed_publication import active
+    systems_service = builder_context.get("systems_service")
     activated = source_active(systems_service)
     acquisition_context = builder_context.get(TRUSTED_ACQUISITION_KEY)
     if not activated:
@@ -376,16 +603,11 @@ def build_level_one_character_definition(
         target_level=1,
         instance_prefix="level1_feature",
     )
-    ability_scores = _apply_feat_ability_score_bonuses(
-        _parse_ability_scores(values),
-        feat_selections=feat_selections,
-        selected_choices={},
-        strict=False,
-    )
+    raw_ability_scores = _parse_ability_scores(values)
     proficiency_bonus = 2
     fixed_proficiencies, selected_choices = _resolve_builder_choices(choice_sections, values)
     ability_scores = _apply_feat_ability_score_bonuses(
-        _parse_ability_scores(values),
+        raw_ability_scores,
         feat_selections=feat_selections,
         selected_choices=selected_choices,
         strict=True,
@@ -499,7 +721,6 @@ def build_level_one_character_definition(
         profile["background_choices"] = background_choice
     # Creation has one class row. Preserve that owner just as progression does;
     # a tracker cannot prove its reset/level formula from a display label.
-    class_row_id = ensure_profile_class_rows(profile)[0]["row_id"]
     class_tracker_ids = set()
     for feature in features:
         if feature.get("category") in {"class_feature", "feat"}:
@@ -534,7 +755,6 @@ def build_level_one_character_definition(
                 publication_identity(spell["systems_ref"]),
             ])
 
-    raw_ability_scores = _parse_ability_scores(values)
     selected_feat_features, _ = _build_feature_payloads(
         [_build_feat_feature_entry(selection=selection, values=values) for selection in feat_selections],
         ability_scores=ability_scores,
@@ -603,7 +823,7 @@ def build_level_one_character_definition(
         definition.source["native_feature_proficiency_choices"] = grant_frame
     if activated:
         grant_model, acquisition_frame = build_occurrences(
-            definition, builder_context.get("systems_service"),
+            definition, systems_service,
             acquisition_context=acquisition_context,
         )
         definition.spellcasting["native_spell_grants"] = grant_model
@@ -615,14 +835,14 @@ def build_level_one_character_definition(
                 contributor["payload"]["class_row_id"] = class_row_id
         definition = omit_redundant_native_spell_outputs(
             definition, prior_definition=None, contributors=spell_output_contributors,
-            systems_service=builder_context.get("systems_service"),
+            systems_service=systems_service,
         )
     definition = normalize_definition_to_native_model(
         definition,
         mode="native_create",
         item_catalog=item_catalog,
         spell_catalog=spell_catalog,
-        systems_service=builder_context.get("systems_service"),
+        systems_service=systems_service,
         campaign_page_records=builder_context.get("campaign_page_records"),
         resolved_class=selected_class,
         resolved_subclass=selected_subclass,
@@ -639,18 +859,6 @@ def build_level_one_character_definition(
         warnings=list(limitations),
     )
     return definition, import_metadata
-
-
-def _list_phb_entries(
-    systems_service: Any,
-    campaign_slug: str,
-    entry_type: str,
-) -> list[SystemsEntryRecord]:
-    return [
-        entry
-        for entry in _list_campaign_enabled_entries(systems_service, campaign_slug, entry_type)
-        if str(entry.source_id or "").strip().upper() == PHB_SOURCE_ID
-    ]
 
 
 def _resolve_definition_sheet_entries(
@@ -1397,59 +1605,77 @@ def _effective_spell_catalog_for_definition(
 
 
 
+def _native_level_up_prior_skill_levels(
+    definition: CharacterDefinition,
+    current_level: int,
+    *,
+    source_authority: Any | None,
+    activated: bool,
+) -> dict[str, str]:
+    return _skill_proficiency_levels_from_rows(
+        [row for row in list(definition.skills or [])
+         if source_authority is None or source_authority.field_status(
+             f"skills.{str(row.get('name') or '').strip().casefold()}").is_effective],
+        ability_scores=_ability_scores_from_definition(definition),
+        proficiency_bonus=int((definition.stats or {}).get("proficiency_bonus")
+                              or _proficiency_bonus_for_level(current_level)),
+        prefer_explicit=(activated or _character_source_type(definition) == "native_character_builder"),
+    )
+
+
+def _native_level_up_skill_and_weapon_proficiencies(
+    definition: CharacterDefinition,
+    skill_levels: dict[str, str],
+    *,
+    selected_class: SystemsEntryRecord,
+    adding_class: bool,
+    feat_selections: list[dict[str, Any]],
+    feature_selections: list[dict[str, Any]],
+    selected_choices: dict[str, list[str]],
+    campaign_proficiencies: dict[str, list[str]],
+    feature_proficiencies: dict[str, list[str]],
+    strict: bool,
+) -> tuple[dict[str, str], list[str]]:
+    for skill_name in (
+        _extract_feat_skill_proficiencies(feat_selections, selected_choices)
+        + (_extract_multiclass_gained_skill_proficiencies(selected_choices) if adding_class else [])
+        + list(campaign_proficiencies.get("skills") or [])
+        + feature_proficiencies["skills"]
+    ):
+        normalized = normalize_lookup(skill_name)
+        if normalized in SKILL_LABELS:
+            skill_levels[normalized] = _max_skill_proficiency_level(skill_levels.get(normalized), "proficient")
+    skill_levels = _apply_feat_expertise_to_skill_proficiency_levels(
+        skill_levels, feat_selections=feat_selections, selected_choices=selected_choices, strict=strict,
+    )
+    skill_levels = _apply_feature_expertise_to_skill_proficiency_levels(
+        skill_levels, feature_selections=feature_selections, selected_choices=selected_choices, strict=strict,
+    )
+    weapons = _dedupe_preserve_order(
+        list((definition.proficiencies or {}).get("weapons") or [])
+        + (_extract_multiclass_gained_weapon_proficiencies(selected_class) if adding_class else [])
+        + _extract_feat_weapon_proficiencies(feat_selections, selected_choices)
+        + list(campaign_proficiencies.get("weapons") or [])
+        + feature_proficiencies["weapons"]
+    )
+    return skill_levels, weapons
+
+
+def _parse_level_up_hit_point_gain(values: dict[str, str]) -> int:
+    raw_value = str(values.get("hp_gain") or "").strip()
+    if not raw_value:
+        raise CharacterBuildError("Hit point gain is required to level up this character.")
+    try:
+        hp_gain = int(raw_value)
+    except ValueError as exc:
+        raise CharacterBuildError("Hit point gain must be a whole number.") from exc
+    if hp_gain < 1:
+        raise CharacterBuildError("Hit point gain must be at least 1.")
+    return hp_gain
+
+
 def _native_character_class_name(definition: CharacterDefinition) -> str:
     return profile_primary_class_name(definition.profile)
-
-
-def _native_level_up_support_error(
-    definition: CharacterDefinition,
-    *,
-    systems_service: Any | None = None,
-    campaign_slug: str = "",
-    campaign_page_records: list[Any] | None = None,
-) -> str:
-    if systems_service is not None and str(campaign_slug or "").strip():
-        readiness = native_level_up_readiness(
-            systems_service,
-            campaign_slug,
-            definition,
-            campaign_page_records=campaign_page_records,
-        )
-        return str(readiness.get("message") or "").strip()
-
-    source_type = _character_source_type(definition)
-    if source_type != "native_character_builder":
-        return "Level-up currently supports native in-app characters only."
-    classes = profile_class_rows(definition.profile)
-    if not classes:
-        return "This native character is missing the class link needed for level-up."
-    class_payload = dict(classes[0] or {})
-    class_ref = profile_primary_class_ref(definition.profile) or dict(class_payload.get("systems_ref") or {})
-    if not str(class_ref.get("title") or class_payload.get("class_name") or "").strip():
-        return "This native character is missing the class link needed for level-up."
-    current_level = _resolve_native_character_level(definition)
-    if current_level < 1:
-        return "This native character is missing a valid current level."
-    if current_level >= 20:
-        return "This native character is already at level 20."
-    return ""
-
-
-def _normalize_level_up_values(
-    definition: CharacterDefinition,
-    values: dict[str, str],
-) -> dict[str, str]:
-    normalized = {key: str(value) for key, value in dict(values or {}).items()}
-    normalized.setdefault("hp_gain", "")
-    normalized.setdefault("advancement_record_type", "new")
-    normalized.setdefault("advancement_mode", "advance_existing")
-    normalized.setdefault("target_class_row_id", "")
-    normalized.setdefault("new_class_slug", "")
-    normalized.setdefault("new_subclass_slug", "")
-    existing_subclass_slug = _systems_ref_slug(profile_primary_subclass_ref(definition.profile))
-    if existing_subclass_slug and not str(normalized.get("subclass_slug") or "").strip():
-        normalized["subclass_slug"] = existing_subclass_slug
-    return normalized
 
 
 def _sanitize_choice_section_values(
@@ -3035,14 +3261,6 @@ def _level_up_feat_acquisition(
     return {"grant_rule_id": rule.entry_key, "choice_slot_id": "feat"}
 
 
-def _feat_field_name(instance_key: str, category: str, index: int) -> str:
-    return f"feat_{instance_key}_{category}_{index}"
-
-
-
-
-
-
 def _feature_field_name(instance_key: str, category: str, index: int) -> str:
     return f"feature_{instance_key}_{category}_{index}"
 
@@ -3129,103 +3347,6 @@ def _build_level_one_equipment_catalog(
 
 
 
-def _extract_feat_effect_keys(features: list[dict[str, Any]] | None) -> list[str]:
-    results: list[str] = []
-    for feature in list(features or []):
-        category = normalize_lookup(str(feature.get("category") or "").strip())
-        systems_ref = dict(feature.get("systems_ref") or {})
-        entry_type = normalize_lookup(str(systems_ref.get("entry_type") or "").strip())
-        if category != normalize_lookup("feat") and entry_type != normalize_lookup("feat"):
-            continue
-        results.extend(_effect_keys_for_feature(feature))
-    return _dedupe_preserve_order(results)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _build_equipment_choice_fields(equipment_groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
     fields: list[dict[str, Any]] = []
     for group in equipment_groups:
@@ -3284,247 +3405,6 @@ def _campaign_option_payloads_from_feature_entries(
         if campaign_option:
             payloads.append(dict(campaign_option))
     return payloads
-
-
-def _spell_feature_entry_identity(feature_entry: dict[str, Any]) -> tuple[str, str]:
-    entry = feature_entry.get("entry") or feature_entry.get("systems_entry")
-    choice_slot = str(feature_entry.get("instance_key") or "").strip()
-    if isinstance(entry, SystemsEntryRecord):
-        return ("systems", json.dumps(
-            [entry.library_slug, entry.entry_type, entry.source_id, entry.entry_key, choice_slot],
-            ensure_ascii=False, separators=(",", ":"),
-        ))
-    campaign_option = dict(feature_entry.get("campaign_option") or {})
-    if campaign_option:
-        return (
-            "campaign",
-            str(
-                campaign_option.get("page_ref")
-                or campaign_option.get("id")
-                or feature_entry.get("page_ref")
-                or feature_entry.get("label")
-                or feature_entry.get("name")
-                or ""
-            ).strip(),
-        )
-    return (
-        "label",
-        str(feature_entry.get("page_ref") or feature_entry.get("label") or feature_entry.get("name") or "").strip(),
-    )
-
-
-def _dedupe_spell_feature_entries(feature_entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    deduped: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    for feature_entry in list(feature_entries or []):
-        payload = dict(feature_entry or {})
-        marker = _spell_feature_entry_identity(payload)
-        if not marker[1] or marker in seen:
-            continue
-        seen.add(marker)
-        deduped.append(payload)
-    return deduped
-
-
-def _spell_feature_entries_from_progressions(
-    *,
-    class_progression: list[dict[str, Any]],
-    subclass_progression: list[dict[str, Any]],
-    target_level: int,
-    selected_choices: dict[str, list[str]] | None = None,
-    optionalfeature_catalog: dict[str, SystemsEntryRecord] | None = None,
-) -> list[dict[str, Any]]:
-    feature_entries: list[dict[str, Any]] = []
-
-    def append_entry(entry: SystemsEntryRecord | None) -> None:
-        if not isinstance(entry, SystemsEntryRecord):
-            return
-        if normalize_lookup(entry.entry_type) not in {
-            normalize_lookup("classfeature"),
-            normalize_lookup("subclassfeature"),
-            normalize_lookup("optionalfeature"),
-        }:
-            return
-        feature_entries.append({"entry": entry})
-
-    for progression in (class_progression, subclass_progression):
-        for group in list(progression or []):
-            if int(group.get("level") or 0) > target_level:
-                continue
-            for feature_row in list(group.get("feature_rows") or []):
-                append_entry(feature_row.get("entry"))
-    if selected_choices:
-        for feature_entry in _collect_progression_feature_entries(
-            progression=class_progression,
-            target_level=target_level,
-            selected_choices=selected_choices,
-            group_key="levelup_class_options",
-            optionalfeature_catalog=optionalfeature_catalog,
-        ):
-            append_entry(feature_entry.get("entry"))
-        for feature_entry in _collect_progression_feature_entries(
-            progression=subclass_progression,
-            target_level=target_level,
-            selected_choices=selected_choices,
-            group_key="levelup_subclass_options",
-            optionalfeature_catalog=optionalfeature_catalog,
-        ):
-            append_entry(feature_entry.get("entry"))
-        for feature_entry in _collect_progression_feature_entries(
-            progression=class_progression,
-            target_level=target_level,
-            selected_choices=selected_choices,
-            group_key="class_option",
-            optionalfeature_catalog=optionalfeature_catalog,
-        ):
-            append_entry(feature_entry.get("entry"))
-        for feature_entry in _collect_progression_feature_entries(
-            progression=subclass_progression,
-            target_level=target_level,
-            selected_choices=selected_choices,
-            group_key="subclass_option",
-            optionalfeature_catalog=optionalfeature_catalog,
-        ):
-            append_entry(feature_entry.get("entry"))
-    return _dedupe_spell_feature_entries(feature_entries)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-def _build_spell_options_for_class_level(
-    class_name: str,
-    level_key: str,
-    spell_catalog: dict[str, Any],
-    *,
-    selected_class: SystemsEntryRecord | None = None,
-    selected_subclass: SystemsEntryRecord | None = None,
-    row_level: int = 0,
-    feature_entries: list[dict[str, Any]] | None = None,
-) -> list[dict[str, str]]:
-    try:
-        spell_level = int(str(level_key or "0").strip())
-    except ValueError:
-        spell_level = 0
-    effective_row_level = max(int(row_level or 0), spell_level if spell_level > 0 else 0)
-    spell_list_class_name = _spell_list_class_name_for_class(
-        class_name,
-        selected_class=selected_class,
-        selected_subclass=selected_subclass,
-        row_level=effective_row_level,
-    )
-    field = lambda entry, name: catalog_field(spell_catalog, entry, name)
-    titles: list[str] = []
-    if selected_class is not None:
-        titles.extend(
-            field(entry, "title")
-            for entry in catalog_rows(spell_catalog)
-            if int((field(entry, "metadata") or {}).get("level") if (field(entry, "metadata") or {}).get("level") is not None else -1) == spell_level
-            and _spell_entry_matches_class_list(
-                entry,
-                selected_class,
-                class_list_name=spell_list_class_name,
-                _field=field,
-            )
-        )
-    if not titles:
-        titles.extend(
-            dict(dict(catalog_aux(spell_catalog, "phb_level_one_lists") or {}).get(spell_list_class_name or class_name) or {}).get(
-                str(level_key)
-            )
-            or []
-        )
-    titles.extend(
-        _expanded_spell_titles_for_level(
-            selected_class=selected_class,
-            selected_subclass=selected_subclass,
-            spell_catalog=spell_catalog,
-            spell_level=spell_level,
-            feature_entries=feature_entries,
-        )
-    )
-    return _build_spell_options_from_titles(titles, spell_catalog)
-
-
-def _spell_entry_matches_class_list(
-    spell_entry: SystemsEntryRecord,
-    selected_class: SystemsEntryRecord,
-    *,
-    class_list_name: str = "",
-    _field=getattr,
-) -> bool:
-    class_lists = dict((_field(spell_entry, "metadata") or {}).get("class_lists") or {})
-    selected_source_id = str(selected_class.source_id or "").strip().upper()
-    selected_title = normalize_lookup(class_list_name or selected_class.title)
-    if selected_source_id:
-        source_titles = [
-            normalize_lookup(title)
-            for title in list(class_lists.get(selected_source_id) or [])
-            if str(title).strip()
-        ]
-        if selected_title and selected_title in source_titles:
-            return True
-    for titles in class_lists.values():
-        normalized_titles = [normalize_lookup(title) for title in list(titles or []) if str(title).strip()]
-        if selected_title and selected_title in normalized_titles:
-            return True
-    return False
-
-
-def _build_spell_options_for_class_levels(
-    class_name: str,
-    level_keys: range | list[int],
-    spell_catalog: dict[str, Any],
-    *,
-    selected_class: SystemsEntryRecord | None = None,
-    selected_subclass: SystemsEntryRecord | None = None,
-    row_level: int = 0,
-    feature_entries: list[dict[str, Any]] | None = None,
-) -> list[dict[str, str]]:
-    options: list[dict[str, str]] = []
-    seen_values: set[str] = set()
-    for level_key in level_keys:
-        for option in _build_spell_options_for_class_level(
-            class_name,
-            str(level_key),
-            spell_catalog,
-            selected_class=selected_class,
-            selected_subclass=selected_subclass,
-            row_level=row_level,
-            feature_entries=feature_entries,
-        ):
-            value = str(option.get("value") or "").strip()
-            if not value or value in seen_values:
-                continue
-            seen_values.add(value)
-            options.append(dict(option))
-    return options
-
-
-def _level_one_spell_selection_count(spell_rules: dict[str, Any], values: dict[str, str]) -> int:
-    explicit_count = spell_rules.get("level_one_count")
-    if explicit_count is not None:
-        return max(int(explicit_count or 0), 0)
-    ability_key = str(spell_rules.get("ability_key") or "").strip()
-    if ability_key and ability_key in ABILITY_KEYS:
-        modifier = _ability_modifier(_coerce_ability_scores(values).get(ability_key, DEFAULT_ABILITY_SCORE))
-        return max(1 + modifier, 1)
-    return 0
 
 
 def _normalize_preview_values(values: dict[str, str]) -> dict[str, str]:
@@ -3801,99 +3681,6 @@ def _parse_ability_scores(values: dict[str, str]) -> dict[str, int]:
             raise CharacterBuildError(f"{ABILITY_LABELS[ability_key]} must be between 1 and 30.")
         scores[ability_key] = score
     return scores
-
-
-def _coerce_ability_scores(values: dict[str, str]) -> dict[str, int]:
-    scores: dict[str, int] = {}
-    for ability_key in ABILITY_KEYS:
-        try:
-            scores[ability_key] = int(str(values.get(ability_key) or DEFAULT_ABILITY_SCORE).strip() or DEFAULT_ABILITY_SCORE)
-        except ValueError:
-            scores[ability_key] = DEFAULT_ABILITY_SCORE
-    return scores
-
-
-def _resolve_builder_choices(
-    choice_sections: list[dict[str, Any]],
-    values: dict[str, str],
-    *,
-    strict: bool = True,
-) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
-    selected_choices: dict[str, list[str]] = {}
-    paired_field_metadata: dict[str, dict[str, str]] = {}
-    for section in choice_sections:
-        grouped_values: dict[str, list[str]] = {}
-        for field in list(section.get("fields") or []):
-            field_name = str(field.get("name") or "")
-            group_key = str(field.get("group_key") or field_name)
-            is_required = bool(field.get("required", True))
-            paired_field_name = str(field.get("paired_field_name") or "").strip()
-            if paired_field_name:
-                paired_field_metadata[field_name] = {
-                    "label": str(field.get("label") or field_name).strip() or field_name,
-                    "paired_field_name": paired_field_name,
-                    "paired_label": str(field.get("paired_field_label") or paired_field_name).strip() or paired_field_name,
-                }
-            raw_value = str(values.get(field_name) or "").strip()
-            allowed_values = {str(option.get("value") or "").strip() for option in list(field.get("options") or [])}
-            selected_value = _normalize_selected_choice_value(raw_value, allowed_values)
-            if not raw_value:
-                if strict and is_required:
-                    raise CharacterBuildError(f"{field.get('label') or 'A required choice'} is required.")
-                continue
-            if selected_value not in allowed_values:
-                if strict:
-                    raise CharacterBuildError(f"{field.get('label') or 'A choice'} is not valid for the current selection.")
-                continue
-            if selected_value:
-                grouped_values.setdefault(group_key, []).append(selected_value)
-        for group_key, group_values in grouped_values.items():
-            if strict and len(group_values) != len(set(group_values)):
-                raise CharacterBuildError("Choose distinct options when a choice group grants more than one selection.")
-            selected_choices[group_key] = group_values
-    if strict:
-        _validate_paired_choice_fields(values, paired_field_metadata)
-
-    fixed_proficiencies = {
-        "skills": [],
-        "languages": [],
-        "tools": [],
-    }
-    return fixed_proficiencies, selected_choices
-
-
-def _validate_paired_choice_fields(
-    values: dict[str, str],
-    paired_field_metadata: dict[str, dict[str, str]],
-) -> None:
-    seen_pairs: set[tuple[str, str]] = set()
-    for field_name, metadata in paired_field_metadata.items():
-        paired_field_name = str(metadata.get("paired_field_name") or "").strip()
-        if not paired_field_name:
-            continue
-        pair_key = tuple(sorted((field_name, paired_field_name)))
-        if pair_key in seen_pairs:
-            continue
-        seen_pairs.add(pair_key)
-        left_value = str(values.get(field_name) or "").strip()
-        right_value = str(values.get(paired_field_name) or "").strip()
-        if bool(left_value) == bool(right_value):
-            continue
-        left_label = str(metadata.get("label") or field_name).strip() or field_name
-        right_label = str(metadata.get("paired_label") or paired_field_name).strip() or paired_field_name
-        raise CharacterBuildError(f"{left_label} and {right_label} must both be chosen together.")
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _apply_tool_expertise_level(
@@ -4380,93 +4167,6 @@ def _collect_progression_feature_entries_for_level(
     return feature_entries
 
 
-def _collect_progression_feature_entries(
-    *,
-    progression: list[dict[str, Any]],
-    target_level: int,
-    selected_choices: dict[str, list[str]],
-    group_key: str,
-    optionalfeature_catalog: dict[str, SystemsEntryRecord] | None = None,
-) -> list[dict[str, Any]]:
-    from .character_armor_models import model_member_allowed
-    feature_entries: list[dict[str, Any]] = []
-    selected_values = list(selected_choices.get(group_key) or [])
-    if not selected_values:
-        selected_value_lookup: dict[str, list[str]] = {}
-        for key, values in selected_choices.items():
-            clean_key = str(key or "").strip()
-            if clean_key == group_key or clean_key.startswith(f"{group_key}_"):
-                selected_value_lookup[clean_key] = list(values or [])
-        for key in sorted(selected_value_lookup):
-            selected_values.extend(selected_value_lookup[key])
-    selected_index = 0
-    for group in progression:
-        if int(group.get("level") or 0) != target_level:
-            continue
-        for feature_row in list(group.get("feature_rows") or []):
-            label = str(feature_row.get("label") or "").strip()
-            normalized_label = normalize_lookup(label)
-            if "choose subclass feature" in normalized_label:
-                continue
-            if normalized_label in ABILITY_SCORE_IMPROVEMENT_NAMES:
-                continue
-            embedded_card = dict(feature_row.get("embedded_card") or {})
-            option_groups = list(embedded_card.get("option_groups") or [])
-            if option_groups:
-                for option_group in option_groups:
-                    selected_slug = selected_values[selected_index] if selected_index < len(selected_values) else ""
-                    selected_index += 1
-                    selected_option = next(
-                        (
-                            option
-                            for option in list(option_group.get("options") or [])
-                            if str(option.get("slug") or "").strip() == selected_slug
-                        ),
-                        None,
-                    )
-                    if selected_option is None:
-                        continue
-                    selected_entry = selected_option.get("entry")
-                    if not isinstance(selected_entry, SystemsEntryRecord):
-                        selected_entry = dict(optionalfeature_catalog or {}).get(
-                            str(selected_option.get("slug") or "").strip()
-                        )
-                    if not model_member_allowed(selected_entry):
-                        continue
-                    feature_entries.append(
-                        {
-                            "kind": "optionalfeature",
-                            "entry": selected_entry if isinstance(selected_entry, SystemsEntryRecord) else None,
-                            "name": str(selected_option.get("label") or "").strip(),
-                            "label": str(selected_option.get("label") or "").strip(),
-                            "slug": str(selected_option.get("slug") or "").strip(),
-                        }
-                    )
-                if not feature_row.get("has_bundled_grants"):
-                    continue
-            if feature_row.get("deterministic_grant") is False:
-                continue
-            entry = feature_row.get("entry")
-            if isinstance(entry, SystemsEntryRecord):
-                if not model_member_allowed(entry):
-                    # Only the independently authenticated attained collector
-                    # may append the selected model's mechanical members.
-                    continue
-                feature_entries.append(
-                    {
-                        "kind": "systems",
-                        "entry": entry,
-                        "name": entry.title,
-                        "label": entry.title,
-                        **({"native_acquisition": {
-                            "grant_rule_id": entry.entry_key,
-                            "choice_slot_id": entry.entry_key,
-                        }} if entry.entry_type in {"classfeature", "subclassfeature"} else {}),
-                    }
-                )
-    return feature_entries
-
-
 def _build_level_one_profile(
     *,
     name: str,
@@ -4509,45 +4209,6 @@ def _build_level_one_profile(
     )
 
 
-
-
-def _parse_level_up_hit_point_gain(values: dict[str, str]) -> int:
-    raw_value = str(values.get("hp_gain") or "").strip()
-    if not raw_value:
-        raise CharacterBuildError("Hit point gain is required to level up this character.")
-    try:
-        hp_gain = int(raw_value)
-    except ValueError as exc:
-        raise CharacterBuildError("Hit point gain must be a whole number.") from exc
-    if hp_gain < 1:
-        raise CharacterBuildError("Hit point gain must be at least 1.")
-    return hp_gain
-
-
-
-
-def _build_leveled_profile(
-    *,
-    current_definition: CharacterDefinition,
-    selected_class: SystemsEntryRecord,
-    selected_subclass: SystemsEntryRecord | None,
-    target_level: int,
-) -> dict[str, Any]:
-    profile = dict(current_definition.profile or {})
-    classes = list(profile.get("classes") or [])
-    class_payload = dict(classes[0] or {}) if classes else {}
-    class_payload["class_name"] = selected_class.title
-    class_payload["level"] = target_level
-    class_payload["systems_ref"] = _systems_ref_from_entry(selected_class)
-    class_payload["subclass_name"] = selected_subclass.title if selected_subclass is not None else ""
-    if selected_subclass is not None:
-        class_payload["subclass_ref"] = _systems_ref_from_entry(selected_subclass)
-    else:
-        class_payload.pop("subclass_ref", None)
-    profile["classes"] = [class_payload]
-    profile["class_ref"] = _systems_ref_from_entry(selected_class)
-    profile["subclass_ref"] = _systems_ref_from_entry(selected_subclass) if selected_subclass is not None else None
-    return sync_profile_class_summary(profile)
 
 
 def _build_leveled_source(
@@ -4716,7 +4377,9 @@ def _prospective_native_level_up_numbers(
     item_catalog: dict[str, Any], selected_campaign_option_payloads: list[dict[str, Any]],
     weapon_proficiencies: list[str], attack_choices: dict[str, list[str]],
     preview_only: bool = False,
+    include_attacks: bool = True,
     recorded_advancement_values: dict[str, str] | None = None,
+    source_authority: Any | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Shared, side-effect-free prospective sheet math for preview and save."""
     proficiency_bonus = _proficiency_bonus_for_level(total_character_level)
@@ -4727,16 +4390,28 @@ def _prospective_native_level_up_numbers(
         current_level=total_character_level, equipment_catalog=list(definition.equipment_catalog or []),
         features=features, item_catalog=item_catalog,
         selected_campaign_option_payloads=selected_campaign_option_payloads, resulting_profile=profile,
+        source_authority=source_authority,
     )
     from .character_hp_recipe import next_level_maximum, recorded_level_maximum
     from .character_reconstruction_authority import advanced_hp_recipe
-    if dict(definition.source.get("native_progression") or {}).get("hp_recipe") is not None:
+    progression = dict(definition.source.get("native_progression") or {})
+    if (prior_recipe := progression.get("hp_recipe")) is not None:
+        from .character_feat_mechanics import FEAT_STAT_EFFECTS, continuing_feat_hp_matches
         from .character_hit_dice import _hit_die_faces_for_class_row
+
+        def approved_effects(owner_id):
+            if source_authority is None:
+                return {}
+            return source_authority.approved_payload("feature", owner_id).get(FEAT_STAT_EFFECTS, {})
+
         try:
+            if isinstance(prior_recipe, dict) and not continuing_feat_hp_matches(prior_recipe, approved_effects):
+                stats["max_hp_needs_source_review"] = True
+                raise ValueError("Review the retained HP feat sources before level-up.")
             recipe = advanced_hp_recipe(definition, features, feat_selections)
             faces = _hit_die_faces_for_class_row({
                 "systems_ref": _systems_ref_from_entry(selected_class), "metadata": selected_class.metadata})
-            history = dict(definition.source.get("native_progression") or {}).get("history", [])
+            history = progression.get("history", [])
             if recorded_advancement_values is not None:
                 from .character_recorded_advancement import parse_recorded
                 parse_recorded(recorded_advancement_values, allowed=True)
@@ -4761,7 +4436,7 @@ def _prospective_native_level_up_numbers(
         equipment_catalog=list(definition.equipment_catalog or []), item_catalog=item_catalog,
         ability_scores=ability_scores, proficiency_bonus=proficiency_bonus,
         weapon_proficiencies=weapon_proficiencies, selected_choices=attack_choices, features=features,
-    )
+    ) if include_attacks else []
     return stats, attacks
 
 
@@ -4809,13 +4484,48 @@ def _build_native_level_up_preview(
     values: dict[str, str],
     class_row_id: str | None = None,
     resulting_profile: dict[str, Any] | None = None,
+    resolved_class_rows: list[dict[str, Any]],
+    regions: frozenset[str],
+    include_recorded_slots: bool,
     item_catalog: dict[str, Any] | None = None,
     attained_feature_entries: list[dict[str, Any]] | None = None,
     tracker_authority_inputs: dict[str, Any] | None = None,
     acquisition_context: AcquisitionContext | None = None,
     acquisition_prior_definition: CharacterDefinition | None = None,
     spell_choice_definition: CharacterDefinition | None = None,
+    prior_skill_authority: Any | None = None,
+    activated: bool = False,
 ) -> dict[str, Any]:
+    preview_profile = sync_profile_class_summary(resulting_profile or dict(definition.profile or {}))
+    needs_resources = bool(regions & {"choice-sections", "preview-resources"})
+    needs_numbers = bool(regions & {"preview-summary", "preview-attacks"})
+    needs_spells = "preview-spells" in regions
+    preview = {}
+    if include_recorded_slots or "preview-spell-slots" in regions:
+        slot_lanes = _preview_level_up_slot_lanes(
+            resulting_profile=preview_profile,
+            selected_class=selected_class,
+            selected_subclass=selected_subclass,
+            target_level=target_level,
+            class_row_id=str(class_row_id or "").strip(),
+            resolved_class_rows=resolved_class_rows,
+        )
+        preview["_slot_lanes"] = slot_lanes
+        if "preview-spell-slots" in regions:
+            slot_summary: list[str] = []
+            for lane in slot_lanes:
+                lane_title = str(lane.get("title") or "").strip() or "Spell slots"
+                lane_progression = [dict(slot or {}) for slot in list(lane.get("slot_progression") or [])]
+                for slot in lane_progression:
+                    if int(slot.get("max_slots") or 0) <= 0:
+                        continue
+                    line = f"Level {int(slot.get('level') or 0)}: {int(slot.get('max_slots') or 0)} slots"
+                    if len(slot_lanes) > 1:
+                        line = f"{lane_title}: {line}"
+                    slot_summary.append(line)
+            preview["spell_slots"] = slot_summary
+    if not (needs_resources or needs_numbers or needs_spells or "preview-features" in regions):
+        return preview
     _, selected_choices = _resolve_builder_choices(choice_sections, values, strict=False)
     base_ability_scores, level_up_feat_entries, asi_summaries = _resolve_level_up_ability_score_choices(
         current_ability_scores=advancement_scores(definition.stats),
@@ -4849,14 +4559,17 @@ def _build_native_level_up_preview(
             optionalfeature_catalog=optionalfeature_catalog,
         )
     )
-    gained_automatic_prepared_feature_entries = _automatic_prepared_feature_entries(
-        feature_entries=gained_feature_entries,
-        class_progression=class_progression,
-        subclass_progression=subclass_progression,
-        target_level=target_level,
-        selected_choices=selected_choices,
-        optionalfeature_catalog=optionalfeature_catalog,
-    )
+    if "preview-features" in regions:
+        gained_features = [
+            str(entry.get("label") or entry.get("name") or "").strip()
+            for entry in gained_feature_entries
+            if str(entry.get("label") or entry.get("name") or "").strip()
+        ]
+        gained_features.extend(summary for summary in asi_summaries if summary)
+        gained_features = _dedupe_preserve_order(gained_features)
+        preview["gained_features"] = gained_features
+    if not (needs_resources or needs_numbers or needs_spells):
+        return preview
     selected_campaign_option_payloads = (
         _campaign_option_payloads_from_feat_selections(feat_selections)
         + _campaign_option_payloads_from_feature_entries(gained_feature_entries)
@@ -4872,48 +4585,6 @@ def _build_native_level_up_preview(
         hp_gain = _parse_level_up_hit_point_gain(values)
     except CharacterBuildError:
         hp_gain = 0
-    gained_features = [
-        str(entry.get("label") or entry.get("name") or "").strip()
-        for entry in gained_feature_entries
-        if str(entry.get("label") or entry.get("name") or "").strip()
-    ]
-    gained_features.extend(summary for summary in asi_summaries if summary)
-    gained_features = _dedupe_preserve_order(gained_features)
-    new_spell_names = _summarize_level_up_spell_choices(
-        definition=spell_choice_definition if spell_choice_definition is not None else definition,
-        selected_class=selected_class,
-        selected_subclass=selected_subclass,
-        feat_selections=feat_selections,
-        choice_sections=choice_sections,
-        values=values,
-        selected_choices=selected_choices,
-        spell_catalog=spell_catalog,
-        target_level=target_level,
-        feature_entries=gained_feature_entries,
-        automatic_prepared_feature_entries=gained_automatic_prepared_feature_entries,
-        extra_option_payloads=selected_campaign_option_payloads,
-        class_row_id=class_row_id or "",
-    )
-    preview_profile = sync_profile_class_summary(resulting_profile or dict(definition.profile or {}))
-    slot_lanes = _preview_level_up_slot_lanes(
-        definition,
-        resulting_profile=preview_profile,
-        selected_class=selected_class,
-        selected_subclass=selected_subclass,
-        target_level=target_level,
-        class_row_id=str(class_row_id or "").strip(),
-    )
-    slot_summary: list[str] = []
-    for lane in slot_lanes:
-        lane_title = str(lane.get("title") or "").strip() or "Spell slots"
-        lane_progression = [dict(slot or {}) for slot in list(lane.get("slot_progression") or [])]
-        for slot in lane_progression:
-            if int(slot.get("max_slots") or 0) <= 0:
-                continue
-            line = f"Level {int(slot.get('level') or 0)}: {int(slot.get('max_slots') or 0)} slots"
-            if len(slot_lanes) > 1:
-                line = f"{lane_title}: {line}"
-            slot_summary.append(line)
     preview_feature_payloads, _ = _build_feature_payloads(
         gained_feature_entries,
         ability_scores=ability_scores,
@@ -4941,161 +4612,174 @@ def _build_native_level_up_preview(
         current_level=total_character_level,
         **dict(tracker_authority_inputs or {}),
     )
-    merged_resource_templates = _merge_resource_templates(
-        list(definition.resource_templates or []),
-        preview_resource_templates,
-        preserve_observation_ids=_continuation_pool_ids(merged_features),
-    )
-    merged_resource_templates = _apply_item_effect_resource_template_bonuses(
-        merged_resource_templates,
-        item_effect_entries=_character_builder_derivation._active_item_effect_entries_with_legacy_spell_review(
-            _normalize_equipment_payloads(list(definition.equipment_catalog or []), item_catalog=dict(item_catalog or {})),
-            item_catalog=dict(item_catalog or {}),
-        ),
-    )
-    merged_resource_templates = _preserve_native_level_up_resource_observations(
-        merged_resource_templates, list(definition.resource_templates or []),
-    )
-    preview_stats, merged_attacks = _prospective_native_level_up_numbers(
-        definition=definition, profile=preview_profile, selected_class=selected_class,
-        selected_subclass=selected_subclass, ability_scores=ability_scores,
-        skills=list(definition.skills or []), features=merged_features, feat_selections=feat_selections,
-        selected_choices=selected_choices, hp_gain=hp_gain, total_character_level=total_character_level,
-        item_catalog=dict(item_catalog or {}), selected_campaign_option_payloads=selected_campaign_option_payloads,
-        weapon_proficiencies=_dedupe_preserve_order(
-            list((definition.proficiencies or {}).get("weapons") or [])
-            + (_extract_multiclass_gained_weapon_proficiencies(selected_class)
-               if class_row_id and not any(str(row.get("row_id") or "") == class_row_id
-                                          for row in ensure_profile_class_rows(definition.profile)) else [])
-            + _extract_feat_weapon_proficiencies(feat_selections, selected_choices)
-            + list(collect_campaign_option_proficiency_grants(selected_campaign_option_payloads).get("weapons") or [])
-        ),
-        attack_choices=_merge_selected_choice_maps(_extract_existing_feature_choice_map(definition), selected_choices),
-        preview_only=True,
-        recorded_advancement_values=(values if values.get("advancement_record_type") == "completed" else None),
-    )
-    preview_carrying_stats = _derive_carrying_capacity_stats(
-        strength_score=ability_scores["str"],
-        size_label=_definition_size_label(definition, profile=preview_profile),
-        effect_keys=_extract_character_effect_keys(merged_features),
-    )
-    typed_sources = [row.get("entry") or row.get("systems_entry") for row in gained_feature_entries]
-    typed_sources += [row.get("entry") for progression in (class_progression, subclass_progression)
-        for group in progression for row in list(group.get("feature_rows") or [])]
-    if acquisition_context is not None and (
-        has_native_grants(definition) or any(isinstance(entry, SystemsEntryRecord)
-            and "native_spell_grants" in entry.metadata for entry in typed_sources)
-    ):
-        prospective_payload = deepcopy(definition.to_dict())
-        prospective_payload["profile"] = preview_profile
-        prospective_payload["features"] = merged_features
-        new_spell_names += _proposed_native_spell_summaries(
-            CharacterDefinition.from_dict(prospective_payload),
-            systems_service=dict(tracker_authority_inputs or {}).get("systems_service"),
-            spell_catalog=spell_catalog, acquisition_context=acquisition_context,
-            prior_definition=acquisition_prior_definition,
-            prior_custody=tuple(dict(tracker_authority_inputs or {}).get("verified_numeric_actions") or ()),
+    if needs_resources:
+        merged_resource_templates = _merge_resource_templates(
+            list(definition.resource_templates or []),
+            preview_resource_templates,
+            preserve_observation_ids=_continuation_pool_ids(merged_features),
         )
-    return {
-        "class_level_text": str(preview_profile.get("class_level_text") or f"{selected_class.title} {target_level}"),
-        "class_rows": [_class_row_level_text(row) for row in ensure_profile_class_rows(preview_profile)],
-        "max_hp": (int(preview_stats["max_hp"]) if preview_stats.get("max_hp") is not None
-                   else "Pending valid completed advancement" if values.get("advancement_record_type") == "completed"
-                   else "Pending valid physical HP input"),
-        "_resource_templates": merged_resource_templates,
-        "_slot_lanes": slot_lanes,
-        "carrying_capacity": _format_weight_value(preview_carrying_stats.get("carrying_capacity")),
-        "push_drag_lift": _format_weight_value(preview_carrying_stats.get("push_drag_lift")),
-        "gained_features": gained_features,
-        "resources": [
-            _summarize_preview_resource(template)
-            for template in merged_resource_templates
-            if _summarize_preview_resource(template)
-        ],
-        "attacks": [summary for attack in merged_attacks if (summary := _summarize_preview_attack(attack))],
-        "spell_slots": slot_summary,
-        "new_spells": new_spell_names,
-    }
+        merged_resource_templates = _apply_item_effect_resource_template_bonuses(
+            merged_resource_templates,
+            item_effect_entries=_character_builder_derivation._active_item_effect_entries_with_legacy_spell_review(
+                _normalize_equipment_payloads(list(definition.equipment_catalog or []), item_catalog=dict(item_catalog or {})),
+                item_catalog=dict(item_catalog or {}),
+            ),
+        )
+        merged_resource_templates = _preserve_native_level_up_resource_observations(
+            merged_resource_templates, list(definition.resource_templates or []),
+        )
+        preview["_resource_templates"] = merged_resource_templates
+    if needs_numbers:
+        from .character_feature_proficiency_grants import native_grants
+
+        feature_selections = _progression_feature_choice_selections(
+            class_progression=class_progression, subclass_progression=subclass_progression,
+            target_level=target_level, instance_prefix="levelup_feature",
+        )
+        # A draft can omit or have an invalid choice. Only selected, eligible
+        # grants contribute here. Save continues to require the exact full choice.
+        feature_proficiencies = native_grants(
+            feature_selections, selected_choices,
+            prior=(acquisition_prior_definition or definition).proficiencies,
+            item_catalog=item_catalog, strict=False,
+        )
+        skill_levels, weapon_proficiencies = _native_level_up_skill_and_weapon_proficiencies(
+            definition, _native_level_up_prior_skill_levels(
+                definition, _resolve_native_character_level(definition),
+                source_authority=prior_skill_authority, activated=activated,
+            ),
+            selected_class=selected_class, adding_class=values.get("advancement_mode") == "add_class",
+            feat_selections=feat_selections, feature_selections=feature_selections,
+            selected_choices=selected_choices,
+            campaign_proficiencies=collect_campaign_option_proficiency_grants(selected_campaign_option_payloads),
+            feature_proficiencies=feature_proficiencies, strict=False,
+        )
+        preview_skills = _build_skills_payload_from_levels(
+            ability_scores, skill_levels, _proficiency_bonus_for_level(total_character_level),
+        )
+        preview_stats, merged_attacks = _prospective_native_level_up_numbers(
+            definition=definition, profile=preview_profile, selected_class=selected_class,
+            selected_subclass=selected_subclass, ability_scores=ability_scores,
+            skills=preview_skills, features=merged_features, feat_selections=feat_selections,
+            selected_choices=selected_choices, hp_gain=hp_gain, total_character_level=total_character_level,
+            item_catalog=dict(item_catalog or {}), selected_campaign_option_payloads=selected_campaign_option_payloads,
+            weapon_proficiencies=weapon_proficiencies,
+            attack_choices=_merge_selected_choice_maps(_extract_existing_feature_choice_map(definition), selected_choices),
+            preview_only=True,
+            include_attacks="preview-attacks" in regions,
+            recorded_advancement_values=(values if values.get("advancement_record_type") == "completed" else None),
+            source_authority=prior_skill_authority,
+        )
+        preview_carrying_stats = _derive_carrying_capacity_stats(
+            strength_score=ability_scores["str"],
+            size_label=_definition_size_label(definition, profile=preview_profile),
+            effect_keys=_extract_character_effect_keys(merged_features),
+        )
+        if "preview-summary" in regions:
+            preview.update(
+                class_level_text=str(preview_profile.get("class_level_text") or f"{selected_class.title} {target_level}"),
+                class_rows=[_class_row_level_text(row) for row in ensure_profile_class_rows(preview_profile)],
+                max_hp=(effective_recoverable_max_hp(preview_stats, int(preview_stats["max_hp"]))
+                        if preview_stats.get("max_hp") is not None
+                        else "Pending manager source review" if preview_stats.get("max_hp_needs_source_review")
+                        else "Pending valid completed advancement" if values.get("advancement_record_type") == "completed"
+                        else "Pending valid physical HP input"),
+                carrying_capacity=_format_weight_value(preview_carrying_stats.get("carrying_capacity")),
+                push_drag_lift=_format_weight_value(preview_carrying_stats.get("push_drag_lift")),
+            )
+        if "preview-attacks" in regions:
+            preview["attacks"] = [summary for attack in merged_attacks if (summary := _summarize_preview_attack(attack))]
+    if needs_spells:
+        gained_automatic_prepared_feature_entries = _automatic_prepared_feature_entries(
+            feature_entries=gained_feature_entries,
+            class_progression=class_progression,
+            subclass_progression=subclass_progression,
+            target_level=target_level,
+            selected_choices=selected_choices,
+            optionalfeature_catalog=optionalfeature_catalog,
+        )
+        new_spell_names = _summarize_level_up_spell_choices(
+            definition=spell_choice_definition if spell_choice_definition is not None else definition,
+            selected_class=selected_class,
+            selected_subclass=selected_subclass,
+            feat_selections=feat_selections,
+            choice_sections=choice_sections,
+            values=values,
+            selected_choices=selected_choices,
+            spell_catalog=spell_catalog,
+            target_level=target_level,
+            feature_entries=gained_feature_entries,
+            automatic_prepared_feature_entries=gained_automatic_prepared_feature_entries,
+            extra_option_payloads=selected_campaign_option_payloads,
+            class_row_id=class_row_id or "",
+        )
+        typed_sources = [row.get("entry") or row.get("systems_entry") for row in gained_feature_entries]
+        typed_sources += [row.get("entry") for progression in (class_progression, subclass_progression)
+            for group in progression for row in list(group.get("feature_rows") or [])]
+        if acquisition_context is not None and (
+            has_native_grants(definition) or any(isinstance(entry, SystemsEntryRecord)
+                and "native_spell_grants" in entry.metadata for entry in typed_sources)
+        ):
+            prospective_payload = deepcopy(definition.to_dict())
+            prospective_payload["profile"] = preview_profile
+            prospective_payload["features"] = merged_features
+            new_spell_names += _proposed_native_spell_summaries(
+                CharacterDefinition.from_dict(prospective_payload),
+                systems_service=dict(tracker_authority_inputs or {}).get("systems_service"),
+                spell_catalog=spell_catalog, acquisition_context=acquisition_context,
+                prior_definition=acquisition_prior_definition,
+                prior_custody=tuple(dict(tracker_authority_inputs or {}).get("verified_numeric_actions") or ()),
+            )
+        preview["new_spells"] = new_spell_names
+    return preview
 
 
 def _preview_level_up_slot_lanes(
-    definition: CharacterDefinition,
     *,
     resulting_profile: dict[str, Any],
     selected_class: SystemsEntryRecord,
     selected_subclass: SystemsEntryRecord | None,
     target_level: int,
     class_row_id: str,
+    resolved_class_rows: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    current_spell_rows = {
-        str(row.get("class_row_id") or "").strip(): dict(row or {})
-        for row in list((definition.spellcasting or {}).get("class_rows") or [])
-        if str(dict(row or {}).get("class_row_id") or "").strip()
-    }
+    sources_by_row = {row["row_id"]: row for row in resolved_class_rows}
     preview_spell_rows: list[dict[str, Any]] = []
+    spell_profiles_by_row: dict[str, dict[str, Any]] = {}
     profile_rows = ensure_profile_class_rows(resulting_profile)
     for index, row in enumerate(profile_rows, start=1):
-        row_payload = dict(row or {})
-        row_id = str(row_payload.get("row_id") or "").strip() or f"class-row-{index}"
+        row_id = str(row.get("row_id") or "").strip() or f"class-row-{index}"
         if row_id == class_row_id:
-            class_name = str(selected_class.title or row_payload.get("class_name") or "").strip()
-            caster_progression = _class_caster_progression(
-                class_name,
-                selected_class=selected_class,
-                selected_subclass=selected_subclass,
-                row_level=target_level,
-            )
-            spell_mode = _spellcasting_mode_for_class(
-                class_name,
-                selected_class=selected_class,
-                selected_subclass=selected_subclass,
-                row_level=target_level,
-            )
-            if spell_mode or caster_progression:
-                preview_spell_rows.append(
-                    {
-                        "class_row_id": row_id,
-                        "class_name": class_name,
-                        "level": target_level,
-                        "caster_progression": caster_progression,
-                        "selected_class": selected_class,
-                        "selected_subclass": selected_subclass,
-                    }
-                )
+            row_class, row_subclass, row_level = selected_class, selected_subclass, target_level
+        else:
+            source = sources_by_row.get(row_id, {})
+            row_class = source.get("selected_class")
+            row_subclass = source.get("selected_subclass")
+            row_level = int(row.get("level") or 0)
+        if not isinstance(row_class, SystemsEntryRecord):
             continue
-
-        existing_row = dict(current_spell_rows.get(row_id) or {})
-        class_name = str(existing_row.get("class_name") or row_payload.get("class_name") or "").strip()
-        caster_progression = str(existing_row.get("caster_progression") or "").strip()
-        spell_mode = str(existing_row.get("spell_mode") or "").strip()
-        if not spell_mode and class_name:
-            spell_mode = _spellcasting_mode_for_class(class_name)
-        if not caster_progression and class_name:
-            caster_progression = _class_caster_progression(class_name)
+        class_name = str(row_class.title or row.get("class_name") or "").strip()
+        progression = _effective_spellcasting_profile_for_row(
+            class_name, selected_class=row_class, selected_subclass=row_subclass, row_level=row_level,
+        )
+        caster_progression = _normalize_caster_progression(progression.get("caster_progression"))
+        spell_mode = _spellcasting_mode_from_progression(progression)
         if spell_mode or caster_progression:
+            spell_profiles_by_row[row_id] = progression
             preview_spell_rows.append(
                 {
                     "class_row_id": row_id,
                     "class_name": class_name,
-                    "level": int(row_payload.get("level") or existing_row.get("level") or 0),
+                    "level": row_level,
                     "caster_progression": caster_progression,
-                    "selected_class": None,
                 }
             )
 
-    preview_row_contexts = [
-        {
-            "row_id": str(row.get("class_row_id") or "").strip(),
-            "selected_class": row.get("selected_class"),
-            "selected_subclass": row.get("selected_subclass"),
-        }
-        for row in preview_spell_rows
-    ]
     _preview_rows, slot_lanes = _spell_slot_lanes_for_rows(
         preview_spell_rows,
-        row_contexts=preview_row_contexts,
         total_class_rows=len(profile_rows),
         current_level=target_level,
+        effective_spellcasting_profiles_by_row=spell_profiles_by_row,
     )
     return slot_lanes
 
@@ -5271,24 +4955,6 @@ def _build_level_up_spellcasting(
 
 
 
-def _dedupe_campaign_spell_sources(sources: list[Any]) -> list[dict[str, Any]]:
-    deduped: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, bool, bool]] = set()
-    for source in list(sources or []):
-        payload = dict(source or {})
-        marker = (
-            str(payload.get("source_ref") or "").strip(),
-            str(payload.get("mark") or "").strip(),
-            bool(payload.get("always_prepared")),
-            bool(payload.get("ritual")),
-        )
-        if marker in seen:
-            continue
-        seen.add(marker)
-        deduped.append(payload)
-    return deduped
-
-
 @dataclass(frozen=True, slots=True)
 class PreparedNativeDerivationFoundation:
     campaign_slug: str
@@ -5303,24 +4969,68 @@ class PreparedNativeDerivationFoundation:
     _automatic_prepared_lookup_keys_by_row: dict[str, frozenset[str]]
 
 
-def _deep_detach_native_derivation_value(value: Any) -> Any:
-    if isinstance(value, (dict, MappingProxyType)):
-        return {
-            deepcopy(key): _deep_detach_native_derivation_value(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_deep_detach_native_derivation_value(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_deep_detach_native_derivation_value(item) for item in value)
-    if isinstance(value, set):
-        return {_deep_detach_native_derivation_value(item) for item in value}
-    if isinstance(value, frozenset):
-        return frozenset(
-            _deep_detach_native_derivation_value(item) for item in value
-        )
-    return deepcopy(value)
+_COMBAT_CATALOG_ENTRY_TYPE = SystemsEntryRecord
+_COMBAT_CATALOG_ENTRY_RECIPE = _capture_class_recipe(
+    SystemsEntryRecord, inherited=("__getattribute__",), absent=("__getattr__",), slots=True,
+)
 
+
+class _NonPlainEntry(Exception):
+    pass
+
+
+def _copy_catalog_tree(value, memo, depth=0):
+    kind = type(value)
+    if (value is None or kind is str or kind is bytes or kind is bool
+            or kind is int or kind is float):
+        return value
+    if depth >= 64:
+        raise _NonPlainEntry
+    identity = id(value)
+    if identity in memo:
+        return memo[identity]
+    if kind is list:
+        result = memo[identity] = []
+        result.extend(_copy_catalog_tree(item, memo, depth + 1) for item in value)
+        return result
+    if kind is dict:
+        result = memo[identity] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _NonPlainEntry
+            result[key] = _copy_catalog_tree(item, memo, depth + 1)
+        return result
+    raise _NonPlainEntry
+
+
+def _copy_combat_catalog_entry(entry):
+    """Copy a plain catalog record without invoking deepcopy on each JSON leaf."""
+    memo = {}
+    try:
+        _copy_catalog_tree(entry.metadata, memo)
+        _copy_catalog_tree(entry.body, memo)
+    except _NonPlainEntry:
+        return deepcopy(entry)
+    return deepcopy(entry, memo)
+
+
+def _deep_detach_native_derivation_value(value: Any, *, entry_copy=None) -> Any:
+    def detach(item):
+        return _deep_detach_native_derivation_value(item, entry_copy=entry_copy)
+
+    if entry_copy is not None and type(value) is SystemsEntryRecord:
+        return entry_copy(value)
+    if isinstance(value, (dict, MappingProxyType)):
+        return {deepcopy(key): detach(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [detach(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(detach(item) for item in value)
+    if isinstance(value, set):
+        return {detach(item) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(detach(item) for item in value)
+    return deepcopy(value)
 
 def _native_derivation_profile_identity(profile: dict[str, Any] | None) -> str:
     return json.dumps(
@@ -5377,10 +5087,7 @@ def _prepare_native_spellcasting_profiles(
     )
     prepared_entries["shared_multiclass_slot_progression"] = (
         _deep_detach_native_derivation_value(
-            _class_spell_progression(
-                MULTICLASS_SHARED_SLOT_REFERENCE_CLASS
-            ).get("slot_progression")
-            or []
+            _bundled_multiclass_slot_progression()
         )
     )
     return prepared_entries
@@ -5401,9 +5108,21 @@ def _prepare_native_foundation_impl(
     _read_source=None,
     _foundation_type=None,
 ) -> PreparedNativeDerivationFoundation:
+    copy_entry = None
+    if _read_source is None:
+        from flask import has_request_context, request
+        from .character_read_catalogs import _ordinary_copy_policy
+        if (has_request_context() and request.endpoint in {
+                "campaign_play_combat_reference", "campaign_combat_dm_view",
+                "campaign_combat_dm_live_state", "campaign_combat_advance_turn",
+            } and SystemsEntryRecord is _COMBAT_CATALOG_ENTRY_TYPE
+                and _class_recipe_matches(_COMBAT_CATALOG_ENTRY_RECIPE)
+                and _ordinary_copy_policy()):
+            copy_entry = _copy_combat_catalog_entry
+
     def detach(value):
         if _read_source is None:
-            return _deep_detach_native_derivation_value(value)
+            return _deep_detach_native_derivation_value(value, entry_copy=copy_entry)
         from .character_read_foundation import detach_read_preparation
         return detach_read_preparation(value, _read_source.phase)
 
@@ -5417,12 +5136,13 @@ def _prepare_native_foundation_impl(
     )
     detached_page_records = deepcopy(list(campaign_page_records or []))
     static_bundle: dict[str, Any] | None = None
+    supplied_catalogs = _read_source is None and item_catalog is not None and spell_catalog is not None
     needs_static_bundle = bool(
         systems_service is not None
         and (
             (
                 "sheet_entries" in selected_derivation_components
-                and derivation_components is None
+                and derivation_components is None and not supplied_catalogs
             )
             or item_catalog is None
             or (
@@ -5442,6 +5162,11 @@ def _prepare_native_foundation_impl(
     resolved_entries: dict[str, Any] = {}
     if "sheet_entries" in selected_derivation_components:
         if derivation_components is None:
+            if supplied_catalogs and systems_service is not None:
+                profile_entries = _list_builder_profile_entries(
+                    builder_source_reader(systems_service), detached_definition.campaign_slug,
+                )
+                static_bundle = detach(_build_builder_profile_options(profile_entries, detached_page_records))
             resolved_entries = _resolve_definition_sheet_entries(
                 detached_definition,
                 systems_service=builder_source_reader(systems_service),
@@ -5555,6 +5280,7 @@ def normalize_definition_with_prepared_native_foundation(
     mode: str = "historical",
     source_read_phase=None,
     transient_effects: dict[str, Any] | None = None,
+    authoring_equipment_catalog=None,
 ) -> CharacterDefinition:
     return _normalize_definition_with_native_foundation(
         definition,
@@ -5564,6 +5290,7 @@ def normalize_definition_with_prepared_native_foundation(
         mode=mode,
         source_read_phase=source_read_phase,
         transient_effects=transient_effects,
+        authoring_equipment_catalog=authoring_equipment_catalog,
     )
 
 
@@ -5576,6 +5303,7 @@ def _normalize_definition_with_native_foundation(
     mode: str = "historical",
     source_read_phase=None,
     transient_effects: dict[str, Any] | None = None,
+    authoring_equipment_catalog=None,
 ) -> CharacterDefinition:
     if mode not in {"historical", "authoring", "effective", "native_create"}:
         raise ValueError("Unknown character normalization mode")
@@ -5653,6 +5381,7 @@ def _normalize_definition_with_native_foundation(
             source_read_phase=source_read_phase,
             feature_composition=composition,
             transient_effects=deepcopy(transient_effects),
+            authoring_equipment_catalog=authoring_equipment_catalog,
         )
     )
     selected_derivation_components = (
@@ -5672,6 +5401,11 @@ def _normalize_definition_with_native_foundation(
         payload["spellcasting"]["spells"] = deepcopy(definition.spellcasting.get("spells", []))
         payload["spellcasting"]["native_spell_grants"] = deepcopy(
             definition.spellcasting["native_spell_grants"]
+        )
+    if mode == "authoring":
+        from .character_campaign_options import retain_page_feature_spell_flag_history
+        payload["features"] = retain_page_feature_spell_flag_history(
+            definition.features, payload["features"], foundation._campaign_page_records,
         )
     if mode != "effective":
         from .character_feature_composition import retain_replaced_observations, retain_replacement_claims
@@ -5888,13 +5622,6 @@ def _summarize_preview_spell(spell: dict[str, Any]) -> str:
     return name
 
 
-
-
-def _format_contained_value(value: Any) -> str:
-    label = _format_currency_seed(_currency_seed_from_cp(value))
-    if not label:
-        return ""
-    return f"Contains {label}."
 
 
 def _extract_class_armor_proficiencies(selected_class: SystemsEntryRecord | None) -> list[str]:

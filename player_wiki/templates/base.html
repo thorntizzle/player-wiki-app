@@ -6,12 +6,15 @@
     <title>{% block title %}Campaign Player Wiki{% endblock %}</title>
     <style id="app-loading-inline-styles" nonce="{{ csp_nonce() }}">
       :root {
+        {%- for name, value in current_theme.css_variables %}
+        {{ name }}: {{ value }};
+        {%- endfor %}
         --app-loading-dismiss-duration: 150ms;
-        --app-loading-bg: #efe2c5;
-        --app-loading-ink: #2f241a;
-        --app-loading-accent: #8c4f31;
+        --app-loading-bg: var(--bg-top);
+        --app-loading-ink: var(--ink);
+        --app-loading-accent: {{ current_theme.preview_colors[2] }};
         --app-loading-media: none;
-        --app-loading-media-opacity: 0.16;
+        --app-loading-media-opacity: {{ current_theme.loading_media_opacity }};
       }
 
       @media (prefers-reduced-motion: reduce) {
@@ -20,31 +23,8 @@
         }
       }
 
-      html[data-theme="parchment"] {
-        --app-loading-bg: #efe2c5;
-        --app-loading-ink: #2f241a;
-        --app-loading-accent: #8c4f31;
-      }
-
-      html[data-theme="moonlit"] {
-        --app-loading-bg: #172331;
-        --app-loading-ink: #eaf1ff;
-        --app-loading-accent: #d4b16f;
-        --app-loading-media-opacity: 0.18;
-      }
-
-      html[data-theme="verdant"] {
-        --app-loading-bg: #dfe9db;
-        --app-loading-ink: #233126;
-        --app-loading-accent: #4a7e60;
-        --app-loading-media-opacity: 0.16;
-      }
-
-      html[data-theme="ember"] {
-        --app-loading-bg: #f0d3bc;
-        --app-loading-ink: #351d18;
-        --app-loading-accent: #a34c31;
-        --app-loading-media-opacity: 0.14;
+      html:not(.app-styles-unavailable) .app-styles-status {
+        display: none;
       }
 
       html.app-loading {
@@ -197,9 +177,7 @@
         var dismissTimer = null;
         var navigationStart = 0;
         var loadingMediaScheduled = false;
-        var defaultLoadingMessage = "Loading campaign player wiki...";
-        var delayedLoadingMessage = "Still loading campaign player wiki...";
-        var asyncInteractionSelector = "[data-combat-live-root], [data-combat-status-live-root], "
+        var asyncInteractionSelector = "[data-combat-live-root], "
           + "[data-combat-character-live-root], [data-session-live-root], [data-session-shell-root], "
           + "[data-character-read-shell-root], [data-combat-async], [data-session-async], "
           + "[data-combat-inline-autosubmit], [data-character-read-subpage-link]";
@@ -270,21 +248,6 @@
 
         function clearDismissTimer() {
           dismissTimer = clearTimer(dismissTimer);
-        }
-
-        function setLoadingMessage(message) {
-          var messageElement = document.querySelector(".app-loading-cover__message");
-          if (messageElement) {
-            messageElement.textContent = message;
-          }
-        }
-
-        function markLoadingDelayed() {
-          clearFailOpenTimer();
-          if (!root.classList.contains(loadingClass)) {
-            return;
-          }
-          setLoadingMessage(delayedLoadingMessage);
         }
 
         function readMediaRotationIndex(mediaCount) {
@@ -376,15 +339,15 @@
           clearDismissTimer();
           writeNavigationStartToStorage();
           seedLoadingMediaFromCoverData();
-          setLoadingMessage(defaultLoadingMessage);
           root.classList.remove(closingClass);
           root.classList.add(loadingClass);
-          failOpenTimer = window.setTimeout(function () {
-            markLoadingDelayed();
-          }, failOpenDelayMs);
+          failOpenTimer = window.setTimeout(recoverIncompleteLoad, failOpenDelayMs);
         }
 
         function onLoad() {
+          if (!root.classList.contains(loadingClass)) {
+            return;
+          }
           var holdMs = computeMinimumHoldMs();
           clearNavigationStartFromStorage();
           clearFailOpenTimer();
@@ -398,64 +361,22 @@
           }, holdMs);
         }
 
-        function isStylesheetReady(stylesheet) {
-          try {
-            return !!stylesheet.sheet && stylesheet.sheet.cssRules !== null;
-          } catch (_error) {
-            return false;
-          }
+        function recoverStylesheetFailure(stylesheet) {
+          root.classList.add("app-styles-unavailable");
+          stylesheet.remove();
+          clearLoadingStateImmediately();
         }
 
-        function awaitMainStylesheetAndHide() {
-          var hasDispatched = false;
-          var candidateStylesheets = Array.prototype.slice.call(
-            document.querySelectorAll('link[rel="stylesheet"]')
-          );
-          var pending = 0;
-
-          function markDone() {
-            if (hasDispatched) {
-              return;
-            }
-            if (pending > 0) {
-              pending -= 1;
-            }
-            if (pending !== 0) {
-              return;
-            }
-            hasDispatched = true;
-            onLoad();
+        function recoverIncompleteLoad() {
+          var stylesheet = document.getElementById("app-stylesheet");
+          if (stylesheet && !stylesheet.sheet) {
+            recoverStylesheetFailure(stylesheet);
+            return;
           }
-
-          function markFailed() {
-            if (hasDispatched) {
-              return;
-            }
-            markLoadingDelayed();
-          }
-
-          for (var i = 0; i < candidateStylesheets.length; i++) {
-            var stylesheet = candidateStylesheets[i];
-            if (!stylesheet.getAttribute("href")) {
-              continue;
-            }
-            if (stylesheet.href.indexOf("/static/styles.css") < 0) {
-              continue;
-            }
-            if (isStylesheetReady(stylesheet)) {
-              continue;
-            }
-            pending += 1;
-            stylesheet.addEventListener("load", markDone, { once: true });
-            stylesheet.addEventListener("error", markFailed, { once: true });
-          }
-
-          if (pending === 0) {
-            onLoad();
-          }
+          clearLoadingStateImmediately();
         }
 
-        function restoreFromHistoryCache() {
+        function clearLoadingStateImmediately() {
           clearNavigationStartFromStorage();
           clearFailOpenTimer();
           clearDismissTimer();
@@ -688,31 +609,33 @@
           advanceMediaRotation(collectLoadingMediaUrls(cover.getAttribute("data-app-loading-media-urls")).length);
         }
 
-        function warmLoadingMedia(mediaUrls) {
-          if (!window.fetch || !mediaUrls || mediaUrls.length === 0) {
-            return;
-          }
+        function warmLoadingMedia(cover, mediaData) {
+          var selectedUrl = mediaData.selected;
+          var mediaUrls = [selectedUrl].concat(mediaData.all.filter(function (url) {
+            return url !== selectedUrl;
+          }));
           var maxConcurrent = mediaWarmConcurrency > 0 ? mediaWarmConcurrency : 1;
           var mediaIndex = 0;
           var inFlight = 0;
-          var completed = 0;
 
           function finishedOne() {
             inFlight -= 1;
-            completed += 1;
             processNext();
           }
 
           function fetchOne(url) {
             inFlight += 1;
             window.fetch(url, { cache: "force-cache", credentials: "same-origin" })
-              .catch(function () { return; })
-              .then(function () { return; })
-              .then(function () { finishedOne(); }, function () { finishedOne(); });
+              .then(function (response) {
+                if (url === selectedUrl && response && response.ok && loadingMediaUpdateIsSafe()) {
+                  setPreparedLoadingMedia(cover, url);
+                }
+              })
+              .then(finishedOne, finishedOne);
           }
 
           function processNext() {
-            while (inFlight < maxConcurrent && mediaIndex < mediaUrls.length && completed < mediaUrls.length) {
+            while (inFlight < maxConcurrent && mediaIndex < mediaUrls.length) {
               fetchOne(mediaUrls[mediaIndex]);
               mediaIndex += 1;
             }
@@ -733,20 +656,7 @@
           if (root.classList.contains(loadingClass) && cover.classList.contains("app-loading-cover--media-ready")) {
             return;
           }
-          warmLoadingMedia(mediaData.all);
-          window.fetch(mediaData.selected, { cache: "force-cache", credentials: "same-origin" })
-            .then(function (response) {
-              if (!loadingMediaUpdateIsSafe()) {
-                return;
-              }
-              if (!response || !response.ok) {
-                return;
-              }
-              setPreparedLoadingMedia(cover, mediaData.selected);
-            })
-            .catch(function () {
-              return;
-            });
+          warmLoadingMedia(cover, mediaData);
         }
 
         function scheduleLoadingMedia() {
@@ -907,9 +817,7 @@
 
         root.classList.remove(closingClass);
         applyActiveLoadingMediaFromStorage();
-        failOpenTimer = window.setTimeout(function () {
-          markLoadingDelayed();
-        }, failOpenDelayMs);
+        failOpenTimer = window.setTimeout(recoverIncompleteLoad, failOpenDelayMs);
         root.classList.add(loadingClass);
 
         navigationStart = readNavigationStartFromStorage();
@@ -920,34 +828,38 @@
 
         document.addEventListener("click", handleClick);
         document.addEventListener("submit", handleSubmit);
+        window.addEventListener("error", function (event) {
+          var stylesheet = document.getElementById("app-stylesheet");
+          if (stylesheet && event.target === stylesheet) {
+            recoverStylesheetFailure(stylesheet);
+          }
+        }, true);
         window.addEventListener("pageshow", function (event) {
           if (event.persisted) {
-            restoreFromHistoryCache();
+            clearLoadingStateImmediately();
           }
         });
 
         if (document.readyState === "complete") {
-          clearFailOpenTimer();
-          awaitMainStylesheetAndHide();
+          onLoad();
           return;
         }
 
-        window.addEventListener(
-          "load",
-          awaitMainStylesheetAndHide,
-          { once: true }
-        );
+        // Window load follows both successful and failed stylesheet requests.
+        window.addEventListener("load", onLoad, { once: true });
       }());
     </script>
-    <link rel="stylesheet" href="{{ stylesheet_url() }}">
+    <link id="app-stylesheet" rel="stylesheet" href="{{ stylesheet_url() }}">
   </head>
   <body>
     <a class="skip-link" href="#main-content">Skip to main content</a>
-    <div class="app-loading-cover{% if app_loading_media_urls %} app-loading-cover--with-image app-loading-cover--media-ready{% endif %}" role="status" aria-live="polite" aria-label="Loading application"{% if app_loading_media_urls %} data-app-loading-media-urls='{{ app_loading_media_urls | tojson }}' data-app-loading-media-url="{{ app_loading_image_url }}" style='--app-loading-media: url({{ app_loading_image_url | tojson }});'{% endif %}>
+    <p class="app-styles-status" role="status">Page styles are unavailable. Reload to try again.</p>
+    {% set app_loading_media_urls = build_app_loading_media_urls() %}
+    {% set app_loading_image_url = app_loading_media_urls[0] if app_loading_media_urls else none %}
+    <div class="app-loading-cover{% if app_loading_media_urls %} app-loading-cover--media-ready{% endif %}" role="status" aria-live="polite" aria-label="Loading application"{% if app_loading_media_urls %} data-app-loading-media-urls='{{ app_loading_media_urls | tojson }}' data-app-loading-media-url="{{ app_loading_image_url }}" style='--app-loading-media: url({{ app_loading_image_url | tojson }});'{% endif %}>
       <div class="app-loading-cover__media" aria-hidden="true"></div>
       <p class="app-loading-cover__message">Loading campaign player wiki...</p>
     </div>
-    {% set header_secondary_content %}{% block header_secondary %}{% endblock %}{% endset %}
     <div class="page-shell">
       <header class="site-header">
         <div class="site-header__main{% if campaign is defined %} site-header__main--campaign{% endif %}">
@@ -987,7 +899,7 @@
                 Campaign Home
               </a>
               {% if can_access_campaign_scope(campaign.slug, 'session') or can_access_campaign_scope(campaign.slug, 'combat') %}
-                <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'play' %} aria-current="page"{% endif %}>Play</a>
+                <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'play' %} class="is-active" aria-current="page"{% endif %}>Play</a>
               {% endif %}
               {% if can_access_campaign_scope(campaign.slug, 'session') %}
 
@@ -1030,12 +942,7 @@
               </a>
             </nav>
             {% include "_campaign_global_search.html" %}
-            {% if header_secondary_content | trim %}
-              {{ header_secondary_content | safe }}
-            {% endif %}
           </div>
-        {% elif header_secondary_content | trim %}
-          {{ header_secondary_content | safe }}
         {% endif %}
       </header>
       <section class="flash-stack" data-flash-stack-root>

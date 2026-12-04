@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing, contextmanager
 from pathlib import Path
-from contextlib import contextmanager
 import time
-from typing import Callable, Sequence
+from typing import Callable, Iterator, Sequence
 
 from flask import Flask, current_app, g, has_app_context
 
@@ -19,6 +19,18 @@ from .migrations import (
     validate_migration_registry,
 )
 from .sqlite_safety import SQLiteSnapshotEvidence, snapshot_sqlite_database
+from .source_transaction import (
+    SourceReadConnectionFatal,
+    current_source_guard as _rules_guard,
+    dispose_source_connections,
+    install_rules_writer_guard,
+    quarantine_source_read_connection,
+    remove_rules_writer_guard,
+    require_usable_source_connection,
+    rollback_source_read_connection,
+    rules_writer_finalization,
+    source_callbacks_are_opaque,
+)
 
 SCHEMA = CURRENT_SCHEMA_SQL
 
@@ -29,6 +41,7 @@ _SOURCE_READ_FUNCTIONS = frozenset({
     ("cpw_page_lower", 1), ("cpw_page_strip_lower", 1),
     ("cpw_page_section_rank", 1), ("cpw_page_subsection_rank", 2),
     ("cpw_normalize_lookup", 1), ("cpw_visibility_choice", 1),
+    ("cpw_mechanics_impact_rank", 1),
 })
 _SOURCE_READ_FUNCTION_ROWS = frozenset((name, 0, "s", "utf8", narg, 2048)
                                       for name, narg in _SOURCE_READ_FUNCTIONS)
@@ -221,94 +234,6 @@ class _InstrumentedConnection:
             _record_db_rollback((time.perf_counter() - started_at) * 1000)
 
 
-def _rules_guard(connection=None):
-    if not has_app_context():
-        return None
-    guard = g.get('_rules_writer_guard')
-    if guard is not None and (connection is None or guard.connection is connection):
-        return guard
-    return None
-
-
-class _RulesWriterGuard:
-    """One prepared campaign's existing outer writer owns transaction control.
-
-    SQLite parses transaction actions, including cached/alternate SQL spellings.
-    Installing/removing its authorizer invalidates SQLite's statement cache.
-    Existing custom callback/opaque connections are declined before installation.
-    """
-    def __init__(self, connection):
-        self.connection = connection
-        self.failed = False
-        self.permitted = None
-        _connection_handle(connection).set_authorizer(self.authorize)
-
-    def reject(self, message):
-        self.failed = True
-        from .character_store import CharacterStateConflictError
-        raise CharacterStateConflictError(message)
-
-    def authorize(self, action, operation, detail, database, trigger):
-        if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):
-            if action == sqlite3.SQLITE_TRANSACTION and operation == self.permitted:
-                return sqlite3.SQLITE_OK
-            self.failed = True
-            return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    def check_finalization(self, operation):
-        if self.permitted != operation:
-            self.reject('Only the original prepared writer owner may finalize')
-        if operation == 'COMMIT' and self.failed:
-            self.reject('Prepared writer encountered rejected nested work')
-
-    def close(self):
-        _connection_handle(self.connection).set_authorizer(None)
-
-
-def install_rules_writer_guard(connection):
-    if _rules_guard() is not None:
-        raise RuntimeError('A prepared writer guard is already active')
-    if (not _stock_connection(connection) or type(_connection_handle(connection)) is not sqlite3.Connection
-            or vars(connection).get('_source_read_callbacks', False)):
-        return False
-    guard = _RulesWriterGuard(connection)
-    g._rules_writer_guard = guard
-    return True
-
-
-def remove_rules_writer_guard(connection):
-    guard = _rules_guard(connection)
-    if guard is not None:
-        try:
-            guard.close()
-        except BaseException as exc:
-            guard.failed = True
-            g._source_read_fatal_connection = connection
-            raise SourceReadConnectionFatal('Prepared writer hook cleanup failed; connection quarantined') from exc
-        finally:
-            g.pop('_rules_writer_guard', None)
-
-
-@contextmanager
-def rules_writer_finalization(connection, *, rollback=False):
-    """Private lexical permit used only by the original outer writer owner."""
-    guard = _rules_guard(connection)
-    if guard is None:
-        yield
-        return
-    operation = 'ROLLBACK' if rollback else 'COMMIT'
-    if guard.permitted is not None:
-        guard.reject('Prepared writer finalization cannot nest')
-    if not rollback and guard.failed:
-        guard.reject('Prepared writer encountered rejected nested work')
-    guard.permitted = operation
-    try:
-        yield
-    finally:
-        guard.permitted = None
-
-
 _STOCK_CONNECTION = _InstrumentedConnection
 _STOCK_CURSOR = _InstrumentedCursor
 _STOCK_CONNECTION_DECLARATION = (_STOCK_CONNECTION.__bases__, tuple(vars(_STOCK_CONNECTION).items()))
@@ -372,6 +297,16 @@ def _cursor_handle(cursor):
     if _stock_cursor(cursor):
         return object.__getattribute__(cursor, "_cursor")
     return cursor._cursor
+
+
+def _set_source_transaction_authorizer(connection, callback):
+    """Set or clear the owner's hook without releasing a raw SQLite handle."""
+    if callback is not None:
+        if (not _stock_connection(connection) or type(_connection_handle(connection)) is not sqlite3.Connection
+                or source_callbacks_are_opaque(connection)):
+            return False
+    _connection_handle(connection).set_authorizer(callback)
+    return True
 
 
 def _source_read_function_registrar(connection, name, narg, *, deterministic=False):
@@ -490,51 +425,8 @@ def register_db(app: Flask) -> None:
     app.teardown_appcontext(close_db)
 
 
-class SourceReadConnectionFatal(RuntimeError):
-    """The application must dispose its unusable connection before more work."""
-
-
-def quarantine_source_read_connection(connection) -> None:
-    """Latch only this application owner's exact handle; teardown alone closes."""
-    current = g.get("db_connection")
-    quarantined = g.get("_source_read_fatal_connection")
-    if current is not connection and quarantined is not connection:
-        raise SourceReadConnectionFatal("Source cleanup cannot quarantine an unowned connection.")
-    g._source_read_fatal_connection = connection
-    raise SourceReadConnectionFatal("The Character source connection requires disposal.")
-
-
-def rollback_source_read_connection(connection, *, primary=None) -> None:
-    """End known application-owned work once, or quarantine without fallback.
-
-    Callers establish the transaction boundary before entering this cleanup.
-    A fatal latch is checked before touching the handle, including when an
-    outer publication handler receives an already-fatal inner failure.
-    """
-    if g.get("_source_read_fatal_connection") is not None:
-        raise SourceReadConnectionFatal("Source cleanup already failed; no rollback retry.") from primary
-    if g.get("db_connection") is not connection:
-        raise SourceReadConnectionFatal("Source cleanup cannot end an unowned connection.") from primary
-    try:
-        connection.rollback()
-        if connection.in_transaction:
-            raise SourceReadConnectionFatal("Source rollback left an open transaction.")
-    except BaseException as cleanup:
-        failures = ([primary] if primary is not None else []) + [cleanup]
-        try:
-            quarantine_source_read_connection(connection)
-        except SourceReadConnectionFatal as fatal:
-            raise fatal from BaseExceptionGroup("Source primary and rollback failures", failures)
-        except BaseException as quarantine_error:
-            failures.append(quarantine_error)
-        # A failed quarantine notification must not turn cleanup into success.
-        raise SourceReadConnectionFatal("Source connection requires disposal.") from BaseExceptionGroup(
-            "Source cleanup and quarantine failures", failures)
-
-
 def get_db() -> sqlite3.Connection | _InstrumentedConnection:
-    if g.get("_source_read_fatal_connection") is not None:
-        raise SourceReadConnectionFatal("The Character source connection requires disposal.")
+    require_usable_source_connection()
     if "db_connection" not in g:
         db_path = Path(current_app.config["DB_PATH"])
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -549,34 +441,18 @@ def get_db() -> sqlite3.Connection | _InstrumentedConnection:
     return g.db_connection
 
 
+@contextmanager
+def open_readonly_request_database() -> Iterator[_InstrumentedConnection]:
+    """Open a read handle the response can own beyond ordinary request teardown."""
+    require_usable_source_connection()
+    path = Path(current_app.config["DB_PATH"]).resolve()
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=30.0)) as connection:
+        connection.row_factory = sqlite3.Row
+        yield _InstrumentedConnection(connection)
+
+
 def close_db(_: object | None = None) -> None:
-    connection = g.pop("db_connection", None)
-    fatal = g.get("_source_read_fatal_connection")
-    # Quarantine is not permission to reconnect if another caller popped the
-    # ordinary binding. The original application owner still disposes its handle.
-    handles = []
-    for handle in (connection, fatal):
-        if handle is not None and all(handle is not prior for prior in handles):
-            handles.append(handle)
-    attempted = g.get("_source_read_disposal_attempted", set())
-    errors = []
-    for owned in handles:
-        if id(owned) in attempted:
-            errors.append(SourceReadConnectionFatal("Source connection disposal already failed; no retry."))
-            continue
-        attempted.add(id(owned))
-        g._source_read_disposal_attempted = attempted
-        try:
-            owned.close()
-        except BaseException as exc:
-            g._source_read_fatal_connection = owned
-            errors.append(exc)
-    if errors:
-        if len(errors) == 1:
-            raise errors[0]
-        raise BaseExceptionGroup("Application source connection cleanup failed.", errors)
-    g.pop("_source_read_fatal_connection", None)
-    g.pop("_source_read_disposal_attempted", None)
+    dispose_source_connections()
 
 
 def init_database(

@@ -9,6 +9,7 @@ from .session_models import (
     SESSION_ARTICLE_SOURCE_KIND_PAGE, SESSION_ARTICLE_SOURCE_KIND_SYSTEMS,
     parse_session_article_source_ref,
 )
+from .session_presenter import present_session_messages
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +25,16 @@ class SessionProjectionDependencies:
     present_session_log_summaries: Callable[..., Any]
 
 
+def present_session_chat_page(
+    campaign, messages, *, session_service, image_url_builder, presenter=present_session_messages,
+):
+    """Hydrate only articles referenced by this already audience-filtered page."""
+    article_ids = sorted({message.article_id for message in messages if message.article_id is not None})
+    articles = session_service.list_articles(campaign.slug, article_ids=article_ids) if article_ids else []
+    images = session_service.list_article_image_labels([article.id for article in articles]) if articles else {}
+    return presenter(campaign, messages, articles, images, image_url_builder=image_url_builder)
+
+
 def build_session_projection(
     campaign_slug: str, campaign: Any, *, current_user: Any, can_manage_session: bool,
     panel_scope: str, dependencies: SessionProjectionDependencies,
@@ -32,7 +43,7 @@ def build_session_projection(
 
     The adapter supplies actor policy and source visibility resolvers. A DM live
     projection counts visible messages without enumerating or presenting their
-    bodies; player scopes preserve their complete server-filtered history.
+    bodies; player scopes show a bounded page of server-filtered messages.
     Roster, passive scores and composer options remain adapter-owned and are
     omitted by the existing scope decisions returned here.
     """
@@ -62,13 +73,15 @@ def build_session_projection(
     )
     build_selected_dm_panel = bool(can_manage_session and scoped_dm_view)
     build_manager_article_panels = bool(
-        build_all_manager_panels or scoped_dm_view in {"staged", "revealed"}
+        can_manage_session and (build_all_manager_panels or scoped_dm_view in {"staged", "revealed"})
     )
-    need_articles = bool(build_player_panel or build_manager_article_panels)
-    all_articles = session_service.list_articles(campaign_slug) if need_articles else []
+    all_articles = []
+    if build_manager_article_panels:
+        statuses = (scoped_dm_view,) if scoped_dm_view else None
+        all_articles = session_service.list_articles(campaign_slug, statuses=statuses)
     article_images = (
         session_service.list_article_images([article.id for article in all_articles])
-        if need_articles
+        if build_manager_article_panels
         else {}
     )
     converted_pages = (
@@ -129,21 +142,24 @@ def build_session_projection(
 
     active_session_record = session_service.get_active_session(campaign_slug)
     session_messages = []
+    session_chat_has_older = False
     active_session = None
     if active_session_record is not None:
         if build_player_panel:
-            live_messages = session_service.list_messages(
+            live_messages, session_chat_has_older = session_service.read_message_page(
                 active_session_record.id,
                 viewer_user_id=int(current_user.id if current_user else 0) or None,
                 can_manage_session=can_manage_session,
             )
-            session_messages = dependencies.present_session_messages(
-                campaign,
-                live_messages,
-                all_articles,
-                article_images,
-                image_url_builder=image_url_builder,
-            )
+            if build_manager_article_panels:
+                session_messages = dependencies.present_session_messages(
+                    campaign, live_messages, all_articles, article_images, image_url_builder=image_url_builder,
+                )
+            else:
+                session_messages = present_session_chat_page(
+                    campaign, live_messages, session_service=session_service,
+                    image_url_builder=image_url_builder, presenter=dependencies.present_session_messages,
+                )
             visible_message_count = len(live_messages)
         else:
             visible_message_count = session_service.count_visible_messages(
@@ -235,6 +251,7 @@ def build_session_projection(
         "active_session_record": active_session_record,
         "active_session": active_session,
         "session_messages": session_messages,
+        "session_chat_has_older": session_chat_has_older,
         "staged_articles": staged_articles,
         "revealed_articles": revealed_articles,
         "session_logs": session_logs,

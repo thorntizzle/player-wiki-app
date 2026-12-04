@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from string import ascii_lowercase, ascii_uppercase
 
 COMBAT_SOURCE_KIND_CHARACTER = "character"
 COMBAT_SOURCE_KIND_MANUAL_NPC = "manual_npc"
@@ -13,6 +14,7 @@ COMBAT_SOURCE_KINDS = (
     COMBAT_SOURCE_KIND_DM_STATBLOCK,
     COMBAT_SOURCE_KIND_SYSTEMS_MONSTER,
 )
+_SQLITE_NOCASE_ASCII = str.maketrans(ascii_uppercase, ascii_lowercase)
 
 
 @dataclass(slots=True)
@@ -23,6 +25,10 @@ class CampaignCombatTrackerRecord:
     revision: int
     updated_at: datetime
     updated_by_user_id: int | None
+
+    @classmethod
+    def empty(cls, campaign_slug: str) -> CampaignCombatTrackerRecord:
+        return cls(campaign_slug, 1, None, 0, datetime.min, None)
 
 
 @dataclass(slots=True)
@@ -60,6 +66,16 @@ class CampaignCombatantRecord:
     @property
     def is_npc(self) -> bool:
         return self.combatant_type == "npc"
+
+
+def combat_turn_order_key(combatant: CampaignCombatantRecord) -> tuple[int, int, int, str, int, int]:
+    # Match the stock SQLite turn order for effective rows observed in memory.
+    name = combatant.display_name
+    sqlite_name = name.split("\0", 1)[0].translate(_SQLITE_NOCASE_ASCII)
+    return (
+        -combatant.turn_value, -combatant.dexterity_modifier, combatant.initiative_priority,
+        sqlite_name, len(name.encode("utf-8")), combatant.id,
+    )
 
 
 @dataclass(slots=True)

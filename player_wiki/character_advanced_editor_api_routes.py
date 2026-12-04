@@ -5,13 +5,18 @@ from typing import Any, Callable
 
 from flask import Blueprint, current_app, jsonify
 
-from .character_editor import CharacterEditValidationError, prepare_native_editor_inventory_note_overrides
+from .character_editor import CharacterEditValidationError, require_replacement_editor_values
+from .character_structured_edit import (
+    EDITOR_ACCESS_CHANGED,
+    EDITOR_SAVED,
+    present_structured_edit_response,
+    save_structured_character_edit,
+)
+from .character_personal_api_routes import PERSONAL_TEXT_FIELDS, personal_edit_values
 from .character_service import CharacterStateValidationError
+from .character_session_mutations import read_character_json_revision
 from .character_store import CharacterStateConflictError
 from .character_reconciliation import CharacterPublicationConflict
-from .character_source_repair import load_verified_manual_actions, load_verified_numeric_actions
-from .character_source_authority import build_reconciled_source_authority
-from .committed_publication import active
 from . import character_external_proficiencies as external_proficiencies
 from . import character_reference_notes as reference_notes
 
@@ -30,8 +35,6 @@ class CharacterAdvancedEditorApiDependencies:
     load_character_record: Callable[[str, str], Any]
     finalize_character_definition_for_write: Callable[[str, Any], Any]
     get_current_user: Callable[[], Any | None]
-    apply_native_character_edits: Callable[..., tuple[Any, Any, dict[str, int]]]
-    merge_state_with_definition: Callable[..., dict[str, Any]]
     character_publication_coordinator: object
 
 
@@ -82,6 +85,18 @@ def register_character_advanced_editor_api_routes(
                 "Authentication required.", 401, code="auth_required"
             )
 
+        structured = False
+
+        def present(permitted, *, saved=False):
+            def redacted():
+                if saved:
+                    return jsonify(ok=True, message=EDITOR_SAVED)
+                return dependencies.json_error(EDITOR_ACCESS_CHANGED, 409, code="state_conflict")
+
+            return present_structured_edit_response(
+                campaign_slug, character_slug, user.id, permitted=permitted, redacted=redacted,
+            )
+
         try:
             payload = dependencies.load_json_object()
             nested = payload.get("values")
@@ -114,107 +129,52 @@ def register_character_advanced_editor_api_routes(
                 refreshed = dependencies.load_character_record(campaign_slug, character_slug)
                 return dependencies.serialize_character_advanced_editor_response(campaign_slug, campaign, refreshed,
                     message="Acquired proficiency recorded; play state and prior choices preserved.")
-            expected_revision = int(payload.get("expected_revision"))
+            expected_revision = read_character_json_revision(payload.get("expected_revision"))
+            if expected_revision != record.state_record.revision:
+                raise CharacterStateConflictError("Character state changed before the edit.")
             form_values = dependencies.normalize_character_editor_values(payload)
-            note_overrides = prepare_native_editor_inventory_note_overrides(
-                record.definition, record.state_record.state or {}, form_values,
-            )
-            (
-                _edit_context,
-                campaign_page_records,
-                optionalfeature_catalog,
-                spell_catalog,
-                item_catalog,
-                linked_feature_authoring,
-            ) = dependencies.build_character_advanced_editor_parts(
-                campaign_slug,
-                campaign,
-                record,
-                form_values=form_values,
-            )
-            definition, import_metadata, inventory_quantity_overrides = (
-                dependencies.apply_native_character_edits(
+            if set(form_values).issubset(PERSONAL_TEXT_FIELDS):
+                current_app.extensions["character_state_service"].update_personal_details(
+                    record, expected_revision=expected_revision, updated_by_user_id=user.id,
+                    **personal_edit_values(nested),
+                )
+            else:
+                structured = True
+                (
+                    edit_context,
+                    campaign_page_records,
+                    optionalfeature_catalog,
+                    spell_catalog,
+                    item_catalog,
+                    linked_feature_authoring,
+                ) = dependencies.build_character_advanced_editor_parts(
                     campaign_slug,
-                    record.definition,
-                    record.import_metadata,
+                    campaign,
+                    record,
+                )
+                require_replacement_editor_values(edit_context, form_values)
+                save_structured_character_edit(
+                    campaign_slug, record, form_values,
+                    publisher=dependencies.character_publication_coordinator,
+                    expected_revision=expected_revision, actor_id=user.id,
+                    notes_intent=lambda: personal_edit_values(nested),
                     campaign_page_records=campaign_page_records,
-                    form_values=form_values,
                     optionalfeature_catalog=optionalfeature_catalog,
                     spell_catalog=spell_catalog,
                     item_catalog=item_catalog,
+                    linked_feature_authoring=linked_feature_authoring,
                     systems_service=current_app.extensions["systems_service"],
-                    linked_feature_authoring_support=linked_feature_authoring,
-                    state=record.state_record.state or {},
-                    state_revision=record.state_record.revision,
-                    verified_manual_actions=(load_verified_manual_actions(campaign_slug, character_slug)
-                                             if active() else ()),
-                    verified_numeric_actions=(load_verified_numeric_actions(campaign_slug, character_slug)
-                                              if active() else ()),
-                    inventory_note_overrides=note_overrides,
+                    finalize_definition=lambda candidate: dependencies.finalize_character_definition_for_write(
+                        campaign_slug, candidate,
+                    ),
                 )
-            )
-            definition = dependencies.finalize_character_definition_for_write(
-                campaign_slug, definition
-            )
-            prospective_authority = build_reconciled_source_authority(
-                definition=definition, state=record.state_record.state or {},
-                state_revision=record.state_record.revision,
-                systems_service=current_app.extensions["systems_service"],
-                campaign_page_records=campaign_page_records,
-                verified_manual_actions=load_verified_manual_actions(campaign_slug, character_slug),
-                verified_numeric_actions=load_verified_numeric_actions(campaign_slug, character_slug),
-            ) if active() else None
-            removed_resource_ids: set[str] = set()
-            source_type = str(
-                (record.definition.source or {}).get("source_type") or ""
-            ).strip()
-            if source_type and source_type != "native_character_builder":
-                previous_resource_ids = {
-                    str(template.get("id") or "").strip()
-                    for template in list(record.definition.resource_templates or [])
-                    if str(template.get("id") or "").strip()
-                }
-                current_resource_ids = {
-                    str(template.get("id") or "").strip()
-                    for template in list(definition.resource_templates or [])
-                    if str(template.get("id") or "").strip()
-                }
-                removed_resource_ids = previous_resource_ids - current_resource_ids
-            merged_state = dependencies.merge_state_with_definition(
-                definition,
-                record.state_record.state,
-                source_authority=prospective_authority,
-                inventory_quantity_overrides=inventory_quantity_overrides,
-                inventory_state_overrides=note_overrides,
-                removed_resource_ids=removed_resource_ids,
-            )
-            if (
-                "physical_description_markdown" in form_values
-                or "background_markdown" in form_values
-            ):
-                notes_payload = dict(merged_state.get("notes") or {})
-                notes_payload["physical_description_markdown"] = str(
-                    form_values.get("physical_description_markdown") or ""
-                )
-                notes_payload["background_markdown"] = str(
-                    form_values.get("background_markdown") or ""
-                )
-                merged_state["notes"] = notes_payload
-            native_edit = (record.definition.system == "DND-5E"
-                           and record.definition.source.get("source_type") == "native_character_builder")
-            dependencies.character_publication_coordinator.update(
-                record,
-                definition,
-                import_metadata,
-                merged_state,
-                expected_revision=expected_revision,
-                updated_by_user_id=user.id,
-                audit_event_type="character_native_edited" if native_edit else None,
-                audit_actor_user_id=user.id if native_edit else None,
-                audit_metadata={"source": "native_edit_confirmed"} if native_edit else None,
-            )
         except PermissionError as exc:
-            return dependencies.json_error(str(exc), 403, code="forbidden")
+            error_message = str(exc)
+
+            def forbidden_edit():
+                return dependencies.json_error(error_message, 403, code="forbidden")
+
+            return present(forbidden_edit) if structured else forbidden_edit()
         except CharacterPublicationConflict:
             return dependencies.json_error(
                 "The Character update needs reconciliation. Its saved outcome is uncertain. Inspect the current Character before submitting again.",
@@ -233,25 +193,30 @@ def register_character_advanced_editor_api_routes(
             TypeError,
             ValueError,
         ) as exc:
-            return dependencies.json_error(
-                str(exc), 400, code="validation_error"
+            def invalid_edit():
+                return dependencies.json_error(error_message, 400, code="validation_error")
+
+            error_message = str(exc)
+            return present(invalid_edit) if structured else invalid_edit()
+
+        def readback():
+            refreshed_record = dependencies.load_character_record(
+                campaign_slug, character_slug
+            )
+            edit_context, *_ = dependencies.build_character_advanced_editor_parts(
+                campaign_slug,
+                campaign,
+                refreshed_record,
+            )
+            return dependencies.serialize_character_advanced_editor_response(
+                campaign_slug,
+                campaign,
+                refreshed_record,
+                edit_context=edit_context,
+                message="Character details updated.",
             )
 
-        refreshed_record = dependencies.load_character_record(
-            campaign_slug, character_slug
-        )
-        edit_context, *_ = dependencies.build_character_advanced_editor_parts(
-            campaign_slug,
-            campaign,
-            refreshed_record,
-        )
-        return dependencies.serialize_character_advanced_editor_response(
-            campaign_slug,
-            campaign,
-            refreshed_record,
-            edit_context=edit_context,
-            message="Character details updated.",
-        )
+        return present(readback, saved=True) if structured else readback()
 
     character_advanced_editor_read_view = (
         dependencies.api_campaign_scope_access_required("characters", own_character=True)(

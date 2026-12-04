@@ -253,14 +253,6 @@ def language_basis(definition, service, witnesses=(), *, owners=None, slots=None
     return [deepcopy(admitted[key]) for key in sorted(admitted)]
 
 
-def continuation_outcomes(prior, candidate, service, witnesses=()):
-    """Validate, never issue or silently shift a carried slot decision."""
-    if outcome_rows(prior) != outcome_rows(candidate):
-        raise SourceRepairError("Language decisions need their explicit manager Update review.")
-    resolve_outcomes(candidate, service, witnesses)
-    return candidate
-
-
 def decision_fields(definition, service):
     if type(definition.source.get("native_reconstruction_choices")) is not dict:
         return []
@@ -397,6 +389,21 @@ class PendingElectiveDecision:
 
     def __deepcopy__(self, memo):
         raise SourceRepairError("A pending language decision is not a cloneable authority.")
+
+    def review_source_digest(self, config_revision: int) -> str:
+        """Bind the qualified language decision across separate requests."""
+        return digest({
+            "domain": "native-language-review-sources-v1",
+            "prior": self.prior_identity,
+            "config_revision": config_revision,
+            "slots": self.slot_contracts,
+            "language_bases": self.bases,
+            "original_ability_bases": [
+                self.authority.numeric_basis_digest(f"stats.ability_scores.{ability}.score")
+                for ability in ("str", "dex", "con", "int", "wis", "cha")
+            ],
+            "external_adoption": self.external_adoption,
+        })
 
     def validate_binding(self, prior_record, definition, state, actor_id, *, published_generation=None):
         owner = self._review_owner()

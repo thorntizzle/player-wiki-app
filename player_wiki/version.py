@@ -122,10 +122,13 @@ def resolve_instance_name() -> str:
     return platform.node() or "unknown"
 
 
+def build_public_app_metadata(config: Mapping[str, Any]) -> dict[str, str]:
+    return {"version": str(config["APP_VERSION"]), "build_id": str(config["APP_BUILD_ID"])}
+
+
 def build_app_metadata(config: Mapping[str, Any]) -> dict[str, Any]:
     return {
-        "version": str(config["APP_VERSION"]),
-        "build_id": str(config["APP_BUILD_ID"]),
+        **build_public_app_metadata(config),
         "git_sha": str(config["APP_GIT_SHA"]),
         "git_dirty": bool(config["APP_GIT_DIRTY"]),
         "runtime": str(config["APP_RUNTIME"]),

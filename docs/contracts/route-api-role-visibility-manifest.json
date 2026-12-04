@@ -96,7 +96,8 @@
     "visible_character_in_characters_scope",
     "session_character_assignment_or_manager_filtered_roster",
     "session_scope_with_dm_query_manager_gate",
-    "campaign_session_manager_with_characters_scope"
+    "campaign_session_manager_with_characters_scope",
+    "admitted_play_pane"
   ],
   "system_restrictions": [
     "none",
@@ -1830,6 +1831,76 @@
       "rationale": "The route first requires Characters-scope access, then limits the target to the assigned player or a campaign DM/admin."
     },
     {
+      "endpoint": "api.character_artificer_assignments",
+      "route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "normalized_route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "api",
+      "owning_domain": "characters",
+      "access_mode": "read",
+      "authentication_policy": "api_identity_required",
+      "access_policy": "character_session_action_api",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "none",
+      "visibility_policy": "object_visibility",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "system_restriction": "none",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "api_401_or_403_or_404",
+      "rationale": "GET reads the assignment projection for a visible Character with Session Character edit authority. DM admission can use effective Characters, Session, or Combat access. The projection can be empty."
+    },
+    {
+      "endpoint": "api.character_artificer_assignments",
+      "route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "normalized_route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "api",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "api_identity_required",
+      "access_policy": "character_session_action_api",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "none",
+      "visibility_policy": "object_visibility",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "api_401_or_403_or_404",
+      "rationale": "The authenticated assigned player or manager can write a qualified assignment on a committed DND-5E target with an exact state revision. DM admission can use effective Characters, Session, or Combat access."
+    },
+    {
       "endpoint": "api.character_artificer_infusions_update",
       "route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-infusions",
       "normalized_route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-infusions",
@@ -1966,6 +2037,40 @@
       "view_as_policy": "campaign_mutations_blocked",
       "denial_mode": "api_401_or_403_or_404",
       "rationale": "Mutable character state is limited to the assigned player, campaign DM, or app admin."
+    },
+    {
+      "endpoint": "api.character_flexible_casting",
+      "route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/flexible-casting",
+      "normalized_route": "/api/v1/campaigns/<campaign_slug>/characters/<character_slug>/session/flexible-casting",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "OPTIONS"
+      ],
+      "surface": "api",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "api_identity_required",
+      "access_policy": "character_session_action_api",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "none",
+      "visibility_policy": "object_visibility",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "api_401_or_403_or_404",
+      "rationale": "Session Character edit authority protects a visible active Character. A campaign DM can qualify through effective Characters, Session, or Combat access. A player needs the exact assignment and campaign access."
     },
     {
       "endpoint": "api.character_inventory_update",
@@ -4548,6 +4653,40 @@
       "rationale": "Access follows the effective Systems visibility and campaign privacy floor."
     },
     {
+      "endpoint": "api.systems_control",
+      "route": "/api/v1/campaigns/<campaign_slug>/systems/control",
+      "normalized_route": "/api/v1/campaigns/<campaign_slug>/systems/control",
+      "converters": {
+        "campaign_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "api",
+      "owning_domain": "systems",
+      "access_mode": "read",
+      "authentication_policy": "api_identity_required",
+      "access_policy": "systems_manage_api",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "systems",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_manager",
+      "system_restriction": "none",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "api_401_or_403_or_404",
+      "rationale": "Systems managers can read shared source policy and the selected campaign's own custom entries. Effective View As access follows the selected actor."
+    },
+    {
       "endpoint": "api.systems_custom_entry_create",
       "route": "/api/v1/campaigns/<campaign_slug>/systems/custom-entries",
       "normalized_route": "/api/v1/campaigns/<campaign_slug>/systems/custom-entries",
@@ -5763,6 +5902,76 @@
       "rationale": "The route first requires Characters-scope access, then limits the target to the assigned player or a campaign DM/admin."
     },
     {
+      "endpoint": "character_equipment_activation_repair_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/equipment-activation-repair",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/equipment-activation-repair",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "read",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "characters_scope_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_character_manager",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The route requires effective Characters access, Campaign Content management, and an eligible DND-5E Character."
+    },
+    {
+      "endpoint": "character_equipment_activation_repair_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/equipment-activation-repair",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/equipment-activation-repair",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "characters_scope_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_character_manager",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The route requires effective Characters access, Campaign Content management, and an eligible DND-5E Character."
+    },
+    {
       "endpoint": "character_equipment_remove",
       "route": "/campaigns/<campaign_slug>/characters/<character_slug>/equipment/<item_id>/remove",
       "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/equipment/<item_id>/remove",
@@ -6353,6 +6562,76 @@
       "rationale": "The route first requires Characters-scope access, then limits the target to the assigned player or a campaign DM/admin."
     },
     {
+      "endpoint": "character_artificer_assignments_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "read",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_session_action_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "character_scope_with_assignment_override",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The browser requires Characters admission with an own-character exception, and Session Character edit authority. Assignment writes require a committed DND-5E target and exact current state."
+    },
+    {
+      "endpoint": "character_artificer_assignments_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/artificer-assignments",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_session_action_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "character_scope_with_assignment_override",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The browser requires Characters admission with an own-character exception, and Session Character edit authority. Assignment writes require a committed DND-5E target and exact current state."
+    },
+    {
       "endpoint": "character_session_currency",
       "route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/currency",
       "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/currency",
@@ -6382,6 +6661,40 @@
       "visibility_policy": "character_scope_with_assignment_override",
       "object_relationship_requirement": "assigned_character_or_campaign_manager",
       "system_restriction": "none",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Mutable character state is limited to the assigned player, campaign DM, or app admin."
+    },
+    {
+      "endpoint": "character_session_flexible_casting",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/flexible-casting",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/session/flexible-casting",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_session_action_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "character_scope_with_assignment_override",
+      "object_relationship_requirement": "assigned_character_or_campaign_manager",
+      "system_restriction": "dnd5e_only",
       "view_as_policy": "campaign_mutations_blocked",
       "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
       "rationale": "Mutable character state is limited to the assigned player, campaign DM, or app admin."
@@ -6835,6 +7148,216 @@
       "view_as_policy": "campaign_mutations_blocked",
       "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
       "rationale": "Mutable character state is limited to the assigned player, campaign DM, or app admin."
+    },
+    {
+      "endpoint": "character_source_repair_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "read",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_source_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_session_manager_with_characters_scope",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "real_actor_only",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The real manager needs both Characters-scope admission and current Session management. The route requires committed source authority and a qualifying DND-5E target."
+    },
+    {
+      "endpoint": "character_source_repair_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_source_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_session_manager_with_characters_scope",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The real manager needs both Characters-scope admission and current Session management. The route requires committed source authority and a qualifying DND-5E target."
+    },
+    {
+      "endpoint": "character_feature_class_association_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/class-association",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/class-association",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "read",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_source_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_session_manager_with_characters_scope",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "real_actor_only",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The real manager needs both Characters-scope admission and current Session management. The route requires committed source authority and a qualifying DND-5E target."
+    },
+    {
+      "endpoint": "character_feature_class_association_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/class-association",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/class-association",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_source_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_session_manager_with_characters_scope",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The real manager needs both Characters-scope admission and current Session management. The route requires committed source authority and a qualifying DND-5E target."
+    },
+    {
+      "endpoint": "character_managed_resource_restoration_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/managed-resource",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/managed-resource",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "read",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_source_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_session_manager_with_characters_scope",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "real_actor_only",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The real manager needs both Characters-scope admission and current Session management. The route requires committed source authority and a qualifying DND-5E target."
+    },
+    {
+      "endpoint": "character_managed_resource_restoration_view",
+      "route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/managed-resource",
+      "normalized_route": "/campaigns/<campaign_slug>/characters/<character_slug>/source-repair/managed-resource",
+      "converters": {
+        "campaign_slug": "string",
+        "character_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "characters",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "character_source_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "characters",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_session_manager_with_characters_scope",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "The real manager needs both Characters-scope admission and current Session management. The route requires committed source authority and a qualifying DND-5E target."
     },
     {
       "endpoint": "character_spell_add",
@@ -7487,6 +8010,40 @@
       "view_as_policy": "campaign_mutations_blocked",
       "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
       "rationale": "Combat character mutations require the selected tracked-PC relationship plus assignment or campaign-manager authority."
+    },
+    {
+      "endpoint": "campaign_combat_character_flexible_casting",
+      "route": "/campaigns/<campaign_slug>/combat/character/combatants/<int:combatant_id>/flexible-casting",
+      "normalized_route": "/campaigns/<campaign_slug>/combat/character/combatants/<combatant_id>/flexible-casting",
+      "converters": {
+        "campaign_slug": "string",
+        "combatant_id": "int"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "combat",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "combat_scope_character_action_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "combat",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "selected_player_combatant_assignment",
+      "system_restriction": "dnd5e_only",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Combat access, a selected tracked PC, and assignment or management gate the DND-5E Flexible Casting action."
     },
     {
       "endpoint": "campaign_combat_character_item_action_use",
@@ -9252,6 +9809,74 @@
       "rationale": "The private read-only manager landing authorizes the effective actor before evaluating each owner-gated capability card."
     },
     {
+      "endpoint": "campaign_rules_settings",
+      "route": "/campaigns/<campaign_slug>/manager-tools/rules-settings",
+      "normalized_route": "/campaigns/<campaign_slug>/manager-tools/rules-settings",
+      "converters": {
+        "campaign_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "systems",
+      "access_mode": "read",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "campaign_scope_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "campaign",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_manager",
+      "system_restriction": "none",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Campaign-scope admission and Campaign Content management authorize Rules settings preparation and selection."
+    },
+    {
+      "endpoint": "campaign_rules_settings",
+      "route": "/campaigns/<campaign_slug>/manager-tools/rules-settings",
+      "normalized_route": "/campaigns/<campaign_slug>/manager-tools/rules-settings",
+      "converters": {
+        "campaign_slug": "string"
+      },
+      "method": "POST",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "systems",
+      "access_mode": "mutation",
+      "authentication_policy": "browser_session_required",
+      "access_policy": "campaign_scope_manager_browser",
+      "actor_access": {
+        "anonymous": "deny",
+        "authenticated_outsider": "deny",
+        "observer": "deny",
+        "unassigned_player": "deny",
+        "assigned_player": "deny",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "campaign",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "campaign_manager",
+      "system_restriction": "none",
+      "view_as_policy": "campaign_mutations_blocked",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Campaign-scope admission and Campaign Content management authorize Rules settings preparation and selection."
+    },
+    {
       "endpoint": "campaign_session_closeouts_view",
       "route": "/campaigns/<campaign_slug>/manager-tools/session-closeouts",
       "normalized_route": "/campaigns/<campaign_slug>/manager-tools/session-closeouts",
@@ -9559,6 +10184,74 @@
       "view_as_policy": "campaign_safe_reads_use_effective_actor",
       "denial_mode": "browser_sign_in_or_not_found",
       "rationale": "Access follows the effective wiki visibility and campaign privacy floor; the requested published object must also be visible."
+    },
+    {
+      "endpoint": "campaign_play_view",
+      "route": "/campaigns/<campaign_slug>/play",
+      "normalized_route": "/campaigns/<campaign_slug>/play",
+      "converters": {
+        "campaign_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "live-session",
+      "access_mode": "read",
+      "authentication_policy": "optional_identity",
+      "access_policy": "play_pane_browser",
+      "actor_access": {
+        "anonymous": "conditional",
+        "authenticated_outsider": "conditional",
+        "observer": "conditional",
+        "unassigned_player": "conditional",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "conditional"
+      },
+      "campaign_scope": "none",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "admitted_play_pane",
+      "system_restriction": "none",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_not_found",
+      "rationale": "Play admits its selected Session, Character, Combat or NPC pane through the owning access rules. Ordinary Character entry can use an assignment and linked Combat Character entry checks the Combat target. NPCs require Combat or DM Content management and are hidden from ordinary players."
+    },
+    {
+      "endpoint": "campaign_play_combat_reference",
+      "route": "/campaigns/<campaign_slug>/play/combat-reference",
+      "normalized_route": "/campaigns/<campaign_slug>/play/combat-reference",
+      "converters": {
+        "campaign_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "combat",
+      "access_mode": "read",
+      "authentication_policy": "optional_identity",
+      "access_policy": "combat_read_browser",
+      "actor_access": {
+        "anonymous": "conditional",
+        "authenticated_outsider": "conditional",
+        "observer": "conditional",
+        "unassigned_player": "conditional",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "combat",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "visible_combat_projection",
+      "system_restriction": "combat_capable_system",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_not_found",
+      "rationale": "Effective Combat access and a supported campaign gate the compact board. The same route returns HTML or revision-aware polling JSON. DM commands are role-filtered."
     },
     {
       "endpoint": "section_view",
@@ -9968,6 +10661,40 @@
       "view_as_policy": "campaign_safe_reads_use_effective_actor",
       "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
       "rationale": "Session Character first requires Session-scope access, then limits selectable records to the assigned player's characters or all records for a campaign DM/admin."
+    },
+    {
+      "endpoint": "campaign_session_chat_state",
+      "route": "/campaigns/<campaign_slug>/session/chat-state",
+      "normalized_route": "/campaigns/<campaign_slug>/session/chat-state",
+      "converters": {
+        "campaign_slug": "string"
+      },
+      "method": "GET",
+      "flask_supplied_methods": [
+        "HEAD",
+        "OPTIONS"
+      ],
+      "surface": "browser",
+      "owning_domain": "live-session",
+      "access_mode": "read",
+      "authentication_policy": "optional_identity",
+      "access_policy": "session_chat_state_browser",
+      "actor_access": {
+        "anonymous": "conditional",
+        "authenticated_outsider": "conditional",
+        "observer": "conditional",
+        "unassigned_player": "conditional",
+        "assigned_player": "conditional",
+        "campaign_dm": "conditional",
+        "app_admin": "allow"
+      },
+      "campaign_scope": "session",
+      "visibility_policy": "campaign_scope",
+      "object_relationship_requirement": "visible_session_object",
+      "system_restriction": "none",
+      "view_as_policy": "campaign_safe_reads_use_effective_actor",
+      "denial_mode": "browser_sign_in_or_forbidden_or_not_found",
+      "rationale": "Effective Session access and opt-in gate this polling route. Native viewer identity and the current participant or manager audience bind the cursor. A revoked native session can return HTTP 403. View As and other incompatible clients receive a reconciliation hint."
     },
     {
       "endpoint": "campaign_session_close",

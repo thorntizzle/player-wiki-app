@@ -26,6 +26,18 @@
       {% include "_session_chat_card.html" %}
     </article>
 
+    {% if session_message_recovery %}
+      <section class="card" id="session-chat-recovered-draft" aria-labelledby="session-chat-recovered-title">
+        <h2 id="session-chat-recovered-title">Recover your unsent message</h2>
+        <p role="alert">{{ session_message_recovery.message }}</p>
+        <p>Intended audience {{ session_message_recovery.audience }}</p>
+        <label class="field">
+          <span>Your message</span>
+          <textarea rows="5" readonly>{{ '\n' }}{{ session_message_recovery.body }}</textarea>
+        </label>
+        <a class="ghost-button" href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, _anchor='session-chat-compose') }}" target="_blank" rel="noopener">Open Session in a new tab</a>
+      </section>
+    {% endif %}
     <div data-session-composer-root>
       {% include "_session_composer_card.html" %}
     </div>

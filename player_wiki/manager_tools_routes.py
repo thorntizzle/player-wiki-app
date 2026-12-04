@@ -8,6 +8,7 @@ from flask import Flask, abort, make_response, render_template, url_for
 from .campaign_combat_preset_service import (
     CampaignCombatPresetAuthorizationError,
 )
+from .campaign_rules_settings import manager_rules_settings_overview
 from .session_readiness_presenter import (
     present_active_session,
     present_encounter_presets,
@@ -81,10 +82,18 @@ def register_manager_tools_routes(
                 }
             )
 
-        if dependencies.can_manage_campaign_content(campaign_slug):
-            cards.append({"slug": "rules-settings", "title": "Rules settings", "state": "Campaign scoped",
-                "description": "Prepare and explicitly select stable campaign rules settings; content and access remain live.",
-                "action": "Open Rules settings", "href": url_for("campaign_rules_settings", campaign_slug=campaign_slug)})
+        rules = manager_rules_settings_overview(campaign_slug)
+        if rules.supported:
+            cards.append(
+                {
+                    "slug": "rules-settings",
+                    "title": "Rules Settings",
+                    "state": rules.label,
+                    "description": rules.detail or "Prepare and select campaign rules settings.",
+                    "action": "Open Rules Settings",
+                    "href": url_for("campaign_rules_settings", campaign_slug=campaign_slug),
+                }
+            )
         if can_manage_session:
             cards.append(
                 {

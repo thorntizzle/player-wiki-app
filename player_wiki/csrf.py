@@ -24,19 +24,6 @@ def register_csrf(app: Flask) -> None:
     app.jinja_env.globals["csrf_input"] = csrf_input
     app.jinja_env.globals["csrf_token"] = csrf_token
 
-    @app.after_request
-    def protect_authenticated_html(response):
-        if response.mimetype != "text/html" or request.path.startswith("/static/"):
-            return response
-        if (
-            getattr(g, "current_session_record", None) is not None
-            or getattr(g, "current_api_token_record", None) is not None
-            or getattr(g, "csrf_token_rendered", False)
-            or getattr(g, "browser_session_started", False)
-        ):
-            response.headers["Cache-Control"] = "private, no-store"
-        return response
-
 
 def csrf_input() -> Markup:
     token = csrf_token()

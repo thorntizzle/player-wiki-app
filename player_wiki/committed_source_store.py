@@ -2,11 +2,14 @@
 
 Admission accepts caller-supplied bytes and an existing SQLite connection; it
 never scans campaign files or activates authority. Activated publication owns
-its separate transaction path in committed_publication.
+its separate transaction path in committed_publication. The shared publisher
+appends generation, pointer, admission, journal, and outbox rows under that
+existing reservation.
 """
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager, nullcontext
 import math
 import marshal
 import re
@@ -16,12 +19,14 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timezone
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Callable
 from types import BuiltinFunctionType, ModuleType
 
 import yaml
 
+from . import pure_observations as _pure_history_yaml
 from .campaign_page_refresh import build_page_payload, normalize_page_ref
+from .character_models import character_import_identity_matches, load_character_import_sidecar
 from .models import is_deprecated_wiki_identity
 from .repository import parse_frontmatter
 from .system_policy import DND_5E_SYSTEM_CODE, KNOWN_SYSTEM_CODES, normalize_system_code
@@ -357,21 +362,24 @@ def _restore_compact_yaml(encoded: bytes) -> dict:
     return values[0]
 
 
-def _load_committed_yaml(value: bytes) -> Any:
+def _load_committed_yaml(value: bytes, *, character_import: bool = False) -> Any:
     """Reuse pure parsing only; callers must still prove every source row."""
     from flask import has_request_context, request
     from . import pure_observations
     stock_yaml_parser_unchanged = pure_observations.stock_yaml_parser_unchanged
 
+    parse = load_character_import_sidecar if character_import else _parse_yaml_bytes_uncached
     if (type(value) is not bytes or len(value) > _YAML_CACHE_MAX_INPUT
             or not has_request_context()):
-        return _parse_yaml_bytes_uncached(value)
+        return parse(value)
+    cache_key = ("character-import", value) if character_import else value
     policy = (yaml.safe_load, yaml.SafeLoader, _parse_yaml_bytes_uncached,
               marshal, marshal.dumps, marshal.loads,
               _compact_yaml_mapping, _compact_yaml_mapping.__code__,
               _restore_compact_yaml, _restore_compact_yaml.__code__,
               stock_yaml_parser_unchanged, stock_yaml_parser_unchanged.__code__,
-              _yaml_atom, _yaml_atom.__code__, _yaml_codec_current, _yaml_codec_current.__code__)
+              _yaml_atom, _yaml_atom.__code__, _yaml_codec_current, _yaml_codec_current.__code__,
+              load_character_import_sidecar, load_character_import_sidecar.__code__)
     cache = getattr(request, "_cpw_committed_yaml_parse_cache", None)
     previous = getattr(request, "_cpw_committed_yaml_parse_policy", None)
     if (type(cache) is not dict or type(previous) is not tuple
@@ -381,7 +389,7 @@ def _load_committed_yaml(value: bytes) -> Any:
         request._cpw_committed_yaml_parse_bytes = 0
         request._cpw_committed_yaml_parse_policy = policy
     captured_policy = request._cpw_committed_yaml_parse_policy
-    expected_entry = cache.get(value, _YAML_CACHE_ABSENT)
+    expected_entry = cache.get(cache_key, _YAML_CACHE_ABSENT)
 
     def current(entry=None):
         return (getattr(request, "_cpw_committed_yaml_parse_cache", None) is cache
@@ -395,7 +403,9 @@ def _load_committed_yaml(value: bytes) -> Any:
                 and stock_yaml_parser_unchanged.__code__ is policy[11]
                 and _yaml_atom is policy[12] and _yaml_atom.__code__ is policy[13]
                 and _yaml_codec_current is policy[14] and _yaml_codec_current.__code__ is policy[15]
-                and cache.get(value, _YAML_CACHE_ABSENT) is (expected_entry if entry is None else entry))
+                and load_character_import_sidecar is policy[16]
+                and load_character_import_sidecar.__code__ is policy[17]
+                and cache.get(cache_key, _YAML_CACHE_ABSENT) is (expected_entry if entry is None else entry))
 
     def compact_ready():
         return (current()
@@ -405,11 +415,11 @@ def _load_committed_yaml(value: bytes) -> Any:
 
     def remove(entry, charge):
         if current(entry):
-            del cache[value]
+            del cache[cache_key]
             request._cpw_committed_yaml_parse_bytes -= charge
 
-    if value in cache:
-        entry = cache[value]
+    if cache_key in cache:
+        entry = cache[cache_key]
         parsed, charge = entry
         if type(parsed) is tuple and len(parsed) == 2 and parsed[0] is _YAML_COMPACT:
             valid = False
@@ -425,17 +435,17 @@ def _load_committed_yaml(value: bytes) -> Any:
                 remove(entry, charge)
                 # Outside the optional-codec exception boundary: one ordinary
                 # parser entry, and its exceptions retain their normal meaning.
-                return _parse_yaml_bytes_uncached(value)
+                return parse(value)
         else:
             try:
                 detached = deepcopy(parsed)
             except RecursionError:
                 remove(entry, charge)
-                return _parse_yaml_bytes_uncached(value)
+                return parse(value)
         # Codec/deepcopy callbacks cannot resurrect a cache, policy or entry.
         if current(entry):
-            del cache[value]
-            cache[value] = entry
+            del cache[cache_key]
+            cache[cache_key] = entry
         return detached
     try:
         allow_compact = compact_ready()
@@ -444,7 +454,7 @@ def _load_committed_yaml(value: bytes) -> Any:
     except Exception:
         request._cpw_committed_yaml_compact_disabled = True
         allow_compact = False
-    parsed = _parse_yaml_bytes_uncached(value)
+    parsed = parse(value)
     if type(parsed) is not dict:
         return parsed
     charge = _yaml_mapping_cache_charge(value, parsed)
@@ -487,7 +497,7 @@ def _load_committed_yaml(value: bytes) -> Any:
                      or request._cpw_committed_yaml_parse_bytes + charge > _YAML_CACHE_MAX_BYTES):
         _old_value, old_charge = cache.pop(next(iter(cache)))
         request._cpw_committed_yaml_parse_bytes -= old_charge
-    cache[value] = (stored, charge)
+    cache[cache_key] = (stored, charge)
     request._cpw_committed_yaml_parse_bytes += charge
     return detached
 
@@ -498,6 +508,25 @@ def _decode_mapping(value: bytes) -> dict[str, Any] | None:
     except (UnicodeError, yaml.YAMLError, ValueError, OverflowError, RecursionError):
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+_HISTORY_YAML_BINDINGS = tuple((function, function.__code__) for function in (
+    _decode_mapping, _load_committed_yaml, _parse_yaml_bytes_uncached,
+    _pure_history_yaml.load_yaml_text, _pure_history_yaml.cached_stock_yaml_mappings,
+    _pure_history_yaml.stock_yaml_parser_unchanged,
+))
+
+
+def cached_history_yaml_mappings(values: tuple[bytes, ...]) -> dict[bytes, dict]:
+    current = (
+        _decode_mapping, _load_committed_yaml, _parse_yaml_bytes_uncached,
+        _pure_history_yaml.load_yaml_text, _pure_history_yaml.cached_stock_yaml_mappings,
+        _pure_history_yaml.stock_yaml_parser_unchanged,
+    )
+    if any(observed is not saved or observed.__code__ is not code
+           for observed, (saved, code) in zip(current, _HISTORY_YAML_BINDINGS, strict=True)):
+        return {}
+    return _pure_history_yaml.cached_stock_yaml_mappings(values, parse=yaml.safe_load)
 
 
 def _legacy_enum_values_valid(connection: sqlite3.Connection) -> bool:
@@ -576,8 +605,9 @@ def _validate_config_payload(
 
 
 def _current_config(connection: sqlite3.Connection, campaign_slug: str) -> _ValidatedConfig | None:
-    current = read_current_committed_bytes(
-        connection, campaign_slug=campaign_slug, object_kind="config",
+    # Admission and readiness already checked legacy enums in this snapshot.
+    current = _read_current_committed_bytes(
+        connection, campaign_slug=campaign_slug, object_kind="config", check_legacy_enums=False,
     )
     if current is None:
         return None
@@ -589,13 +619,9 @@ def _current_config(connection: sqlite3.Connection, campaign_slug: str) -> _Vali
 def _pending_journal(connection: sqlite3.Connection, campaign_slug: str,
                      kind: str, ref: str) -> bool:
     if kind == "character":
-        for table in ("character_reconciliation_operations", "character_deletion_operations"):
-            if connection.execute(
-                f"SELECT 1 FROM {table} WHERE campaign_slug = ? AND character_slug = ? "
-                "AND state IN ('prepared', 'repository_pending', 'conflict') LIMIT 1",
-                (campaign_slug, ref),
-            ).fetchone():
-                return True
+        from .character_operation_holds import has_character_operation_hold
+        if has_character_operation_hold(connection, campaign_slug, ref):
+            return True
     if kind == "page":
         for table in ("player_wiki_reconciliation_operations", "player_wiki_deletion_operations"):
             if connection.execute(
@@ -676,6 +702,9 @@ def _character_system_code(payload: dict[str, Any]) -> str:
 
 def _classify(connection: sqlite3.Connection, campaign_slug: str, kind: str,
               ref: str, primary: bytes | None, secondary: bytes | None) -> str | None:
+    """Classify an object after the caller has proved enum compatibility in its snapshot."""
+    if not connection.in_transaction:
+        raise ValueError("Source classification requires a pinned SQLite snapshot.")
     if primary is None:
         return "missing_primary"
     if not isinstance(primary, bytes) or not primary or len(primary) > _MAX_SOURCE_BYTES:
@@ -709,10 +738,10 @@ def _classify(connection: sqlite3.Connection, campaign_slug: str, kind: str,
         return "config_not_admitted"
     if _character_system_code(payload) != config.system_code:
         return "system_mismatch"
-    imported = _decode_mapping(secondary)
+    imported = load_character_import_sidecar(secondary)
     if imported is None:
         return "malformed_import"
-    if imported.get("campaign_slug") != campaign_slug or imported.get("character_slug") != ref:
+    if not character_import_identity_matches(imported, campaign_slug, ref):
         return "ownership_mismatch"
     if not all(isinstance(imported.get(key), str) for key in
                ("source_path", "imported_at_utc", "parser_version", "import_status")):
@@ -737,17 +766,104 @@ def _record_status(connection: sqlite3.Connection, campaign_slug: str, kind: str
     )
 
 
+def append_publication_rows(
+    connection: sqlite3.Connection, *, campaign_slug: str, kind: str, ref: str,
+    previous: sqlite3.Row | None, system: str, primary: bytes | None,
+    secondary: bytes | None = None, actor: int | None = None,
+    timestamp: str, operation_id: Callable[[], str],
+    after_generation: Callable[[int], None] | None = None,
+) -> int:
+    """Append an authorized revision within its caller's publication reservation."""
+    if not connection.in_transaction:
+        raise RuntimeError("Committed source row append requires an active publication transaction.")
+    paired = kind == "character"
+    expected = int(previous["revision"]) if previous is not None else None
+    number = (expected or 0) + 1
+    previous_primary = previous["primary_sha256"] if previous is not None else None
+    previous_secondary = previous["secondary_sha256"] if paired and previous is not None else None
+    primary_digest = _digest(primary) if primary is not None else None
+    secondary_digest = _digest(secondary) if secondary is not None else None
+    connection.execute(
+        """INSERT INTO committed_source_generations
+        (campaign_slug,object_kind,object_ref,revision,system_code,primary_bytes,secondary_bytes,
+         primary_sha256,secondary_sha256,tombstone,actor_user_id,reason,committed_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (campaign_slug, kind, ref, number, system, primary, secondary, primary_digest, secondary_digest,
+         int(primary is None), actor, "deletion" if primary is None else "publication", timestamp),
+    )
+    if after_generation is not None:
+        after_generation(number)
+    connection.execute(
+        "INSERT INTO committed_source_current VALUES (?,?,?,?) "
+        "ON CONFLICT(campaign_slug,object_kind,object_ref) DO UPDATE SET revision=excluded.revision",
+        (campaign_slug, kind, ref, number),
+    )
+    _record_status(connection, campaign_slug, kind, ref, "admitted", "publication", number)
+    connection.execute(
+        """INSERT INTO committed_source_publications
+        (operation_id,campaign_slug,object_kind,object_ref,state,expected_revision,
+         expected_primary_sha256,expected_secondary_sha256,desired_primary_bytes,desired_secondary_bytes,
+         desired_primary_sha256,desired_secondary_sha256,committed_revision,actor_user_id,created_at,updated_at)
+        VALUES (?,?,?,?,'committed',?,?,?,?,?,?,?,?,?,?,?)""",
+        (operation_id(), campaign_slug, kind, ref, expected, previous_primary, previous_secondary, primary, secondary,
+         primary_digest, secondary_digest, number, actor, timestamp, timestamp),
+    )
+    pending = connection.execute(
+        "SELECT expected_primary_sha256,expected_secondary_sha256 FROM committed_source_outbox "
+        "WHERE campaign_slug=? AND object_kind=? AND object_ref=? AND state IN ('pending','retry') "
+        "ORDER BY revision LIMIT 1",
+        (campaign_slug, kind, ref),
+    ).fetchone()
+    basis_primary = pending[0] if pending is not None else previous_primary
+    basis_secondary = pending[1] if paired and pending is not None else previous_secondary
+    connection.execute(
+        """INSERT INTO committed_source_outbox
+        (campaign_slug,object_kind,object_ref,revision,expected_primary_sha256,expected_secondary_sha256,
+         state,created_at,updated_at) VALUES (?,?,?,?,?,?,'pending',?,?)""",
+        (campaign_slug, kind, ref, number, basis_primary, basis_secondary, timestamp, timestamp),
+    )
+    return number
+
+
+@contextmanager
+def _runtime_corpus_admission(connection: sqlite3.Connection):
+    """Reuse compatibility proof only within the stopped preparation reservation."""
+    if not connection.in_transaction:
+        raise ValueError("Runtime preparation needs a reserved SQLite transaction.")
+    open_scope = True
+    enums_valid = None
+
+    def check_enums() -> bool:
+        nonlocal enums_valid
+        # Corpus admission writes source, Systems and Character projections.
+        # It does not change preferences or Combat combatants.
+        if enums_valid is None:
+            enums_valid = _legacy_enum_values_valid(connection)
+        return enums_valid
+
+    def admit(**source) -> AdmissionResult:
+        if not open_scope or not connection.in_transaction:
+            raise ValueError("Runtime preparation needs a reserved SQLite transaction.")
+        return admit_legacy_object(connection, _runtime_enum_check=check_enums, **source)
+
+    try:
+        yield admit
+    finally:
+        open_scope = False
+
+
 def admit_legacy_object(
     connection: sqlite3.Connection, *, campaign_slug: str, object_kind: str,
     object_ref: str = "", primary_bytes: bytes | None,
     secondary_bytes: bytes | None = None, pending_journal: bool = False,
     mirror_conflict: bool = False, actor_user_id: int | None = None,
     portrait_asset_ref: str | None = None, portrait_bytes: bytes | None = None,
+    _runtime_enum_check: Callable[[], bool] | None = None,
 ) -> AdmissionResult:
-    """Admit one complete synthetic legacy object, or persist an actionable block.
+    """Admit a legacy object from exact bytes without file or route access.
 
-    The caller supplies exact observed bytes. This function owns one short SQLite
-    writer transaction and deliberately has no file or route access.
+    The operator runtime preparation path owns its complete corpus transaction.
+    Standalone callers continue to own one admission at a time through this function.
     """
     if not isinstance(campaign_slug, str) or not _CAMPAIGN_SLUG.fullmatch(campaign_slug):
         raise ValueError("Invalid campaign slug.")
@@ -765,15 +881,19 @@ def admit_legacy_object(
         raise ValueError("Journal and conflict flags must be boolean.")
     if actor_user_id is not None and (type(actor_user_id) is not int or actor_user_id < 1):
         raise ValueError("Invalid actor.")
-    if connection.in_transaction:
+    in_corpus = _runtime_enum_check is not None
+    if connection.in_transaction != in_corpus:
+        if in_corpus:
+            raise ValueError("Runtime preparation needs a reserved SQLite transaction.")
         raise ValueError("Admission needs its own SQLite transaction.")
     portrait_reason, claimed_portrait_ref, portrait_digest, portrait_media = _stage_portrait(
         object_kind, object_ref, primary_bytes, portrait_asset_ref, portrait_bytes,
     )
     primary_digest = _digest(primary_bytes) if type(primary_bytes) is bytes else None
     secondary_digest = _digest(secondary_bytes) if type(secondary_bytes) is bytes else None
-    connection.execute("BEGIN IMMEDIATE")
-    try:
+    if not in_corpus:
+        connection.execute("BEGIN IMMEDIATE")
+    with nullcontext() if in_corpus else connection:
         marker = connection.execute(
             "SELECT activated, schema_version FROM committed_source_activation WHERE singleton = 1"
         ).fetchone()
@@ -787,10 +907,10 @@ def admit_legacy_object(
                 "AND object_kind='page' AND object_ref=?", (campaign_slug, object_ref),
             ).fetchone()
             if existing_admission is not None and is_exclusion_claim(existing_admission[0]):
-                connection.rollback()
                 return AdmissionResult("blocked", "page_deprecated", None)
         reason = None
-        if not _legacy_enum_values_valid(connection):
+        enums_valid = (_legacy_enum_values_valid(connection) if _runtime_enum_check is None else _runtime_enum_check())
+        if not enums_valid:
             reason = "legacy_enum_invalid"
         elif pending_journal or _pending_journal(connection, campaign_slug, object_kind, object_ref):
             reason = "pending_journal"
@@ -855,7 +975,6 @@ def admit_legacy_object(
                     result = AdmissionResult("admitted", "already_admitted", int(prior[0]))
                     _record_status(connection, campaign_slug, object_kind, object_ref,
                                    result.status, result.reason_code, result.revision)
-                    connection.commit()
                     return result
             if current is not None or prior is not None:
                 reason = "existing_generation"
@@ -863,7 +982,6 @@ def admit_legacy_object(
             assert reason in _BLOCK_CODES
             _record_status(connection, campaign_slug, object_kind, object_ref,
                            "blocked", reason, None)
-            connection.commit()
             return AdmissionResult("blocked", reason, None)
         system = (
             normalize_system_code(_decode_mapping(primary_bytes)["system"])
@@ -905,11 +1023,7 @@ def admit_legacy_object(
         )
         _record_status(connection, campaign_slug, object_kind, object_ref,
                        "admitted", "admitted", 1)
-        connection.commit()
         return AdmissionResult("admitted", "admitted", 1)
-    except Exception:
-        connection.rollback()
-        raise
 
 
 def read_current_committed_bytes(
@@ -917,12 +1031,22 @@ def read_current_committed_bytes(
     object_kind: str, object_ref: str = "",
 ) -> tuple[int, bytes, bytes | None] | None:
     """Read exact bytes only while the marker is closed and source proof is healthy."""
+    return _read_current_committed_bytes(
+        connection, campaign_slug=campaign_slug, object_kind=object_kind,
+        object_ref=object_ref, check_legacy_enums=True,
+    )
+
+
+def _read_current_committed_bytes(
+    connection: sqlite3.Connection, *, campaign_slug: str, object_kind: str,
+    object_ref: str = "", check_legacy_enums: bool,
+) -> tuple[int, bytes, bytes | None] | None:
     marker = connection.execute(
         "SELECT activated, schema_version FROM committed_source_activation WHERE singleton = 1"
     ).fetchone()
     from .committed_publication import active
-    if (marker is None or tuple(marker) not in ((0, 15), (0, 18))
-            or active(connection) or not _legacy_enum_values_valid(connection)):
+    if (marker is None or tuple(marker) not in ((0, 15), (0, 18)) or active(connection)
+            or (check_legacy_enums and not _legacy_enum_values_valid(connection))):
         return None
     if _pending_journal(connection, campaign_slug, object_kind, object_ref):
         return None

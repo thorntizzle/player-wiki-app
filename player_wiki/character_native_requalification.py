@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
+from types import MappingProxyType
 from typing import Any
 
 from .character_models import CharacterDefinition
@@ -178,14 +179,20 @@ def source_identity(connection: Any, campaign_slug: str, character_slug: str) ->
 
 def _generation(connection: Any, campaign: str, character: str, digest: str,
                 actor: int, revision: int | None = None,
-                index: list[dict[str, Any]] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+                index: list[dict[str, Any]] | None = None, *,
+                cached_mappings: dict[bytes, dict] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     from .committed_source_store import _decode_mapping
-    rows = index if index is not None else [dict(row) for row in connection.execute(
-        "SELECT revision,primary_bytes,primary_sha256,actor_user_id,tombstone "
-        "FROM committed_source_generations WHERE campaign_slug=? "
-        "AND object_kind='character' AND object_ref=? ORDER BY revision",
-        (campaign, character),
-    ).fetchall()]
+    rows = index
+    if rows is None:
+        query = ("SELECT revision,primary_bytes,primary_sha256,actor_user_id,tombstone "
+                 "FROM committed_source_generations WHERE campaign_slug=? "
+                 "AND object_kind='character' AND object_ref=?")
+        if type(revision) is int and 1 <= revision <= 2**63 - 1:
+            rows = [dict(row) for row in connection.execute(
+                query + " AND revision=?", (campaign, character, revision)).fetchall()]
+        else:
+            rows = [dict(row) for row in connection.execute(
+                query + " ORDER BY revision", (campaign, character)).fetchall()]
     found = []
     for row in rows:
         if revision is not None and row["revision"] != revision:
@@ -196,7 +203,8 @@ def _generation(connection: Any, campaign: str, character: str, digest: str,
                 or hashlib.sha256(raw).hexdigest() != row["primary_sha256"]):
             continue
         if "decoded" not in row:
-            row["decoded"] = _decode_mapping(raw)
+            cached = cached_mappings.get(raw) if cached_mappings is not None else None
+            row["decoded"] = cached if cached is not None else _decode_mapping(raw)
             row["canonical_digest"] = (_digest(CharacterDefinition.from_dict(row["decoded"]).to_dict())
                                        if isinstance(row["decoded"], dict) else None)
         payload = row["decoded"]
@@ -532,11 +540,21 @@ def _selection(row: dict[str, Any]) -> dict[str, Any]:
         "selected_choices": deepcopy(dict(row.get("campaign_option") or {}).get("selected_choices"))}
 
 
+def _audit_rows(connection: Any, campaign: str, character: str, before: int | None = None) -> tuple:
+    query = ("SELECT id,actor_user_id,event_type,metadata_json FROM auth_audit_log "
+             "WHERE campaign_slug=? AND character_slug=?")
+    params = (campaign, character)
+    # SQL can limit the field-defined audit prefix using the integer primary key.
+    if type(before) is int and -(2**63) <= before < 2**63:
+        query += " AND id<?"
+        params += (before,)
+        before = None
+    rows = connection.execute(query + " ORDER BY id", params).fetchall()
+    return tuple(tuple(row) for row in rows if before is None or row["id"] < before)
+
+
 def _audit_prefix(connection: Any, campaign: str, character: str, before: int | None = None) -> str:
-    rows = connection.execute(
-        "SELECT id,actor_user_id,event_type,metadata_json FROM auth_audit_log "
-        "WHERE campaign_slug=? AND character_slug=? ORDER BY id", (campaign, character)).fetchall()
-    return _digest([tuple(row) for row in rows if before is None or row["id"] < before])
+    return _digest(_audit_rows(connection, campaign, character, before))
 
 
 def _validate_current_proficiencies(definition: CharacterDefinition, service: Any, background_tools: set[str], *, elective_witnesses=()) -> None:
@@ -1760,8 +1778,7 @@ def _prepare_native_requalification(*, record: Any, systems_service: Any,
     from .character_builder import normalize_definition_to_native_model
     from .character_source_authority import (
         VERIFIED, EffectiveStatus, build_reconciled_source_authority,
-        native_baseline_target, numeric_target_values, numeric_target_owner_digest,
-        numeric_value_digest,
+        native_baseline_target, numeric_target_values, numeric_value_digest,
     )
     from .character_source_repair import (
         add_numeric_authorization, load_verified_manual_actions,
@@ -1828,7 +1845,7 @@ def _prepare_native_requalification(*, record: Any, systems_service: Any,
     origins = load_verified_numeric_actions(campaign, character, connection=db, strict=True, include_origin=True)
     by_audit = {entry["audit_id"]: entry for entry in history}
     retained = []
-    retained_history_cache = {"history": history}
+    retained_history_cache = _RequalificationBatchCache(history=history)
     retained_history_cache["prior_numeric_witnesses"] = tuple(item["witness"] for item in origins)
 
     def retain(kind: str, path: str, metric: str, current: Any, *, skill: bool = False,
@@ -2174,34 +2191,27 @@ def _prepare_native_requalification(*, record: Any, systems_service: Any,
             _fail()  # This bounded native-input route does not reselect spells.
         if path.startswith("hit_die:") and resource_bases.get(path) is None:
             _fail()
-        if reconstructed:
-            if kind in {"spell_metric", "spell_choice"} and (kind, path, metric) not in checkpoint_choice_keys:
-                retain(kind, path, metric, fresh_values[(kind, path, metric)])
-            basis = resource_bases.get(path) if kind == "resource" else check.numeric_basis_digest(path)
-            if basis is None:
-                _fail()
-            marker = numeric_authorization_record(
-                character_slug=character, target_kind=kind, target_id=path, metric=metric,
-                raw_value=fresh_values[(kind, path, metric)], action_id=action_id,
-                provenance="native_requalification")
-            source_bases[path] = basis
-            batch.append(marker)
-            payload = add_numeric_authorization(payload, marker)
-            continue
+        if kind in {"spell_metric", "spell_choice"} and (kind, path, metric) not in checkpoint_choice_keys:
+            retain(kind, path, metric, fresh_values[(kind, path, metric)])
+        basis = resource_bases.get(path) if kind == "resource" else check.numeric_basis_digest(path)
+        if basis is None:
+            _fail()
         marker = numeric_authorization_record(
             character_slug=character, target_kind=kind, target_id=path, metric=metric,
-            raw_value=fresh_values[(kind, path, metric)], action_id=action_id, provenance="manager",
-            owner_digest=numeric_target_owner_digest(candidate, state, kind, path, metric))
+            raw_value=fresh_values[(kind, path, metric)], action_id=action_id,
+            provenance="native_requalification")
+        source_bases[path] = basis
         batch.append(marker)
         payload = add_numeric_authorization(payload, marker)
     candidate = CharacterDefinition.from_dict(payload)
     simulated = tuple({"authorization": marker, "source_basis_digest": source_bases[marker["target_id"]]}
-                      if marker.get("provenance") == "native_requalification" else marker for marker in batch)
+                      for marker in batch)
     final = authority_for(candidate, (*numeric, *simulated))
     final = _check_prospective_aggregate_parity(
         candidate, state, final, tuple(batch), systems_service=systems_service,
         campaign_page_records=campaign_page_records, source_read_phase=source_read_phase)
-    provenance = {"schema_version": 1, "source_identity": identity,
+    from .character_reconstruction_authority import capacity_frame
+    provenance = {"schema_version": 2, "source_identity": identity,
                   "audit_prefix_digest": _audit_prefix(db, campaign, character),
                   "prior_generation": record.committed_revision,
                   "prior_definition_digest": _digest(definition.to_dict()),
@@ -2212,13 +2222,8 @@ def _prepare_native_requalification(*, record: Any, systems_service: Any,
                       "audit_id", "actor_user_id", "event_type", "metadata_sha256", "generation")},
                   "background_tools": sorted(background_tools),
                   "source_snapshot_digest": final.source_snapshot_digest,
-                  "targets": [list(key) for key in keys]}
-    if reconstructed:
-        from .character_reconstruction_authority import capacity_frame
-        provenance["schema_version"] = 2
-        provenance["capacity_frame"] = capacity_frame(state)
-        provenance["renewed_source_bases"] = source_bases
-        provenance["targets"] = [[row["target_kind"], row["target_id"], row["metric"]] for row in batch]
+                  "capacity_frame": capacity_frame(state), "renewed_source_bases": source_bases,
+                  "targets": [[row["target_kind"], row["target_id"], row["metric"]] for row in batch]}
     if spell_origin_plan is not None:
         provenance["schema_version"] = (6 if current_resource_inputs else 5) if spell_checkpoint is not None else 4
         if current_resource_inputs:
@@ -2737,6 +2742,31 @@ def _verified_spell_grant_migration_custody(connection, campaign, character, aud
         return ()
 
 
+class _RequalificationBatchCache(dict[str, Any]):
+    """Scratch for a single Character operation with read-only shared history."""
+
+    def copy(self):
+        return _RequalificationBatchCache(self)
+
+
+def _requalification_history_index(connection, campaign, character, cache):
+    """Reuse a history index only within an operation that owns its rows."""
+    if "history" not in cache:
+        cache["history"] = _confirmed_history(connection, campaign, character)
+    history = cache["history"]
+    owned = type(cache) is _RequalificationBatchCache
+    prior = cache.get("history_index") if owned else None
+    if prior is None or prior[0] is not history:
+        by_audit = MappingProxyType({entry["audit_id"]: entry for entry in history})
+        headers = _digest([{name: item[name] for name in (
+            "audit_id", "actor_user_id", "metadata_sha256", "generation",
+        )} for item in history])
+        prior = (history, by_audit, headers)
+        if owned:
+            cache["history_index"] = prior
+    return prior[1:]
+
+
 def verified_requalification_batch(connection: Any, campaign: str, character: str,
                                     audit_row: Any, metadata: dict[str, Any], *,
                                     history_cache: dict[str, Any] | None = None) -> tuple[dict[str, Any], ...]:
@@ -2745,7 +2775,7 @@ def verified_requalification_batch(connection: Any, campaign: str, character: st
     The cache is request/source/history framed, never a persistent trust store.
     Iterative ordering avoids an additional Python recursion-depth contract.
     """
-    cache = history_cache if history_cache is not None else {}
+    cache = history_cache if history_cache is not None else _RequalificationBatchCache()
     try:
         if "prior_numeric_witnesses" not in cache:
             # The composed uncached reader needs the same independently admitted
@@ -2754,18 +2784,15 @@ def verified_requalification_batch(connection: Any, campaign: str, character: st
             from .character_source_repair import load_verified_numeric_actions
             cache["prior_numeric_witnesses"] = load_verified_numeric_actions(
                 campaign, character, connection=connection, strict=True)
-        if "history" not in cache:
-            cache["history"] = _confirmed_history(connection, campaign, character)
-        history = cache["history"]
-        by_audit = {entry["audit_id"]: entry for entry in history}
+        by_audit, headers = _requalification_history_index(connection, campaign, character, cache)
         entry = by_audit.get(audit_row["id"])
         if (entry is None or entry["actor_user_id"] != audit_row["actor_user_id"]
                 or entry["metadata"] != metadata):
             return ()
-        frame = _digest({"campaign":campaign, "character":character,
-            "source":source_identity(connection, campaign, character),
-            "audit_prefix":_audit_prefix(connection, campaign, character),
-            "history":[{name:item[name] for name in ("audit_id", "actor_user_id", "metadata_sha256", "generation")} for item in history]})
+        # Observe exact current source and audit rows at every batch boundary.
+        # The invocation can reuse accepted ancestors while those facts match.
+        frame = (campaign, character, _digest(source_identity(connection, campaign, character)),
+                 _audit_prefix(connection, campaign, character), headers)
         if cache.get("accepted_batch_frame") != frame:
             cache["accepted_batch_frame"] = frame
             cache["accepted_batches"] = {}

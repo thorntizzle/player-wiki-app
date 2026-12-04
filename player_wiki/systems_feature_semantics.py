@@ -5,9 +5,56 @@ phase engine overrides only the explicit entry/tree access and output boundary.
 """
 from __future__ import annotations
 from collections import defaultdict
+from dataclasses import dataclass
 from html import escape
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .repository import normalize_lookup
 from .systems_models import SystemsEntryRecord
+
+
+def enabled_source_ids(source_states):
+    return [str(row.source.source_id or "").strip() for row in source_states
+            if row.is_enabled and str(row.source.source_id or "").strip()]
+
+
+def feature_entries_by_identity(entries, *, kind):
+    """Index eligible records or private facts with the same source identity."""
+    lookup = defaultdict(list)
+    for entry in entries:
+        metadata = entry.metadata
+        identity = (
+            str(metadata.get("class_name", "") or "").strip(),
+            str(metadata.get("class_source", "") or "").strip().upper(),
+        )
+        if kind == "subclassfeature":
+            identity += (str(metadata.get("subclass_source", "") or "").strip().upper(),)
+        if all(identity):
+            lookup[identity].append(entry)
+    return dict(lookup)
+
+
+_SOURCE_IDS_RECIPE = _capture_function_recipe(enabled_source_ids)
+_FEATURE_IDENTITIES_RECIPE = _capture_function_recipe(feature_entries_by_identity)
+
+
+def stock_catalog_selection(source_ids, identities):
+    return (enabled_source_ids is source_ids and feature_entries_by_identity is identities
+            and _function_recipe_matches(_SOURCE_IDS_RECIPE, source_ids)
+            and _function_recipe_matches(_FEATURE_IDENTITIES_RECIPE, identities))
+
+
+@dataclass(frozen=True, slots=True)
+class _FeatureMatch:
+    label: str
+    entry: SystemsEntryRecord | None
+    spine: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ProgressionLevel:
+    level: int
+    label: str
+    matches: list[_FeatureMatch]
 
 
 class FeatureSemantics:
@@ -35,23 +82,10 @@ class FeatureSemantics:
     ) -> list[dict[str, object]]:
         if entry.entry_type != "class":
             return []
-        matching_entries = list(
-            self._class_feature_entries_by_class_identity(
-                campaign_slug, identity=(
-                    str(entry.title or "").strip(),
-                    str(entry.source_id or "").strip().upper(),
-                ),
-            )
-        )
-
-        progression_rows = entry.body.get("feature_progression")
-        matching_entries.extend(
-            self._campaign_progression_entries_for_class_entry(campaign_slug, entry)
-        )
         return self._build_feature_progression_groups(
             campaign_slug,
-            matching_entries=matching_entries,
-            progression_rows=progression_rows,
+            matching_entries=self._feature_progression_entries(campaign_slug, entry),
+            progression_rows=entry.body.get("feature_progression"),
             preferred_source_id=entry.source_id,
             include_embedded_cards=include_embedded_cards,
         )
@@ -65,6 +99,22 @@ class FeatureSemantics:
     ) -> list[dict[str, object]]:
         if entry.entry_type != "subclass":
             return []
+        return self._build_feature_progression_groups(
+            campaign_slug,
+            matching_entries=self._feature_progression_entries(campaign_slug, entry),
+            progression_rows=entry.body.get("feature_progression"),
+            preferred_source_id=entry.source_id,
+            include_embedded_cards=include_embedded_cards,
+        )
+
+    def _feature_progression_entries(self, campaign_slug, entry):
+        if entry.entry_type == "class":
+            matching = list(self._class_feature_entries_by_class_identity(campaign_slug, identity=(
+                str(entry.title or "").strip(), str(entry.source_id or "").strip().upper(),
+            )))
+            matching.extend(self._campaign_progression_entries_for_class_entry(campaign_slug, entry))
+            return matching
+
         class_name = str(entry.metadata.get("class_name", "") or "").strip()
         class_source = str(entry.metadata.get("class_source", "") or "").strip().upper()
         matching_entries = [
@@ -79,17 +129,10 @@ class FeatureSemantics:
             if self._subclass_entry_matches_feature(entry, candidate)
         ]
 
-        progression_rows = entry.body.get("feature_progression")
         matching_entries.extend(
             self._campaign_progression_entries_for_subclass_entry(campaign_slug, entry)
         )
-        return self._build_feature_progression_groups(
-            campaign_slug,
-            matching_entries=matching_entries,
-            progression_rows=progression_rows,
-            preferred_source_id=entry.source_id,
-            include_embedded_cards=include_embedded_cards,
-        )
+        return matching_entries
 
 
     def _subclass_entry_matches_feature(
@@ -281,16 +324,38 @@ class FeatureSemantics:
         current = self.get_entry_for_campaign(campaign_slug, entry.entry_key)
         if current != entry:
             return []
-        groups = (self.build_class_feature_progression_for_class_entry(
-                      campaign_slug, entry, include_embedded_cards=False)
-                  if entry.entry_type == "class" else
-                  self.build_subclass_feature_progression_for_subclass_entry(
-                      campaign_slug, entry, include_embedded_cards=False))
-        roots = [row.get("entry") for group in groups
-                 if 1 <= int(group.get("level") or 0) <= attained_level
-                 for row in list(group.get("feature_rows") or [])
-                 if row.get("is_progression_spine") and row.get("deterministic_grant")]
-        pending = list(reversed(roots))
+        from .character_armor_models import model_member_allowed
+        progression = self._select_feature_progression(
+            self._feature_progression_entries(campaign_slug, entry),
+            entry.body.get("feature_progression"), entry.source_id,
+            attained_level=attained_level,
+        )
+        roots = [match.entry for group in progression
+                 for match in group.matches if match.spine and model_member_allowed(match.entry)]
+        return self._project_feature_grants(
+            campaign_slug, roots, attained_level=attained_level,
+            selected_feature_branches=selected_feature_branches,
+        )
+
+    def has_unique_class_progression_member(self, campaign_slug, owner, member, *, level):
+        """Prove a unique direct spine occurrence, independently of reachability."""
+        if owner.entry_type != "class":
+            return False
+        progression = self._select_feature_progression(
+            self._feature_progression_entries(campaign_slug, owner),
+            owner.body.get("feature_progression"), owner.source_id,
+        )
+        occurrences = [(group.level, match) for group in progression for match in group.matches
+                       if getattr(match.entry, "entry_key", None) == member.entry_key]
+        if len(occurrences) != 1:
+            return False
+        member_level, match = occurrences[0]
+        return member_level == level and match.spine and match.entry == member
+
+    def _project_feature_grants(self, campaign_slug, roots, *, attained_level=None,
+                                selected_feature_branches=None):
+        """Read grant reachability from admitted roots and exact source edges."""
+        pending = list(reversed(roots) if attained_level is not None else roots)
         collected: list[SystemsEntryRecord] = []
         seen: set[str] = set()
         from .character_armor_models import model_member_allowed
@@ -298,12 +363,19 @@ class FeatureSemantics:
             candidate = pending.pop()
             if not self._feature_is_entry(candidate) or candidate.entry_key in seen:
                 continue
+            allowed = model_member_allowed(candidate, selected_feature_branches)
+            if attained_level is None and not allowed:
+                continue
             if len(seen) >= 256:
+                if attained_level is None:
+                    raise ValueError("Source progression grants exceed the supported bounds.")
                 raise ValueError("Attained source feature grants exceed the supported bounds.")
             seen.add(candidate.entry_key)
-            if not 1 <= self._coerce_int(candidate.metadata.get("level"), default=0) <= attained_level:
+            if attained_level is not None and not 1 <= self._coerce_int(
+                candidate.metadata.get("level"), default=0,
+            ) <= attained_level:
                 continue
-            if not model_member_allowed(candidate, selected_feature_branches):
+            if not allowed:
                 continue
             edges, _has_bundle = self._deterministic_feature_edges(campaign_slug, candidate,
                 selected_feature_branches=selected_feature_branches)
@@ -311,7 +383,7 @@ class FeatureSemantics:
             # choices offered inside it. Only unconditional edges are followed;
             # elective children still require their own authenticated selection.
             collected.append(candidate)
-            pending.extend(reversed(edges))
+            pending.extend(reversed(edges) if attained_level is not None else edges)
         return collected
 
 
@@ -329,22 +401,54 @@ class FeatureSemantics:
         if not self._feature_is_list(progression_rows):
             return []
 
-        # Qualification consumes source identity and reachability, never cards.
-        # Keep one selector for semantic and display callers so decoration
-        # cannot alter which spine or unconditional children are admitted.
         optionalfeature_lookup = (self._build_optionalfeature_entry_lookup(campaign_slug)
                                   if include_embedded_cards else {})
+        progression = self._select_feature_progression(matching_entries, progression_rows, preferred_source_id)
+        roots = [match.entry for group in progression for match in group.matches if match.spine]
+        reachable = {entry.entry_key for entry in self._project_feature_grants(campaign_slug, roots)}
+        rows = []
+        for group in progression:
+            feature_rows = []
+            for match in group.matches:
+                entry = match.entry
+                embedded_card = (
+                    self._build_embedded_feature_card(
+                        campaign_slug, self._feature_public_entry(entry),
+                        optionalfeature_lookup=optionalfeature_lookup,
+                    )
+                    if include_embedded_cards and entry is not None else None
+                )
+                available = self._feature_is_entry(entry)
+                feature_rows.append({
+                    "label": match.label,
+                    "entry": entry,
+                    "embedded_card": embedded_card,
+                    "is_progression_spine": match.spine,
+                    "deterministic_grant": available and entry.entry_key in reachable,
+                    "has_bundled_grants": self._deterministic_feature_edges(campaign_slug, entry)[1]
+                    if available else False,
+                })
+            rows.append({"level": group.level, "level_label": group.label, "feature_rows": feature_rows})
+        return rows
+
+    def _select_feature_progression(self, matching_entries, progression_rows, preferred_source_id, *,
+                                    attained_level=None):
+        """Match explicit source progression labels before rendering or granting."""
+        if not matching_entries or not self._feature_is_list(progression_rows):
+            return []
         grouped_entries: dict[int, list[SystemsEntryRecord]] = defaultdict(list)
         for candidate in matching_entries:
             grouped_entries[self._coerce_int(candidate.metadata.get("level"), default=0)].append(candidate)
 
-        rows: list[dict[str, object]] = []
+        levels: list[_ProgressionLevel] = []
         rendered_levels: set[int] = set()
         for group in progression_rows:
             if not self._feature_is_map(group):
                 continue
             level_label = str(group.get("name", "") or "").strip()
             level = self._extract_level_from_progression_label(level_label)
+            if attained_level is not None and not 1 <= level <= attained_level:
+                continue
             if level > 0:
                 rendered_levels.add(level)
             entries_for_level = sorted(
@@ -356,7 +460,7 @@ class FeatureSemantics:
                 ),
             )
             unmatched_entries = list(entries_for_level)
-            feature_rows: list[dict[str, object]] = []
+            matches: list[_FeatureMatch] = []
             raw_labels = group.get("entries")
             if self._feature_is_list(raw_labels):
                 for raw_label in raw_labels:
@@ -367,35 +471,15 @@ class FeatureSemantics:
                     spine_matches = [candidate for candidate in entries_for_level
                                      if normalize_lookup(candidate.title) == self._normalize_class_feature_progression_label(label)
                                      and candidate.source_id.casefold() == preferred_source_id.casefold()]
-                    feature_rows.append(
-                        {
-                            "label": label,
-                            "entry": matched_entry,
-                            "is_progression_spine": len(spine_matches) == 1 and matched_entry == spine_matches[0],
-                            "embedded_card": self._build_embedded_feature_card(
-                                campaign_slug,
-                                self._feature_public_entry(matched_entry),
-                                optionalfeature_lookup=optionalfeature_lookup,
-                            )
-                            if include_embedded_cards and matched_entry is not None
-                            else None,
-                        }
-                    )
-            for extra_entry in unmatched_entries:
-                feature_rows.append(
-                    {
-                        "label": extra_entry.title,
-                        "entry": extra_entry,
-                        "embedded_card": self._build_embedded_feature_card(
-                            campaign_slug,
-                            self._feature_public_entry(extra_entry),
-                            optionalfeature_lookup=optionalfeature_lookup,
-                        ) if include_embedded_cards else None,
-                    }
-                )
-            if not feature_rows:
-                continue
-            rows.append({"level": level, "level_label": level_label or f"Level {level}", "feature_rows": feature_rows})
+                    matches.append(_FeatureMatch(
+                        label, matched_entry, len(spine_matches) == 1 and matched_entry == spine_matches[0],
+                    ))
+            if attained_level is None:
+                matches.extend(_FeatureMatch(extra.title, extra) for extra in unmatched_entries)
+            if matches:
+                levels.append(_ProgressionLevel(level, level_label or f"Level {level}", matches))
+        if attained_level is not None:
+            return levels
         for level in sorted(level_key for level_key in grouped_entries if level_key > 0 and level_key not in rendered_levels):
             extra_entries = sorted(
                 grouped_entries.get(level, []),
@@ -405,50 +489,10 @@ class FeatureSemantics:
                     item.id,
                 ),
             )
-            if not extra_entries:
-                continue
-            rows.append(
-                {
-                    "level": level,
-                    "level_label": f"Level {level}",
-                    "feature_rows": [
-                        {
-                            "label": extra_entry.title,
-                            "entry": extra_entry,
-                            "embedded_card": self._build_embedded_feature_card(
-                                campaign_slug,
-                                self._feature_public_entry(extra_entry),
-                                optionalfeature_lookup=optionalfeature_lookup,
-                            ) if include_embedded_cards else None,
-                        }
-                        for extra_entry in extra_entries
-                    ],
-                }
-            )
-        # Catalogue siblings remain display rows. Only the selected, unambiguous
-        # progression spine and its unconditional edges establish grant ownership.
-        all_rows = [row for group in rows for row in list(group.get("feature_rows") or [])]
-        pending = [row.get("entry") for row in all_rows if row.get("is_progression_spine")]
-        reachable: set[str] = set()
-        from .character_armor_models import model_member_allowed
-        while pending:
-            candidate = pending.pop()
-            if not self._feature_is_entry(candidate) or candidate.entry_key in reachable:
-                continue
-            if not model_member_allowed(candidate):
-                continue  # Display alternatives are not unconditional grants.
-            if len(reachable) >= 256:
-                raise ValueError("Source progression grants exceed the supported bounds.")
-            reachable.add(candidate.entry_key)
-            edges, _has_bundle = self._deterministic_feature_edges(campaign_slug, candidate)
-            pending.extend(edges)
-        for row in all_rows:
-            candidate = row.get("entry")
-            row["deterministic_grant"] = self._feature_is_entry(candidate) and candidate.entry_key in reachable
-            row.setdefault("is_progression_spine", False)
-            row["has_bundled_grants"] = (self._deterministic_feature_edges(campaign_slug, candidate)[1]
-                                         if self._feature_is_entry(candidate) else False)
-        return rows
+            levels.append(_ProgressionLevel(
+                level, f"Level {level}", [_FeatureMatch(extra.title, extra) for extra in extra_entries],
+            ))
+        return levels
 
 
     def _build_embedded_feature_card(

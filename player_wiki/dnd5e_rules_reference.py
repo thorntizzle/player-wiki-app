@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from html import escape
 from pathlib import Path
 from typing import Any
 
-from .repository import slugify
-
 DND5E_RULES_REFERENCE_SOURCE_ID = "RULES"
+_ENTRY_KEY_PREFIX = f"{DND5E_RULES_REFERENCE_SOURCE_ID.lower()}-rule-"
+_RULE_KEY_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _RULES_REFERENCE_DATA_RELATIVE_PATH = "player_wiki/data/dnd5e_rules_reference.json"
 _RULES_REFERENCE_DATA_PATH = Path(__file__).resolve().parent / "data" / "dnd5e_rules_reference.json"
 
@@ -23,6 +24,7 @@ def _load_rules_reference_payload() -> dict[str, Any]:
     source_id = str(payload.get("source_id") or "").strip()
     source_title = str(payload.get("source_title") or "").strip()
     version = str(payload.get("version") or "").strip()
+    sentinel_rule_key = payload.get("sentinel_rule_key")
     raw_entries = payload.get("entries")
 
     if source_id != DND5E_RULES_REFERENCE_SOURCE_ID:
@@ -33,6 +35,8 @@ def _load_rules_reference_payload() -> dict[str, Any]:
         raise ValueError("DND 5E rules reference payload is missing source_title.")
     if not version:
         raise ValueError("DND 5E rules reference payload is missing version.")
+    if not isinstance(sentinel_rule_key, str) or not _RULE_KEY_PATTERN.fullmatch(sentinel_rule_key):
+        raise ValueError("DND 5E rules reference payload requires a canonical sentinel_rule_key.")
     if not isinstance(raw_entries, list) or not raw_entries:
         raise ValueError("DND 5E rules reference payload must include at least one entry.")
 
@@ -42,19 +46,15 @@ def _load_rules_reference_payload() -> dict[str, Any]:
 _RULES_REFERENCE_PAYLOAD = _load_rules_reference_payload()
 DND5E_RULES_REFERENCE_SOURCE_TITLE = str(_RULES_REFERENCE_PAYLOAD["source_title"])
 DND5E_RULES_REFERENCE_VERSION = str(_RULES_REFERENCE_PAYLOAD["version"])
-_FIRST_ENTRY_TITLE = str(
-    (dict(_RULES_REFERENCE_PAYLOAD["entries"][0]).get("title") or "")
-).strip()
-if not _FIRST_ENTRY_TITLE:
-    raise ValueError("DND 5E rules reference payload is missing the first entry title.")
 DND5E_RULES_REFERENCE_SENTINEL_ENTRY_KEY = (
-    f"{DND5E_RULES_REFERENCE_SOURCE_ID.lower()}-rule-{slugify(_FIRST_ENTRY_TITLE)}"
+    f"{_ENTRY_KEY_PREFIX}{_RULES_REFERENCE_PAYLOAD['sentinel_rule_key']}"
 )
 
 
 def build_dnd5e_rules_reference_entries() -> list[dict[str, Any]]:
     payload = _load_rules_reference_payload()
     entries: list[dict[str, Any]] = []
+    rule_keys: set[str] = set()
     source_path = f"managed:{_RULES_REFERENCE_DATA_RELATIVE_PATH}#{DND5E_RULES_REFERENCE_VERSION}"
     for index, raw_spec in enumerate(payload["entries"], start=1):
         if not isinstance(raw_spec, dict):
@@ -63,8 +63,13 @@ def build_dnd5e_rules_reference_entries() -> list[dict[str, Any]]:
         title = str(raw_spec.get("title") or "").strip()
         if not title:
             raise ValueError(f"DND 5E rules reference entry {index} is missing title.")
-        rule_key = str(raw_spec.get("rule_key") or slugify(title)).strip() or slugify(title)
-        slug = f"{DND5E_RULES_REFERENCE_SOURCE_ID.lower()}-rule-{slugify(title)}"
+        rule_key = raw_spec.get("rule_key")
+        if not isinstance(rule_key, str) or not _RULE_KEY_PATTERN.fullmatch(rule_key):
+            raise ValueError(f"DND 5E rules reference entry {index} requires a canonical rule_key.")
+        if rule_key in rule_keys:
+            raise ValueError(f"DND 5E rules reference repeats rule_key {rule_key!r}.")
+        rule_keys.add(rule_key)
+        slug = f"{_ENTRY_KEY_PREFIX}{rule_key}"
         aliases = _normalize_string_list(raw_spec.get("aliases"))
         rule_facets = _normalize_string_list(raw_spec.get("rule_facets"))
         formula = str(raw_spec.get("formula") or "").strip()
@@ -112,6 +117,8 @@ def build_dnd5e_rules_reference_entries() -> list[dict[str, Any]]:
                 ),
             }
         )
+    if payload["sentinel_rule_key"] not in rule_keys:
+        raise ValueError("DND 5E rules reference sentinel_rule_key does not identify an entry.")
     return entries
 
 

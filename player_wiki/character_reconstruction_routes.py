@@ -6,6 +6,7 @@ import json
 
 from flask import abort, current_app, render_template, request
 
+from .character_read_foundation import ordinary_reconstruction_catalog as _ordinary_reconstruction_review_catalog
 from .character_source_repair import SourceRepairError
 
 
@@ -220,16 +221,48 @@ def semantic_rows(before, after, systems_service=None):
     return tuple(rows)
 
 
+def _specialized_review_basis(operation_kind, inputs, authority):
+    """Bind a native operation's freshly qualified source and submitted choices."""
+    from .character_update_apply import canonical_digest
+
+    return (
+        canonical_digest({
+            "operation": operation_kind, "authority_snapshot": authority.source_snapshot_digest,
+            "authority": authority.identity,
+        }),
+        canonical_digest({"operation": operation_kind, "inputs": inputs}),
+    )
+
+
+def _reconstruction_review_basis(operation_kind, inputs, proof, config_revision, *, qualified_catalog):
+    """Bind the current proposal; the publisher independently checks full authority."""
+    from .character_source_authority import SourceAuthority
+    from .character_update_apply import canonical_digest
+
+    if type(proof.authority) is not SourceAuthority or not qualified_catalog:
+        return _specialized_review_basis(operation_kind, inputs, proof.authority)
+    return (
+        canonical_digest({
+            "operation": operation_kind,
+            "config_revision": config_revision,
+            "qualified_authority": proof.authority.reconstruction_review_identity(),
+            "origin": proof.origin,
+            "numeric_markers": proof.markers,
+            "numeric_bases": proof.bases,
+        }),
+        canonical_digest({"operation": operation_kind, "inputs": inputs}),
+    )
+
+
 def prepare_reconstruction_review(dependencies, campaign, record, inputs, actor_id):
     from .character_update_apply import CharacterUpdateRecompute, canonical_digest
     from .character_update_planner import (CharacterUpdatePlan, PlannedOperation, OperationKind,
         OperationStatus, PlanStatus, StateImpact, StateReconciliation, PLANNER_VERSION)
-    from .character_update_preview_routes import _build_source_foundation, _source_digest, _policy_digest
     from .character_reconstruction import compose_reconstruction, bounded_inputs, retain_reconstruction_content
     from .character_reconstruction_authority import issue_reconstruction
     from .character_reconstruction_state import prepare_exact_reconstruction_state
     from .character_builder import normalize_definition_to_native_model
-    from .committed_publication import active, config
+    from .committed_publication import active, config, reconstruction_source_snapshot
     if not (dependencies.is_dnd_5e_system(getattr(campaign, "system", ""))
             and dependencies.is_dnd_5e_system(record.definition.system)):
         raise SourceRepairError("Native reconstruction requires a DND-5E Character and campaign.")
@@ -246,10 +279,12 @@ def prepare_reconstruction_review(dependencies, campaign, record, inputs, actor_
     _require_current_manager(dependencies, campaign.slug, actor_id)
     action = canonical_digest({"campaign": campaign.slug, "character": record.definition.character_slug,
         "actor": actor_id, "generation": record.committed_revision, "inputs": inputs})
+    operation_kind = OperationKind.NATIVE_RECONSTRUCTION.value
+
     def refresh_proof():
         return prepare_current()[0]
 
-    def _prepare_current():
+    def _prepare_current(*, compare_review):
         _require_current_manager(dependencies, campaign.slug, actor_id)
         current = dependencies.load_character_apply_context(campaign.slug, record.definition.character_slug)
         if current is None or not dependencies.can_manage_campaign_session(campaign.slug):
@@ -274,9 +309,18 @@ def prepare_reconstruction_review(dependencies, campaign, record, inputs, actor_
         proof = issue_reconstruction(record=current_record, candidate=candidate,
             systems_service=systems_service, campaign_page_records=list(authority_page_records),
             actor_id=actor_id, action_id=action, input_digest=canonical_digest(inputs), refresh=refresh_proof)
+        from .character_read_foundation import (
+            normalize_read_facade, read_item_catalog_for_definition, reconstruction_derivation_catalogs,
+        )
+        from .character_builder import _effective_item_catalog_for_definition
+        page_records = list(authority_page_records)
+        catalogs = reconstruction_derivation_catalogs(
+            proof.candidate, systems_service, page_records, _effective_item_catalog_for_definition,
+            normalizer=normalize_definition_to_native_model,
+        )
         derived = normalize_definition_to_native_model(proof.candidate, mode="authoring",
             source_authority=proof.authority, systems_service=systems_service,
-            campaign_page_records=list(authority_page_records))
+            campaign_page_records=page_records, **catalogs)
         normalized = derived
         derived = retain_reconstruction_content(proof.candidate, derived)
         final = issue_reconstruction(record=current_record, candidate=derived,
@@ -288,23 +332,35 @@ def prepare_reconstruction_review(dependencies, campaign, record, inputs, actor_
             campaign_page_records=list(authority_page_records))
         prepare_exact_reconstruction_state(current_record, final.candidate, current_record.state_record.state, final.authority,
             mapping_proof=final, actor_id=actor_id)
-        return final, current_campaign
+        if not compare_review:
+            return final, None, None
+        qualified_catalog = (
+            _ordinary_reconstruction_review_catalog(
+                systems_service, _effective_item_catalog_for_definition,
+                normalizer=normalize_definition_to_native_model,
+            )
+            and _ordinary_reconstruction_review_catalog(
+                systems_service, read_item_catalog_for_definition, read_facade=normalize_read_facade,
+            )
+        )
+        config_revision = config(campaign.slug)[0]["revision"]
+        return final, _reconstruction_review_basis(
+            operation_kind, inputs, final, config_revision, qualified_catalog=qualified_catalog,
+        ), config_revision
 
-    def prepare_current():
+    def prepare_current(*, compare_review=False):
         from .character_reconstruction_inputs import reconstruction_input_scope
         # A refresh callback never inherits a prior preparation's retained
         # inputs. In particular the reservation creates its own fresh epoch.
         revision = _reconstruction_source_revision(campaign.slug, actor_id)
-        with reconstruction_input_scope((campaign.slug, actor_id)):
-            result = _prepare_current()
-            _require_current_manager(dependencies, campaign.slug, actor_id)
-            if _reconstruction_source_revision(campaign.slug, actor_id) != revision:
-                raise SourceRepairError("Reconstruction source or access changed during preparation.")
-            return result
-    proof, current_campaign = prepare_current()
-    foundation = _build_source_foundation(dependencies, campaign.slug, current_campaign, record)
-    source_digest = _source_digest(foundation, proof.source_snapshot_digest)
-    policy_digest = _policy_digest(foundation)
+        with (reconstruction_source_snapshot(campaign.slug),
+              reconstruction_input_scope((campaign.slug, actor_id))):
+            result = _prepare_current(compare_review=compare_review)
+        _require_current_manager(dependencies, campaign.slug, actor_id)
+        if _reconstruction_source_revision(campaign.slug, actor_id) != revision:
+            raise SourceRepairError("Reconstruction source or access changed during preparation.")
+        return result
+    proof, (source_digest, policy_digest), config_revision = prepare_current(compare_review=True)
     rows = semantic_rows(record.definition, proof.candidate, dependencies.get_systems_service())
     plan_digest = canonical_digest({"operation": "native_reconstruction", "inputs": inputs,
         "definition": proof.candidate.to_dict(), "source": source_digest, "policy": policy_digest})
@@ -314,13 +370,11 @@ def prepare_reconstruction_review(dependencies, campaign, record, inputs, actor_
         StateImpact.PRESERVE_EXACT, StateReconciliation(), rows, plan_digest,
         proof.candidate.to_dict(), {"definition": proof.candidate.to_dict(), "state": deepcopy(record.state_record.state)})
     def refresh_basis():
-        current, fresh_campaign = prepare_current()
-        fresh_foundation = _build_source_foundation(dependencies, campaign.slug, fresh_campaign, record)
-        return (_source_digest(fresh_foundation, current.source_snapshot_digest), _policy_digest(fresh_foundation))
+        return prepare_current(compare_review=True)[1]
     return CharacterUpdateRecompute(record, plan, ({"kind": "native_reconstruction", "inputs": inputs},),
         source_digest, policy_digest, canonical_digest({"inputs": inputs, "recipe": proof.origin["recipe_digest"]}),
             lambda saved: semantic_rows(record.definition, saved.definition, dependencies.get_systems_service()), proof.authority,
-        config(campaign.slug)[0]["revision"], (), refresh_basis, proof,
+        config_revision, (), refresh_basis, proof,
         validate_review_basis)
 
 
@@ -330,7 +384,6 @@ def prepare_language_elective_review(dependencies, campaign, record, submitted, 
     from .character_update_apply import CharacterUpdateRecompute, canonical_digest
     from .character_update_planner import (CharacterUpdatePlan, PlannedOperation, OperationKind,
         OperationStatus, PlanStatus, StateImpact, StateReconciliation, PLANNER_VERSION)
-    from .character_update_preview_routes import _build_source_foundation, _source_digest, _policy_digest
     from .character_reconstruction_inputs import reconstruction_input_scope
     from .committed_publication import active, config
     submitted = operation(submitted)
@@ -375,9 +428,12 @@ def prepare_language_elective_review(dependencies, campaign, record, submitted, 
             campaign_page_records=list(dependencies.list_visible_character_page_records(campaign.slug, current_campaign)),
             verified_manual_actions=load_verified_manual_actions(campaign.slug, candidate.character_slug, strict=True),
             verified_numeric_actions=load_verified_numeric_actions(campaign.slug, candidate.character_slug, strict=True))
-    foundation = _build_source_foundation(dependencies, campaign.slug, current_campaign, record)
-    source_digest = _source_digest(foundation, authority.source_snapshot_digest)
-    policy_digest = _policy_digest(foundation)
+    reviewed_config_revision = config(campaign.slug)[0]["revision"]
+    policy_digest = canonical_digest({"operation": OPERATION, "inputs": submitted})
+    source_digest = (
+        proof.review_source_digest(reviewed_config_revision) if proof is not None
+        else _specialized_review_basis(OPERATION, submitted, authority)[0]
+    )
     rows = language_elective_semantic_rows(record.definition, candidate)
     plan_digest = canonical_digest({"operation": submitted, "definition": candidate.to_dict(),
         "source": source_digest, "policy": policy_digest})
@@ -389,15 +445,15 @@ def prepare_language_elective_review(dependencies, campaign, record, submitted, 
         StateImpact.PRESERVE_EXACT, StateReconciliation(), rows, plan_digest, candidate.to_dict(),
         {"definition": candidate.to_dict(), "state": deepcopy(record.state_record.state)})
     def refresh_basis():
-        fresh, fresh_campaign = prepare_current()
-        fresh_authority = fresh.authority if fresh is not None else authority
-        fresh_foundation = _build_source_foundation(dependencies, campaign.slug, fresh_campaign, record)
-        return _source_digest(fresh_foundation, fresh_authority.source_snapshot_digest), _policy_digest(fresh_foundation)
+        fresh, _ = prepare_current()
+        if fresh is None:
+            raise SourceRepairError("The reviewed language decision is no longer pending.")
+        return fresh.review_source_digest(config(campaign.slug)[0]["revision"]), policy_digest
     return CharacterUpdateRecompute(record=record, plan=plan, operations=(submitted,),
         source_digest=source_digest, policy_digest=policy_digest,
         native_digest=canonical_digest({"operation": submitted, "outcomes": candidate.source.get("native_reconstruction_choices", {}).get("language_elective_outcomes", [])}),
         readback_semantic_rows=lambda saved: language_elective_semantic_rows(record.definition, saved.definition),
-        reviewed_authority=authority, reviewed_config_revision=config(campaign.slug)[0]["revision"],
+        reviewed_authority=authority, reviewed_config_revision=reviewed_config_revision,
         refresh_review_basis=refresh_basis, validate_review_basis=validate_review_basis,
         pending_native_elective_decision=proof)
 
@@ -441,13 +497,32 @@ def language_elective_semantic_rows(before, after):
     return tuple(rows)
 
 
+def _held_reconstruction_response(dependencies, campaign_slug, character_slug):
+    from .auth import get_repository
+
+    if (dependencies.get_current_auth_source() == "view_as"
+            or not dependencies.can_manage_campaign_session(campaign_slug)):
+        abort(404)
+    campaign = get_repository().get_campaign(campaign_slug)
+    if campaign is None or not dependencies.is_dnd_5e_system(campaign.system):
+        abort(404)
+    return render_template(
+        "character_reconstruction.html", campaign=campaign, active_nav="characters",
+        operation_held=True, held_character_slug=character_slug,
+    ), 409
+
+
 def reconstruction_view(dependencies, campaign_slug, character_slug, *, preview_only):
     from .character_reconstruction import reconstruction_context, bounded_inputs, STATIC_FIELDS, KEYS
     from .character_update_preview_routes import _project_plan
+    from .committed_character_publication import CharacterOperationHeld
     from .committed_publication import active
     # The ordinary read loader may initialize legacy non-DND state. The
     # existing apply-context loader is visible, complete and noninitializing.
-    loaded = dependencies.load_character_apply_context(campaign_slug, character_slug)
+    try:
+        loaded = dependencies.load_character_apply_context(campaign_slug, character_slug)
+    except CharacterOperationHeld:
+        return _held_reconstruction_response(dependencies, campaign_slug, character_slug)
     if loaded is None:
         abort(404)
     campaign, record = loaded
@@ -494,6 +569,8 @@ def reconstruction_view(dependencies, campaign_slug, character_slug, *, preview_
             review = _project_plan(recompute.plan)
             review["review_token"] = dependencies.character_update_apply_engine.issue_review(
                 recompute, actor_user_id=actor_id).token
+    except CharacterOperationHeld:
+        return _held_reconstruction_response(dependencies, campaign_slug, character_slug)
     except (SourceRepairError, ValueError) as exc:
         error, status = str(exc), 400
     return render_template("character_reconstruction.html", campaign=campaign, character=record.definition,

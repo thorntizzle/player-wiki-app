@@ -1,16 +1,17 @@
 from __future__ import annotations
 
-from .character_catalog_operations import (catalog_snapshot, catalog_index, catalog_aux,
-    catalog_rows, catalog_field, catalog_record, catalog_is_record)
-
-from .character_source_reads import source_active, phase_of
-
-from copy import deepcopy
 import re
+from copy import deepcopy
 from typing import Any, Callable
 
-from .character_ability_inputs import effective_scores, input_records, resolve_inputs, score_value, write_inputs
 from .auth_store import utcnow
+from .character_ability_inputs import (
+    effective_scores,
+    input_records,
+    resolve_inputs,
+    score_value,
+    write_inputs,
+)
 from .character_adjustments import (
     apply_manual_stat_adjustments,
     apply_recoverable_ability_score_penalties,
@@ -21,7 +22,21 @@ from .character_adjustments import (
     strip_manual_stat_adjustments,
     strip_recoverable_stat_penalties,
 )
-from .character_builder_constants import *  # noqa: F403
+from .character_builder_choices import CharacterBuildError
+from .character_builder_constants import (
+    ABILITY_KEYS,
+    ABILITY_LABELS,
+    CAMPAIGN_PAGE_SOURCE_ID,
+    DEFAULT_ABILITY_SCORE,
+    FEATURE_EXPERTISE_TOOL_VALUE_PREFIX,
+    SIZE_CARRYING_CAPACITY_MULTIPLIERS,
+    SIZE_LABELS,
+    SKILL_ABILITY_KEYS,
+    SKILL_LABELS,
+    SKILL_PROFICIENCY_LEVEL_RANKS,
+    SUPPORTED_MULTICLASS_CASTER_PROGRESSIONS,
+    THIEVES_TOOLS_PROFICIENCY,
+)
 from .character_builder_equipment import (
     _ability_modifier,
     _attack_matches_equipment_catalog,
@@ -32,13 +47,12 @@ from .character_builder_equipment import (
     _dedupe_preserve_order,
     _derive_attack_reminder_state_from_character_inputs,
     _derive_defensive_state_from_character_inputs,
-    _effect_keys_for_feature,
     _equipped_armor_profiles,
     _extract_character_effect_keys,
     _humanize_words,
     _infer_attack_mode_key_from_payload,
-    _item_effect_metadata,
     _item_effect_is_active,
+    _item_effect_metadata,
     _load_phb_armor_profiles,
     _load_phb_weapon_profiles,
     _mechanic_effect_numeric_value,
@@ -49,7 +63,6 @@ from .character_builder_equipment import (
     _normalize_explicit_link_identity,
     _normalize_page_ref_payload,
     _qualified_dual_wielder_ac_bonus,
-    _resolve_armor_profile,
     _resolve_item_support_metadata,
     _resolved_armor_profiles,
     _split_effect_key,
@@ -60,42 +73,48 @@ from .character_builder_features import (
     _merge_resource_templates,
     _normalize_feature_payloads,
     _normalize_resource_template_payloads,
-    _profile_class_row_level_map,
     _proficiency_bonus_for_level,
+    _profile_class_row_level_map,
 )
 from .character_builder_foundation import (
-    _class_spell_progression,
+    _bundled_multiclass_slot_progression,
+    _clean_embedded_text,
     _effective_spellcasting_profile_for_row,
     _normalize_caster_progression,
+    _replace_inline_tag,
     _resolve_native_character_level,
     _spellcasting_mode_from_progression,
+)
+from .character_builder_spell_rules import (
+    _evaluate_prepared_spell_formula,
+    _prepared_spell_count_for_level,
+    _prepared_spell_formula_ability_key,
+    _spell_list_class_name_for_class,
+    _spell_progression_value,
+    _spell_slot_progression_for_class_level,
 )
 from .character_builder_spells import (
     _add_spell_to_payloads,
     _apply_spell_support_grants_to_payloads,
     _assign_spell_payload_class_rows,
-    _automatic_spell_support_grants,
     _canonicalize_legacy_spell_payload_marks,
     _derive_spell_source_rows,
     _merge_name_candidates,
     _normalize_spell_payloads,
-    _quarantine_spell_access,
-    _quarantine_item_spell_entitlement,
     _quarantine_conflicting_source_spell_entitlement,
+    _quarantine_item_spell_entitlement,
+    _resolve_item_spell_selector,
     _restore_conflicting_source_spell_entitlement,
     _selected_item_spell_support_grants,
-    _resolve_item_spell_selector,
     _spell_payload_map_key,
-    _spell_source_support_payload,
 )
-from .item_spell_support import parse_item_spell_support
 from .character_campaign_options import (
     collect_campaign_option_proficiency_grants,
     collect_campaign_option_spell_grants,
     collect_campaign_option_stat_adjustments,
 )
+from .character_catalog_operations import catalog_snapshot
 from .character_models import CharacterDefinition
-from .character_spell_effects import METRICS, metric_provenance, reconcile_formula_row
 from .character_profile import (
     ensure_profile_class_rows,
     profile_primary_class_name,
@@ -103,8 +122,21 @@ from .character_profile import (
     sync_profile_class_summary,
 )
 from .character_source_matrix import PHB_SOURCE_ID
+from .character_source_reads import (
+    phase_of,
+    source_active,
+)
+from .character_spell_effects import (
+    metric_provenance,
+    METRICS,
+    reconcile_formula_row,
+)
 from .character_spell_slots import spell_slot_lanes_from_spellcasting
-from .repository import normalize_lookup, slugify
+from .item_spell_support import parse_item_spell_support
+from .repository import (
+    normalize_lookup,
+    slugify,
+)
 from .systems_models import SystemsEntryRecord
 
 __all__ = [
@@ -158,10 +190,7 @@ __all__ = [
     "_apply_feature_expertise_to_skill_proficiency_levels",
     "_extract_feat_expertise_skills",
     "_extract_feat_saving_throw_proficiencies",
-    "_feat_initiative_bonus",
-    "_feat_speed_bonus",
     "_apply_speed_bonus_to_label",
-    "_feat_passive_bonus",
     "_feat_hit_point_bonus",
     "_multiclass_slot_contribution_for_row",
     "_shared_slot_progression_for_caster_level",
@@ -231,7 +260,6 @@ FULL_DND_DERIVATION_COMPONENTS = frozenset(
 
 
 def _character_build_error(message: str) -> Exception:
-    from .character_builder_progression import CharacterBuildError
 
     return CharacterBuildError(message)
 
@@ -1312,7 +1340,7 @@ def _derive_definition_stats(
     if derived_max_hp is not None:
         stats["max_hp"] = derived_max_hp
     stats = apply_stat_adjustments(stats, campaign_option_adjustments)
-    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties, adjust_ability_scores=False)
+    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties)
     return apply_manual_stat_adjustments(stats, manual_adjustments)
 
 def _current_spell_source_rows(
@@ -1838,7 +1866,7 @@ def _derive_definition_core_sheet_payloads(
     resolve_definition_sheet_entries_func: Callable[..., dict[str, Any]] | None = None,
     effective_item_catalog_for_definition_func: Callable[..., dict[str, Any]] | None = None,
     effective_spell_catalog_for_definition_func: Callable[..., dict[str, Any]] | None = None,
-    automatic_prepared_spell_flags_func: Callable[..., list[dict[str, Any]]] | None = None,
+    automatic_prepared_spell_flags_func: Callable[..., list[dict[str, Any]]],
     transient_effects: dict[str, Any] | None = None,
     source_authority: Any | None = None,
     source_read_phase=None, feature_composition=None,
@@ -2061,10 +2089,6 @@ def _derive_definition_core_sheet_payloads(
                 else None
             ),
         )
-        if automatic_prepared_spell_flags_func is None:
-            from .character_builder_progression import _apply_automatic_prepared_spell_flags
-
-            automatic_prepared_spell_flags_func = _apply_automatic_prepared_spell_flags
         derived_spellcasting["spells"] = automatic_prepared_spell_flags_func(
             list(derived_spellcasting.get("spells") or []),
             campaign_slug=definition.campaign_slug,
@@ -2581,10 +2605,12 @@ def _character_profile_subclass_names(
 
 def _armor_class_ability_dependencies(
     *, equipment_catalog, features, class_names, subclass_names,
-    item_catalog=None, allow_plain_unarmored_base,
+    item_catalog=None, allow_plain_unarmored_base, _equipped_profiles=None,
 ) -> frozenset[str]:
     """Include every applicable AC competitor, before evaluating its numbers."""
-    profiles = [profile for _, profile in _equipped_armor_profiles(equipment_catalog, item_catalog=item_catalog)]
+    if _equipped_profiles is None:
+        _equipped_profiles = _equipped_armor_profiles(equipment_catalog, item_catalog=item_catalog)
+    profiles = [profile for _, profile in _equipped_profiles]
     armor = [profile for profile in profiles if not bool(profile.get("is_shield"))]
     if armor:
         return frozenset({"dex"} if any(
@@ -2640,10 +2666,11 @@ def _derive_armor_class_from_character_inputs(
     allow_plain_unarmored_base: bool,
     source_authority: Any | None = None,
 ) -> int | None:
+    equipped_profiles = _equipped_armor_profiles(equipment_catalog, item_catalog=item_catalog)
     dependencies = _armor_class_ability_dependencies(
         equipment_catalog=equipment_catalog, features=features,
         class_names=class_names, subclass_names=subclass_names, item_catalog=item_catalog,
-        allow_plain_unarmored_base=allow_plain_unarmored_base,
+        allow_plain_unarmored_base=allow_plain_unarmored_base, _equipped_profiles=equipped_profiles,
     )
     if source_authority is not None and any(not source_authority.field_status(
             f"stats.ability_scores.{key}.score").is_effective for key in dependencies):
@@ -2660,28 +2687,19 @@ def _derive_armor_class_from_character_inputs(
     structured_ac_bonus = _structured_ac_bonus(features)
 
     all_items = [dict(item or {}) for item in list(equipment_catalog or [])]
-    equipped_items = [item for item in all_items if bool(item.get("is_equipped"))]
-    equipped_armor_profiles = _equipped_armor_profiles(equipment_catalog, item_catalog=item_catalog)
     proven_plain_unarmored_base = bool(
         not allow_plain_unarmored_base
         and _imported_character_can_prove_plain_unarmored_base(equipment_catalog, item_catalog=item_catalog)
     )
-    armor_items = equipped_items
-    resolved_profiles = [
-        (item, profile)
-        for item in armor_items
-        if (profile := _resolve_armor_profile(item, item_catalog)) is not None
-    ]
-
     shield_bonus = max(
         (
             int(profile.get("base_ac") or 0) + int(profile.get("bonus_ac") or 0)
-            for _, profile in resolved_profiles
+            for _, profile in equipped_profiles
             if bool(profile.get("is_shield"))
         ),
         default=0,
     )
-    armor_profiles = [profile for _, profile in resolved_profiles if not bool(profile.get("is_shield"))]
+    armor_profiles = [profile for _, profile in equipped_profiles if not bool(profile.get("is_shield"))]
     has_armor = bool(armor_profiles)
     has_shield = shield_bonus > 0
 
@@ -2783,7 +2801,7 @@ def _recalculate_definition_armor_class(
         item_catalog=item_catalog or {},
     )
     stats = apply_stat_adjustments(stats, campaign_option_adjustments)
-    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties, adjust_ability_scores=False)
+    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties)
     return apply_manual_stat_adjustments(stats, manual_adjustments)
 
 def _recalculate_definition_attacks(
@@ -2885,12 +2903,7 @@ def _shared_slot_progression_for_caster_level(
     if clean_level <= 0:
         return []
     if slot_progression_table is None:
-        slot_rows = list(
-            _class_spell_progression(
-                MULTICLASS_SHARED_SLOT_REFERENCE_CLASS
-            ).get("slot_progression")
-            or []
-        )
+        slot_rows = _bundled_multiclass_slot_progression()
     else:
         slot_rows = list(slot_progression_table)
     if 1 <= clean_level <= len(slot_rows):
@@ -2916,130 +2929,7 @@ def _spellcasting_ability_name_for_class(
         else dict(effective_spellcasting_profile)
     )
     ability_key = str(progression.get("spellcasting_ability") or "").strip()
-    if ability_key in ABILITY_LABELS:
-        return ABILITY_LABELS[ability_key]
-    return SPELLCASTING_ABILITY_BY_CLASS.get(class_name, "")
-
-def _spell_list_class_name_for_class(
-    class_name: str,
-    *,
-    selected_class: SystemsEntryRecord | None = None,
-    selected_subclass: SystemsEntryRecord | None = None,
-    row_level: int = 0,
-    effective_spellcasting_profile: dict[str, Any] | None = None,
-) -> str:
-    progression = (
-        _effective_spellcasting_profile_for_row(
-            class_name,
-            selected_class=selected_class,
-            selected_subclass=selected_subclass,
-            row_level=row_level,
-        )
-        if effective_spellcasting_profile is None
-        else dict(effective_spellcasting_profile)
-    )
-    return str(progression.get("spell_list_class_name") or class_name or "").strip()
-
-def _spell_progression_value(
-    class_name: str,
-    key: str,
-    target_level: int,
-    *,
-    selected_class: SystemsEntryRecord | None = None,
-    selected_subclass: SystemsEntryRecord | None = None,
-) -> int:
-    progression = _effective_spellcasting_profile_for_row(
-        class_name,
-        selected_class=selected_class,
-        selected_subclass=selected_subclass,
-        row_level=target_level,
-    )
-    values = list(progression.get(key) or [])
-    if 1 <= target_level <= len(values):
-        return max(int(values[target_level - 1] or 0), 0)
-    return 0
-
-def _spell_slot_progression_for_class_level(
-    class_name: str,
-    target_level: int,
-    *,
-    selected_class: SystemsEntryRecord | None = None,
-    selected_subclass: SystemsEntryRecord | None = None,
-    effective_spellcasting_profile: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    progression = (
-        _effective_spellcasting_profile_for_row(
-            class_name,
-            selected_class=selected_class,
-            selected_subclass=selected_subclass,
-            row_level=target_level,
-        )
-        if effective_spellcasting_profile is None
-        else dict(effective_spellcasting_profile)
-    )
-    slot_rows = list(progression.get("slot_progression") or [])
-    if 1 <= target_level <= len(slot_rows):
-        return [dict(slot) for slot in list(slot_rows[target_level - 1] or [])]
-    if target_level == 1:
-        return list(LEVEL_ONE_SPELL_SLOTS_BY_CLASS.get(class_name, []))
-    return []
-
-def _prepared_spell_count_for_level(
-    class_name: str,
-    ability_scores: dict[str, int],
-    target_level: int,
-    *,
-    selected_class: SystemsEntryRecord | None = None,
-    selected_subclass: SystemsEntryRecord | None = None,
-) -> int:
-    progression = _effective_spellcasting_profile_for_row(
-        class_name,
-        selected_class=selected_class,
-        selected_subclass=selected_subclass,
-        row_level=target_level,
-    )
-    prepared_progression = list(progression.get("prepared_spells_progression") or [])
-    if 1 <= target_level <= len(prepared_progression):
-        return max(int(prepared_progression[target_level - 1] or 0), 0)
-    formula = str(progression.get("prepared_spells") or "").strip()
-    if formula:
-        return _evaluate_prepared_spell_formula(formula, ability_scores, target_level)
-    return 0
-
-def _evaluate_prepared_spell_formula(
-    formula: str,
-    ability_scores: dict[str, int],
-    target_level: int,
-) -> int:
-    clean_formula = str(formula or "").strip()
-    match = re.fullmatch(r"<\$level\$>(?:\s*/\s*(\d+))?\s*\+\s*<\$([a-z]+)_mod\$>", clean_formula)
-    if match is None:
-        match = re.fullmatch(r"level(?:\s*/\s*(\d+))?\s*\+\s*([a-z]+)", clean_formula, flags=re.IGNORECASE)
-    if match is None:
-        return 0
-    divisor_text, ability_key = match.groups()
-    clean_ability_key = _prepared_spell_formula_ability_key(ability_key)
-    if clean_ability_key not in ABILITY_KEYS:
-        return 0
-    level_value = int(target_level or 0)
-    if divisor_text:
-        divisor = max(int(divisor_text or 1), 1)
-        level_value //= divisor
-    modifier = _ability_modifier(ability_scores.get(clean_ability_key, DEFAULT_ABILITY_SCORE))
-    return max(level_value + modifier, 1)
-
-def _prepared_spell_formula_ability_key(raw_ability_key: str) -> str:
-    clean_key = normalize_lookup(str(raw_ability_key or "").strip())
-    if clean_key in ABILITY_KEYS:
-        return clean_key
-    return next(
-        (
-            ability_key
-            for ability_key, label in ABILITY_LABELS.items()
-            if clean_key == normalize_lookup(label)
-        ),
-        "",
-    )
+    return ABILITY_LABELS.get(ability_key, "")
 
 def _normalize_skill_proficiency_level(value: Any) -> str:
     if value in (None, "", False):
@@ -3221,9 +3111,15 @@ def _build_level_one_stats(
     hit_die_faces = int((class_metadata.get("hit_die") or {}).get("faces") or 0)
     con_modifier = _ability_modifier(ability_scores["con"])
     skill_lookup = {normalize_lookup(skill["name"]): skill for skill in skills}
-    passive_perception = 10 + int((skill_lookup.get("perception") or {}).get("bonus") or _ability_modifier(ability_scores["wis"]))
-    passive_insight = 10 + int((skill_lookup.get("insight") or {}).get("bonus") or _ability_modifier(ability_scores["wis"]))
-    passive_investigation = 10 + int((skill_lookup.get("investigation") or {}).get("bonus") or _ability_modifier(ability_scores["int"]))
+    passive_perception = 10 + score_value(
+        (skill_lookup.get("perception") or {}).get("bonus"), _ability_modifier(ability_scores["wis"])
+    )
+    passive_insight = 10 + score_value(
+        (skill_lookup.get("insight") or {}).get("bonus"), _ability_modifier(ability_scores["wis"])
+    )
+    passive_investigation = 10 + score_value(
+        (skill_lookup.get("investigation") or {}).get("bonus"), _ability_modifier(ability_scores["int"])
+    )
     save_proficiencies = set(
         _class_save_proficiencies(selected_class)
         + _extract_feat_saving_throw_proficiencies(feat_selections, selected_choices)
@@ -3246,12 +3142,12 @@ def _build_level_one_stats(
         + _feat_hit_point_bonus(feat_selections, current_level=current_level),
         "armor_class": armor_class,
         "initiative_bonus": _ability_modifier(ability_scores["dex"])
-        + _feat_initiative_bonus(feat_selections),
-        "speed": _apply_speed_bonus_to_label(base_speed, _feat_speed_bonus(feat_selections)),
+        + _effect_initiative_bonus(effect_keys, proficiency_bonus=proficiency_bonus, ability_scores=ability_scores),
+        "speed": _apply_speed_bonus_to_label(base_speed, _effect_speed_bonus(effect_keys)),
         "proficiency_bonus": proficiency_bonus,
-        "passive_perception": passive_perception + _feat_passive_bonus(feat_selections, skill_name="Perception"),
-        "passive_insight": passive_insight,
-        "passive_investigation": passive_investigation + _feat_passive_bonus(feat_selections, skill_name="Investigation"),
+        "passive_perception": passive_perception + _effect_passive_bonus(effect_keys, skill_name="Perception"),
+        "passive_insight": passive_insight + _effect_passive_bonus(effect_keys, skill_name="Insight"),
+        "passive_investigation": passive_investigation + _effect_passive_bonus(effect_keys, skill_name="Investigation"),
         "ability_scores": {
             ability_key: {
                 "score": score,
@@ -3324,6 +3220,7 @@ def _build_leveled_stats(
     item_catalog: dict[str, Any] | None = None,
     selected_campaign_option_payloads: list[dict[str, Any]] | None = None,
     resulting_profile: dict[str, Any] | None = None,
+    source_authority: Any | None = None,
 ) -> dict[str, Any]:
     stats, manual_adjustments = strip_manual_stat_adjustments(dict(current_definition.stats or {}))
     stats, recoverable_penalties = strip_recoverable_stat_penalties(stats)
@@ -3346,20 +3243,31 @@ def _build_leveled_stats(
         selected_class=selected_class,
     )
     save_proficiencies.update(_extract_feat_saving_throw_proficiencies(feat_selections, selected_choices))
-    effect_keys = _extract_character_effect_keys(features or list(current_definition.features or []))
+    from .character_feat_mechanics import FEAT_STAT_EFFECTS, feat_effect_keys, feat_stat_effects, level_up_feat_hp_bonus
+
+    current_features = features or list(current_definition.features or [])
+    if source_authority is not None:
+        prior_ids = {row["id"] for row in current_definition.features
+                     if isinstance(row, dict) and isinstance(row.get("id"), str)}
+        current_features = [
+            {**row, FEAT_STAT_EFFECTS: source_authority.approved_payload("feature", row["id"]).get(FEAT_STAT_EFFECTS, {})}
+            if isinstance(row, dict) and row.get("id") in prior_ids else row
+            for row in current_features
+        ]
+    effect_keys = _extract_character_effect_keys(current_features)
     save_bonus_map = _effect_save_bonus_map(effect_keys)
-    feat_hp_bonus = _feat_hit_point_bonus(feat_selections, current_level=current_level)
+    feat_hp_bonus = level_up_feat_hp_bonus(current_definition, source_authority, feat_selections, current_level)
     stats["max_hp"] = max(int(stats.get("max_hp") or 0) + hp_gain + feat_hp_bonus, 1)
     stats["proficiency_bonus"] = proficiency_bonus
-    stats["passive_perception"] = 10 + int(
-        (skill_lookup.get("perception") or {}).get("bonus") or _ability_modifier(ability_scores["wis"])
-    ) + _feat_passive_bonus(feat_selections, skill_name="Perception")
-    stats["passive_insight"] = 10 + int(
-        (skill_lookup.get("insight") or {}).get("bonus") or _ability_modifier(ability_scores["wis"])
-    )
-    stats["passive_investigation"] = 10 + int(
-        (skill_lookup.get("investigation") or {}).get("bonus") or _ability_modifier(ability_scores["int"])
-    ) + _feat_passive_bonus(feat_selections, skill_name="Investigation")
+    stats["passive_perception"] = 10 + score_value(
+        (skill_lookup.get("perception") or {}).get("bonus"), _ability_modifier(ability_scores["wis"])
+    ) + _effect_passive_bonus(effect_keys, skill_name="Perception")
+    stats["passive_insight"] = 10 + score_value(
+        (skill_lookup.get("insight") or {}).get("bonus"), _ability_modifier(ability_scores["wis"])
+    ) + _effect_passive_bonus(effect_keys, skill_name="Insight")
+    stats["passive_investigation"] = 10 + score_value(
+        (skill_lookup.get("investigation") or {}).get("bonus"), _ability_modifier(ability_scores["int"])
+    ) + _effect_passive_bonus(effect_keys, skill_name="Investigation")
     preview_profile_definition = CharacterDefinition.from_dict(
         {
             **current_definition.to_dict(),
@@ -3393,8 +3301,11 @@ def _build_leveled_stats(
         features=features or list(current_definition.features or []),
         item_catalog=item_catalog or {},
     )
-    stats["initiative_bonus"] = _ability_modifier(ability_scores["dex"]) + _feat_initiative_bonus(feat_selections)
-    stats["speed"] = _apply_speed_bonus_to_label(str(stats.get("speed") or ""), _feat_speed_bonus(feat_selections))
+    stats["initiative_bonus"] = _ability_modifier(ability_scores["dex"]) + _effect_initiative_bonus(
+        effect_keys, proficiency_bonus=proficiency_bonus, ability_scores=ability_scores)
+    new_feat_effects = [key for selection in feat_selections
+                        for key in feat_effect_keys(feat_stat_effects(selection.get("entry")))]
+    stats["speed"] = _apply_speed_bonus_to_label(str(stats.get("speed") or ""), _effect_speed_bonus(new_feat_effects))
     stats.update(
         _derive_carrying_capacity_stats(
             strength_score=ability_scores["str"],
@@ -3419,7 +3330,7 @@ def _build_leveled_stats(
     for key, value in collect_campaign_option_stat_adjustments(selected_campaign_option_payloads or []).items():
         combined_campaign_option_adjustments[key] = int(combined_campaign_option_adjustments.get(key) or 0) + int(value)
     stats = apply_stat_adjustments(stats, combined_campaign_option_adjustments)
-    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties, adjust_ability_scores=False)
+    stats = apply_recoverable_stat_penalties(stats, recoverable_penalties)
     return apply_manual_stat_adjustments(stats, manual_adjustments)
 
 def _is_equipment_independent_attack_payload(
@@ -3535,24 +3446,6 @@ def _derive_carrying_capacity_stats(
 
 def _skill_label(value: str) -> str:
     return SKILL_LABELS.get(normalize_lookup(value), _humanize_words(value))
-
-def _clean_embedded_text(value: str) -> str:
-    rendered = str(value or "").strip()
-    while True:
-        updated = INLINE_TAG_PATTERN.sub(_replace_inline_tag, rendered)
-        if updated == rendered:
-            break
-        rendered = updated
-    return re.sub(r"\s+", " ", rendered).strip(" ,;")
-
-def _replace_inline_tag(match: re.Match[str]) -> str:
-    body = match.group(1).strip()
-    parts = [part.strip() for part in body.split("|")]
-    if len(parts) >= 3 and parts[2]:
-        return parts[2]
-    if parts:
-        return parts[0]
-    return body
 
 def _apply_feat_ability_score_bonuses(
     base_scores: dict[str, int],
@@ -3862,21 +3755,6 @@ def _extract_feat_saving_throw_proficiencies(
                     results.append(key)
     return _dedupe_preserve_order(results)
 
-def _feat_initiative_bonus(feat_selections: list[dict[str, Any]]) -> int:
-    for selection in feat_selections:
-        feat_entry = selection.get("entry")
-        if isinstance(feat_entry, SystemsEntryRecord) and normalize_lookup(feat_entry.title) == normalize_lookup("Alert"):
-            return 5
-    return 0
-
-def _feat_speed_bonus(feat_selections: list[dict[str, Any]]) -> int:
-    bonus = 0
-    for selection in feat_selections:
-        feat_entry = selection.get("entry")
-        if isinstance(feat_entry, SystemsEntryRecord) and normalize_lookup(feat_entry.title) == normalize_lookup("Mobile"):
-            bonus += 10
-    return bonus
-
 def _apply_speed_bonus_to_label(speed_label: str, bonus: int) -> str:
     clean_label = str(speed_label or "").strip()
     if not clean_label or not bonus:
@@ -3886,30 +3764,10 @@ def _apply_speed_bonus_to_label(speed_label: str, bonus: int) -> str:
         return clean_label
     return clean_label[: match.start(1)] + str(int(match.group(1)) + int(bonus)) + clean_label[match.end(1) :]
 
-def _feat_passive_bonus(
-    feat_selections: list[dict[str, Any]],
-    *,
-    skill_name: str,
-) -> int:
-    normalized_skill = normalize_lookup(skill_name)
-    bonus = 0
-    for selection in feat_selections:
-        feat_entry = selection.get("entry")
-        if not isinstance(feat_entry, SystemsEntryRecord):
-            continue
-        normalized_title = normalize_lookup(feat_entry.title)
-        if normalized_title == normalize_lookup("Observant") and normalized_skill in {"perception", "investigation"}:
-            bonus += 5
-    return bonus
-
 def _feat_hit_point_bonus(
     feat_selections: list[dict[str, Any]],
     *,
     current_level: int,
 ) -> int:
-    bonus = 0
-    for selection in feat_selections:
-        feat_entry = selection.get("entry")
-        if isinstance(feat_entry, SystemsEntryRecord) and normalize_lookup(feat_entry.title) == normalize_lookup("Tough"):
-            bonus += max(int(current_level or 0), 0) * 2
-    return bonus
+    from .character_feat_mechanics import selected_feat_hp_bonus
+    return selected_feat_hp_bonus(feat_selections, current_level)

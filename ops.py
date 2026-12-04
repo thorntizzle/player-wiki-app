@@ -20,6 +20,7 @@ from player_wiki.player_wiki_reconciliation_operations import (
     apply_player_wiki_reconciliation_operation,
 )
 from player_wiki.operations import (
+    BACKUP_FORMAT_VERSION,
     bootstrap_fly_campaigns_volume,
     create_backup_archive,
     create_fly_sync_capture_archive,
@@ -91,6 +92,12 @@ class _SafeArgumentParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = _SafeArgumentParser(description="Create or restore local Campaign Player Wiki backups.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    runtime = subparsers.add_parser("prepare-runtime", help="Prepare a stopped installation for the committed runtime.")
+    runtime.add_argument("--db-path", required=True)
+    runtime.add_argument("--campaigns-dir", required=True)
+    runtime.add_argument("--backup-root", required=True)
+    runtime.add_argument("--confirm-target", required=True)
 
     for command in ("committed-activation-inspect", "committed-activation-apply"):
         activation = subparsers.add_parser(command, help="Inspect or apply private committed-source activation.")
@@ -168,16 +175,25 @@ def build_parser() -> argparse.ArgumentParser:
     fly_capture.add_argument("--campaigns-dir", required=True)
     fly_capture.add_argument("--output-dir", required=True)
 
-    inspect = subparsers.add_parser("inspect", help="Validate a backup archive without restoring it.")
+    inspect = subparsers.add_parser(
+        "inspect", help="Validate a backup archive and report its format and restore eligibility."
+    )
     inspect.add_argument("archive_path", help="Path to the backup archive to inspect.")
 
-    restore = subparsers.add_parser("restore", help="Restore a local backup archive into the active app paths.")
-    restore.add_argument("archive_path", help="Path to a backup archive created by this tool.")
-    restore.add_argument("--output-dir", help="Directory for the automatic pre-restore backup archive.")
+    restore = subparsers.add_parser(
+        "restore",
+        help="Restore a verified v3 archive into a stopped local installation.",
+        description="Restore a verified v3 archive into a stopped local installation.",
+    )
+    restore.add_argument("archive_path", help="Path to the verified v3 backup archive.")
+    restore.add_argument(
+        "--output-dir",
+        help="Directory for the required pre-restore safety backup when the target database exists.",
+    )
     restore.add_argument(
         "--yes",
         action="store_true",
-        help="Confirm that you want to overwrite the current local database and campaign content.",
+        help="Confirm restoration into the configured local database and campaigns directory.",
     )
 
     subparsers.add_parser(
@@ -207,11 +223,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     restore_rehearsal = subparsers.add_parser(
         "restore-rehearsal",
-        help="Rehearse a restore entirely inside a disposable workspace.",
+        help="Rehearse a verified v3 restore entirely inside a disposable workspace.",
     )
     restore_rehearsal.add_argument(
         "archive_path",
-        help="Path to the backup archive to rehearse.",
+        help="Path to the verified v3 backup archive to rehearse.",
     )
 
     pull_fly_db = subparsers.add_parser(
@@ -276,6 +292,24 @@ def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
     project_root = Path(__file__).resolve().parent
+
+    if args.command == "prepare-runtime":
+        from player_wiki.committed_runtime_setup import RuntimePreparationRefused, prepare_runtime
+
+        try:
+            result = prepare_runtime(
+                db_path=Path(args.db_path), campaigns_dir=Path(args.campaigns_dir),
+                backup_root=Path(args.backup_root), confirmed_target=args.confirm_target,
+            )
+        except RuntimePreparationRefused as exc:
+            print(json.dumps(exc.as_receipt(), sort_keys=True))
+            raise SystemExit(2) from None
+        except (ActivationRefused, OSError, ValueError) as exc:
+            print(json.dumps({"outcome": "uncertain" if isinstance(exc, ActivationUncertain) else "refused",
+                              "reason_code": type(exc).__name__}, sort_keys=True))
+            raise SystemExit(2) from None
+        print(json.dumps(result, sort_keys=True))
+        return
 
     if args.command in ("committed-activation-inspect", "committed-activation-apply"):
         try:
@@ -421,7 +455,7 @@ def main() -> None:
         print(f"Manifest hashes verified: {str(evidence.manifest_hashes_verified).lower()}")
         print(f"Database integrity: {','.join(evidence.database_integrity_check)}")
         print(f"Campaign files: {evidence.campaign_file_count}")
-        if evidence.format_version < 3:
+        if evidence.format_version < BACKUP_FORMAT_VERSION:
             print("Direct upgraded restore: unavailable; validate in a separate compatible old-app copy and use reviewed import.")
         else:
             print("Direct upgraded restore: eligible for target compatibility and later-edit checks.")
@@ -435,9 +469,6 @@ def main() -> None:
         campaigns_dir = Path(Config.CAMPAIGNS_DIR)
         backup_root = Path(args.output_dir).resolve() if args.output_dir else default_backup_root(project_root)
 
-        # Validate before the transaction takes its mandatory pre-restore
-        # backup; restore validates again before any target mutation.
-        inspect_backup_archive(Path(args.archive_path))
         result = restore_backup_archive(
             archive_path=Path(args.archive_path),
             db_path=db_path,
@@ -449,6 +480,7 @@ def main() -> None:
         print(f"Restored backup archive: {result.archive_path}")
         print(f"Database restored to: {result.database_path}")
         print(f"Campaign files restored: {result.restored_campaign_files}")
+        print(f"Runtime status: {result.database_verification.runtime_status}")
         return
 
     if args.command == "restore-status":
@@ -481,6 +513,8 @@ def main() -> None:
         print(f"Action: {recovery.action}")
         print(f"Outcome: {recovery.outcome}")
         print(f"Recovery state: {recovery.recovery_state}")
+        if recovery.runtime_status is not None:
+            print(f"Runtime status: {recovery.runtime_status}")
         return
 
     if args.command == "restore-rehearsal":
@@ -503,6 +537,7 @@ def main() -> None:
         print(f"Migration applied version: {rehearsal.migration_applied_version}")
         print(f"Migration current version: {rehearsal.migration_current_version}")
         print(f"Migration required: {str(rehearsal.migration_required).lower()}")
+        print(f"Runtime status: {rehearsal.runtime_status}")
         print(
             "Database integrity: "
             f"{','.join(rehearsal.database_integrity_check)}"

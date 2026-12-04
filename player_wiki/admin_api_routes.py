@@ -2,11 +2,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import wraps
 from typing import Any, Callable
 
 from flask import Blueprint, current_app
 
-from .auth_store import UserDeletionConfirmationConflict, matches_user_deletion_confirmation
+from .admin_character_assignments import (
+    AccountAssignmentDenied,
+    AccountAssignmentTargetMissing,
+    AccountAssignmentValidationError,
+    change_account_character_assignment,
+)
+from .auth import has_current_admin_authority
+from .auth_store import (
+    AccountAdminDenied, AccountAdminTargetMissing, AccountAdminValidationError, AccountDisableDenied,
+    UserDeletionConfirmationConflict, matches_user_deletion_confirmation,
+)
 
 
 @dataclass(frozen=True)
@@ -49,6 +60,19 @@ def register_admin_api_routes(
     get_character_repository = dependencies.get_character_repository
     serialize_user = dependencies.serialize_user
 
+    def handle_account_mutation_errors(handler):
+        @wraps(handler)
+        def handled(*args, **kwargs):
+            try:
+                return handler(*args, **kwargs)
+            except AccountAdminValidationError as exc:
+                return json_error(str(exc), 400, code="validation_error")
+            except AccountAdminDenied:
+                return json_error("You do not have permission to use the admin API.", 403, code="forbidden")
+            except AccountAdminTargetMissing:
+                abort(404)
+        return handled
+
     def admin_dashboard_api():
         return jsonify(build_admin_dashboard_context())
 
@@ -86,52 +110,15 @@ def register_admin_api_routes(
 
         if not email or not display_name:
             return json_error("Email and display name are required.", 400, code="validation_error")
-        if store.get_user_by_email(email) is not None:
-            return json_error(f"User already exists: {email}", 400, code="validation_error")
-
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        user = store.create_user(
-            email,
-            display_name,
-            is_admin=make_admin,
-            status="invited",
-        )
-        invite_token = store.issue_invite_token(
-            user.id,
+        user, invite_token = store.create_invited_account(
+            email, display_name, is_admin=make_admin,
             expires_in=timedelta(hours=current_app.config["INVITE_TTL_HOURS"]),
-            created_by_user_id=actor_user_id,
+            actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+            campaign_slug=campaign_slug if requested_user_type in {"dm", "player"} else None,
+            campaign_role=requested_user_type if requested_user_type in {"dm", "player"} else None,
+            authorize=lambda: has_current_admin_authority(actor, store),
         )
-        store.write_audit_event(
-            event_type="user_created",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"is_admin": make_admin, "source": "admin_screen"},
-        )
-        store.write_audit_event(
-            event_type="user_invited",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
-        )
-        if requested_user_type in {"dm", "player"}:
-            membership = store.upsert_membership(
-                user.id,
-                campaign_slug,
-                role=requested_user_type,
-                status="active",
-            )
-            store.write_audit_event(
-                event_type="membership_created",
-                actor_user_id=actor_user_id,
-                target_user_id=user.id,
-                campaign_slug=campaign_slug,
-                metadata={
-                    "role": membership.role,
-                    "status": membership.status,
-                    "source": "admin_screen",
-                },
-            )
         invite_url = build_admin_local_url(f"/invite/{invite_token}")
         detail_context = build_admin_user_detail_context(user)
         detail_context.update(
@@ -162,21 +149,10 @@ def register_admin_api_routes(
             return json_error("Choose a valid membership status.", 400, code="validation_error")
 
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        previous = store.get_membership(user.id, campaign_slug, statuses=None)
-        membership = store.upsert_membership(user.id, campaign_slug, role=role, status=status)
-        if previous is None or previous.status == "removed":
-            event_type = "membership_created"
-        elif membership.status == "removed":
-            event_type = "membership_removed"
-        else:
-            event_type = "membership_role_changed"
-        store.write_audit_event(
-            event_type=event_type,
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=campaign_slug,
-            metadata={"role": membership.role, "status": membership.status, "source": "admin_screen"},
+        membership = store.change_account_membership(
+            user.id, campaign_slug, role=role, status=status, source="admin_screen",
+            actor_user_id=actor.id if actor is not None else None,
+            authorize=lambda: has_current_admin_authority(actor, store),
         )
         context = build_admin_user_detail_context(user)
         context["message"] = f"Membership updated: {campaign_slug} -> {membership.role} ({membership.status})"
@@ -191,33 +167,35 @@ def register_admin_api_routes(
 
         store = get_auth_store()
         campaign_slug = str(payload.get("campaign_slug") or "").strip()
-        membership = store.get_membership(user.id, campaign_slug, statuses=None)
-        if membership is None:
-            return json_error("Choose a valid membership to remove.", 400, code="validation_error")
-        if membership.status == "removed":
-            return json_error("That membership is already removed.", 400, code="validation_error")
-
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        updated_membership = store.upsert_membership(
-            user.id,
-            membership.campaign_slug,
-            role=membership.role,
-            status="removed",
-        )
-        store.write_audit_event(
-            event_type="membership_removed",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=membership.campaign_slug,
-            metadata={
-                "role": updated_membership.role,
-                "status": updated_membership.status,
-                "source": "admin_screen",
-            },
+        membership = store.change_account_membership(
+            user.id, campaign_slug, source="admin_screen",
+            actor_user_id=actor.id if actor is not None else None,
+            authorize=lambda: has_current_admin_authority(actor, store),
         )
         context = build_admin_user_detail_context(user)
         context["message"] = f"Removed membership for {membership.campaign_slug}."
+        return jsonify(context)
+
+    def change_account_assignment(user, campaign_slug: str, character_slug: str, *, remove: bool):
+        try:
+            user, character_label, campaign_title = change_account_character_assignment(
+                get_auth_store(), get_character_repository(), user.id, campaign_slug, character_slug,
+                remove=remove,
+                load_campaign_title=lambda: build_campaign_lookup(get_repository()).get(campaign_slug, campaign_slug),
+            )
+        except AccountAssignmentDenied:
+            return json_error("You do not have permission to use the admin API.", 403, code="forbidden")
+        except AccountAssignmentTargetMissing:
+            abort(404)
+        except AccountAssignmentValidationError as exc:
+            return json_error(str(exc), 400, code="validation_error")
+
+        context = build_admin_user_detail_context(user)
+        if remove:
+            context["message"] = f"Cleared assignment for {character_label} in {campaign_title}."
+        else:
+            context["message"] = f"Assigned {character_label} in {campaign_title} to {user.email}."
         return jsonify(context)
 
     def admin_assign_character_api(user_id: int):
@@ -238,40 +216,7 @@ def register_admin_api_routes(
             return json_error("Choose a valid character.", 400, code="validation_error")
 
         campaign_slug, character_slug = raw_assignment.split("::", 1)
-        record = get_character_repository().get_visible_character(campaign_slug, character_slug)
-        if record is None:
-            return json_error("Choose a valid visible character.", 400, code="validation_error")
-        campaign_title = build_campaign_lookup(get_repository()).get(campaign_slug, campaign_slug)
-        character_label = record.definition.name
-
-        store = get_auth_store()
-        membership = store.get_membership(user.id, campaign_slug, statuses=("active",))
-        if membership is None or membership.role != "player":
-            return json_error(
-                "Character owners must have an active player membership in that campaign.",
-                400,
-                code="validation_error",
-            )
-
-        actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        previous = store.get_character_assignment(campaign_slug, character_slug)
-        assignment = store.upsert_character_assignment(user.id, campaign_slug, character_slug)
-        store.write_audit_event(
-            event_type="character_assignment_created",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=campaign_slug,
-            character_slug=character_slug,
-            metadata={
-                "previous_user_id": previous.user_id if previous is not None else None,
-                "assignment_type": assignment.assignment_type,
-                "source": "admin_screen",
-            },
-        )
-        context = build_admin_user_detail_context(user)
-        context["message"] = f"Assigned {character_label} in {campaign_title} to {user.email}."
-        return jsonify(context)
+        return change_account_assignment(user, campaign_slug, character_slug, remove=False)
 
     def admin_remove_character_assignment_api(user_id: int):
         user = require_admin_target_user(user_id)
@@ -282,34 +227,7 @@ def register_admin_api_routes(
 
         campaign_slug = str(payload.get("campaign_slug") or "").strip()
         character_slug = str(payload.get("character_slug") or "").strip()
-        campaign_title = build_campaign_lookup(get_repository()).get(campaign_slug, campaign_slug)
-        record = get_character_repository().get_visible_character(campaign_slug, character_slug)
-        character_label = record.definition.name if record is not None else character_slug
-        store = get_auth_store()
-        assignment = store.get_character_assignment(campaign_slug, character_slug)
-        if assignment is None or assignment.user_id != user.id:
-            return json_error("Choose a valid character assignment to remove.", 400, code="validation_error")
-
-        actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
-        removed_assignment = store.delete_character_assignment(campaign_slug, character_slug)
-        if removed_assignment is None:
-            return json_error("That character assignment no longer exists.", 400, code="validation_error")
-
-        store.write_audit_event(
-            event_type="character_assignment_removed",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            campaign_slug=campaign_slug,
-            character_slug=character_slug,
-            metadata={
-                "assignment_type": removed_assignment.assignment_type,
-                "source": "admin_screen",
-            },
-        )
-        context = build_admin_user_detail_context(user)
-        context["message"] = f"Cleared assignment for {character_label} in {campaign_title}."
-        return jsonify(context)
+        return change_account_assignment(user, campaign_slug, character_slug, remove=True)
 
     def admin_issue_invite_api(user_id: int):
         user = require_admin_target_user(user_id)
@@ -317,18 +235,11 @@ def register_admin_api_routes(
             return json_error("Invite links are only available for invited users.", 400, code="validation_error")
 
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
         store = get_auth_store()
-        invite_token = store.issue_invite_token(
-            user.id,
-            expires_in=timedelta(hours=current_app.config["INVITE_TTL_HOURS"]),
-            created_by_user_id=actor_user_id,
-        )
-        store.write_audit_event(
-            event_type="user_invited",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
+        invite_token = store.issue_account_access_link(
+            user.id, invite=True, expires_in=timedelta(hours=current_app.config["INVITE_TTL_HOURS"]),
+            actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+            authorize=lambda: has_current_admin_authority(actor, store),
         )
         invite_url = build_admin_local_url(f"/invite/{invite_token}")
         context = build_admin_user_detail_context(user)
@@ -341,18 +252,11 @@ def register_admin_api_routes(
             return json_error("Password resets are only available for active users.", 400, code="validation_error")
 
         actor = get_current_user()
-        actor_user_id = actor.id if actor is not None else None
         store = get_auth_store()
-        reset_token = store.issue_password_reset_token(
-            user.id,
-            expires_in=timedelta(hours=current_app.config["RESET_TTL_HOURS"]),
-            created_by_user_id=actor_user_id,
-        )
-        store.write_audit_event(
-            event_type="password_reset_issued",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
+        reset_token = store.issue_account_access_link(
+            user.id, invite=False, expires_in=timedelta(hours=current_app.config["RESET_TTL_HOURS"]),
+            actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+            authorize=lambda: has_current_admin_authority(actor, store),
         )
         reset_url = build_admin_local_url(f"/reset/{reset_token}")
         context = build_admin_user_detail_context(user)
@@ -371,15 +275,15 @@ def register_admin_api_routes(
 
         store = get_auth_store()
         actor_user_id = actor.id if actor is not None else None
-        updated_user = store.disable_user(user.id)
-        store.revoke_all_user_sessions(user.id)
-        store.revoke_all_user_api_tokens(user.id)
-        store.write_audit_event(
-            event_type="user_disabled",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"source": "admin_screen"},
-        )
+        try:
+            updated_user = store.disable_user(
+                user.id, actor_user_id=actor_user_id, source="admin_screen",
+                authorize=lambda: has_current_admin_authority(actor, store),
+            )
+        except AccountDisableDenied:
+            return json_error("You do not have permission to use the admin API.", 403, code="forbidden")
+        if updated_user is None:
+            abort(404)
         context = build_admin_user_detail_context(updated_user)
         context["message"] = f"Disabled user {updated_user.email}."
         return jsonify(context)
@@ -398,13 +302,9 @@ def register_admin_api_routes(
             )
 
         store = get_auth_store()
-        actor_user_id = actor.id if actor is not None else None
-        enabled_user = store.enable_user(user.id)
-        store.write_audit_event(
-            event_type="user_enabled",
-            actor_user_id=actor_user_id,
-            target_user_id=user.id,
-            metadata={"status": enabled_user.status, "source": "admin_screen"},
+        enabled_user = store.reenable_account(
+            user.id, actor_user_id=actor.id if actor is not None else None, source="admin_screen",
+            authorize=lambda: has_current_admin_authority(actor, store),
         )
         context = build_admin_user_detail_context(enabled_user)
         if enabled_user.status == "active":
@@ -449,7 +349,8 @@ def register_admin_api_routes(
             deleted_user = store.delete_user(
                 user.id,
                 confirm_account=confirm_account,
-                confirm_email=confirm_email,
+                confirm_email=confirm_email, actor_user_id=actor_user_id, source="admin_screen",
+                authorize=lambda: has_current_admin_authority(actor, store),
             )
         except UserDeletionConfirmationConflict:
             return json_error(
@@ -460,21 +361,19 @@ def register_admin_api_routes(
         if deleted_user is None:
             abort(404)
 
-        store.write_audit_event(
-            event_type="user_deleted",
-            actor_user_id=actor_user_id,
-            metadata={
-                "email": deleted_user.email,
-                "status": deleted_user.status,
-                "is_admin": deleted_user.is_admin,
-                "source": "admin_screen",
-            },
-        )
+        retired = deleted_user.retired_at is not None
+        result = serialize_user(deleted_user)
+        if retired:
+            result["email"] = ""
         context = build_admin_dashboard_context()
         context.update(
             {
-                "message": f"Deleted user {deleted_user.email}.",
-                "deleted_user": serialize_user(deleted_user),
+                "message": (
+                    "Account deleted. Historical attribution is anonymous."
+                    if retired else f"Deleted user {deleted_user.email}."
+                ),
+                "deleted_user": result,
+                "deletion_disposition": "anonymized" if retired else "hard_deleted",
             }
         )
         return jsonify(context)
@@ -498,7 +397,7 @@ def register_admin_api_routes(
             rule,
             endpoint=endpoint,
             view_func=dependencies.api_login_required(
-                dependencies.api_admin_required(handler)
+                dependencies.api_admin_required(handle_account_mutation_errors(handler))
             ),
             methods=methods,
         )

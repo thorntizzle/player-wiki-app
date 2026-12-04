@@ -633,16 +633,6 @@ def _validate_xianxia_create_trained_skills(values: dict[str, Any]) -> list[str]
     return trained_skills
 
 
-def _validate_xianxia_create_starting_martial_arts(
-    values: dict[str, Any],
-    option_map: Any,
-) -> list[dict[str, Any]]:
-    return _validate_xianxia_create_starting_martial_art_selection(
-        values,
-        option_map,
-    )["records"]
-
-
 def _validate_xianxia_create_starting_martial_art_selection(
     values: dict[str, Any],
     option_map: Any,

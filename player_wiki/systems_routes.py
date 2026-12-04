@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import json
-from pathlib import Path
 from typing import Any, Callable
 
 from flask import Blueprint, abort, current_app, flash, make_response, redirect, render_template, request, url_for
@@ -20,7 +19,10 @@ from .auth import (
 from .repository import normalize_lookup
 from .campaign_page_refresh import CampaignRefreshTransactionError
 from .input_limits import IngressLimitError, spool_bounded_stream
-from .systems_importer import Dnd5eSystemsImporter, SUPPORTED_ENTRY_TYPES
+from .systems_importer import Dnd5eImportBatchError, Dnd5eSystemsImporter, SUPPORTED_ENTRY_TYPES
+from .systems_import_upload import (
+    Dnd5eUploadSelection, normalize_import_values, run_dnd5e_upload, write_dnd5e_upload_audit,
+)
 from .systems_store import SystemsReplacementOwnershipError
 from .systems_ingest import (
     SystemsIngestError,
@@ -28,9 +30,11 @@ from .systems_ingest import (
     extracted_systems_archive,
 )
 from .system_policy import supports_dnd5e_systems_import
+from .systems_access import parse_source_category_page
 from .systems_labels import SYSTEMS_ENTRY_TYPE_LABELS
 from .mechanics_impact import (
     MechanicsImpactCursorError,
+    MechanicsImpactQueuePayloadTooLarge,
     MechanicsImpactDenied,
     MechanicsImpactStale,
 )
@@ -42,10 +46,13 @@ from .mechanics_impact_presenter import (
     parse_mechanics_impact_detail_query,
     parse_mechanics_impact_queue_query,
 )
+from .systems_custom_entry_writes import SystemsCustomEntryDenied
 from .systems_service import SystemsPolicyValidationError
 from .systems_mutations import (
+    SystemsSourcePolicyDenied, SystemsSourcePolicyUpdate, parse_source_policy_updates,
     save_campaign_sources, save_campaign_override,
-    save_shared_core_permission, save_shared_core_entry,
+    SharedEditorConflict, SharedEditorDenied, SharedEditorReviewRequired,
+    load_shared_core_editor, save_browser_shared_core_entry, save_shared_core_permission,
 )
 
 
@@ -67,17 +74,11 @@ class SystemsRouteDependencies:
 
 
 @dataclass(frozen=True)
-class SystemsSourcePolicyUpdateInput:
-    source_id: str
-    is_enabled: bool
-    default_visibility: str
-
-
-@dataclass(frozen=True)
 class SystemsSourcePolicyFormInput:
     return_to_dm_content_systems: bool
     acknowledge_proprietary: bool
-    updates: tuple[SystemsSourcePolicyUpdateInput, ...]
+    updates: tuple[SystemsSourcePolicyUpdate, ...]
+    expected_library_slug: str | None
 
 
 @dataclass(frozen=True)
@@ -148,9 +149,6 @@ def _build_shared_entry_form(
             "metadata_json": str(data.get("shared_entry_metadata_json") or "{}"),
             "body_json": str(data.get("shared_entry_body_json") or "{}"),
             "rendered_html": str(data.get("shared_entry_rendered_html") or ""),
-            "mechanics_impact_acknowledged": (
-                data.get("shared_entry_mechanics_impact_acknowledged") == "1"
-            ),
         }
     if entry is not None:
         return {
@@ -163,7 +161,6 @@ def _build_shared_entry_form(
             "metadata_json": _format_shared_entry_json_field(entry.metadata),
             "body_json": _format_shared_entry_json_field(entry.body),
             "rendered_html": entry.rendered_html,
-            "mechanics_impact_acknowledged": False,
         }
     return {
         "title": "",
@@ -175,7 +172,6 @@ def _build_shared_entry_form(
         "metadata_json": "{}",
         "body_json": "{}",
         "rendered_html": "",
-        "mechanics_impact_acknowledged": False,
     }
 
 
@@ -254,59 +250,45 @@ def campaign_systems_control_panel_update_shared_core_permission(
     )
 
 
-def _get_shared_entry_for_edit(campaign_slug: str, entry_slug: str):
-    systems_service = _dependencies().get_service()
-    entry = systems_service.get_entry_by_slug_for_campaign(campaign_slug, entry_slug)
-    if entry is None:
-        abort(404)
-    source_state = systems_service.get_campaign_source_state(
-        campaign_slug,
-        entry.source_id,
-    )
-    if source_state is None or systems_service.is_campaign_custom_entry(
-        campaign_slug,
-        entry,
-    ):
-        abort(404)
-    return entry
-
-
 def _render_shared_entry_editor(
     campaign_slug: str,
     entry: Any,
+    source_state: Any,
     *,
+    preimage: str,
+    review: str,
+    warning: Any,
     form_data: Any = None,
-    mechanics_warning_entry: Any = None,
     status_code: int = 200,
 ):
-    dependencies = _dependencies()
-    campaign = dependencies.load_campaign(campaign_slug)
-    systems_service = dependencies.get_service()
-    source_state = systems_service.get_campaign_source_state(
-        campaign_slug,
-        entry.source_id,
-    )
-    if source_state is None:
-        abort(404)
-    warning_entry = entry if mechanics_warning_entry is None else mechanics_warning_entry
     return render_template(
         "systems_shared_entry_edit.html",
-        campaign=campaign,
+        campaign=_dependencies().load_campaign(campaign_slug),
         entry=entry,
         source_state=source_state,
         entry_type_label=SYSTEMS_ENTRY_TYPE_LABELS.get(
             entry.entry_type,
             entry.entry_type.replace("_", " ").title(),
         ),
-        shared_systems_entry_form=_build_shared_entry_form(
-            entry=entry,
-            form_data=form_data,
-        ),
-        shared_systems_entry_mechanics_warning=(
-            systems_service.build_shared_core_entry_mechanics_impact_warning(warning_entry)
-        ),
+        shared_systems_entry_form=_build_shared_entry_form(entry=entry, form_data=form_data),
+        shared_systems_entry_mechanics_warning=warning,
+        shared_entry_preimage=preimage,
+        shared_entry_mechanics_review=review,
         active_nav="systems",
     ), status_code
+
+
+def _shared_editor_conflict(campaign_slug: str, entry_slug: str):
+    return render_template(
+        "systems_shared_entry_edit.html",
+        campaign=_dependencies().load_campaign(campaign_slug),
+        reopen_shared_entry_url=url_for(
+            "campaign_systems_control_panel_edit_shared_entry",
+            campaign_slug=campaign_slug,
+            entry_slug=entry_slug,
+        ),
+        active_nav="systems",
+    ), 409
 
 
 @login_required
@@ -314,11 +296,22 @@ def campaign_systems_control_panel_edit_shared_entry(
     campaign_slug: str,
     entry_slug: str,
 ):
-    _dependencies().load_campaign(campaign_slug)
-    if not can_edit_shared_systems_entries(campaign_slug):
+    dependencies = _dependencies()
+    dependencies.load_campaign(campaign_slug)
+    user = get_current_user()
+    if user is None or not can_edit_shared_systems_entries(campaign_slug):
         abort(403)
-    entry = _get_shared_entry_for_edit(campaign_slug, entry_slug)
-    return _render_shared_entry_editor(campaign_slug, entry)
+    try:
+        entry, source, preimage, warning, review = load_shared_core_editor(
+            dependencies.get_service(), campaign_slug, entry_slug, actor_user_id=user.id,
+        )
+    except SharedEditorDenied:
+        abort(403)
+    except (SharedEditorConflict, SystemsPolicyValidationError):
+        abort(404)
+    return _render_shared_entry_editor(
+        campaign_slug, entry, source, preimage=preimage, review=review, warning=warning,
+    )
 
 
 @login_required
@@ -328,85 +321,55 @@ def campaign_systems_control_panel_update_shared_entry(
 ):
     dependencies = _dependencies()
     dependencies.load_campaign(campaign_slug)
-    if not can_edit_shared_systems_entries(campaign_slug):
-        abort(403)
     user = get_current_user()
-    if user is None:
+    if user is None or not can_edit_shared_systems_entries(campaign_slug):
         abort(403)
-    entry = _get_shared_entry_for_edit(campaign_slug, entry_slug)
-    systems_service = dependencies.get_service()
+    service = dependencies.get_service()
+    preimage = request.form.get("shared_entry_preimage", "")
+    review = request.form.get("shared_entry_mechanics_review", "")
     try:
-        metadata = _parse_shared_entry_json_field(
-            request.form.get("shared_entry_metadata_json", ""),
-            field_label="Metadata JSON",
+        values = {
+            "title": request.form.get("shared_entry_title", ""),
+            "source_page": request.form.get("shared_entry_source_page", ""),
+            "source_path": request.form.get("shared_entry_source_path", ""),
+            "search_text": request.form.get("shared_entry_search_text", ""),
+            "player_safe_default": request.form.get("shared_entry_player_safe_default") == "1",
+            "dm_heavy": request.form.get("shared_entry_dm_heavy") == "1",
+            "metadata": _parse_shared_entry_json_field(
+                request.form.get("shared_entry_metadata_json", ""), field_label="Metadata JSON",
+            ),
+            "body": _parse_shared_entry_json_field(
+                request.form.get("shared_entry_body_json", ""), field_label="Body JSON",
+            ),
+            "rendered_html": request.form.get("shared_entry_rendered_html", ""),
+        }
+        updated_entry = save_browser_shared_core_entry(
+            service, get_auth_store(), campaign_slug, entry_slug, actor_user_id=user.id,
+            preimage=preimage, review=review,
+            acknowledged=request.form.get("shared_entry_mechanics_impact_acknowledged") == "1",
+            values=values,
         )
-        body = _parse_shared_entry_json_field(
-            request.form.get("shared_entry_body_json", ""),
-            field_label="Body JSON",
-        )
-    except SystemsPolicyValidationError as exc:
+    except SharedEditorDenied:
+        abort(403)
+    except SharedEditorConflict:
+        return _shared_editor_conflict(campaign_slug, entry_slug)
+    except (SharedEditorReviewRequired, SystemsPolicyValidationError) as exc:
+        try:
+            entry, source, current_preimage, warning, _ = load_shared_core_editor(
+                service, campaign_slug, entry_slug, actor_user_id=user.id,
+            )
+        except SharedEditorDenied:
+            abort(403)
+        except (SharedEditorConflict, SystemsPolicyValidationError):
+            return _shared_editor_conflict(campaign_slug, entry_slug)
+        if current_preimage != preimage:
+            return _shared_editor_conflict(campaign_slug, entry_slug)
+        if isinstance(exc, SharedEditorReviewRequired):
+            review, warning = exc.proof, exc.warning
         flash(str(exc), "error")
         return _render_shared_entry_editor(
-            campaign_slug,
-            entry,
-            form_data=request.form,
-            status_code=400,
-        )
-
-    prospective_entry = replace(
-        entry,
-        title=request.form.get("shared_entry_title", ""),
-        source_page=request.form.get("shared_entry_source_page", ""),
-        source_path=request.form.get("shared_entry_source_path", ""),
-        search_text=request.form.get("shared_entry_search_text", ""),
-        player_safe_default=(
-            request.form.get("shared_entry_player_safe_default") == "1"
-        ),
-        dm_heavy=request.form.get("shared_entry_dm_heavy") == "1",
-        metadata=metadata,
-        body=body,
-        rendered_html=request.form.get("shared_entry_rendered_html", ""),
-    )
-    mechanics_warning = systems_service.build_shared_core_entry_mechanics_impact_warning(
-        prospective_entry
-    )
-    if (
-        mechanics_warning is not None
-        and request.form.get("shared_entry_mechanics_impact_acknowledged") != "1"
-    ):
-        flash(
-            "Review and acknowledge the mechanics impact warning before saving this shared/core Systems entry.",
-            "error",
-        )
-        return _render_shared_entry_editor(
-            campaign_slug,
-            entry,
-            form_data=request.form,
-            mechanics_warning_entry=prospective_entry,
-            status_code=400,
-        )
-
-    try:
-        updated_entry = save_shared_core_entry(
-            systems_service, get_auth_store(), campaign_slug, entry_slug,
-            actor_user_id=user.id,
-            title=prospective_entry.title,
-            source_page=prospective_entry.source_page,
-            source_path=prospective_entry.source_path,
-            search_text=prospective_entry.search_text,
-            player_safe_default=prospective_entry.player_safe_default,
-            dm_heavy=prospective_entry.dm_heavy,
-            metadata=prospective_entry.metadata,
-            body=prospective_entry.body,
-            rendered_html=prospective_entry.rendered_html,
-        )
-    except SystemsPolicyValidationError as exc:
-        flash(str(exc), "error")
-        return _render_shared_entry_editor(
-            campaign_slug,
-            entry,
-            form_data=request.form,
-            status_code=400,
+            campaign_slug, entry, source, preimage=preimage, review=review, warning=warning,
+            form_data=request.form, status_code=400,
         )
 
     flash(f"Saved shared/core Systems entry {updated_entry.title}.", "success")
@@ -420,24 +383,39 @@ def campaign_systems_control_panel_update_shared_entry(
     )
 
 
-def _parse_source_policy_form(source_states: list[Any]) -> SystemsSourcePolicyFormInput:
-    updates = []
-    for state in source_states:
-        source_id = state.source.source_id
-        updates.append(
-            SystemsSourcePolicyUpdateInput(
-                source_id=source_id,
-                is_enabled=request.form.get(f"source_{source_id}_enabled") == "1",
-                default_visibility=request.form.get(
-                    f"source_{source_id}_visibility",
-                    state.default_visibility,
-                ),
-            )
-        )
+def _parse_source_policy_form() -> SystemsSourcePolicyFormInput:
+    data = request.form
+    acknowledge = data.getlist("acknowledge_proprietary")
+    expected_library = data.getlist("source_policy_library")
+    if acknowledge not in ([], ["yes"]) or len(expected_library) > 1:
+        raise SystemsPolicyValidationError("Submit one valid source-policy declaration.")
+
+    rows = {}
+    for field in data:
+        if not field.startswith("source_"):
+            continue
+        source_id, _, suffix = field.removeprefix("source_").rpartition("_")
+        if suffix not in {"enabled", "visibility"}:
+            continue
+        values = data.getlist(field)
+        if len(values) != 1 or suffix == "enabled" and values != ["1"]:
+            raise SystemsPolicyValidationError("Submit each source policy field once with a valid value.")
+        update = rows.setdefault(source_id, {"source_id": source_id, "is_enabled": False})
+        if suffix == "visibility":
+            update["default_visibility"] = values[0]
+        else:
+            update["is_enabled"] = True
+
+    updates = parse_source_policy_updates(list(rows.values()), bool(acknowledge))
+    library_slug = expected_library[0] if expected_library else None
+    if updates and not library_slug:
+        raise SystemsPolicyValidationError("Open the source controls again before saving.")
+
     return SystemsSourcePolicyFormInput(
-        return_to_dm_content_systems=request.form.get("return_to") == "dm-content-systems",
-        acknowledge_proprietary=request.form.get("acknowledge_proprietary") == "yes",
-        updates=tuple(updates),
+        return_to_dm_content_systems=data.get("return_to") == "dm-content-systems",
+        acknowledge_proprietary=bool(acknowledge),
+        updates=updates,
+        expected_library_slug=library_slug,
     )
 
 
@@ -551,6 +529,7 @@ def _render_mechanics_browser_response(
     campaign: Any,
     presentation: dict[str, object],
     status_code: int = 200,
+    retry_oversize: bool = False,
 ):
     response = make_response(
         render_template(
@@ -568,6 +547,8 @@ def _render_mechanics_browser_response(
     )
     if len(response.get_data()) <= ceiling:
         return response
+    if retry_oversize:
+        return None
 
     fallback = make_response(
         render_template(
@@ -594,15 +575,30 @@ def campaign_systems_mechanics_impact_queue(campaign_slug: str):
             request.path,
             bytes(request.query_string),
         )
-        page = presenter.kernel.list_queue_for_context(
-            context,
-            continuation=query.continuation,
-        )
-        presentation = presenter.present_queue(
-            context,
-            page,
-            incoming_continuation=query.continuation,
-        )
+        # Each smaller window is rendered from the same incoming boundary.
+        # Advance only past rows in the window that actually fits the page.
+        for page_limit in (16, 8, 4, 2, 1):
+            try:
+                page = presenter.kernel.list_queue_for_context(
+                    context,
+                    continuation=query.continuation,
+                    page_limit=page_limit,
+                )
+            except MechanicsImpactQueuePayloadTooLarge:
+                if page_limit == 1:
+                    raise
+                continue
+            presentation = presenter.present_queue(
+                context, page, incoming_continuation=query.continuation,
+            )
+            response = _render_mechanics_browser_response(
+                "systems_mechanics_impact_queue.html",
+                campaign=campaign,
+                presentation=presentation,
+                retry_oversize=page_limit > 1,
+            )
+            if response is not None:
+                return response
     except MechanicsImpactStale as exc:
         current_app.logger.info("Mechanics-impact queue state is stale: %s", exc)
         return _render_mechanics_browser_response(
@@ -628,11 +624,6 @@ def campaign_systems_mechanics_impact_queue(campaign_slug: str):
             presentation=error_presentation(),
             status_code=500,
         )
-    return _render_mechanics_browser_response(
-        "systems_mechanics_impact_queue.html",
-        campaign=campaign,
-        presentation=presentation,
-    )
 
 
 def campaign_systems_mechanics_impact_detail(campaign_slug: str):
@@ -689,28 +680,23 @@ def campaign_systems_mechanics_impact_detail(campaign_slug: str):
     )
 
 
-@campaign_scope_access_required("systems")
-def campaign_systems_index(campaign_slug: str):
-    query = request.args.get("q", "").strip()
-    reference_query = request.args.get("reference_q", "").strip()
+def _render_systems_index(campaign_slug: str):
     context = _dependencies().build_index_context(
         campaign_slug,
-        query=query,
-        reference_query=reference_query,
+        query=request.args.get("q", "").strip(),
+        reference_query=request.args.get("reference_q", "").strip(),
     )
     return render_template("systems_index.html", **context)
+
+
+@campaign_scope_access_required("systems")
+def campaign_systems_index(campaign_slug: str):
+    return _render_systems_index(campaign_slug)
 
 
 @campaign_scope_access_required("systems")
 def campaign_systems_search(campaign_slug: str):
-    query = request.args.get("q", "").strip()
-    reference_query = request.args.get("reference_q", "").strip()
-    context = _dependencies().build_index_context(
-        campaign_slug,
-        query=query,
-        reference_query=reference_query,
-    )
-    return render_template("systems_index.html", **context)
+    return _render_systems_index(campaign_slug)
 
 
 @campaign_systems_source_access_required
@@ -727,11 +713,16 @@ def campaign_systems_source_detail(campaign_slug: str, source_id: str):
 @campaign_systems_source_access_required
 def campaign_systems_source_type_detail(campaign_slug: str, source_id: str, entry_type: str):
     query = request.args.get("q", "").strip()
+    try:
+        page = parse_source_category_page(request.args.get("page"))
+    except ValueError as exc:
+        abort(400, description=str(exc))
     context = _dependencies().build_source_category_context(
         campaign_slug,
         source_id,
         entry_type,
         query=query,
+        page=page,
     )
     return render_template("systems_source_type_detail.html", **context)
 
@@ -754,25 +745,20 @@ def campaign_systems_control_panel_update_sources(campaign_slug: str):
         abort(403)
 
     systems_service = dependencies.get_service()
-    form = _parse_source_policy_form(
-        systems_service.list_campaign_source_states(campaign_slug)
-    )
+    try:
+        form = _parse_source_policy_form()
+    except SystemsPolicyValidationError as exc:
+        abort(400, description=str(exc))
+
     try:
         changed_sources = save_campaign_sources(
             systems_service, get_auth_store(), campaign_slug,
-            audit_source="campaign_systems_control_panel",
-            updates=[
-                {
-                    "source_id": update.source_id,
-                    "is_enabled": update.is_enabled,
-                    "default_visibility": update.default_visibility,
-                }
-                for update in form.updates
-            ],
-            actor_user_id=user.id,
-            acknowledge_proprietary=form.acknowledge_proprietary,
-            can_set_private=bool(user.is_admin),
+            audit_source="campaign_systems_control_panel", updates=form.updates,
+            actor_user_id=user.id, acknowledge_proprietary=form.acknowledge_proprietary,
+            expected_library_slug=form.expected_library_slug,
         )
+    except SystemsSourcePolicyDenied:
+        abort(403)
     except SystemsPolicyValidationError as exc:
         flash(str(exc), "error")
         if form.return_to_dm_content_systems:
@@ -887,7 +873,10 @@ def campaign_systems_control_panel_create_custom_entry(campaign_slug: str):
             spell_profile=profile, spell_higher_level_markdown=form.spell_higher_level_markdown,
             actor_user_id=user.id,
             can_set_private=bool(user.is_admin),
+            audit_source="campaign_systems_control_panel",
         )
+    except SystemsCustomEntryDenied:
+        abort(403)
     except SystemsPolicyValidationError as exc:
         flash(str(exc), "error")
         return _render_custom_entry_management(
@@ -897,17 +886,6 @@ def campaign_systems_control_panel_create_custom_entry(campaign_slug: str):
             status_code=400,
         )
 
-    get_auth_store().write_audit_event(
-        event_type="campaign_systems_custom_entry_created",
-        actor_user_id=user.id,
-        campaign_slug=campaign_slug,
-        metadata={
-            "entry_key": entry.entry_key,
-            "entry_slug": entry.slug,
-            "entry_type": entry.entry_type,
-            "source": "campaign_systems_control_panel",
-        },
-    )
     flash(f"Custom Systems entry {entry.title} saved.", "success")
     return _redirect_after_custom_entry(
         campaign_slug,
@@ -971,7 +949,10 @@ def campaign_systems_control_panel_update_custom_entry(
             spell_profile=profile, spell_higher_level_markdown=form.spell_higher_level_markdown,
             actor_user_id=user.id,
             can_set_private=bool(user.is_admin),
+            audit_source="campaign_systems_control_panel",
         )
+    except SystemsCustomEntryDenied:
+        abort(403)
     except SystemsPolicyValidationError as exc:
         flash(str(exc), "error")
         return _render_custom_entry_management(
@@ -982,17 +963,6 @@ def campaign_systems_control_panel_update_custom_entry(
             status_code=400,
         )
 
-    get_auth_store().write_audit_event(
-        event_type="campaign_systems_custom_entry_updated",
-        actor_user_id=user.id,
-        campaign_slug=campaign_slug,
-        metadata={
-            "entry_key": entry.entry_key,
-            "entry_slug": entry.slug,
-            "entry_type": entry.entry_type,
-            "source": "campaign_systems_control_panel",
-        },
-    )
     flash(f"Custom Systems entry {entry.title} updated.", "success")
     return _redirect_after_custom_entry(
         campaign_slug,
@@ -1104,7 +1074,7 @@ def campaign_systems_control_panel_import_dnd5e(campaign_slug: str):
         return response
 
     try:
-        dependencies.load_campaign(campaign_slug)
+        campaign = dependencies.load_campaign(campaign_slug)
         if not can_manage_campaign_systems(campaign_slug):
             abort(403)
 
@@ -1123,46 +1093,60 @@ def campaign_systems_control_panel_import_dnd5e(campaign_slug: str):
         return ownership_refused()
 
     return_to_dm_content_systems = request.form.get("return_to") == "dm-content-systems"
+    action = request.form.get("import_action", "update")
+
+    def render_replacement_review(*, preview=None, error=None, status_code: int = 200):
+        anchor = "systems-shared-imports"
+        if return_to_dm_content_systems:
+            back = dependencies.redirect_to_dm_content(campaign_slug, subpage="systems", anchor=anchor).location
+        else:
+            back = url_for("campaign_systems_control_panel_view", campaign_slug=campaign_slug, _anchor=anchor)
+        response = make_response(render_template(
+            "campaign_systems_control_panel.html",
+            campaign=campaign, systems_replacement_review=True,
+            replacement_preview=preview, replacement_error=error, replacement_back=back,
+            import_version=request.form.get("import_version", "").strip(),
+            return_to_dm_content_systems=return_to_dm_content_systems,
+        ), status_code)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
 
     def render_import_error(message: str, *, status_code: int = 400):
+        if action != "update":
+            return render_replacement_review(error=message, status_code=status_code)
         flash(message, "error")
         if return_to_dm_content_systems:
-            return render_template(
-                "dm_content.html",
-                **dependencies.build_dm_content_context(
-                    campaign_slug,
-                    dm_content_subpage="systems",
-                    systems_import_form_data=request.form,
-                ),
-            ), status_code
-        return render_template(
-            "campaign_systems_control_panel.html",
-            **dependencies.build_control_context(
-                campaign_slug,
-                systems_import_form_data=request.form,
-            ),
-        ), status_code
+            template = "dm_content.html"
+            context = dependencies.build_dm_content_context(
+                campaign_slug, dm_content_subpage="systems", systems_import_form_data=request.form,
+            )
+        else:
+            template = "campaign_systems_control_panel.html"
+            context = dependencies.build_control_context(campaign_slug, systems_import_form_data=request.form)
+        return render_template(template, **context), status_code
 
+    if action not in {"update", "preview", "replace"}:
+        return render_import_error("Choose a Systems import action.")
+    confirmation = request.form.get("replacement_confirmation") if action == "replace" else None
+    if action == "replace" and not confirmation:
+        return render_import_error("Preview the Systems replacement before confirming.")
     library_slug = systems_service.get_campaign_library_slug(campaign_slug)
     if not supports_dnd5e_systems_import(library_slug):
         return render_import_error(
             "Browser source import is currently only available for DND-5E Systems libraries."
         )
 
-    source_ids: list[str] = []
-    seen_source_ids: set[str] = set()
-    for raw_source_id in request.form.getlist("source_ids"):
-        source_id = str(raw_source_id or "").strip().upper()
-        if not source_id or source_id in seen_source_ids:
-            continue
-        source_ids.append(source_id)
-        seen_source_ids.add(source_id)
+    source_ids = normalize_import_values(request.form.getlist("source_ids"), case=str.upper, deduplicate=True)
     if not source_ids:
         return render_import_error("Choose at least one DND-5E source to import.")
 
+    source_states = (
+        systems_service.list_campaign_source_states(campaign_slug)
+        if action == "update" else systems_service.list_existing_campaign_source_states(campaign_slug)
+    )
     supported_browser_sources = {
         state.source.source_id
-        for state in systems_service.list_campaign_source_states(campaign_slug)
+        for state in source_states
         if state.source.source_id != "RULES"
         and state.source.license_class != "custom_campaign"
     }
@@ -1172,16 +1156,10 @@ def campaign_systems_control_panel_import_dnd5e(campaign_slug: str):
             "Unsupported source IDs: " + ", ".join(unsupported_source_ids) + "."
         )
 
-    selected_entry_types: list[str] = []
-    seen_entry_types: set[str] = set()
-    supported_entry_types = set(SUPPORTED_ENTRY_TYPES)
-    for raw_entry_type in request.form.getlist("entry_types"):
-        entry_type = str(raw_entry_type or "").strip().lower()
-        if not entry_type or entry_type in seen_entry_types:
-            continue
-        selected_entry_types.append(entry_type)
-        seen_entry_types.add(entry_type)
-    invalid_entry_types = sorted(set(selected_entry_types) - supported_entry_types)
+    selected_entry_types = normalize_import_values(
+        request.form.getlist("entry_types"), case=str.lower, deduplicate=True,
+    )
+    invalid_entry_types = sorted(set(selected_entry_types) - set(SUPPORTED_ENTRY_TYPES))
     if invalid_entry_types:
         return render_import_error(
             "Unsupported entry types: " + ", ".join(invalid_entry_types) + "."
@@ -1201,45 +1179,37 @@ def campaign_systems_control_panel_import_dnd5e(campaign_slug: str):
             "Systems source imports must be uploaded as a .zip archive."
         )
 
-    import_version = (
-        request.form.get("import_version", "").strip()
-        or Path(archive_filename).stem
+    selection = Dnd5eUploadSelection(
+        source_ids, selected_entry_types or None, archive_filename,
+        request.form.get("import_version", "").strip(), f"browser-upload:{archive_filename}",
+        preview_replacement=action == "preview", replacement_confirmation=confirmation,
     )
-    source_path_label = f"browser-upload:{archive_filename}"
     archive_limits = configured_systems_archive_limits(
         current_app.config.get("SYSTEMS_ARCHIVE_LIMITS")
     )
     try:
-        with spool_bounded_stream(
-            upload.stream,
-            max_bytes=archive_limits.max_raw_bytes,
-            declared_length=upload.content_length,
-            message="Systems source ZIP archives must stay at or under 64 MiB.",
-        ) as archive_stream:
-            archive_stream.seek(0, 2)
-            if archive_stream.tell() == 0:
-                return render_import_error("Choose a non-empty ZIP archive to import.")
-            archive_stream.seek(0)
-            with extracted_systems_archive(
-                archive_stream,
-                limits=archive_limits,
-            ) as data_root:
-                importer = Dnd5eSystemsImporter(
-                    store=systems_service.store,
-                    systems_service=systems_service,
-                    data_root=data_root,
-                )
-                results = importer.import_sources(
-                    source_ids,
-                    entry_types=selected_entry_types or None,
-                    started_by_user_id=user.id,
-                    import_version=import_version,
-                    source_path_label=source_path_label,
-                )
+        results = run_dnd5e_upload(
+            selection,
+            spool_bounded_stream(
+                upload.stream,
+                max_bytes=archive_limits.max_raw_bytes,
+                declared_length=upload.content_length,
+                message="Systems source ZIP archives must stay at or under 64 MiB.",
+            ),
+            archive_limits=archive_limits,
+            extract_archive=extracted_systems_archive,
+            build_importer=lambda data_root: Dnd5eSystemsImporter(
+                store=systems_service.store, systems_service=systems_service, data_root=data_root,
+            ),
+            actor_user_id=user.id,
+            require_nonempty=True,
+        )
     except SystemsReplacementOwnershipError:
         # The generic ValueError renderer below can seed Systems content, so a
         # late ownership refusal must return directly without that renderer.
         return ownership_refused()
+    except Dnd5eImportBatchError as exc:
+        return render_import_error(str(exc), status_code=exc.status_code)
     except FileNotFoundError:
         return render_import_error(
             "Import archive does not contain the selected source data."
@@ -1247,19 +1217,24 @@ def campaign_systems_control_panel_import_dnd5e(campaign_slug: str):
     except (IngressLimitError, SystemsIngestError, ValueError) as exc:
         return render_import_error(str(exc))
 
-    get_auth_store().write_audit_event(
-        event_type="systems_dnd5e_source_imported",
-        actor_user_id=user.id,
-        campaign_slug=campaign_slug,
-        metadata={
-            "library_slug": library_slug,
-            "source_ids": source_ids,
-            "entry_types": selected_entry_types or ["all"],
-            "import_run_ids": [result.import_run_id for result in results],
-            "archive_filename": archive_filename,
-            "source": "campaign_systems_control_panel",
-        },
-    )
+    if selection.preview_replacement:
+        return render_replacement_review(preview=results)
+
+    try:
+        write_dnd5e_upload_audit(
+            get_auth_store(), selection, results,
+            actor_user_id=user.id, campaign_slug=campaign_slug, library_slug=library_slug,
+            source_ids=source_ids, audit_source="campaign_systems_control_panel",
+        )
+    except Exception:
+        completed = ", ".join(f"{result.source_id} (run {result.import_run_id})" for result in results)
+        response = make_response(
+            f"The sources committed. {completed}. The summary audit could not be confirmed. Inspect Import-Run History.",
+            503,
+        )
+        response.mimetype = "text/plain"
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
     result_summary = ", ".join(
         f"{result.source_id} ({result.imported_count} entries)"
         for result in results

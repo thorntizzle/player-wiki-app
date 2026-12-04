@@ -31,6 +31,7 @@ from .character_builder_static_bundle import (
     _campaign_page_option_allowed_for_linked_field,
 )
 from .character_campaign_options import build_campaign_page_character_option
+from .character_equipment_activation import activation_marker_matches_inventory_additions
 from .character_update_planner import (
     CampaignEquipmentAdd,
     CampaignFeatureGrant,
@@ -1387,6 +1388,12 @@ def _project_state_impact(
     merged_other.pop("resources", None)
     baseline_other.pop("inventory", None)
     merged_other.pop("inventory", None)
+    if expected_inventory:
+        if activation_marker_matches_inventory_additions(baseline, merged, dict(expected_inventory)):
+            baseline_other.pop("equipment_activation", None)
+            merged_other.pop("equipment_activation", None)
+        else:
+            hazards.append("State reconciliation changed unreviewed equipment activation identities.")
     if not _same(baseline_other, merged_other):
         hazards.append("State reconciliation changed data outside resources and inventory.")
 

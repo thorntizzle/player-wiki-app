@@ -329,14 +329,22 @@ function Get-DeployBuildMetadata {
 }
 
 function Install-Dependencies {
-    Write-Host "Installing development dependencies..."
+    $expectedPython = (Get-Content -LiteralPath (Join-Path $projectRoot ".python-version") -Raw).Trim()
+    $actualPython = Invoke-Python -Arguments @("-I", "-S", "-c", "import platform; print(platform.python_version())")
+    if ($actualPython -ne $expectedPython) {
+        throw "Python $expectedPython is required for local installation. The selected interpreter is $actualPython."
+    }
+
+    Write-Host "Installing locked development dependencies..."
     Invoke-Python -Arguments @(
         "-m",
         "pip",
         "install",
+        "--require-hashes",
         "-r",
-        (Join-Path $projectRoot "requirements-dev.txt")
+        (Join-Path $projectRoot "requirements-dev.lock")
     )
+    Assert-CanonicalEnvironment
 }
 
 function Initialize-Database {
@@ -357,14 +365,25 @@ function Ensure-AdminUser {
     }
 
     Write-Host "Ensuring local admin user exists..."
-    Invoke-Python -Arguments @(
+    $arguments = @(
         (Join-Path $projectRoot "manage.py"),
         "ensure-admin",
         $AdminEmail,
         $AdminName,
-        "--password",
-        $AdminPassword
+        "--password-b64-stdin"
     )
+    # ASCII for the pipe preserves the exact UTF-8 password on Windows PowerShell.
+    $encodedPassword = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($AdminPassword))
+    try {
+        $encodedPassword | & $PythonPath @arguments *> $null
+        $bootstrapExit = $LASTEXITCODE
+    } catch {
+        throw "Local admin bootstrap could not run successfully."
+    }
+    if ($bootstrapExit -ne 0) {
+        throw "Local admin bootstrap failed (exit code $bootstrapExit)."
+    }
+    Write-Host "Local admin is ready."
 }
 
 function Run-App {

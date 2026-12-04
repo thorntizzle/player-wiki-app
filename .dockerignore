@@ -1,3 +1,20 @@
+# Start from runtime inputs. Working-directory files outside this list stay local.
+**
+!player_wiki/
+!player_wiki/**
+!deploy/
+!deploy/fly-entrypoint.sh
+!characters.py
+!manage.py
+!ops.py
+!publish.py
+!run.py
+!wsgi.py
+!requirements-prod.lock
+!VERSION
+!LICENSE
+
+# Keep the existing build exclusions and apply them within runtime directories.
 .local
 **/.local
 **/.local/
@@ -56,3 +73,21 @@ tmp*
 campaigns
 docs
 tests
+**/.env
+**/.env.*
+**/.envrc
+**/fly.local.toml
+**/campaigns
+**/backups
+**/.venv
+**/.venv-*
+**/*.pyc
+**/*.pyo
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.db
+**/*.db-*
+**/*.zip
+**/.tmp-*

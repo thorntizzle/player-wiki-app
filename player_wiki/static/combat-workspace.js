@@ -27,179 +27,89 @@
       }
     };
 
-    const isSessionCharacterPresentationNode = (node) => {
+    const workspaceSelector = "[data-combat-workspace-root]";
+    const presentationSurfaces = [
+      {
+        scopeSelector: "[data-session-character-presentation-dialog-scope]",
+        templateSelector: "template[data-character-presentation-dialog-trigger-template]",
+        gateAttribute: "data-session-character-presentation-dialog-trigger-gate",
+        stateAttribute: "data-session-character-presentation-dialog-state",
+      },
+      {
+        scopeSelector: "[data-combat-presentation-dialog-scope]",
+        templateSelector: "template[data-combat-presentation-dialog-trigger-template]",
+        gateAttribute: "data-combat-presentation-dialog-trigger-gate",
+        stateAttribute: "data-combat-presentation-dialog-state",
+      },
+    ];
+    const presentationTrigger = "[data-character-spell-modal-trigger][data-presentation-dialog-trigger]";
+
+    const isWorkspacePresentationNode = (node) => {
       if (!(node instanceof Element)) {
         return false;
       }
-      const workspace = node.closest("[data-combat-workspace-root]");
-      return workspace instanceof HTMLElement
-        && workspace.querySelector("[data-session-character-presentation-dialog-scope]") instanceof HTMLTemplateElement;
+      const workspace = node.closest(workspaceSelector);
+      return workspace instanceof HTMLElement && presentationSurfaces.some(
+        ({ scopeSelector }) => workspace.querySelector(scopeSelector) instanceof HTMLTemplateElement,
+      );
     };
 
-    const isCombatPresentationNode = (node) => {
-      if (!(node instanceof Element)) {
-        return false;
-      }
-      const workspace = node.closest("[data-combat-workspace-root]");
-      return workspace instanceof HTMLElement
-        && workspace.querySelector("[data-combat-presentation-dialog-scope]") instanceof HTMLTemplateElement;
-    };
-
-    const combatPresentationScopes = (root) => {
-      if (!(root instanceof Element) && !(root instanceof Document)) {
-        return [];
-      }
-      const markers = [];
-      if (root instanceof Element && root.matches("[data-combat-presentation-dialog-scope]")) {
-        markers.push(root);
-      }
-      markers.push(...root.querySelectorAll("[data-combat-presentation-dialog-scope]"));
-      return Array.from(new Set(markers.map((marker) => (
-        marker.closest("[data-combat-workspace-root]")
-      )).filter((scope) => scope instanceof HTMLElement)));
-    };
-
-    const initCombatPresentationDialogs = (root) => {
-      const presentationController = window.__playerWikiPresentationController;
-      if (!presentationController || typeof presentationController.init !== "function") {
-        return;
-      }
-
-      for (const scope of combatPresentationScopes(root)) {
-        if (!scope.querySelector("[data-character-spell-modal][data-presentation-dialog]")) {
+    const initWorkspacePresentationDialogs = (root) => {
+      for (const { scopeSelector, templateSelector, gateAttribute, stateAttribute } of presentationSurfaces) {
+        const presentationController = window.__playerWikiPresentationController;
+        if (!presentationController || typeof presentationController.init !== "function") {
           continue;
         }
-        const triggerGates = Array.from(scope.querySelectorAll(
-          "[data-combat-presentation-dialog-trigger-gate]",
-        ));
-        for (const triggerTemplate of scope.querySelectorAll(
-          "template[data-combat-presentation-dialog-trigger-template]",
-        )) {
-          if (!(triggerTemplate instanceof HTMLTemplateElement)) {
+        const markers = Array.from(root.querySelectorAll(scopeSelector));
+        if (root instanceof Element && root.matches(scopeSelector)) {
+          markers.unshift(root);
+        }
+        const scopes = new Set(markers.map((marker) => marker.closest(workspaceSelector)));
+        for (const scope of scopes) {
+          if (!(scope instanceof HTMLElement) || !scope.querySelector("[data-character-spell-modal][data-presentation-dialog]")) {
             continue;
           }
-          const triggerGate = document.createElement("span");
-          triggerGate.hidden = true;
-          triggerGate.dataset.combatPresentationDialogTriggerGate = "";
-          triggerGate.append(triggerTemplate.content.cloneNode(true));
-          triggerTemplate.replaceWith(triggerGate);
-          triggerGates.push(triggerGate);
-        }
-        if (triggerGates.length) {
-          document.documentElement.classList.remove("spell-modal-js");
-        }
-
-        let presentationInitializationFailed = false;
-        try {
-          presentationController.init(scope);
-        } catch (_error) {
-          presentationInitializationFailed = true;
-          scope.dataset.combatPresentationDialogState = "unavailable";
-        }
-        if (presentationInitializationFailed) {
-          continue;
-        }
-
-        const dialogTriggers = Array.from(scope.querySelectorAll(
-          "[data-character-spell-modal-trigger][data-presentation-dialog-trigger]",
-        ));
-        const allDialogTriggersEnabled = dialogTriggers.length > 0 && dialogTriggers.every(
-          (trigger) => trigger instanceof HTMLElement && !trigger.hidden,
-        );
-        if (!allDialogTriggersEnabled) {
-          scope.dataset.combatPresentationDialogState = "unavailable";
-          continue;
-        }
-
-        for (const triggerGate of triggerGates) {
-          const trigger = triggerGate.querySelector(
-            "[data-character-spell-modal-trigger][data-presentation-dialog-trigger]",
-          );
-          if (trigger instanceof HTMLElement) {
-            triggerGate.replaceWith(trigger);
+          const triggerGates = Array.from(scope.querySelectorAll("[" + gateAttribute + "]"));
+          for (const triggerTemplate of scope.querySelectorAll(templateSelector)) {
+            if (!(triggerTemplate instanceof HTMLTemplateElement)) {
+              continue;
+            }
+            const triggerGate = document.createElement("span");
+            triggerGate.hidden = true;
+            triggerGate.setAttribute(gateAttribute, "");
+            triggerGate.append(triggerTemplate.content.cloneNode(true));
+            triggerTemplate.replaceWith(triggerGate);
+            triggerGates.push(triggerGate);
           }
-        }
-        scope.dataset.combatPresentationDialogState = "ready";
-        document.documentElement.classList.add("spell-modal-js");
-      }
-    };
+          if (triggerGates.length) {
+            document.documentElement.classList.remove("spell-modal-js");
+          }
 
-    const sessionCharacterPresentationScopes = (root) => {
-      if (!(root instanceof Element) && !(root instanceof Document)) {
-        return [];
-      }
-      const markers = [];
-      if (root instanceof Element && root.matches("[data-session-character-presentation-dialog-scope]")) {
-        markers.push(root);
-      }
-      markers.push(...root.querySelectorAll("[data-session-character-presentation-dialog-scope]"));
-      return Array.from(new Set(markers.map((marker) => (
-        marker.closest("[data-combat-workspace-root]")
-      )).filter((scope) => scope instanceof HTMLElement)));
-    };
-
-    const initSessionCharacterPresentationDialogs = (root) => {
-      const presentationController = window.__playerWikiPresentationController;
-      if (!presentationController || typeof presentationController.init !== "function") {
-        return;
-      }
-
-      for (const scope of sessionCharacterPresentationScopes(root)) {
-        if (!scope.querySelector("[data-character-spell-modal][data-presentation-dialog]")) {
-          continue;
-        }
-        const triggerGates = Array.from(scope.querySelectorAll(
-          "[data-session-character-presentation-dialog-trigger-gate]",
-        ));
-        for (const triggerTemplate of scope.querySelectorAll(
-          "template[data-character-presentation-dialog-trigger-template]",
-        )) {
-          if (!(triggerTemplate instanceof HTMLTemplateElement)) {
+          try {
+            presentationController.init(scope);
+          } catch (_error) {
+            scope.setAttribute(stateAttribute, "unavailable");
             continue;
           }
-          const triggerGate = document.createElement("span");
-          triggerGate.hidden = true;
-          triggerGate.dataset.sessionCharacterPresentationDialogTriggerGate = "";
-          triggerGate.append(triggerTemplate.content.cloneNode(true));
-          triggerTemplate.replaceWith(triggerGate);
-          triggerGates.push(triggerGate);
-        }
-        if (triggerGates.length) {
-          document.documentElement.classList.remove("spell-modal-js");
-        }
 
-        let presentationInitializationFailed = false;
-        try {
-          presentationController.init(scope);
-        } catch (_error) {
-          presentationInitializationFailed = true;
-          scope.dataset.sessionCharacterPresentationDialogState = "unavailable";
-        }
-        if (presentationInitializationFailed) {
-          continue;
-        }
-
-        const dialogTriggers = Array.from(scope.querySelectorAll(
-          "[data-character-spell-modal-trigger][data-presentation-dialog-trigger]",
-        ));
-        const allDialogTriggersEnabled = dialogTriggers.length > 0 && dialogTriggers.every(
-          (trigger) => trigger instanceof HTMLElement && !trigger.hidden,
-        );
-        if (!allDialogTriggersEnabled) {
-          scope.dataset.sessionCharacterPresentationDialogState = "unavailable";
-          continue;
-        }
-
-        for (const triggerGate of triggerGates) {
-          const trigger = triggerGate.querySelector(
-            "[data-character-spell-modal-trigger][data-presentation-dialog-trigger]",
+          const triggers = Array.from(scope.querySelectorAll(presentationTrigger));
+          const allEnabled = triggers.length > 0 && triggers.every(
+            (trigger) => trigger instanceof HTMLElement && !trigger.hidden,
           );
-          if (trigger instanceof HTMLElement) {
-            triggerGate.replaceWith(trigger);
+          if (!allEnabled) {
+            scope.setAttribute(stateAttribute, "unavailable");
+            continue;
           }
+
+          for (const triggerGate of triggerGates) {
+            const trigger = triggerGate.querySelector(presentationTrigger);
+            if (trigger instanceof HTMLElement) {
+              triggerGate.replaceWith(trigger);
+            }
+          }
+          scope.setAttribute(stateAttribute, "ready");
+          document.documentElement.classList.add("spell-modal-js");
         }
-        scope.dataset.sessionCharacterPresentationDialogState = "ready";
-        document.documentElement.classList.add("spell-modal-js");
       }
     };
 
@@ -221,9 +131,7 @@
 
       const spellModalTriggers = Array.from(
         scope.querySelectorAll("[data-character-spell-modal-trigger]"),
-      ).filter((trigger) => (
-        !isSessionCharacterPresentationNode(trigger) && !isCombatPresentationNode(trigger)
-      ));
+      ).filter((trigger) => !isWorkspacePresentationNode(trigger));
       if (spellModalTriggers.length) {
         document.documentElement.classList.add("spell-modal-js");
       }
@@ -254,9 +162,7 @@
 
       const spellDialogs = Array.from(
         scope.querySelectorAll("[data-character-spell-modal]"),
-      ).filter((dialog) => (
-        !isSessionCharacterPresentationNode(dialog) && !isCombatPresentationNode(dialog)
-      ));
+      ).filter((dialog) => !isWorkspacePresentationNode(dialog));
       for (const dialog of spellDialogs) {
         if (!isDialogElement(dialog) || initializedSpellModalDialogs.has(dialog)) {
           continue;
@@ -466,8 +372,7 @@
         return;
       }
       initPresentationDialogs(root);
-      initSessionCharacterPresentationDialogs(root);
-      initCombatPresentationDialogs(root);
+      initWorkspacePresentationDialogs(root);
       initSpellModals(root);
       initAutosubmitForms(root);
       root.querySelectorAll("[data-combat-section-group]").forEach((group) => {
@@ -492,8 +397,7 @@
         return "";
       }
       initPresentationDialogs(root);
-      initSessionCharacterPresentationDialogs(root);
-      initCombatPresentationDialogs(root);
+      initWorkspacePresentationDialogs(root);
       initSpellModals(root);
       initAutosubmitForms(root);
       let restored = "";

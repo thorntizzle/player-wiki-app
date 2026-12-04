@@ -5,6 +5,21 @@ from typing import Callable
 
 from flask import Blueprint
 
+from .character_session_mutations import read_character_edit_text
+
+
+PERSONAL_TEXT_FIELDS = ("physical_description_markdown", "background_markdown")
+
+
+def personal_edit_values(payload: dict) -> dict[str, str]:
+    values = {
+        field: read_character_edit_text(payload, field)
+        for field in PERSONAL_TEXT_FIELDS if field in payload
+    }
+    if not values:
+        raise ValueError("Supply a Personal field to edit.")
+    return values
+
 
 @dataclass(frozen=True)
 class CharacterPersonalApiDependencies:
@@ -26,9 +41,8 @@ def register_character_personal_api_route(
             lambda record, payload, user_id: dependencies.get_character_state_service().update_personal_details(
                 record,
                 expected_revision=int(payload.get("expected_revision")),
-                physical_description_markdown=str(payload.get("physical_description_markdown") or ""),
-                background_markdown=str(payload.get("background_markdown") or ""),
                 updated_by_user_id=user_id,
+                **personal_edit_values(payload),
             ),
         )
 

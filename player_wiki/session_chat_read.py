@@ -12,11 +12,15 @@ from flask import abort, current_app, request, session
 from . import auth
 from .committed_publication import CommittedSourceConflict, active, read_snapshot
 from .repository_store import reuse_committed_campaign_facts
+from .session_models import SESSION_CHAT_PAGE_SIZE
 from .session_presenter import present_session_messages, present_session_record
 
 CURSOR_HEADER = "X-Session-Chat-Cursor"
-MAX_MESSAGES = 96
 CURSOR = re.compile(r"[0-9a-f]{64}")
+
+
+def is_session_chat_history_request() -> bool:
+    return request.endpoint == "campaign_session_view" and "history" in request.args
 
 
 def chat_poll_enabled(campaign_slug: str) -> bool:
@@ -103,9 +107,9 @@ def _read_authorized_chat_state(campaign_slug, *, dependencies):
 
     rows = service.store.read_chat_poll_rows(
         active_session.id, viewer_user_id=user_id,
-        include_private_messages=manager, limit=MAX_MESSAGES + 1,
+        include_private_messages=manager, limit=SESSION_CHAT_PAGE_SIZE + 1,
     )
-    if (len(rows) > MAX_MESSAGES
+    if (len(rows) > SESSION_CHAT_PAGE_SIZE
             or any(r["message_type"] != "chat" or r["article_id"] is not None
                    or r["campaign_slug"] != campaign_slug or len(r["body_text"]) > 4000 for r in rows)):
         # Rich reveals, pagination and unsupported historical shapes remain on

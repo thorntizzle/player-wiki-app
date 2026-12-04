@@ -100,13 +100,14 @@ class _InputBudget:
 
 def _witness_kinds():
     """Closed exact kinds with fixed private tags, never class-name dispatch."""
-    from .character_source_repair import NativeAggregateWitness, NativeSpellChoiceDecision
+    from .character_source_repair import NativeAggregateWitness, NativeSpellChoiceDecision, NativeFormulaOrigin
     from .character_spell_grants import NativeGrantCustody
     from .character_spell_reconstruction import NativeSpellReconstructionFact
     from .character_language_electives import NativeElectiveDecision, PendingElectiveOutcome
     from .character_external_proficiencies import ExternalProficiencyCustody, PendingExternalProficiency
     return ((dict, "plain-dict"), (NativeAggregateWitness, "native-aggregate"),
             (NativeSpellChoiceDecision, "native-spell-choice"),
+            (NativeFormulaOrigin, "native-formula-origin"),
             (NativeGrantCustody, "native-grant-custody"),
             (NativeSpellReconstructionFact, "native-spell-reconstruction"),
             (NativeElectiveDecision, "native-elective"),

@@ -40,7 +40,10 @@
           <section class="state-panel" aria-labelledby="category-results-heading">
             <h3 id="category-results-heading">Available {{ entry_type_label }}</h3>
             <p class="meta">
-              {% if query %}
+              {% if pagination.page_count > 1 %}
+                {% set first_entry = (pagination.page - 1) * pagination.page_size + 1 %}
+                Showing {{ first_entry }}–{{ first_entry + entries|length - 1 }} of {{ filtered_entry_count }} {% if query %}matching {% endif %}entries.
+              {% elif query %}
                 {% if entry_type == "book" %}
                   Showing {{ filtered_entry_count }} matching entries out of {{ entry_count }} {{ entry_type_label|lower }} available to you in this source.
                 {% else %}
@@ -61,6 +64,17 @@
                 </li>
               {% endfor %}
             </ul>
+            {% if pagination.page_count > 1 %}
+              <nav class="hero-actions" aria-label="Category pages">
+                {% if pagination.page > 1 %}
+                  <a class="ghost-button" rel="prev" href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type, q=query or none, page=pagination.page - 1) }}">Previous</a>
+                {% endif %}
+                <span class="meta">Page {{ pagination.page }} of {{ pagination.page_count }}</span>
+                {% if pagination.page < pagination.page_count %}
+                  <a class="ghost-button" rel="next" href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type, q=query or none, page=pagination.page + 1) }}">Next</a>
+                {% endif %}
+              </nav>
+            {% endif %}
           </section>
         {% else %}
           <section class="state-panel state-panel--empty" aria-labelledby="category-empty-heading">

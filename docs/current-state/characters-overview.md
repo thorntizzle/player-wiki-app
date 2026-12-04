@@ -5,35 +5,68 @@ Last updated: 2026-10-19
 ## Owns
 
 - Character storage, route lanes, permissions, and shared read/session/combat conventions.
-- The split between stable file-backed definitions and mutable SQLite state.
+- Committed Character definitions, versioned play state, and derived file mirrors.
 - Cross-system behavior that applies to DND-5E, Xianxia, and future campaign systems.
 
 ## Current User-Facing Behavior
 
 - Campaign character roster and detail pages are available through Flask `/campaigns/...` routes.
-- Character roster, detail, native create/import lanes, DND-5E Advanced Editor, Progression Repair, Level Up, Retraining, Xianxia Cultivation, Portrait, Controls, and selected live-state edits are supported by Flask routes and shared JSON contracts.
-- An active assigned player can open and edit the exact owned full sheet when the parent Campaign is player-visible, even if broad Characters, Session, and Combat scopes are DM-only. The broad roster and other sheets retain their scope gates. Campaign Home, accessible Session Character, and selected-PC Combat expose direct full-sheet links for that owner. Supported Advanced Editor, Retraining, ready one-level Level Up, portrait, and sheet-state actions retain their own support, revision, and write checks; manager-only creation/import, progression repair, Xianxia Cultivation, Dao use records, assignment, deletion, and source maintenance remain guarded.
+- Character roster, detail, Portrait and authorized Controls are available through
+  Flask and the JSON API. DND-5E supports native creation and import, Advanced
+  Editor, Progression Repair, Level Up, Retraining and selected live state edits.
+  Xianxia sheets remain readable with their existing access rules while editing,
+  creation, deletion, import, and Cultivation are paused.
+- An active assigned player can open the exact owned full sheet when the parent
+  campaign is player-visible, even if the broad Characters, Session and Combat
+  scopes are DM-only. The wider roster and other sheets retain their scope gates.
+  Campaign Home, accessible Session Character, and selected-PC Combat expose
+  direct full-sheet links where supported. Available DND-5E edits keep their
+  authorization and revision checks.
 - Controls shows the owner a small self workspace; assignment and deletion details remain manager-facing. Character JSON omits manager import/source and other-user metadata for non-managers, while the exact owner still receives their sheet and supported edit links.
 - Character detail pages default to the normal read shell. Legacy `?mode=session` URLs remain compatibility aliases that render the normal Character page for the requested subpage.
+- After an eligible DND-5E vitals save, the read shell can request the
+  `quick-v1` fragment at `?page=quick`. The native and prepared readers
+  return the same fragment layout for editors and keep full documents for
+  ordinary navigation. Prepared responses recheck the actor, source, and
+  live state before returning the fragment.
 - The character read header is stable above the subpage navigation. Its identity summary can display the portrait image/caption and character identity details, but HP, Temp HP, Hit Dice, System, and resource previews live on their owning sheet sections instead of the header summary.
 - Character Controls includes a theme-aware destructive delete card that keeps the warning copy, slug-confirmation input, and destructive action readable across supported themes.
 - Shared spell detail popups show resolved upcasting mechanics (`At Higher Levels`) when present and omit the field when no upcast payload is available.
 - Normal DND-5E Character read-shell item, prepared-spell, and current-spell detail dialogs use the shared presentation lifecycle for trigger, open, Close/Escape/backdrop dismissal, initial Close focus, and focus return. Character still owns their sheet content and real links, page/mode query and History state, panel cache, draft and submitted values, focus and viewport restoration, access, and scoped initialization after every initial, cached, subpage, or mutation-response panel insertion. Every dialog has a unique resolved heading label, and the legacy Character dialog hooks remain available to existing selectors.
 - If the shared controller or its `init` function is absent, Character leaves enhancement trigger templates inert without creating ancestor gates or setting an unavailable state; native spell disclosures and item noscript content remain visible, `spell-modal-js` is not activated, and real reference links and direct subpage navigation remain available. When `init` is present, Character clones triggers into hidden ancestor gates until scoped initialization enables every trigger. A present `init` that returns without enabling them or throws leaves those gates hidden, marks the scope unavailable, keeps the native fallback visible, and does not activate `spell-modal-js`; later Character initialization continues. This Slice 5.6a adoption did not extend to Session Character or Combat dialog surfaces.
 - DND-5E Session Character item and spell detail dialogs adopt the same shared lifecycle. Session retains content, real links and native fallbacks, scoped initialization after initial, lazy, or mutation-response fragment insertion, query and History state, draft, focus, viewport, mounted Session, polling, and access behavior. Dialogs retain unique resolved labels. Absent shared initialization leaves inert templates without gates or unavailable state; a present no-op or throwing initializer leaves gates hidden and the scope unavailable while preserving fallbacks and later Session initialization. Success exposes every trigger atomically and idempotently. Combat dialogs were adopted separately in the later Phase 5 Combat slice.
+- If Back or Forward reaches a temporarily unavailable standalone Character
+  pane, the current pane and draft stay visible under their own URL. The
+  browser returns to the mounted History entry when it can identify that
+  entry, allowing another Back or Forward attempt. The sheet's section
+  links also remain available for retry.
 - Character Notes uses the shared revision-checked note mutation for both saving and confirmed note deletion; editable users can clear their character note while read-only users cannot see the delete action.
 - DND resource cards on the shared CharacterPane use the existing revision-checked resource mutation, retain autosubmit on blur, and expose a compact per-card `Save` action wherever the current-value field is editable.
 - Inventory and Equipment item presentation on Character, Session Character, and Combat selected-PC surfaces uses compact up-to-three-column grids where space allows, stepping down to two columns on tablet/narrow layouts and one column on mobile while preserving item detail dialogs, quantity fields, equipment state toggles, and autosave behavior.
-- DND rest confirmations expose final Current HP and current Hit Dice fields seeded from the modeled post-rest state. Applying the rest stores those final values through the same revision-checked rest mutation after automatic resource, spell-slot, and long-rest Hit Dice recovery is modeled.
+- DND rest confirmations and native saves use the same automatic recovery
+  evaluation. Preview changes and repair notices come from the decisions that
+  restore eligible tracked resources, item uses, spell slots, and Long Rest
+  Hit Dice or preserve their unqualified observations. Current HP and Hit
+  Dice fields start from the modeled state. The existing revision check
+  applies to final adjustments.
+  Character and Play Character preserve the selected rest in the confirmation URL.
+  Returning to a confirmation through browser history reads a fresh preview. An
+  ordinary Character pane does not restore a confirmation, and a pending
+  confirmation cannot adopt a newer sheet revision.
 - Native Flask create and level-up live previews preserve field focus and viewport position while async preview fragments refresh. Normal Character Systems item lookup keeps the current result list visible while a fresh search is in flight.
-- `/session/character` remains the active-session sheet lane. The player-facing Session shell can lazy-load Session Character as a mounted pane; direct `/session/character` remains the full-page and no-JS fallback. The Session Character selector is a row under the Session shell tabs with `Open full character page`; it is outside the sheet card, and the embedded sheet omits the duplicate `Session Character` header.
-- Combat and DM status selected-PC views reuse the shared character presentation and state-edit contracts where relevant.
-- Combat mounts selected-PC play inside the unified Combat Character card. The card keeps the normal character header, HP/rest controls, movement/action-economy combat controls, combat-only Actions/Bonus Actions/Reactions/Attacks/Features sections, and the shared character section model in one flow.
+- During play, the Character link opens `/play?view=character`. Play owns
+  the full Character view and its optional fragment. The old
+  `/session/character` GET/HEAD URL redirects there and the Session shell
+  links to Play.
+- Play Combat uses a compact board with extra DM controls. Full sheets open
+  in Play Character, and DM NPC statblocks open in the separate NPC view.
+  Standalone Combat detail and DM status consumers still use the shared
+  Character presentation and state-edit contracts where applicable.
 - A normal Character read constructs only the managers and catalogs required by
   the selected section. One request-level campaign-page scan is reused by the
   selected presentation and any required manager instead of repeating the scan
   per component.
-- Session Character keeps that work system-specific. DND-5E builds the scoped
+- Play Character keeps that work system-specific. DND-5E builds the scoped
   item/spell catalogs and sheet managers required by its selected section;
   Xianxia full-document and fragment reads do not construct the DND item
   catalog or DND equipment-state manager.
@@ -125,6 +158,18 @@ Last updated: 2026-10-19
   results are retained. Management, rest-confirmation, draft, custom and ambient
   paths retain the original fallback. Request diagnostics distinguish Equipment
   and Inventory combined-branch admission; neither flag claims delivery or speed.
+- Character roster API search checks the admitted name, class label, species
+  and background before loading matching Character records and building their
+  detailed cards. Assigned-only viewers search their assigned identities.
+- Prepared Character sheets keep their signed mechanics when a different
+  Character changes the directory. Play uses current committed identities
+  while its prepared directory refreshes. The selected Character's records
+  and the applicable campaign, page, and Systems inputs still govern freshness.
+- Character source-authority lookups can index exact immutable row tuples for
+  the current HTTP request. An individual prepared Character compilation
+  indexes its numeric field and resource rows inside the owned source snapshot.
+  The original tuples still supply all proof and serialization inputs. Lookup
+  precedence and fresh grant payloads retain their existing behavior.
 - Ordinary Session Character absolute Inventory quantity saves can share private
   detached source-qualification facts within their owned writer reservation under
   exact stock quantity method, provider, store, actor, target, form and
@@ -171,17 +216,22 @@ Last updated: 2026-10-19
   Actual user, membership, role, visibility and own-character checks remain
   unchanged. Captured phase policy normalization is reusable only within its
   open phase; dynamic subset identities and fresh finish guards remain.
-- Character access checks run before admission to expensive presentation work.
-  At most two expensive Character reads are admitted concurrently; saturation
-  returns a generic private `503` with `Cache-Control: no-store` and
-  `Retry-After: 2`, without exposing campaign or character identity. The
-  browser retains the mounted section and History state, presents guidance to
-  wait and choose the section again, and never blindly retries an ordinary
-  section-navigation fragment. When a successful form POST redirects into a
-  saturated read refresh, the browser never retries the mutation; it preserves
-  the mounted panel and makes at most four delayed GET-only refresh attempts
-  using the server's `Retry-After` guidance. This leaves workers available for
-  normal navigation and health traffic while avoiding duplicate edits.
+- Standalone Character and Play Character share the process-local limit of
+  two concurrent Character renders. Campaign access and any required Player
+  assignment checks precede admission. Play uses the same permit for ordinary,
+  prepared, and Combat-linked reads, including chooser and document requests.
+  Play checks ordinary Character source availability during the admitted read,
+  so a saturated request can receive the generic busy response before it
+  discovers a missing sheet.
+  Saturation returns a generic private `503` with `Cache-Control: no-store`
+  and `Retry-After: 2`, without exposing campaign or character identity.
+  During in-sheet section navigation, the browser retains the mounted
+  section and prompts the user to wait and choose the section again.
+  After a save redirects into a busy read, the standalone Character shell
+  preserves the mounted panel and makes up to four delayed GET-only refresh
+  attempts using the server's `Retry-After` guidance. Play keeps the draft,
+  pauses queued saves, and asks the user to refresh and inspect the sheet
+  before repeating the action.
 - These character-load protections remain unchanged by the earlier
   Flask-rewrite Phase 6 closeout: selected-section construction still builds
   only the required manager matrix and reuses one request-level campaign-page
@@ -190,11 +240,6 @@ Last updated: 2026-10-19
   `503` with `Retry-After: 2`; and the browser still retains the mounted
   section without retrying it. Session DM passive-score projection remains
   limited to the Tools workflow.
-- The later Character Read Performance fairness reassessment retained that
-  two-render normal Character guard and opened no shared Session Character
-  admission lane. Its ordinary and overload evidence found no remaining
-  starvation boundary that required another code path; worker, admission, and
-  machine counts were not raised.
 
 ## Current Data Contract
 
@@ -206,16 +251,27 @@ Last updated: 2026-10-19
 - A necessary physical item mapping is an explicit same-owner source-authentication choice, requiring a unique current approved published-page relation. It adds only source metadata under independent reconstruction proof; existing page content, IDs and complete inventory state remain exact. Source identity and support for individual clauses are separate. Inert selected-subclass containers, actual attained domain/preparation rules and distinct bonus-cantrip owners use the bounded [DND foundation contract](characters-dnd5e.md#existing-character-native-foundation-contract). Requalification still has a managed-resource boundary; unsupported retained templates can block renewal without being removed or initialized.
 - Activated reconstruction reuses the reserved committed update, immutable generation, matching audit and existing mirror/outbox recovery. Prospective proof is internal to the transaction; a half-published origin is not effective authority. Confirmation requires actual definition/state/generation/audit and mirror/portrait readback. An uncertain result may have committed and requires supported inspection/recovery before deciding another action, without automatic Apply resubmission. Source support and local diagnostics do not authorize deployment, database preparation or live writes.
 - DND aggregate formulas qualify their own dependencies before arithmetic, preserving independent outputs when Constitution or another required input is unavailable. Qualified spell rows supply a unique single-class summary; feature/item reminders and item-action DC labels consume qualified numbers. Trusted pending reconstruction refresh precedes ordinary candidate projection while retaining currentness checks. Anticipated numeric failures known before reservation report a failed update; possible-publication/readback failures remain uncertain, without claiming a phase that was not established. These source behaviors do not establish a completed runtime reconstruction.
-- Stable character definition data lives under `campaigns/<campaign-slug>/characters/<character-slug>/`.
+- On a prepared installation, the current SQLite generation owns the Character
+  definition and import metadata. The versioned Character state row owns mutable
+  play state. The derived `definition.yaml` and `import.yaml` mirrors default to
+  `campaigns/<campaign-slug>/characters/<character-slug>/`. Unprepared
+  legacy sources use that YAML pair for offline admission and recovery.
 - Character slugs are exact, cross-platform-safe directory names; Character reads, creation/import,
   and deletion reject path-like or escaping identities before state or filesystem effects.
-- Imported and manually created characters use `definition.yaml`; imported characters also use `import.yaml`.
 - `definition.yaml` carries a normalized top-level `system` discriminator.
 - Strict committed-source admission, snapshot coherence, exact read and load-for-write interpret a legacy character with both `system` and `system_code` absent using the existing DND-5E model default while preserving its stored bytes. Explicit null, invalid/code-only aliases and other systems retain their existing treatment. This compatibility does not admit or activate a target by itself.
 - Committed roster, readiness and Source Health reads share that same system interpretation. Source Health receives the effective system already checked against campaign settings; raw definitions remain unchanged for exact snapshot comparison.
-- SQLite owns current pools, equipment activation, and other versioned play-state fields. Preserve their field-specific ownership rather than copying state back into `definition.yaml`. Current spell preparation is an existing exception to the broad storage shorthand: prepared marks persist on definition spell rows through the supported guarded spell-management path. Their gameplay lifetime does not imply that they already live in SQLite; changing that representation requires an explicit compatible migration.
-- DND equipment equip, attune, and wield choices use versioned SQLite inventory state joined to definition rows by one exact stable item ID. The file-backed activation fields are historical evidence after cutover; a temporary state overlay supplies read-time mechanics. This is a DND-only storage rule, and Xianxia inventory dispatch stays separate. Existing equipment browser/API/Combat actions retain their access and route contracts while serializing a state-only revision against current definition identity and publication/deletion journals.
-- Structural Character publication keeps the file pair and SQLite row under the existing forward-recovery journal. It refuses ambiguous activation joins; a manager-only repair choice can preserve an exact state row, remap a selected row to a unique definition ID, or discard stale activation while retaining inventory evidence. See [DND character equipment](characters-dnd5e.md#current-equipment-ac-and-attack-contract) and the [controlled-copy cutover procedure](../character-equipment-activation-migration.md).
+- The versioned play-state row owns current pools and equipment activation.
+  The guarded spell-management path saves prepared marks on the committed
+  definition's spell rows. Moving those marks to the separate mutable-state
+  row requires an explicit compatible migration.
+- DND equipment equip, attune, and wield choices use versioned SQLite inventory state joined to definition rows by one exact stable item ID. Activation fields retained in the definition are historical evidence in the prepared runtime. A temporary state overlay supplies read-time mechanics. This is a DND-only storage rule, and Xianxia inventory dispatch stays separate. Existing equipment browser/API/Combat actions retain their access and route contracts while serializing a state-only revision against current definition identity and publication/deletion journals.
+- Structural Character publication commits the definition, import metadata, and
+  mutable state together in SQLite. The committed mirror queue handles campaign
+  files. Publication refuses ambiguous activation joins. A manager-only repair
+  choice can preserve an exact state row, remap a selected row to a unique
+  definition ID, or discard stale activation while retaining inventory evidence.
+  See [DND character equipment](characters-dnd5e.md#current-equipment-ac-and-attack-contract).
 - DND-5E stores versioned authoritative ability inputs in
   `stats.ability_inputs` separately from effective `stats.ability_scores`.
   Explicit zero, capped bonuses/minima, and recoverable penalties normalize
@@ -229,93 +285,35 @@ Last updated: 2026-10-19
   This DND-5E contract does not impose ability recovery on Xianxia. The
   [owning ability-input contract](characters-dnd5e.md#authoritative-ability-inputs-and-conditional-recovery)
   defines the conditional fields, stages, and raw-content update boundary.
-- New-character publication is shared across browser native create, Xianxia
-  manual import, first-time Markdown/PDF import, and first-time low-level
-  content API create. These durable lanes are limited to absent/new targets;
-  an all-absent raw character content PUT continues to use
-  `content_api_create`. Existing-target Markdown/PDF CLI reimports use the
-  coordinator's reimport update lane. A complete existing raw character
-  content PUT uses the coordinator's separate `content_api_update` lane.
-  Portrait mutation, character deletion, assignment, and other operator-facing
-  character commands remain on their existing paths.
-- For a new target, `CharacterPublicationCoordinator` commits revision-1
-  SQLite state and an active recovery-journal row together before atomically
-  publishing `definition.yaml` and then `import.yaml`. A `prepared`,
-  `repository_pending`, or `conflict` operation hides the character and blocks
-  update, delete, and automatic missing-state initialization until successful
-  recovery or explicit repair deletes the journal. Forward recovery skips
-  already-desired bytes, never overwrites third-party bytes, and retains
-  conflicts for explicit repair.
-- Interactive mutations that rebuild the stable definition/import pair together
-  with SQLite state use `CharacterPublicationCoordinator.update`. This covers
-  browser and API native edit, Level Up, Progression Repair, Retraining,
-  definition-changing spell/equipment/infusion paths, Xianxia Cultivation and
-  Dao-definition changes, and shared Session/Combat equipment-definition
-  mutations. SQLite-only state edits retain their existing state-service path.
-- An interactive update records the previous and desired YAML/state digests and
-  advances the expected state revision by one. The desired SQLite state and
-  `prepared` journal row commit together before atomic definition-then-import
-  publication. Recovery accepts already-desired bytes, advances only exact
-  prior bytes, and retains missing or third-party bytes as a conflict without
-  reconstruction or overwrite.
-- Existing-target Markdown/PDF CLI reimports enter
-  `CharacterPublicationCoordinator.update` as `markdown_import` or
-  `pdf_import`. The reconciled SQLite state and `prepared` journal row commit
-  together before ordered atomic publication of `definition.yaml` and then
-  `import.yaml`. When reconciliation leaves mutable state unchanged, its exact
-  revision, serialized state, update timestamp, and updating actor are
-  preserved; when state changes, its revision advances exactly once.
-- Reimport recovery accepts already-desired bytes and advances only exact prior
-  bytes. Missing or third-party file bytes remain retained conflicts and are
-  neither reconstructed nor overwritten. Partial definition/import/state
-  targets, and targets that remain active or conflicted after recovery, fail
-  closed for explicit repair without further mutation. Active reimports remain
-  hidden and support forward recovery after restart or verified backup restore.
-- A raw `PUT /api/v1/campaigns/<campaign_slug>/content/characters/<character_slug>`
-  first recovers the character key. A partial definition/import/state target,
-  or a target that remains active or conflicted after recovery, fails closed
-  without further mutation. DND state, and logically unchanged Xianxia state,
-  preserves the exact state row, including serialized state, revision, update
-  timestamp, and updating actor; changed Xianxia reconciliation advances the
-  revision exactly once.
-- For `content_api_update`, the desired state and `prepared` journal row commit
-  before ordered atomic publication of `definition.yaml` and then `import.yaml`.
-  Recovery accepts already-desired bytes, advances only exact prior bytes, and
-  retains missing or third-party bytes as a conflict without overwrite.
-  `prepared` and `repository_pending` work can complete forward after restart
-  or verified backup restore. This is durable forward reconciliation, not one
-  atomic transaction across SQLite and the filesystem.
-- Portrait set, replacement, and removal use the same coordinator as one
-  revision-checked operation spanning the portrait asset, `definition.yaml`,
-  `import.yaml`, and SQLite state. Each completed non-no-op mutation advances
-  the shared character-state revision exactly once. The durability work does
-  not change the existing browser or [API v1](../api-v1.md) URLs,
-  authorization, validation, redirects and flash behavior, payloads, or status
-  behavior. See [Flask Architecture](flask-architecture.md) for publication
-  ordering and [Ops And Fly Deployment](ops-deploy.md) for migration and
-  backup behavior.
-- Character hard delete retains the existing browser Controls POST, Controls
-  API DELETE, and raw content API DELETE contracts. Its sole behavioral commit
-  point atomically records a private `prepared` deletion operation, deletes any
-  matching SQLite character state and assignment, and writes the one Controls
-  audit when applicable before any filesystem mutation. Raw content deletion
-  ignores the request body and writes no browser audit.
-- Deletion recovery is forward-only. It moves only the exact captured
-  `definition.yaml`, `import.yaml`, and one exact managed portrait, when each is
-  present, to private tombstones; hides and protects the active character key;
-  proves the repository absent; removes the tombstones; and then deletes the
-  journal row. Unsafe, symlink, special, missing, changed, third-state, or
-  otherwise unexpected authority for an exact owned resource becomes a
-  retained conflict instead of being overwritten. Unrelated unmanaged files
-  and siblings are ignored and preserved; there is no recursive cleanup.
-  Recovery is retry-safe after a process restart or verified backup restore.
-- The raw content DELETE continues to support partial managed targets when at
-  least one definition, import, state, assignment, or exact managed portrait
-  resource exists. Portrait-only deletion is supported. Multiple exact managed
-  portrait candidates, or a definition/discovery mismatch, refuse without
-  effects. Deletion preserves unrelated files and Combat snapshot or string
-  references; it adds no recursive asset cleanup, reassignment, archive,
-  cascade, reference-refusal, force, or CLI-delete policy.
+- Browser native creation, Character publication and deletion use the
+  committed Character coordinator. Markdown and PDF CLI imports use that same
+  coordinator on a prepared installation, including the reimport lane for
+  existing Characters. Structural saves pair the stable definition and import
+  metadata with the versioned state change. SQLite-only edits retain their
+  state-service path.
+- Raw Character content PUT uses the committed creation lane for a new key and
+  the revisioned update lane for an existing key. A reimport or raw update
+  that preserves mutable state keeps its exact serialized value, revision,
+  timestamp, and updating actor. Conflicts require manager review.
+- The committed publisher handles portrait set, replacement, and removal
+  through the existing revisioned browser and API routes. Portrait byte
+  custody and mirrors follow their committed generation.
+- Hard delete uses the existing browser Controls POST, Controls API DELETE,
+  and raw content API DELETE. Committed deletion records a tombstone, removes
+  the matching state and assignment, and queues mirror convergence. Controls
+  deletion writes its audit. The Controls API requires the definition and
+  state revisions the manager reviewed, as the browser form does. API clients
+  can read both in the same manager content Character response. Raw content
+  deletion preserves its established
+  no-audit behavior. Unrelated files and historical Combat references remain
+  intact.
+- Older interrupted publication and deletion records remain private archived
+  evidence. Their Character operation holds protect the affected keys from
+  ordinary reads and writes, keep unrelated Characters available, and appear
+  in manager repair diagnostics. Setup and restore preserve the retained
+  evidence. See [Flask Architecture](flask-architecture.md) for the historical
+  recovery contract and [Ops And Fly Deployment](ops-deploy.md) for migration
+  and backup behavior.
 - Reimports may refresh stable sheet structure, but must preserve live mutable state and safe native-managed overlays.
 - Combat JSON reads expose `selected_player_combat_sections` for the selected tracked PC. Those sections are read-only projections of presented character data; durable combat edits still use the normal combat or character-state mutation lanes.
 
@@ -325,8 +323,10 @@ roster cards keep their independent phases. Common source qualification may be
 reused only for complete matching request/actor/provider, definition, state and
 normalized page inputs inside that phase; each display recipe still derives
 its own catalogs, transient effects and final numbers. The closing guard also
-compares the selected character's complete committed generation history.
-Detached display values leave only after the guard succeeds. Rest previews,
+compares every value in the selected Character's committed generation history
+in revision order. Stock SQLite rows share one set of column names for the
+whole history. Equivalent mapping rows compare the same way, using their
+original keys and values. Detached display values leave after the guard succeeds. Rest previews,
 custom providers, ambient transactions and error responses retain their existing
 behavior. Ordinary HP, notes and currency saves can share equivalent original-
 record qualification after their own writer reservation and durable capture.
@@ -334,6 +334,24 @@ Every numeric producer and proposed-state validation still runs; fresh raw
 source/history/Systems guards and actor/provider checks close the observation
 before the first state-store write. Borrowed nested/publication reservations
 retain their prior path. No durable Character snapshot is introduced.
+
+Browser and JSON Currency writes share one intent. A submission sets absolute
+amounts or applies one nonzero relative adjustment to the reviewed revision.
+Only the selected denomination receives the delta, and subtraction stops at
+zero. Empty or ambiguous submissions leave the saved state and revision
+intact. The absolute sheet-edit batch uses its existing contract.
+
+Shared Character state API writes expose the saved revision from the
+writer. Clients can request a compact receipt with
+`X-Character-Save-Ack: state-v1`. A full sheet refresh is a separate
+observation. If it fails, the API returns the successful save receipt and
+marks the refresh unavailable. Clients can GET current sheet data separately.
+The ordinary successful full response keeps its existing Character payload.
+
+Character Vitals writes require a supplied value supported by the Character's
+ruleset or an explicit clear of temporary HP. Empty requests leave the saved
+sheet and live revisions intact. Explicit values, including zero and a
+zero-count Hit Dice pool, follow the existing validation and write path.
 
 An owned native absolute Resource edit can use the same lazy observation only
 after its stock service, route, actor and finite resource-row checks succeed.
@@ -365,7 +383,11 @@ ambient, delta and unsupported Resource paths retain their existing fallback.
 - Read-only users: campaign observer and unassigned player.
 - Assigned players can list/read their assigned character through live/session/combat JSON lanes even when full Characters navigation is DM-only.
 - Assigned DND-5E owners can use ready one-level Level Up for their own sheet; progression repair remains manager-only.
-- Controls owner assignment/clear is app-admin-only. Character deletion is DM/admin-only.
+- Controls owner assignment and clear are app-admin-only. They reserve one
+  SQLite writer, check current administrator authority and a visible Character,
+  and commit the owner change and its audit together. Set requires an active
+  campaign player. Clear removes and audits the owner at the time of the
+  reserved write. Character deletion is DM/admin-only.
 
 ## Save And Revision Rules
 
@@ -396,14 +418,21 @@ notes below continue to describe Xianxia and the pre-cutover Foundation slice.
   read still permits normal queued continuation.
   Common header revision metadata permits that check on read-only panes too;
   it must agree with any revision-bearing forms in the same response.
+  The standalone shell reuses cached panes at the same revision. On a newer
+  admitted revision it evicts older server markup and preserves local drafts
+  separately. Fresh edits use the revision from their form. A restored draft
+  keeps its original revision and shows a notice if its form is newer. A
+  validated save receipt can advance a draft or queued write across the exact
+  next revision from the same starting revision. Legacy HTML and later reads
+  cannot advance a queued write.
   Navigation keeps ownership of its chosen pane. A stale revision or an unknown
   POST outcome still uses the existing conflict or unconfirmed-result safeguards.
 - The prototype also negotiates a distinct committed Vitals receipt for an ordinary
   absolute HP or Temp HP edit on the read-mode Quick page, with positive HP before
-  and after. It requires a proved owned native commit and the actual typed action
-  result, then returns only after the usual Combat and Session notification calls
-  complete. Those are separate commits; notification errors still propagate with
-  no receipt or replay. The shell says `Vitals saved` while a separate refresh is
+  and after. It requires the actual typed action result and a proved native
+  commit. The Character, Session refresh, and Combat refresh for an existing
+  tracker commit together. A failed write rolls back the transaction and issues
+  no receipt. The shell says `Vitals saved` while a separate refresh is
   pending and retains the same read floor and queued revision pins as Notes.
   Hit Dice, delta/clear actions, zero-HP transitions, other modes/pages/actions and
   custom or ambient unproved callers keep their existing response behavior.
@@ -458,8 +487,9 @@ notes below continue to describe Xianxia and the pre-cutover Foundation slice.
   Controls still evaluates its late permission check. Inactive Session returns
   keep eligibility and active-session checks before ended feedback and URL
   validation; protected/unavailable private 409 remains before new response
-  validation. Outcome feedback, vitals success-only invalidations and unexpected
-  or post-commit error propagation retain their existing ordering and no retry.
+  validation. Outcome feedback and unexpected errors retain their established
+  ordering without an automatic retry. Vitals refresh revisions now commit with
+  the Character save.
 - The reused campaign and definition are navigation facts only, never a rendered
   sheet or updated-state snapshot. Source, visibility, protection, campaign,
   system, spellcasting and missing-state changes previously observed by the
@@ -567,6 +597,7 @@ notes below continue to describe Xianxia and the pre-cutover Foundation slice.
 - `player_wiki/character_mechanics_projection.py`
 - `player_wiki/systems_service.py`
 - `player_wiki/character_assets.py`
+- `player_wiki/character_portrait.py` prepares both browser and API portrait mutations against the loaded Character and its revision. The shared owner prepares numeric source proof from the current provider. Browser publication uses its configured coordinator. The API resolves the current coordinator at publication.
 - `player_wiki/character_portrait_mutation_routes.py`
 - `player_wiki/character_portrait_mutation_api_routes.py`
 - `player_wiki/character_controls_delete_routes.py`
@@ -685,8 +716,10 @@ publishes a new current plan. This does not update prepared mechanics
 incrementally or establish a latency improvement without actual measurements.
 Optional dispatch requires the retained authentic app/package/module objects,
 three independently held caller module anchors installed once by trusted app
-bootstrap, and original helper recipes before callbacks run. Candidate helper
-identity is checked before its namespace or declarations can establish trust. Native neutral-row
+bootstrap, and original helper recipes before callbacks run. The Inventory
+read dependency and the quantity writer each compare the same bootstrap
+capture of the shared state-basis functions within their own policy.
+Candidate helper identity is checked before its namespace or declarations can establish trust. Native neutral-row
 producer provenance is checked before and after preparation; unsupported startup
 or custom dispatch declines, while drift after action entry raises without replay.
 
@@ -729,7 +762,9 @@ unchanged. This improves eligible ready-state reads; it does not implement
 incremental reconstruction after an item or armor change.
 
 Prepared counter and Notes write admission declines to the ordinary native writer
-when its initial current access observation has no active campaign Session. Full
+when its initial current access observation has no active campaign Session. Notes
+also uses the ordinary writer when the runtime cannot identify an eligible prepared
+producer. Full
 Character editing therefore remains available after Session close. Session-origin
 routes retain their active-Session gate, and an admitted prepared write still
 requires the same fresh active Session and exact access observation before commit.
@@ -738,7 +773,11 @@ Historical reconstruction-origin validation evaluates the complete native produc
 for each retained field. Callback-aware database facade admission does not treat
 a public raw-handle probe as proof of a reusable native result. Configured,
 marked, unowned and otherwise unproved provider contexts retain ordinary full
-evaluation; no historical authority result is memoized by this path. Canonical
-generation validation also retains full per-consumer native production. Positive
-campaign source-facts reuse and selected-only map thaw are likewise declined;
-these four omitted-work optimizations carry no retained performance credit.
+evaluation. Historical alias scans can reuse a complete batch of detached
+hits from the bounded stock YAML cache in one parser observation. Each stored
+row still gets its own byte, actor, identity and canonical-digest checks.
+Explicit revision lookups read the named generation. If any entry misses or
+the parser is configured, the whole scan uses its ordinary decoding sequence.
+Historical authority and current source checks run independently.
+Earlier proposals for positive campaign source-facts reuse and selected-only
+map thaw carry no retained performance credit.

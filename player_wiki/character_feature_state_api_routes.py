@@ -5,6 +5,8 @@ from typing import Callable
 
 from flask import Blueprint
 
+from .character_session_mutations import read_character_edit_flag
+
 
 @dataclass(frozen=True)
 class CharacterFeatureStateApiDependencies:
@@ -30,7 +32,7 @@ def register_character_feature_state_api_route(
                 record,
                 feature_key,
                 expected_revision=int(payload.get("expected_revision")),
-                enabled=bool(payload.get("enabled")),
+                enabled=read_character_edit_flag(payload, "enabled"),
                 updated_by_user_id=user_id,
             ),
         )

@@ -3,51 +3,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import Blueprint, abort, current_app
+from flask import Blueprint, abort
 
 from .campaign_content_service import CampaignContentError
 from .character_editor import CharacterEditValidationError
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError
-from .character_reconciliation import CharacterPublicationConflict, PendingReviewedSourceProof
+from .character_assets import character_portrait_profile
+from .character_portrait import CharacterPortraitUpload, save_character_portrait
+from .character_reconciliation import CharacterPublicationConflict
 
 
 @dataclass(frozen=True)
 class CharacterPortraitMutationApiDependencies:
+    build_item_catalog: Callable[[str], dict[str, Any]]
     load_character_record: Callable[..., Any]
     json_error: Callable[..., Any]
     load_json_object: Callable[[], dict[str, Any]]
-    validate_character_portrait_payload: Callable[[dict[str, Any]], dict[str, Any]]
+    validate_character_portrait_payload: Callable[[dict[str, Any]], CharacterPortraitUpload]
     serialize_updated_character: Callable[..., Any]
-    prepare_character_portrait_definition_for_write: Callable[..., Any]
     has_session_mode_access: Callable[[str, str], bool]
     get_current_user: Callable[[], Any | None]
     get_repository: Callable[[], Any]
-    build_character_portrait_asset_ref: Callable[[str, str], str]
-    update_character_portrait_profile: Callable[..., Any]
-    build_managed_character_import_metadata: Callable[..., Any]
-    merge_state_with_definition: Callable[..., dict[str, Any]]
-    publish_character_portrait: Callable[..., Any]
-
-
-def _prospective_numeric_authority(record: object, definition: object) -> object | None:
-    from .committed_publication import active
-
-    if not active():
-        return None
-    coordinator = current_app.extensions["character_publication_coordinator"]
-    provider = coordinator.numeric_authority_provider
-    if not callable(provider):
-        raise ValueError("Character numeric authority is unavailable.")
-    return provider(record, definition)
-
-
-def _reviewed_config_revision(definition: object) -> int | None:
-    from .committed_publication import active
-    if not active():
-        return None
-    from .committed_character_publication import config
-    return config(definition.campaign_slug)[0]["revision"]
 
 
 def register_character_portrait_mutation_api_routes(
@@ -78,43 +55,13 @@ def register_character_portrait_mutation_api_routes(
             payload = dependencies.load_json_object()
             expected_revision = int(payload.get("expected_revision"))
             portrait_payload = dependencies.validate_character_portrait_payload(payload)
-            next_asset_ref = dependencies.build_character_portrait_asset_ref(
-                character_slug, portrait_payload["filename"]
-            )
-            definition = dependencies.update_character_portrait_profile(
-                record.definition,
-                asset_ref=next_asset_ref,
-                alt_text=portrait_payload["alt_text"],
-                caption=portrait_payload["caption"],
-            )
-            definition = dependencies.prepare_character_portrait_definition_for_write(
-                campaign_slug, definition
-            )
-            import_metadata = dependencies.build_managed_character_import_metadata(
-                campaign_slug,
-                record.definition.character_slug,
-                record.import_metadata,
-            )
-            config_revision = _reviewed_config_revision(definition)
-            prospective_authority = _prospective_numeric_authority(record, definition)
-            merged_state = dependencies.merge_state_with_definition(
-                definition, record.state_record.state,
-                source_authority=prospective_authority,
-            )
-            dependencies.publish_character_portrait(
+            save_character_portrait(
+                campaign,
                 record,
-                definition,
-                import_metadata,
-                merged_state,
+                upload=portrait_payload,
                 expected_revision=expected_revision,
-                updated_by_user_id=user.id,
-                operation_kind="portrait_upsert",
-                desired_asset_ref=next_asset_ref,
-                desired_asset_bytes=portrait_payload["data_blob"],
-                reviewed_source_proof=(PendingReviewedSourceProof.capture(
-                    record, definition, merged_state, prospective_authority,
-                    config_revision=config_revision,
-                ) if prospective_authority is not None else None),
+                actor_id=user.id,
+                build_item_catalog=dependencies.build_item_catalog,
             )
         except CharacterPublicationConflict:
             return dependencies.json_error(
@@ -162,10 +109,7 @@ def register_character_portrait_mutation_api_routes(
         if campaign is None:
             abort(404)
 
-        existing_asset_ref = str(
-            (record.definition.profile or {}).get("portrait_asset_ref") or ""
-        ).strip()
-        if not existing_asset_ref:
+        if not character_portrait_profile(record.definition)["asset_ref"]:
             return dependencies.json_error(
                 "That character does not currently have a portrait.",
                 400,
@@ -175,35 +119,13 @@ def register_character_portrait_mutation_api_routes(
         try:
             payload = dependencies.load_json_object()
             expected_revision = int(payload.get("expected_revision"))
-            definition = dependencies.update_character_portrait_profile(
-                record.definition
-            )
-            definition = dependencies.prepare_character_portrait_definition_for_write(
-                campaign_slug, definition
-            )
-            import_metadata = dependencies.build_managed_character_import_metadata(
-                campaign_slug,
-                record.definition.character_slug,
-                record.import_metadata,
-            )
-            config_revision = _reviewed_config_revision(definition)
-            prospective_authority = _prospective_numeric_authority(record, definition)
-            merged_state = dependencies.merge_state_with_definition(
-                definition, record.state_record.state,
-                source_authority=prospective_authority,
-            )
-            dependencies.publish_character_portrait(
+            save_character_portrait(
+                campaign,
                 record,
-                definition,
-                import_metadata,
-                merged_state,
+                upload=None,
                 expected_revision=expected_revision,
-                updated_by_user_id=user.id,
-                operation_kind="portrait_remove",
-                reviewed_source_proof=(PendingReviewedSourceProof.capture(
-                    record, definition, merged_state, prospective_authority,
-                    config_revision=config_revision,
-                ) if prospective_authority is not None else None),
+                actor_id=user.id,
+                build_item_catalog=dependencies.build_item_catalog,
             )
         except CharacterPublicationConflict:
             return dependencies.json_error(

@@ -13,6 +13,9 @@ from threading import Lock
 from typing import BinaryIO, Callable, Literal
 
 
+from .file_lock import release_posix_file_lock, try_posix_file_lock
+
+
 LeaseMode = Literal["shared", "exclusive"]
 
 _LOCK_SUFFIX = ".runtime.lock"
@@ -180,15 +183,6 @@ def _windows_api_bindings() -> _WindowsApiBindings:
             bindings = _initialize_windows_api_bindings()
             _WINDOWS_API_BINDINGS = bindings
         return bindings
-
-
-def _reset_windows_api_bindings_for_testing() -> None:
-    """Reset the process cache while no lease calls are active in a test."""
-
-    global _WINDOWS_API_BINDINGS
-
-    with _WINDOWS_API_BINDINGS_LOCK:
-        _WINDOWS_API_BINDINGS = None
 
 
 def canonical_database_path(database_path: Path) -> Path:
@@ -728,11 +722,8 @@ def _try_acquire_file_lock(lock_file: BinaryIO, *, mode: LeaseMode) -> None:
         _try_acquire_windows_file_lock(lock_file, mode=mode)
         return
 
-    import fcntl
-
-    operation = fcntl.LOCK_SH if mode == "shared" else fcntl.LOCK_EX
     try:
-        fcntl.flock(lock_file.fileno(), operation | fcntl.LOCK_NB)
+        try_posix_file_lock(lock_file, shared=mode == "shared")
     except OSError as exc:
         if exc.errno in (errno.EACCES, errno.EAGAIN):
             raise BlockingIOError from None
@@ -744,9 +735,7 @@ def _release_file_lock(lock_file: BinaryIO) -> None:
         _release_windows_file_lock(lock_file)
         return
 
-    import fcntl
-
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    release_posix_file_lock(lock_file)
 
 
 def _try_acquire_windows_file_lock(lock_file: BinaryIO, *, mode: LeaseMode) -> None:

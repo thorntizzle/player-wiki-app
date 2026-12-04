@@ -4,10 +4,12 @@
   </section>
 {% endif %}
 {% set session_character_identity = session_character_response_identity | default({}) %}
+{% set session_character_confirm_rest = request.args.get("confirm_rest", "") | trim | lower %}
 <div
   data-session-character-fragment-root
   data-session-character-character="{{ session_character_identity.character | default('') }}"
   data-session-character-page="{{ session_character_identity.page | default('') }}"
+  data-session-character-confirm-rest="{{ session_character_confirm_rest if session_character_confirm_rest in ('short', 'long') else '' }}"
   data-session-character-revision="{{ session_character_identity.state_revision | default(0) }}"
   data-session-character-active-session="{{ session_character_identity.active_session_id | default(0) }}"
   data-session-character-projection="{{ session_character_identity.projection | default('') }}"
@@ -137,13 +139,7 @@
             {% include "_session_character_dnd_workspace.html" %}
           {% else %}
           {% set show_overview_sections = character_subpage == 'overview' %}
-          {% set show_quick_sections = character_subpage == 'quick' if is_xianxia_sheet else show_overview_sections %}
-          {% set show_spellcasting_sections = character_subpage == 'spells' and not is_xianxia_sheet %}
-          {% set show_resource_sections = character_subpage == 'resources' %}
-          {% set show_feature_sections = character_subpage == 'features' and not is_xianxia_sheet %}
-          {% set show_equipment_sections = character_subpage == 'equipment' %}
-          {% set show_inventory_sections = character_subpage == 'inventory' %}
-          {% set show_ability_skill_sections = character_subpage == 'abilities_skills' and not is_xianxia_sheet %}
+          {% set show_quick_sections = character_subpage == 'quick' %}
           {% set show_note_sections = character_subpage == 'notes' %}
           {% set show_personal_sections = character_subpage == 'personal' %}
 
@@ -165,7 +161,7 @@
             </section>
           {% endif %}
 
-          {% if show_quick_sections and is_xianxia_sheet %}
+          {% if show_quick_sections %}
             <section class="read-section" id="character-quick-overview">
               <h2>At a glance</h2>
               <div class="glance-grid">
@@ -177,6 +173,7 @@
                 {% endfor %}
               </div>
             </section>
+            {% include "_character_xianxia_quick_reference.html" %}
           {% endif %}
 
           {% if show_overview_sections and character.defensive_rules %}
@@ -206,326 +203,7 @@
             </section>
           {% endif %}
 
-          {% if session_character_editing_enabled and not is_xianxia_sheet %}
-            {% with session_character_hide_currency_controls=true %}
-              {% include "_character_session_panels.html" %}
-            {% endwith %}
-          {% endif %}
-
-          {% if is_xianxia_sheet %}
-            {% include "_character_xianxia_read_sections.html" %}
-          {% endif %}
-
-          {% if show_resource_sections and not is_xianxia_sheet %}
-            <section class="read-section">
-              <div class="section-heading">
-                <h2>Resources</h2>
-              </div>
-              {% if character.resources %}
-                <div class="resource-grid">
-                  {% for resource in character.resources %}
-                    <article class="resource-card">
-                      <h3>{{ resource.label }}</h3>
-                      <p class="resource-card__value">{{ resource.value }}</p>
-                      <p class="meta">Resets: {{ resource.reset_label }}</p>
-                      {% if resource.notes %}
-                        <p class="meta">{{ resource.notes }}</p>
-                      {% endif %}
-                    </article>
-                  {% endfor %}
-                </div>
-              {% else %}
-                <article class="detail-card">
-                  <p class="meta">No tracked limited-use resources are recorded on this sheet.</p>
-                </article>
-              {% endif %}
-            </section>
-          {% endif %}
-
-          {% if show_ability_skill_sections %}
-            <section class="read-section">
-              <div class="section-heading">
-                <h2>Abilities and skills</h2>
-              </div>
-              {% if character.abilities or character.skills or character.proficiency_groups %}
-                <div class="ability-grid">
-                  {% for ability in character.abilities %}
-                    <article class="ability-card">
-                      <p class="card-kicker">{{ ability.abbr }}</p>
-                      <h3>{{ ability.score }}</h3>
-                      <p>{{ ability.name }}</p>
-                      <p class="meta">Modifier {{ ability.modifier }} | Save {{ ability.save_bonus }}</p>
-                    </article>
-                  {% endfor %}
-                </div>
-
-                <div class="detail-cluster">
-                  <div>
-                    <h3>Skills</h3>
-                    <div class="skill-grid">
-                      {% for skill in character.skills %}
-                        <div class="skill-pill {% if skill.is_proficient %}skill-pill--proficient{% endif %}">
-                          <span>{{ skill.name }}</span>
-                          <strong>{{ skill.bonus }}</strong>
-                          {% if skill.proficiency_label and skill.proficiency_label != 'None' %}
-                            <span class="meta">{{ skill.proficiency_label }}</span>
-                          {% endif %}
-                        </div>
-                      {% endfor %}
-                    </div>
-                  </div>
-
-                  {% if character.proficiency_groups %}
-                    <div>
-                      <h3>Proficiencies</h3>
-                      <div class="detail-grid">
-                        {% for group in character.proficiency_groups %}
-                          <article class="detail-card">
-                            <h4>{{ group.title }}</h4>
-                            <p>{{ group.values_list | join(", ") }}</p>
-                          </article>
-                        {% endfor %}
-                      </div>
-                    </div>
-                  {% endif %}
-                </div>
-              {% else %}
-                <article class="detail-card">
-                  <p class="meta">No ability or skill details are recorded on this sheet yet.</p>
-                </article>
-              {% endif %}
-            </section>
-          {% endif %}
-
-          {% if show_feature_sections %}
-            <section class="read-section">
-              <div class="section-heading">
-                <h2>Features and traits</h2>
-              </div>
-              {% if character.divine_avatar_forms_state and character.divine_avatar_forms_state.available %}
-                {% set divine_avatar_forms_state = character.divine_avatar_forms_state %}
-                {% set divine_avatar_forms_can_edit = session_character_editing_enabled %}
-                {% set divine_avatar_forms_expected_revision = character.state_revision %}
-                {% set divine_avatar_forms_mode = 'session' %}
-                {% set divine_avatar_forms_page = character_subpage %}
-                {% set divine_avatar_forms_return_view = 'session-character' %}
-                {% set divine_avatar_forms_combat_view = '' %}
-                {% set divine_avatar_forms_combatant_id = none %}
-                {% set divine_avatar_forms_async = false %}
-                {% include "_divine_avatar_forms_state_card.html" %}
-              {% endif %}
-              {% if character.feature_groups %}
-                <div class="feature-groups">
-                  {% for group in character.feature_groups %}
-                    <section class="feature-group">
-                      <h3>{{ group.title }}</h3>
-                      <div class="feature-stack">
-                        {% for feature in group.entries %}
-                          <article class="feature-row">
-                            <div class="feature-row__header">
-                              <h4>
-                                {% if feature.href %}
-                                  <a href="{{ feature.href }}">{{ feature.name }}</a>
-                                {% else %}
-                                  {{ feature.name }}
-                                {% endif %}
-                              </h4>
-                              {% if feature.metadata %}
-                                <p class="meta">{{ feature.metadata | join(" | ") }}</p>
-                              {% endif %}
-                            </div>
-                            {% if feature.description_html %}
-                              <div class="article-body article-body--compact">{{ feature.description_html | safe_rich_html }}</div>
-                            {% endif %}
-                            {% include "_character_feature_components.html" %}
-                          </article>
-                        {% endfor %}
-                      </div>
-                    </section>
-                  {% endfor %}
-                </div>
-              {% else %}
-                <article class="detail-card">
-                  <p class="meta">No feature details are recorded on this sheet yet.</p>
-                </article>
-              {% endif %}
-            </section>
-          {% endif %}
-
-          {% if show_spellcasting_sections and character.spellcasting %}
-            {% set show_spell_list = true %}
-            {% set spell_section_title = "Spells" %}
-            {% include "_character_spellcasting_section.html" %}
-          {% endif %}
-
-          {% if show_equipment_sections and not is_xianxia_sheet %}
-            <section class="read-section">
-              <div class="section-heading">
-                <h2>Equipment</h2>
-              </div>
-              <div class="detail-grid">
-                <article class="detail-card">
-                  <h3>Attuned items</h3>
-                  <p><strong>{{ equipment_state_manager.attuned_count }} / {{ equipment_state_manager.max_attuned_items }}</strong></p>
-                  <p class="meta">Attunement is separate from equipped state and usually has room for up to {{ equipment_state_manager.max_attuned_items }} items.</p>
-                  {% if equipment_state_manager.over_attunement_limit %}
-                    <p class="meta">This sheet is currently over the normal attunement limit.</p>
-                  {% endif %}
-                </article>
-                <article class="detail-card">
-                  <h3>Equipped items</h3>
-                  <p><strong>{{ equipment_state_manager.equipped_count }}</strong></p>
-                  <p class="meta">Armor and magic items use equipped state; weapons also track an applicable wielding mode.</p>
-                </article>
-              </div>
-              {% if character.arcane_armor_state and character.arcane_armor_state.available %}
-                {% set arcane_armor_state = character.arcane_armor_state %}
-                {% set arcane_armor_state_can_edit = session_character_editing_enabled %}
-                {% set arcane_armor_state_action = url_for('character_feature_state_update', campaign_slug=campaign.slug, character_slug=character.slug, feature_key=character.arcane_armor_state.feature_key) %}
-                {% set arcane_armor_state_expected_revision = character.state_revision %}
-                {% set arcane_armor_state_mode = 'session' %}
-                {% set arcane_armor_state_page = character_subpage %}
-                {% set arcane_armor_state_return_view = 'session-character' %}
-                {% set arcane_armor_state_combat_view = '' %}
-                {% set arcane_armor_state_combatant_id = none %}
-                {% set arcane_armor_state_async = false %}
-                {% include "_arcane_armor_state_card.html" %}
-              {% endif %}
-
-              {% if equipment_state_manager.rows %}
-                <div class="character-edit-stack" id="character-equipment-state">
-                  {% for item in equipment_state_manager.rows %}
-                    <article class="detail-card character-edit-row">
-                      <div class="section-heading">
-                        <h3>
-                          {% if item.href %}
-                            <a href="{{ item.href }}">{{ item.name }}</a>
-                          {% else %}
-                            {{ item.name }}
-                          {% endif %}
-                        </h3>
-                        <span class="meta">{{ item.source_label }}</span>
-                      </div>
-                      <p class="meta">
-                        x{{ item.quantity }}
-                        {% if item.weight %} | {{ item.weight }}{% endif %}
-                        {% if item.requires_attunement %} | Requires attunement{% endif %}
-                      </p>
-                      <p class="meta">
-                        {{ item.equipped_label }}
-                        {% if item.requires_attunement %}
-                          {% if item.is_attuned %} | Attuned{% else %} | Not attuned{% endif %}
-                        {% endif %}
-                      </p>
-                      {% if item.tags %}
-                        <p class="meta">{{ item.tags | join(", ") }}</p>
-                      {% endif %}
-                      {% if item.notes %}
-                        <p>{{ item.notes }}</p>
-                      {% endif %}
-                    </article>
-                  {% endfor %}
-                </div>
-              {% else %}
-                <article class="detail-card">
-                  <p class="meta">No equipment is listed on this sheet yet.</p>
-                </article>
-              {% endif %}
-            </section>
-          {% endif %}
-
-          {% if show_inventory_sections and not is_xianxia_sheet %}
-            <section class="read-section">
-              <div class="section-heading">
-                <h2>Inventory and currency</h2>
-              </div>
-              {% if character.inventory %}
-                <div class="inventory-list">
-                  {% for item in character.inventory %}
-                    <article class="inventory-row">
-                      <div class="inventory-row__header">
-                        <h3>
-                          {% if item.href %}
-                            <a href="{{ item.href }}">{{ item.name }}</a>
-                          {% else %}
-                            {{ item.name }}
-                          {% endif %}
-                        </h3>
-                      </div>
-                      {% if item.tags %}
-                        <p class="meta">{{ item.tags | join(", ") }}</p>
-                      {% endif %}
-                      {% if item.notes %}
-                        <p>{{ item.notes }}</p>
-                      {% endif %}
-                    </article>
-                  {% endfor %}
-                </div>
-              {% endif %}
-
-              <div class="detail-grid">
-                <article class="detail-card">
-                  <h3>Currency</h3>
-                  {% if session_character_editing_enabled %}
-                    <div class="currency-grid">
-                      {% for coin in ("cp", "sp", "ep", "gp", "pp") %}
-                        <form
-                          class="currency-form currency-box"
-                          data-character-sheet-edit-form="currency"
-                          method="post"
-                          action="{{ url_for('character_session_currency', campaign_slug=campaign.slug, character_slug=character.slug) }}"
-                        >
-                          {{ csrf_input() }}
-                          <input type="hidden" name="expected_revision" value="{{ character.state_revision }}">
-                          <input type="hidden" name="mode" value="session">
-                          <input type="hidden" name="page" value="{{ character_subpage }}">
-                          {% if session_return_view %}
-                            <input type="hidden" name="return_view" value="{{ session_return_view }}">
-                          {% endif %}
-                          <div class="currency-box__header">
-                            <span>{{ coin.upper() }}</span>
-                          </div>
-                          <input
-                            class="currency-box__amount"
-                            type="number"
-                            name="{{ coin }}"
-                            value="{{ character.currency_values[coin] }}"
-                            min="0"
-                            data-session-currency-autosubmit="1"
-                          >
-                          <div class="session-stepper session-stepper--compact">
-                            <button type="submit" name="delta" value="{{ coin }}:-1">-1</button>
-                            <button type="submit" name="delta" value="{{ coin }}:1">+1</button>
-                          </div>
-                          <button type="submit" class="visually-hidden">Update {{ coin.upper() }}</button>
-                        </form>
-                      {% endfor %}
-                    </div>
-                  {% else %}
-                    <ul class="plain-list slot-list">
-                      {% for coin in character.currency %}
-                        <li>
-                          <span>{{ coin.label }}</span>
-                          <strong>{{ coin.amount }}</strong>
-                        </li>
-                      {% endfor %}
-                    </ul>
-                  {% endif %}
-                </article>
-                {% if character.other_currency %}
-                  <article class="detail-card">
-                    <h3>Other currency</h3>
-                    <p>{{ character.other_currency | join(", ") }}</p>
-                  </article>
-                {% endif %}
-              </div>
-              {% if not character.inventory %}
-                <article class="detail-card">
-                  <p class="meta">No inventory is listed on this sheet yet.</p>
-                </article>
-              {% endif %}
-            </section>
-          {% endif %}
+          {% include "_character_xianxia_read_sections.html" %}
 
           {% if show_note_sections %}
             <section class="read-section">
@@ -554,7 +232,7 @@
             </section>
           {% endif %}
 
-          {% if is_xianxia_sheet and character_subpage == 'portrait' %}
+          {% if character_subpage == 'portrait' %}
             <section class="read-section" id="session-character-portrait">
               <h2>Portrait</h2>
               {% if character.portrait %}

@@ -1,6 +1,6 @@
 # Combat
 
-Last updated: 2026-10-02
+Last updated: 2026-11-29
 
 ## Owns
 
@@ -8,12 +8,37 @@ Last updated: 2026-10-02
 
 ## Current User-Facing Behavior
 
-- Combat tracker is currently implemented for DND-5E campaigns.
+- Combat tracker is currently implemented for DND-5E campaigns. Before an
+  encounter write creates a tracker, native Combat, Play and the Combat API
+  observe round 1 with revision 0 and no current turn. Character notifications
+  leave an absent tracker uninitialized.
 - Player-facing `Combat` defaults to the viewer's tracked player character when one exists and keeps turn order and the jump selector above the workspace.
 - The player-facing Combat Character workspace is a single character card: the normal Combat Character header, HP/rest controls, combat movement/action-economy controls, combat-only action/feature sections, and the shared character sections live in one card flow. Players do not get a separate selected-PC selector in that card.
+- The Play Combat reference labels an admitted PC's saved tracker HP when the current Character values need repair. Other combatants remain available, and the reference leaves the tracker and Character state untouched.
+- In the integration checkout, players and DMs share the compact Combat
+  board in Play. It shows the current turn, initiative, permitted HP, and
+  conditions. DMs can advance
+  or set the current turn, edit initiative, HP and remaining movement, and
+  add or remove conditions. The board links PCs to Play Character and
+  available NPC sources to the DM's separate Play NPCs pane. If a linked
+  statblock or Systems monster becomes unavailable to the viewer, its row
+  offers Browse NPCs. The manager's board updates on its next poll, and the
+  saved encounter state and tracker revision stay intact.
+- Compact Combat keeps keyboard focus on the corresponding control after a
+  board update, including when a successful submission temporarily disables
+  the focused button. If the control disappears, focus moves to the same row's
+  Controls summary when available, or to the Initiative heading. If the user
+  moves focus while saving, the board respects that change.
+- Play NPCs can open without an encounter. It lists campaign statblocks and
+  searches available Systems monsters. It reads the selected source for
+  the statblock body and keeps its campaign or Systems visibility policy.
+  Encounter instances keep their own HP, conditions and movement.
 - Compatibility `Combat Character` remains available for tracked PCs.
+- Combat Character HTML and the versioned Combat API share action activation,
+  availability and historical suppression rules. Each presenter formats its
+  existing sections and hidden attack links for its callers.
 - The compatibility Combat Character live-state poll validates an explicit `combatant=` or
-  `character=` selected-PC relationship before player-character snapshot synchronization, live
+  `character=` selected-PC relationship before reading the Combat roster, live
   metadata, payload rendering, or unchanged-response short-circuit evaluation. Unassigned explicit
   targets receive `403` for matching, stale, malformed, and absent polling headers; authorized
   polling and the no-selector compatibility empty state retain their existing behavior.
@@ -32,7 +57,7 @@ Last updated: 2026-10-02
   fault behavior, and legacy `live_url`. Its canonical `page_url` and generated
   board links point to `/combat/dm` without `view=status`.
 - The Status live-state poll is manager-only: campaign DM/admin authorization is checked before
-  live metadata, player-character snapshot synchronization, payload rendering, or unchanged-response
+  live metadata, Combat roster observation, payload rendering, or unchanged-response
   short-circuit evaluation.
 - DM-only `DM page` / controls owns setup, seeding, and cleanup.
 - `/combat/dm` defaults to the full-width `DM status` selected-combatant workspace, while `?view=controls` is a controls-only setup/seeding/cleanup view.
@@ -56,6 +81,7 @@ Last updated: 2026-10-02
   missing or malformed, local focused guidance tells the DM to refresh Combat
   and inspect the counter before submitting again.
 - The DM Status Conditions editor stays inside the selected-snapshot control card at desktop, tablet, and mobile widths. The `Add condition` disclosure stacks its fields inside the card, condition rows keep readable names/durations, and row actions such as `Remove` stay on one line.
+- During a DM Status refresh, each active Condition editor keeps its open or closed state by Condition ID. The Add condition panel keeps its state for the selected combatant, and new editors start closed. Native detail fallbacks in the Combat Character workspace use the Character, section, and item identity for items, and the Character, spellcasting row, and linked spell reference for spells. The inventory's ammunition rules use their own disclosure key for the same physical item.
 - In DM Status and Encounter Controls, the shared encounter summary/status band owns Round, current turn, combatant count, and `Advance turn`; setup, cleanup, and DM tactical controls do not duplicate a separate tracker/status card.
 - When DM Status focuses a player character, it mounts the same unified Combat Character workspace beneath the selected-combatant snapshot. DM/admin users still select characters through the status combatant focus/carousel instead of a separate player-style selector.
 - Selected-PC combat workspaces expose combat-specific character sections from the presented character data, including Actions, Bonus Actions, Reactions, Attacks, and Features when present, followed by shared durable sheet sections and mutable-state edits.
@@ -110,6 +136,46 @@ Last updated: 2026-10-02
   An unchanged response is `changed: false` and does not replace the mounted
   workspace; a changed response applies the appropriate partials and restores
   the active state. A draft, focus, or selected file protects only its affected control fragment; other Combat fragments continue to advance on the same schedule. The latest deferred fragment catches up when protection ends while preserving selection, scroll, and permission-loss behavior.
+- Play Combat polls one second after a completed read while a current
+  combatant is set, and every three seconds between encounters. A read still
+  running after five seconds shows a status message over the last board.
+  The browser cancels after 15 seconds and resumes the regular cadence.
+  A successful read clears the status, and an access denial clears the
+  board. A pending edit can retain its draft while the live board waits to
+  update.
+- A Play DM mutation returns the compact board after the ordinary domain
+  write. Advance and Set current turn compare the displayed tracker revision
+  inside the writer transaction and refuse stale submissions. Set current
+  checks the revision before refreshing resources or entering the turn.
+  The form stays read-only
+  while its save is pending. If another draft delays showing the new
+  board, the saved form remains unavailable until the board updates.
+  After an unconfirmed result, the form stays unavailable until a fresh
+  board appears. The board shows the submitted values for comparison.
+  Adding a condition also checks the displayed tracker revision inside
+  the writer transaction.
+- Each Play read pins a current SQLite snapshot and checks the actor and
+  campaign access. A conditional poll can reuse the exact viewer's board
+  receipt if the request matches its revision and token and the same SQLite
+  version is proved. This skips roster, conditions, Character loads and
+  projection while rechecking any external portrait path. A normal poll or
+  the query-only board read after Advance can establish that receipt.
+  Receipts retain the revision, token, manager flag and portrait references.
+  A new database version or an unavailable proof uses the full observation.
+  The projected Character values can be reused across encounter writes
+  when current Character, campaign
+  and Systems source epochs, the Character baseline epoch, and the
+  activation marker all match. This path verifies the installed
+  invalidation schema. Otherwise reuse requires the same database version.
+  The committed Advance response and its player polls share this cache.
+  For Play Advance, the reserved writer can reuse a completed projection
+  after proving the same current inputs. A cache miss recomputes the
+  Character values under the reservation.
+- During a deferred refresh, a buttonless Combat autosubmit form can still
+  submit its mounted draft when the incoming fragment exposes the same
+  editable controls. It uses the revision fields from that form. If those
+  controls disappear or become unavailable, Combat retains the draft and
+  blocks its submission.
 - A stale combatant or character mutation is an explicit conflict: the server
   returns `X-Live-Mutation-Outcome` (`combatant-revision-conflict` or
   `character-revision-conflict`), and a `409` `state_conflict` payload is also
@@ -120,9 +186,25 @@ Last updated: 2026-10-02
   write.
 - `app.py` attaches local live diagnostics (`X-Live-State-Changed`, live
   revision, payload/query timings, and `Server-Timing`).
-  `scripts/measure_live_latency.py` records cold/steady/forced-apply samples,
-  uses unchanged steady samples for live pressure projections, and evaluates
-  payload, steady-render, and active/idle pressure reductions.
+  `scripts/measure_live_latency.py` samples the canonical player Play Combat
+  endpoint with full and conditional responses. The report records server
+  timing, database work and payload size. Standalone Combat and Session keep
+  their existing cold, steady and forced-apply browser samples and active and
+  idle pressure projections.
+- For turn application, run the separate local three-browser scenario with
+  the configured interpreter from the repository root.
+
+  ```powershell
+  & $env:PLAYER_WIKI_PYTHON_PATH -B -m scripts.measure_play_combat --output-dir .local/live-metrics
+  ```
+
+  The tool starts a temporary loopback runtime with seven synthetic PCs and
+  three NPCs by default and keeps the background preparation worker stopped.
+  A campaign DM advances turns while two players observe
+  the compact board through stock polling. The report separates each viewer's
+  click-to-DOM, response-to-DOM and next-frame timing from HTTP payload and
+  database work. Each run records its own JSON and Markdown. Use
+  `--tracked-characters 2` for a smaller comparison against the same app.
 
 ## Combat State Contract
 
@@ -144,7 +226,15 @@ Last updated: 2026-10-02
 - Player resource/spell-slot edits and owner/DM selected-PC equipment-state edits use shared durable character-state paths and can bump combat tracker revision for live refresh.
 - Combat turn entry is transport-neutral: browser Advance, API Advance, browser/API Set Current, and compatibility views all use the same service transition. A real entry dispatches the updated tracker revision as a durable monotonic mechanic event; re-selecting the already-current combatant is a no-op. The tracker/resource update, active Divine Avatar Form event, Character state write, and Session invalidation share one SQLite transaction, so a mechanic conflict rolls the turn back instead of reporting partial success. Avatar of Mourning counts each accepted entry once, ends on its tenth counted turn, and exposes its pending table resolution before live selected-character projections refresh.
 - Combat row-owned tactical writes use combatant-row revision where relevant.
-- In activated mode, PC snapshot refresh updates verified combatants with row-revision checks even when another PC source is unresolved. The unresolved PC keeps its historical snapshot, one tracker revision records any successful refreshes, and a failed write rolls the transaction back.
+- NPC movement edits accept whole numbers from zero through the current stored total. The browser shows that range. The shared service refuses an out-of-range edit before changing resources or advancing the tracker revision. An action-only edit retains the saved movement, including historical over-limit values that the manager can correct through the movement control. Committed DND PC movement uses the current verified Character speed.
+- Native and API Combat reads observe an empty tracker as round 1 at revision 0. Populated reads project current Character values with their source proof and keep the saved encounter revision. A missing or unresolved source leaves the last saved encounter snapshot visible as historical. An assigned player can still open a readable Character's Combat panel when its numeric source proof is unavailable.
+- Native conditional polls pair the durable tracker revision with a token for the observed Character values. A changed response uses that same roster observation. Prepared polling falls back to the native read when saved order or movement differs from current verified Character facts. Turn commands resolve current Character tie-breakers inside the write and refresh the selected combatant's verified encounter snapshot with the normal row revision check.
+- Prepared linked-Character Combat facts use native campaign Rules. An active
+  Rules Settings override makes those prepared facts unavailable to DM status.
+  Deactivation keeps the Rules selection history and restores eligibility for
+  current native facts. The worker refreshes Characters it prepared while the
+  override was active. Their other prepared Character sections stay readable
+  while the Combat facts are refreshed.
 - Source-backed NPC resource counters are combatant-owned durable rows. DM Content statblocks and Systems monsters can seed supported limited-use counters at combatant creation, and current values persist on the combatant without mutating the underlying source entry. Common daily counters retain their existing behavior. A strict terminal `Recharge 6` or `Recharge 2–6` through `Recharge 5–6` suffix in a Markdown ATX ability heading, or the equivalent terminal literal/tag form in a typed Systems ability-name position, seeds a full one-use counter (`current_value = max_value = 1`) with internal `reset_kind = recharge_d6` and a `recharge_threshold` from 2 through 6.
 - Ambiguous, body-only, nonterminal, out-of-range, qualified, conflicting, or otherwise unsupported recharge prose remains a read-only source note, as do at-will and other unmodeled mechanics. A daily/recharge key collision keeps the existing daily counter and the recharge note.
 - Recharge parsing runs while source-backed combatant or preset seeds are materialized, not on live reads. Source identity, preset source-version drift fingerprints, preset apply materialization, and cutover/package export preserve the structured metadata. Public combat counter objects retain their existing keys and display `reset_label`; they do not expose `reset_kind` or `recharge_threshold`, and the accepted live query counts are unchanged.
@@ -278,15 +368,14 @@ Last updated: 2026-10-02
   presets, and source records remain unchanged. The one revision transition
   exposes the completed additive roster to subsequent live reads as one tracker
   state change rather than an increment per inserted row.
-- After commit, authoritative readback verifies the tracker revision and each
-  created combatant, counter, and note before returning a bounded post/redirect/
-  get receipt. If commit acknowledgment or readback is uncertain, the page says
-  not to submit again, directs the manager to refresh and inspect the tracker
-  before beginning a fresh review, and exposes no repeat apply control. The
-  server-rendered workflow remains usable without JavaScript; this candidate
-  adds no apply API, asynchronous apply enhancement, or durable outcome ledger.
-  This is an accepted local candidate boundary, not a deployment or observed-live
-  claim.
+- The apply transaction verifies the exact tracker revision and each added
+  combatant, counter, and note before recording the audit event. The event binds
+  the confirmed review digest, new combatant IDs, counts, and tracker revision.
+  After commit, the server reads that exact audit event to confirm the receipt.
+  Later tracker changes can proceed independently of that receipt. If commit
+  acknowledgment or audit readback is uncertain, the page directs the manager to
+  refresh and inspect the tracker before beginning a fresh review. The
+  server-rendered workflow remains usable without JavaScript.
 
 ## Current Tests Or Verification
 
@@ -386,7 +475,6 @@ Last updated: 2026-10-02
 - `player_wiki/app.py`
 - `player_wiki/live_presenter.py`
 - `player_wiki/templates/combat.html`
-- `player_wiki/templates/combat_status.html`
 - `player_wiki/templates/combat_dm.html`
 - `player_wiki/templates/_combat_preset_browser.html`
 - `player_wiki/templates/_combat_player_workspace_sections.html`

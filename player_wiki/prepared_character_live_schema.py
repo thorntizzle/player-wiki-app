@@ -166,6 +166,7 @@ PREPARED_CHARACTER_LIVE_SCHEMA_SQL = '\n\n'.join(
 
 _OWNED_DDL = """SELECT type,name,tbl_name,sql FROM main.sqlite_schema
     WHERE name GLOB 'prepared_*' OR tbl_name GLOB 'prepared_*'
+       OR name GLOB 'character_operation_hold_*' OR tbl_name='character_operation_holds'
     ORDER BY type,name"""
 
 

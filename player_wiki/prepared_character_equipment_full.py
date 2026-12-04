@@ -11,6 +11,7 @@ import sys as _sys
 from types import CodeType, FunctionType, ModuleType
 
 from . import _native_read_policy as _policy
+from ._prepared_character_stock_recipes import ITEM_METADATA_RECIPES, SYSTEM_POLICY_RECIPES
 from . import prepared_character_inventory_full as _full_inventory
 from . import prepared_character_inventory as _inventory
 from . import prepared_character_equipment as _section
@@ -120,16 +121,13 @@ _RECIPE_NAMES = (
     (_section, ("_require", "_text_list", "_field_provenance", "qualify_sources",
                 "armor_display", "_check_armor", "check_manager", "check_section", "same_body")),
     (_live, ("_variant_patches", "_avatar_context")),
-    (_projection, ("resolve_projected_item_metadata", "normalize_page_ref_slug")),
     (_capabilities, ("validate_capability_spell_support",)),
-    (_campaign_items, ("campaign_item_mechanics_is_approved", "is_campaign_item_mechanics_metadata",
-                       "campaign_item_character_metadata")),
-    (_systems, ("_normalize_system_key", "normalize_system_code", "system_policy_for_code",
-                "is_xianxia_system")),
     (_models, ("_normalize_proficiency_text", "_dedupe_proficiency_values")),
 )
-_RECIPES = tuple((owner, name, _CAPTURE(vars(owner).get(name)))
-                 for owner, names in _RECIPE_NAMES for name in names)
+_RECIPES = ITEM_METADATA_RECIPES + SYSTEM_POLICY_RECIPES + tuple(
+    (owner, name, _CAPTURE(vars(owner).get(name)))
+    for owner, names in _RECIPE_NAMES for name in names
+)
 
 # Retain actual module objects and their namespaces, including the old family's
 # local-import destinations. Module replacement never supplies its own anchors.

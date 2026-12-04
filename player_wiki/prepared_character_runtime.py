@@ -229,15 +229,15 @@ def campaign_facts(campaign):
     if campaign in cache:
         cached = cache[campaign]
         if (type(cached) is not tuple or len(cached) != 2
-                or campaign_token(db, campaign) != cached[0]):
+                or campaign_token(db, campaign, include_directory=write) != cached[0]):
             unavailable("Prepared campaign inputs changed during the request.")
         return True, cached[1]
     owned = not db.in_transaction
     if owned:
         db.execute("BEGIN")
     try:
-        summary = read_summary(db, campaign)
-        token = campaign_token(db, campaign)
+        summary = read_summary(db, campaign, include_directory=write)
+        token = campaign_token(db, campaign, include_directory=write)
         if summary is None or token is None:
             if write:
                 # No positive fact was consumed. Preserve the original full
@@ -274,7 +274,7 @@ def campaign_facts(campaign):
         consumed = getattr(g, "prepared_campaign_reads", None)
         if consumed is None:
             consumed = g.prepared_campaign_reads = []
-        consumed.append((campaign, token))
+        consumed.append((campaign, token, write))
         cache[campaign] = (token, value)
         return True, value
     finally:
@@ -303,8 +303,8 @@ def close_prepared_write_context(campaign, character):
             or not participating_write_request(campaign, character)
             or not source_writer_reserved(db)
             or campaign_token(db, campaign) != context[3]
-            or any(scope != campaign or campaign_token(db, scope) != token
-                   for scope, token in getattr(g, "prepared_campaign_reads", ()))
+            or any(scope != campaign or campaign_token(db, scope, include_directory=directory) != token
+                   for scope, token, directory in getattr(g, "prepared_campaign_reads", ()))
             or _access_observation(db, campaign) != context[2]):
         raise CharacterStateConflictError("Campaign inputs or access changed before saving.")
     g.prepared_campaign_write_closed = True
@@ -468,7 +468,9 @@ def install(app):
             valid = all(current_token(db,campaign,character)==token
                 and current_live_observation(db,campaign,character)==observation
                 for campaign,character,token,observation in reads)
-            valid = valid and all(campaign_token(db,campaign)==token for campaign,token in campaigns)
+            valid = valid and all(
+                campaign_token(db, campaign, include_directory=directory) == token
+                for campaign, token, directory in campaigns)
             prior = (getattr(g,"prepared_roster_access_observation",None)
                      if participating_native_roster_request((request.view_args or {}).get("campaign_slug"))
                      else getattr(g,"prepared_access_observation",None))

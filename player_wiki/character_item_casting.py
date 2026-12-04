@@ -94,7 +94,7 @@ def validate_legacy_spell_support(capability, blocks):
     if not blocks:
         return
     from .item_spell_support import parse_item_spell_support
-    parsed = parse_item_spell_support(blocks, strict=True)
+    parsed = parse_item_spell_support(blocks)
     free = [m for m in capability.get("modes", []) if m["counter_cost"]]
     if parsed.diagnostics or len(parsed.records) != len(free):
         raise ValueError("Legacy item spell grants must match the declared free casting mode.")
@@ -119,7 +119,7 @@ def validate_mode_sources(capability, blocks, campaign_slug, systems_service):
     if blocks:
         from .item_spell_support import parse_item_spell_support
         from .character_builder_spells import _resolve_item_spell_selector
-        parsed = parse_item_spell_support(blocks, strict=True)
+        parsed = parse_item_spell_support(blocks)
         free = [mode for mode in capability.get("modes", []) if mode["counter_cost"]]
         catalog = {"entries": systems_service.list_enabled_entries_for_campaign(campaign_slug, entry_type="spell")}
         if parsed.diagnostics or len(parsed.records) != len(free):
@@ -137,6 +137,63 @@ def context(authority):
         return {}
 
 
+def _spell_reference(source):
+    if source is None or source.entry_type != "spell" or type(source.metadata.get("level")) is not int:
+        return None
+    ref = {key: getattr(source, key) for key in ("entry_key", "entry_type", "library_slug", "source_id", "slug", "title")}
+    ref.update(level=source.metadata["level"], body_digest=slot_value_digest(source.body),
+               metadata_digest=slot_value_digest(source.metadata))
+    return ref
+
+
+def _current_spell_reference(campaign_slug, key, systems_service):
+    getter = getattr(systems_service, "get_enabled_entry_by_raw_key_for_campaign", None)
+    if callable(getter):
+        source = getter(campaign_slug, key, entry_type="spell")
+    else:
+        # Detached activation inputs already expose their enabled catalog by exact key.
+        getter = getattr(systems_service, "get_entry_for_campaign", None)
+        enabled = getattr(systems_service, "is_entry_enabled_for_campaign", None)
+        source = getter(campaign_slug, key) if callable(getter) and callable(enabled) else None
+        if source is not None and not enabled(campaign_slug, source):
+            return None
+    return _spell_reference(source) if source is not None and source.entry_key == key else None
+
+
+def external_spell_references(campaign_slug, systems_service):
+    """The full selector for managers, kept out of numeric authority."""
+    if systems_service is None:
+        return []
+    spells = {}
+    for source in systems_service.list_enabled_entries_for_campaign(campaign_slug, entry_type="spell"):
+        ref = _spell_reference(source)
+        if ref is None:
+            continue
+        if ref["entry_key"] in spells:
+            raise ValueError("Item spell source identity is ambiguous.")
+        spells[ref["entry_key"]] = ref
+    return [spells[key] for key in sorted(spells)]
+
+
+def bind_external_observation(authority, definition, params, systems_service):
+    """Bind one exact submitted source to the reserved manager action."""
+    key = params.get("spell_entry_key")
+    entry = item_entry(authority, definition, params.get("item_id"))
+    if (not entry["capability"].get("storage") or params.get("kind") != "observe_external"
+            or params.get("manager_confirmed") is not True or type(key) is not str
+            or not bounded_action_argument(key)):
+        raise ValueError("Choose one exact current spell for the confirmed storage observation.")
+    ref = _current_spell_reference(definition.campaign_slug, key, systems_service)
+    if ref is None:
+        raise ValueError("Choose one exact current spell for the confirmed storage observation.")
+    facts = context(authority)
+    current = facts["spells"].get(key)
+    if current is not None and current != ref:
+        raise ValueError("The spell source changed. Refresh before recording the observation.")
+    facts["spells"][key] = ref
+    return replace(authority, item_spell_context_json=json.dumps(facts, sort_keys=True, separators=(",", ":")))
+
+
 def bind_context(authority, projected, definition, state, systems_service):
     """Bind minimal current source/caster facts, with no display construction."""
     if definition is None or state is None:
@@ -145,21 +202,22 @@ def bind_context(authority, projected, definition, state, systems_service):
                if row["capability"].get("schema_version") == 2]
     if not entries:
         return authority
-    from .character_source_authority import _current_systems_entry
+    from .character_item_storage import load_checkpoints, witnessed_ledger
     from .character_spell_metrics import _metric
     keys = {mode["spell_entry_key"] for row in entries for mode in row["capability"].get("modes", [])}
-    storage = any(row["capability"].get("storage") for row in entries)
-    catalog = (systems_service.list_enabled_entries_for_campaign(definition.campaign_slug, entry_type="spell")
-               if storage else [_current_systems_entry(definition.campaign_slug, "systems", key, systems_service) for key in sorted(keys)])
-    spells = {}
-    for source in catalog:
-        if source is None or source.entry_type != "spell" or type(source.metadata.get("level")) is not int:
-            continue
-        ref = {key: getattr(source, key) for key in ("entry_key", "entry_type", "library_slug", "source_id", "slug", "title")}
-        ref.update(level=source.metadata["level"], body_digest=slot_value_digest(source.body), metadata_digest=slot_value_digest(source.metadata))
-        if ref["entry_key"] in spells:
-            raise ValueError("Item spell source identity is ambiguous.")
-        spells[ref["entry_key"]] = ref
+    storage = [row for row in entries if row["capability"].get("storage")]
+    checkpoints = load_checkpoints(definition, {row["physical_id"] for row in storage}) if storage else {}
+    for entry in storage:
+        ledger, _ = witnessed_ledger(state, authority, entry, checkpoints)
+        if ledger is not None:
+            keys.update(spell["spell_ref"]["entry_key"] for spell in ledger["spells"])
+    resolved = {}
+
+    def resolve(key):
+        if key not in resolved:
+            resolved[key] = _current_spell_reference(definition.campaign_slug, key, systems_service)
+        return resolved[key]
+
     choices = []
     if storage:
         annotated = authority.annotate_spellcasting(projected.spellcasting, definition=definition)
@@ -178,7 +236,8 @@ def bind_context(authority, projected, definition, state, systems_service):
             row = rows[0]
             if row.get("spell_mode") not in {"wizard", "prepared", "known"}:
                 continue
-            ref = spells.get((spell.get("systems_ref") or {}).get("entry_key"))
+            key = (spell.get("systems_ref") or {}).get("entry_key")
+            ref = resolve(key) if type(key) is str else None
             if ref is None:
                 continue
             from .character_mechanics_projection import project_spell_action_state
@@ -190,7 +249,7 @@ def bind_context(authority, projected, definition, state, systems_service):
             score = authority.field_status(f"stats.ability_scores.{ability}.score")
             dc = _metric(authority, definition, row, "class", owner, "spell_save_dc")
             attack = _metric(authority, definition, row, "class", owner, "spell_attack_bonus")
-            if ref is None or not 1 <= ref["level"] <= 9 or ability is None or not score.is_effective or type(score.effective) is not int or dc is None or attack is None:
+            if not 1 <= ref["level"] <= 9 or ability is None or not score.is_effective or type(score.effective) is not int or dc is None or attack is None:
                 continue
             choice = {"id": str(spell.get("id") or "") + ":" + owner, "spell_ref": ref,
                 "label": f"{ref['title']} ({row.get('class_name') or 'Spellcasting'})",
@@ -201,8 +260,8 @@ def bind_context(authority, projected, definition, state, systems_service):
                 choices.append(choice)
         ids = [choice["id"] for choice in choices]
         choices = [choice for choice in choices if ids.count(choice["id"]) == 1]
-    from .character_item_storage import load_checkpoints
-    checkpoints = load_checkpoints(definition) if storage else {}
+    keys.update(choice["spell_ref"]["entry_key"] for choice in choices)
+    spells = {key: ref for key in sorted(keys) if (ref := resolve(key)) is not None}
     facts = {"spells": spells, "choices": choices, "storage_checkpoints": checkpoints}
     return replace(authority, item_spell_context_json=json.dumps(facts, sort_keys=True, separators=(",", ":")))
 
@@ -304,15 +363,18 @@ def validate_transition(prior, result, definition, authority, intent):
 OPERATIONS = frozenset({"item_cast", "storage_initialize", "storage_store", "storage_external", "storage_release"})
 
 
+def bounded_action_argument(value):
+    return (type(value) is int or type(value) is str and len(value) <= 512
+            and all(ord(char) >= 32 for char in value))
+
+
 def request_values(payload, *, html=False):
     """One HTML/JSON input adapter; permission decisions remain server-owned."""
     allowed = {"mode_id", "confirm_trigger", "confirm_observation", "slot_level", "slot_lane_id", "slot_selection",
                "choice_id", "stored_id", "spell_entry_key", "caster", "ability", "ability_modifier", "save_dc", "attack_bonus"}
     values = {key: payload.get(key) for key in allowed if key in payload}
     for key, value in values.items():
-        if key not in {"confirm_trigger", "confirm_observation"} and (
-                type(value) not in {str, int} or type(value) is str and (
-                    len(value) > 512 or any(ord(char) < 32 for char in value))):
+        if key not in {"confirm_trigger", "confirm_observation"} and not bounded_action_argument(value):
             raise ValueError("Item spell inputs need bounded text or whole numbers.")
     for key in ("confirm_trigger", "confirm_observation"):
         values[key] = values.get(key) == "yes" if html else values.get(key) is True

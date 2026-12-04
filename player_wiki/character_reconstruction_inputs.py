@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 
+from .character_audit_history import manual_audit_candidates
+
 
 class ReconstructionInputDrift(ValueError):
     """A retained input changed while a reconstruction was being prepared."""
@@ -76,6 +78,4 @@ def audit_input_witness(connection, campaign, character):
     their loader deliberately remains fresh rather than sharing this witness.
     """
     return (id(connection), connection.in_transaction, connection.total_changes,
-        tuple(tuple(row) for row in connection.execute(
-            "SELECT actor_user_id,metadata_json FROM auth_audit_log WHERE event_type='character_update_applied' AND campaign_slug=? AND character_slug=? ORDER BY id",
-            (campaign, character)).fetchall()))
+        tuple(tuple(row) for row in manual_audit_candidates(connection, campaign, character)))

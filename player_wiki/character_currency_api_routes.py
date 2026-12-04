@@ -5,6 +5,9 @@ from typing import Callable
 
 from flask import Blueprint
 
+from .character_currency import currency_values
+from .character_session_mutations import parse_session_expected_revision, read_character_json_revision
+
 
 @dataclass(frozen=True)
 class CharacterCurrencyApiDependencies:
@@ -18,28 +21,21 @@ def register_character_currency_api_route(
     *,
     dependencies: CharacterCurrencyApiDependencies,
 ) -> None:
+    def apply_currency(record, payload, user_id):
+        revision = payload.get("expected_revision")
+        if type(revision) is str:
+            revision = parse_session_expected_revision(revision)
+        return dependencies.get_character_state_service().update_currency(
+            record,
+            expected_revision=read_character_json_revision(revision),
+            values=currency_values(payload),
+            delta=payload.get("delta"),
+            updated_by_user_id=user_id,
+        )
+
     def character_currency_update(campaign_slug: str, character_slug: str):
         return dependencies.run_character_mutation(
-            campaign_slug,
-            character_slug,
-            lambda record, payload, user_id: dependencies.get_character_state_service().update_currency(
-                record,
-                expected_revision=int(payload.get("expected_revision")),
-                values={
-                    key: payload.get(key)
-                    for key in (
-                        "cp",
-                        "sp",
-                        "ep",
-                        "gp",
-                        "pp",
-                        "coin",
-                        "supply",
-                        "spirit_stones",
-                    )
-                },
-                updated_by_user_id=user_id,
-            ),
+            campaign_slug, character_slug, apply_currency, reject_duplicate_keys=True,
         )
 
     api.add_url_rule(

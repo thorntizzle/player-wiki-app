@@ -214,13 +214,12 @@ def spend_slot_contribution(state, spellcasting, authority, pool_id, level, *, c
         rows = [slot for pool in result.get(SLOT_GRANTS_KEY, []) if pool["id"] == pool_id
             for slot in pool["slots"] if slot["level"] == level]
     else:
-        rows = [slot for slot in result.get("spell_slots", []) if normalize_spell_slot_lane_id(slot.get("slot_lane_id")) == pool_id
-            and slot.get("level") == level]
-        if not rows and pool_id:
-            rows = [slot for slot in result.get("spell_slots", []) if not normalize_spell_slot_lane_id(slot.get("slot_lane_id"))
-                and slot.get("level") == level]
-            if len(rows) == 1:
-                rows[0]["slot_lane_id"] = pool_id
+        lanes = spell_slot_lanes_from_spellcasting(spellcasting)
+        bound, ambiguous_levels = bind_class_slot_observations(lanes, result.get("spell_slots", []))
+        row = bound.get((pool_id, level))
+        rows = [] if row is None or level in ambiguous_levels else [row]
+        if rows and pool_id:
+            row["slot_lane_id"] = pool_id
     if len(rows) != 1:
         raise ValueError("Spell-slot state is ambiguous. Refresh before spending.")
     rows[0]["used"] += count
@@ -292,7 +291,7 @@ def normalize_spell_slot_progression(raw_progression: Any) -> list[dict[str, int
         slot = dict(raw_slot or {})
         level = int(slot.get("level") or 0)
         max_slots = int(slot.get("max_slots") or 0)
-        if level <= 0:
+        if not 1 <= level <= 9:
             continue
         progression.append(
             {
@@ -364,23 +363,60 @@ def spell_slot_lane_title_map(spellcasting: dict[str, Any] | None) -> dict[str, 
     }
 
 
+def bind_class_slot_observations(lanes, saved_slots):
+    """Bind class usage to a declared lane, keeping unattributed rows in storage."""
+    owners = {}
+    for lane in lanes:
+        for slot in lane["slot_progression"]:
+            owners.setdefault(slot["level"], []).append(lane["id"])
+
+    bound = {}
+    conflicts = {level for level, ids in owners.items() if len(ids) != len(set(ids))}
+    for row in saved_slots or ():
+        if not isinstance(row, dict):
+            continue
+        level = row.get("level")
+        if type(level) is str:
+            clean_level = level.strip()
+            if not clean_level.isascii() or not clean_level.isdecimal() or len(clean_level) > 2:
+                continue
+            level = int(clean_level)
+        if type(level) is not int:
+            continue
+        candidates = owners.get(level, ())
+        if not candidates or not 1 <= level <= 9:
+            continue
+        lane_id = normalize_spell_slot_lane_id(row.get("slot_lane_id"))
+        if not lane_id:
+            if len(candidates) != 1:
+                conflicts.add(level)
+                continue
+            lane_id = candidates[0]
+        if lane_id not in candidates:
+            continue
+        key = (lane_id, level)
+        if key in bound:
+            conflicts.add(level)
+            continue
+        bound[key] = row
+    return bound, conflicts
+
+
 def spell_slot_contributions(spellcasting, state, authority=None):
     """One read model for source pools; aggregate totals never choose a spender."""
-    existing = [row for row in state.get("spell_slots", []) if isinstance(row, dict)]
+    lanes = spell_slot_lanes_from_spellcasting(spellcasting)
+    bound, ambiguous_levels = bind_class_slot_observations(lanes, state.get("spell_slots", []))
     conflicts = slot_pool_identity_conflicts(authority, spellcasting=spellcasting, state=state)
     result = []
-    for lane in spell_slot_lanes_from_spellcasting(spellcasting):
+    for lane in lanes:
         lane_id = lane["id"]
         slots = []
         for slot in lane["slot_progression"]:
             level = slot["level"]
-            matches = [row for row in existing if row.get("level") == level
-                and normalize_spell_slot_lane_id(row.get("slot_lane_id")) == lane_id]
-            if not matches and lane_id:
-                matches = [row for row in existing if row.get("level") == level and not normalize_spell_slot_lane_id(row.get("slot_lane_id"))]
-            raw = matches[0] if len(matches) == 1 else {}
+            raw = bound.get((lane_id, level), {})
             status = authority.resource_status("spell_slot", f"{lane_id}:{level}") if authority is not None else None
-            qualified = len(matches) <= 1 and (status is None or status.is_effective)
+            ambiguous = level in ambiguous_levels
+            qualified = not ambiguous and (status is None or status.is_effective)
             maximum = status.effective.get("max") if status is not None and status.is_effective else slot["max_slots"]
             used = raw.get("used", 0)
             if type(used) is not int:
@@ -390,10 +426,11 @@ def spell_slot_contributions(spellcasting, state, authority=None):
             slots.append({"level": level, "label": label, "slot_lane_id": lane_id, "used": used,
                 "max": maximum if qualified else None, "raw_max": raw.get("max", slot["max_slots"]),
                 "available": max(0, maximum - used) if qualified else None,
-                "authority_status": status.status if status is not None else "VERIFIED", "can_edit": qualified,
-                "is_granted": False})
+                "authority_status": ("CONFLICT" if ambiguous else status.status if status is not None else "VERIFIED"),
+                "can_edit": qualified, "is_granted": False})
         result.append({"id": lane_id, "title": lane["title"], "shared": lane["shared"], "row_ids": lane["row_ids"],
-            "source_kind": "class", "lifecycle": "class_progression", "slots": slots, "needs_repair": False})
+            "source_kind": "class", "lifecycle": "class_progression", "slots": slots,
+            "needs_repair": any(slot["level"] in ambiguous_levels for slot in slots)})
     raw_grants = state.get(SLOT_GRANTS_KEY, [])
     if type(raw_grants) is not list or any(not _valid_grant(pool) for pool in raw_grants):
         result.append({"id": "unresolved-slot-grants", "title": "Slot grants need repair", "source_kind": "unknown",

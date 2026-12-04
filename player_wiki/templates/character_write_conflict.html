@@ -24,7 +24,8 @@
       {% endif %}
       {% for field_name, label, draft in conflict_drafts %}
         <label for="conflict-{{ field_name }}">{{ label }}</label>
-        <textarea id="conflict-{{ field_name }}" name="{{ field_name }}" rows="8" readonly>{{ draft }}</textarea>
+        {# The HTML parser removes the first newline after a textarea's opening tag. #}
+        <textarea id="conflict-{{ field_name }}" name="{{ field_name }}" rows="8" readonly>{{ '\n' }}{{ draft }}</textarea>
       {% else %}
         <p>Refresh and review the current values before submitting another update.</p>
       {% endfor %}

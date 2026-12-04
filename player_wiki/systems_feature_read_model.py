@@ -9,7 +9,9 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 from .character_source_reads import thaw
-from .systems_feature_semantics import FeatureSemantics
+from .systems_feature_semantics import (
+    FeatureSemantics, enabled_source_ids, feature_entries_by_identity, stock_catalog_selection,
+)
 from .systems_models import SystemsEntryRecord
 
 
@@ -45,6 +47,12 @@ _PLAIN_CATALOG_RECIPE = _capture_function_recipe(_plain_catalog)
 def _plain_catalog_policy():
     return (_PLAIN_CATALOG_RECIPE
             if _function_recipe_matches(_PLAIN_CATALOG_RECIPE, _plain_catalog) else None)
+
+
+def ordinary_feature_catalog_selectors(source_ids, identities):
+    """Admit only one shared selection policy before reading private facts."""
+    return (source_ids is enabled_source_ids and identities is feature_entries_by_identity
+            and stock_catalog_selection(source_ids, identities))
 
 
 def _view(value):
@@ -194,9 +202,7 @@ class PhaseFeatureReadModel(FeatureSemantics):
             library = service.get_campaign_library(campaign_slug)
             lookup = {}
             if library is not None:
-                source_ids = [str(row.source.source_id or "").strip()
-                    for row in service.list_campaign_source_states(campaign_slug)
-                    if row.is_enabled and str(row.source.source_id or "").strip()]
+                source_ids = enabled_source_ids(service.list_campaign_source_states(campaign_slug))
                 if source_ids:
                     catalog, eligible = service.store._feature_catalog_facts(
                         campaign_slug, library.library_slug, source_ids,
@@ -204,15 +210,9 @@ class PhaseFeatureReadModel(FeatureSemantics):
                     if not eligible:
                         self._catalogs[kind] = None
                         return None
-                    for signature in catalog[2]:
-                        candidate = _FeatureFact(signature)
-                        name = str(candidate.metadata.get("class_name", "") or "").strip()
-                        source = str(candidate.metadata.get("class_source", "") or "").strip().upper()
-                        identity = (name, source)
-                        if kind == "subclassfeature":
-                            identity += (str(candidate.metadata.get("subclass_source", "") or "").strip().upper(),)
-                        if all(identity):
-                            lookup.setdefault(identity, []).append(candidate)
+                    lookup = feature_entries_by_identity(
+                        (_FeatureFact(signature) for signature in catalog[2]), kind=kind,
+                    )
             self._catalogs[kind] = lookup
         return self._catalogs[kind]
 

@@ -183,13 +183,6 @@ def _humanize(value: object) -> str:
     return normalized.replace("_", " ").replace("-", " ").title()
 
 
-def _identity_claims(identity: MechanicsImpactIdentity) -> dict[str, object]:
-    return {
-        "source": identity.source_id,
-        "entry": identity.entry_key,
-    }
-
-
 def _identity_from_state(
     state: Mapping[str, object],
     context: MechanicsImpactAccessContext,
@@ -290,25 +283,22 @@ class MechanicsImpactPresenter:
                 "snapshot": page.snapshot,
                 "continuation": incoming_continuation,
             },
-        )
+        ) if incoming_continuation else ""
         rows: list[dict[str, object]] = []
         for row in page.rows:
             selection = self._encode(
                 context,
                 purpose="selection",
                 claims={
-                    **_identity_claims(row.identity),
+                    "row_id": row.row_id,
                     "updated_at": row.updated_at,
                     "snapshot": page.snapshot,
                 },
             )
-            detail_url = self._detail_url(
-                context.campaign_slug,
-                (
-                    ("selection", selection),
-                    ("queue_return", queue_return),
-                ),
-            )
+            params = (("selection", selection),)
+            if queue_return:
+                params += (("queue_return", queue_return),)
+            detail_url = self._detail_url(context.campaign_slug, params)
             rows.append(
                 {
                     "entry_type": SYSTEMS_ENTRY_TYPE_LABELS.get(
@@ -380,8 +370,10 @@ class MechanicsImpactPresenter:
         snapshot = state.get("snapshot")
         if not isinstance(updated_at, str) or not isinstance(snapshot, str):
             raise MechanicsImpactCursorError("Invalid mechanics-impact browser state.")
+        identity = (self.kernel.resolve_snapshot_identity(context, snapshot, state["row_id"])
+                    if "row_id" in state else _identity_from_state(state, context))
         return (
-            _identity_from_state(state, context),
+            identity,
             updated_at,
             snapshot,
             digest,
@@ -446,7 +438,7 @@ class MechanicsImpactPresenter:
             context,
             purpose="selection",
             claims={
-                **_identity_claims(review.row.identity),
+                "row_id": review.row.row_id,
                 "updated_at": review.row.updated_at,
                 "snapshot": review.snapshot,
             },
@@ -482,7 +474,7 @@ class MechanicsImpactPresenter:
                         context,
                         purpose="preview",
                         claims={
-                            **_identity_claims(review.row.identity),
+                            "row_id": review.row.row_id,
                             "updated_at": review.row.updated_at,
                             "snapshot": review.snapshot,
                             "digest": review.input_digest,

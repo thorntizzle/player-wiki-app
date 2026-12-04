@@ -12,10 +12,14 @@ from .character_spell_grants import (
     ACQUISITION_FIELD, TRUSTED_ACQUISITION_KEY, GrantContractError,
     resolve_acquisition_intent,
 )
-from .character_source_repair import (
-    SourceRepairError, prepare_native_creation_authorizations,
-    record_confirmed_native_creation_witness,
+from .character_creation import (
+    Dnd5eCreationSources,
+    build_dnd5e_creation_candidate,
+    prepare_dnd5e_creation,
+    publish_dnd5e_creation,
 )
+from .character_source_repair import SourceRepairError
+from .character_store import CharacterStateConflictError
 from .system_policy import (
     CHARACTER_ROUTE_LANE_DND5E,
     CHARACTER_ROUTE_LANE_XIANXIA,
@@ -180,38 +184,18 @@ def register_character_create_route(
             )
         except (GrantContractError, CharacterBuildError) as exc:
             abort(400, description=str(exc))
-        builder_ready = bool(
-            builder_context.get("class_options")
-            and builder_context.get("species_options")
-            and builder_context.get("background_options")
-        )
         if request.method != "POST":
             return dependencies.render_character_builder_page(
                 campaign_slug, builder_context
             )
 
-        if not builder_ready:
-            flash(
-                "The native character builder needs a supported base class plus enabled Systems species and backgrounds first.",
-                "error",
-            )
-            return dependencies.render_character_builder_page(
-                campaign_slug, builder_context, status_code=400
-            )
-
         try:
-            definition, import_metadata = (
-                dependencies.build_level_one_character_definition(
-                    campaign_slug,
-                    builder_context,
-                    form_values,
-                )
-            )
-            definition = dependencies.finalize_character_definition_for_write(
-                campaign_slug,
-                definition,
-                campaign=campaign,
-                mode="historical",
+            definition, import_metadata = build_dnd5e_creation_candidate(
+                campaign_slug, builder_context, form_values,
+                build_definition=dependencies.build_level_one_character_definition,
+                finalize_definition=lambda candidate: dependencies.finalize_character_definition_for_write(
+                    campaign_slug, candidate, campaign=campaign, mode="historical",
+                ),
             )
             dependencies.validate_character_slug(definition.character_slug)
         except (CharacterBuildError, CharacterPathSafetyError, GrantContractError) as exc:
@@ -220,31 +204,35 @@ def register_character_create_route(
                 campaign_slug, builder_context, status_code=400
             )
 
+        def reload_authorized_campaign():
+            if dependencies.can_manage_campaign_session(campaign_slug):
+                return dependencies.load_campaign_context(campaign_slug)
+            return None
+
+        sources = Dnd5eCreationSources(
+            campaign_slug, dependencies.get_systems_service,
+            dependencies.list_visible_character_page_records, reload_authorized_campaign,
+        )
         initial_state = dependencies.build_initial_state(definition)
-        markers = ()
-        source_basis_digests = {}
-        source_snapshot_digest = ""
         try:
-            definition, markers, source_basis_digests, source_snapshot_digest = prepare_native_creation_authorizations(
-                definition, initial_state,
-                systems_service=dependencies.get_systems_service(),
-                campaign_page_records=dependencies.list_visible_character_page_records(campaign_slug, campaign),
+            prepared = prepare_dnd5e_creation(
+                definition, import_metadata, initial_state,
+                load_source_context=lambda: sources.load(campaign),
                 acquisition_context=acquisition_context,
             )
         except SourceRepairError:
-            from .committed_publication import active
-            if active():
-                flash("Character source proof changed. Reload the builder and try again.", "error")
-                return dependencies.render_character_builder_page(
-                    campaign_slug, builder_context, status_code=409
-                )
-            # Creation remains available; no copied provenance becomes proof.
-            markers = ()
+            flash("Character source proof changed. Reload the builder and try again.", "error")
+            return dependencies.render_character_builder_page(
+                campaign_slug, builder_context, status_code=409,
+            )
+        definition = prepared.definition
         try:
-            created_record = dependencies.publish_new_character(
-                definition, import_metadata, initial_state,
-                operation_kind="native_create",
-                updated_by_user_id=actor_id,
+            _, witnessed = publish_dnd5e_creation(
+                prepared,
+                publish=lambda *args, **kwargs: dependencies.publish_new_character(
+                    *args, operation_kind="native_create", **kwargs,
+                ),
+                sources=sources, actor_id=actor_id, get_auth_store=dependencies.get_auth_store,
             )
         except CharacterPathSafetyError as exc:
             flash(str(exc), "error")
@@ -259,6 +247,11 @@ def register_character_create_route(
             return dependencies.render_character_builder_page(
                 campaign_slug, builder_context, status_code=409
             )
+        except CharacterStateConflictError as exc:
+            flash(str(exc), "error")
+            return dependencies.render_character_builder_page(
+                campaign_slug, builder_context, status_code=409,
+            )
         except ValueError as exc:
             from .committed_publication import active
             if not active():
@@ -267,30 +260,6 @@ def register_character_create_route(
             return dependencies.render_character_builder_page(
                 campaign_slug, builder_context, status_code=409
             )
-        witnessed = False
-        if markers:
-            try:
-                def load_current_source_context():
-                    if not dependencies.can_manage_campaign_session(campaign_slug):
-                        raise SourceRepairError("Manager authorization changed after creation.")
-                    current_campaign = dependencies.load_campaign_context(campaign_slug)
-                    return (
-                        dependencies.get_systems_service(),
-                        dependencies.list_visible_character_page_records(campaign_slug, current_campaign),
-                    )
-
-                witnessed = record_confirmed_native_creation_witness(
-                    expected_definition=definition, initial_state=initial_state,
-                    readback_record=created_record, markers=markers,
-                    source_basis_digests=source_basis_digests,
-                    source_snapshot_digest=source_snapshot_digest,
-                    load_current_source_context=load_current_source_context,
-                    actor_id=actor_id, auth_store=dependencies.get_auth_store(),
-                    acquisition_context=acquisition_context,
-                )
-            except Exception:
-                # Publication already succeeded. Report the audit gap without a retry.
-                witnessed = False
         if witnessed:
             flash(f"{definition.name} created.", "success")
         else:

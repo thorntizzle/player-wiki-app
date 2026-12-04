@@ -26,6 +26,7 @@ _INVENTORY_PACKAGE_NAMESPACE = (vars(_INVENTORY_PACKAGE)
 
 from ._native_read_policy import (_capture_function_recipe, _function_recipe_matches,
                                  _capture_class_recipe, _class_recipe_matches)
+from ._prepared_character_stock_recipes import SIGNED_SECTION_RECIPES, SYSTEM_POLICY_RECIPES
 from .committed_publication import CommittedSourceConflict
 from . import prepared_character_inventory_dependency as _dependency
 from . import prepared_character_writes as _writes
@@ -325,19 +326,23 @@ _RECIPE_NAMES = (
     (_actions, ("validate_transition",)),
     (_assignments, ("validate_transition", "require_preserved")),
     (_facets, ("digest",)),
-    (_systems, ("is_xianxia_system", "system_policy_for_code", "normalize_system_code", "_normalize_system_key")),
     (_mechanics, ("build_character_numeric_projection", "build_effective_character_values")),
-    (_writes, ("_preservation", "_counter_context", "_persist_counter", "_action_basis", "_basis", "_canonical", "_digest",
+    (_writes, ("_preservation", "_counter_context", "_persist_counter", "_action_basis",
         "_configuration", "_fresh_access", "_unique_object", "build_constraints")),
-    (_store, ("read_section", "current_token", "verify_section", "_producer_identity")),
+    (_store, ("read_section", "_producer_identity")),
     (_admission, ("validate_session_admission", "validate_loaded_context")),
     (_context, ("before_state_observation_write",)),
     (_runtime, ("close_prepared_write_context", "_access_observation")),
-    (_compiler, ("_compile_sections", "compile_sections", "_native_services", "_native_record", "_json_value")),
+    (_compiler, ("_compile_sections", "_native_services", "_native_record", "_json_value")),
     (re, ("fullmatch", "sub", "_compile")),
 )
-_RECIPES = tuple((owner, name, _capture_function_recipe(vars(owner).get(name)))
-                 for owner, names in _RECIPE_NAMES for name in names)
+_RECIPES = (
+    _writes._INVENTORY_STATE_BASIS_RECIPES + SIGNED_SECTION_RECIPES + SYSTEM_POLICY_RECIPES
+    + tuple(
+        (owner, name, _capture_function_recipe(vars(owner).get(name)))
+        for owner, names in _RECIPE_NAMES for name in names
+    )
+)
 _MODULES = tuple((name, value) for name, value in (
     ("_dependency", _dependency), ("_writes", _writes), ("_store", _store), ("_compiler", _compiler),
     ("_service", _service), ("_state_service", _state_service), ("_authority", _authority), ("_models", _models),

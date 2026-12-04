@@ -9,6 +9,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import fields, is_dataclass
 from datetime import datetime, date, time, timedelta, timezone
 from pathlib import PurePath
+from sqlite3 import Row
 from typing import Any
 from weakref import WeakSet
 
@@ -185,10 +186,10 @@ class SourceReadOwner:
 
     def _rollback_owned(self):
         if self._rollback_failed:
-            from .db import SourceReadConnectionFatal
+            from .source_transaction import SourceReadConnectionFatal
             raise SourceReadConnectionFatal("Source rollback already failed; connection requires disposal.")
         try:
-            from .db import rollback_source_read_connection
+            from .source_transaction import rollback_source_read_connection
             rollback_source_read_connection(self.connection)
             self._owned_transaction_active = False
         except BaseException:
@@ -244,7 +245,7 @@ class SourceReadOwner:
                     self._phase = None
                 if cleanup:
                     self._failed = True
-                    from .db import SourceReadConnectionFatal
+                    from .source_transaction import SourceReadConnectionFatal
                     fatal = next((error for error in cleanup if isinstance(error, SourceReadConnectionFatal)), None)
                     if fatal is not None:
                         others = ([primary] if primary is not None else []) + [error for error in cleanup if error is not fatal]
@@ -293,6 +294,23 @@ class SourceReadOwner:
         phase, self._phase = self._phase, None
         if phase is not None:
             phase.invalidate()
+
+
+def _history_basis(rows):
+    if type(rows) is list and rows and type(rows[0]) is Row:
+        columns = rows[0].keys()
+        if (columns and len({name.casefold() for name in columns}) == len(columns)
+                and all(type(row) is Row and row.keys() == columns for row in rows)):
+            return tuple(columns), tuple(tuple(row) for row in rows)
+
+    # Preserve dict(row) for ambiguous aliases and alternate cursor adapters.
+    # Equivalent mappings and SQLite rows must compare equally at close.
+    mappings = [dict(row) for row in rows]
+    if mappings:
+        columns = tuple(mappings[0])
+        if all(all(type(key) is str for key in row) and tuple(row) == columns for row in mappings):
+            return columns, tuple(tuple(row.values()) for row in mappings)
+    return mappings
 
 
 class SourceReadPhase:
@@ -369,18 +387,6 @@ class SourceReadPhase:
                 self.owner._failed = True
             raise
 
-    def resolve_mapping_value(self, namespace, key, loader, selection, missing, *,
-                              admit, current):
-        """Detach the complete mapping before selecting; predicates grant no shortcut."""
-        self.require_open()
-        try:
-            # Complete thaw preserves constructors and errors for unselected
-            # records as well. The outer caller still owns its selected cache.
-            return (self.resolve(namespace, key, loader) or {}).get(selection, missing)
-        except BaseException:
-            self.owner._failed = True
-            raise
-
     def store_read(self, method, args, kwargs, loader):
         self.require_open()
         identity = (method, freeze(args), freeze(kwargs))
@@ -446,12 +452,13 @@ class SourceReadPhase:
                 "identity": source_identity(connection, campaign, character),
                 "audit": _audit_prefix(connection, campaign, character)}
         if self.purpose in {"selected-character-read", "ordinary-state-action", "state-normalization"}:
-            # Numeric witnesses query historical generations directly, outside
-            # the Systems readset. Compare every column and row again freshly.
-            basis["character_history"] = [dict(row) for row in connection.execute(
+            # Numeric witnesses read history outside the Systems readset.
+            # Capture the column names once and retain every value in revision order.
+            history = connection.execute(
                 "SELECT * FROM committed_source_generations WHERE campaign_slug=? "
                 "AND object_kind='character' AND object_ref=? ORDER BY revision",
-                (campaign, character)).fetchall()]
+                (campaign, character))
+            basis["character_history"] = _history_basis(history.fetchall())
         return basis
 
     def facts(self):
@@ -576,7 +583,7 @@ class SourceReadPhase:
                 records = self.page_store().list_page_records(self.owner.campaign_slug, include_body=include_body)
                 return sorted((record for record in records
                                if record.page.published and not record.page.is_deprecated_wiki_overview
-                               and record.page.reveal_after_session <= int(settings["current_session"])),
+                               and record.page.reveal_after_session <= int(settings.get("current_session", 0))),
                               key=lambda record: (*page_sort_key(record.page), record.page_ref))
             return self.resolve("visible-character-pages", (include_body,), load)
 
@@ -789,6 +796,10 @@ class BuilderPhaseReader:
         self.source_read_phase.require_open()
         return self._service.collect_attained_deterministic_feature_entries(*args, **kwargs)
 
+    def has_unique_class_progression_member(self, *args, **kwargs):
+        self.source_read_phase.require_open()
+        return self._service.has_unique_class_progression_member(*args, **kwargs)
+
     def get_cache_context(self, *args, **kwargs):
         self.source_read_phase.require_open()
         return self._service.get_cache_context(*args, **kwargs)
@@ -849,4 +860,5 @@ _NATIVE_BUILDER_READ_RECIPE = {name: vars(BuilderPhaseReader).get(name, _NATIVE_
     "build_class_feature_progression_for_class_entry",
     "build_subclass_feature_progression_for_subclass_entry",
     "collect_attained_deterministic_feature_entries",
+    "has_unique_class_progression_member",
 )}

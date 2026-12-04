@@ -146,6 +146,9 @@ def build_session_character_sections(
         xianxia_equipment = dict(xianxia_read.get("equipment") or {})
         xianxia_inventory = dict(xianxia_read.get("inventory") or {})
         xianxia_quick_reference = dict(xianxia_read.get("quick_reference") or {})
+        basic_action_count = xianxia_read.get(
+            "basic_action_count", len(xianxia_read.get("basic_actions") or ()),
+        )
         xianxia_status_groups = [
             dict(group or {})
             for group in list(xianxia_approval.get("status_groups") or [])
@@ -168,7 +171,7 @@ def build_session_character_sections(
             "martial_arts": len(list(xianxia_read.get("martial_arts") or [])),
             "techniques": (
                 len(list(xianxia_read.get("generic_techniques") or []))
-                + len(list(xianxia_read.get("basic_actions") or []))
+                + basic_action_count
                 + sum(len(list(group.get("records") or [])) for group in xianxia_status_groups)
                 + len(list(xianxia_approval.get("dao_immolating_prepared") or []))
             ),
@@ -291,6 +294,38 @@ def _inert_historical_feature_groups(value: object) -> list[dict[str, Any]]:
     return groups
 
 
+def _iter_combat_features(feature_groups: list[dict[str, Any]]):
+    for group in feature_groups:
+        group_title = str(group.get("title") or "Features").strip() or "Features"
+        for feature in iter_feature_entries(group.get("entries")):
+            feature_payload = dict(feature or {})
+            if feature_payload.get("suppressed_historical"):
+                continue
+            combat_availability = dict(feature_payload.get("combat_availability") or {})
+            if combat_availability and not bool(combat_availability.get("available", True)):
+                continue
+            activation_type = str(feature_payload.get("activation_type") or "").strip().lower()
+            yield activation_type, group_title, feature_payload
+
+
+def _combat_hidden_attacks(value: object, *, for_json: bool) -> list[dict[str, str]]:
+    attacks = []
+    for item in list(value or []):
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if not name and not for_json:
+                continue
+            href = str(item.get("href") or "").strip()
+        else:
+            if for_json and not item:
+                continue
+            name = str(item).strip()
+            href = ""
+        if name:
+            attacks.append({"name": name, "href": href})
+    return attacks
+
+
 def build_combat_character_workspace_sections(
     character_detail: dict[str, object],
     equipment_state_manager: dict[str, object],
@@ -298,49 +333,22 @@ def build_combat_character_workspace_sections(
     action_features: list[dict[str, object]] = []
     bonus_action_features: list[dict[str, object]] = []
     reaction_features: list[dict[str, object]] = []
+    features_by_activation = {
+        "action": action_features, "bonus_action": bonus_action_features, "reaction": reaction_features,
+    }
     feature_groups = _inert_historical_feature_groups(character_detail.get("feature_groups"))
-
-    for group in feature_groups:
-        group_title = str(group.get("title") or "Features").strip() or "Features"
-        for feature in iter_feature_entries(group.get("entries")):
-            feature_payload = dict(feature or {})
-            if feature_payload.get("suppressed_historical"):
-                continue
+    for activation_type, group_title, feature_payload in _iter_combat_features(feature_groups):
+        if activation_type in features_by_activation:
             feature_payload.pop("children", None)
             feature_payload["group_title"] = group_title
-            combat_availability = dict(feature_payload.get("combat_availability") or {})
-            if combat_availability and not bool(combat_availability.get("available", True)):
-                continue
-            activation_type = str(feature_payload.get("activation_type") or "").strip().lower()
-            if activation_type == "action":
-                action_features.append(feature_payload)
-            elif activation_type == "bonus_action":
-                bonus_action_features.append(feature_payload)
-            elif activation_type == "reaction":
-                reaction_features.append(feature_payload)
+            features_by_activation[activation_type].append(feature_payload)
 
     attack_reminders = [dict(item or {}) for item in list(character_detail.get("attack_reminders") or [])]
     defensive_rules = [dict(item or {}) for item in list(character_detail.get("defensive_rules") or [])]
     spellcasting = dict(character_detail.get("spellcasting") or {})
     resources = [dict(item or {}) for item in list(character_detail.get("resources") or [])]
     attacks = [dict(item or {}) for item in list(character_detail.get("attacks") or [])]
-    hidden_attacks = []
-    for item in list(character_detail.get("hidden_attacks") or []):
-        if isinstance(item, dict):
-            name = str(item.get("name") or "").strip()
-            if not name:
-                continue
-            hidden_attacks.append(
-                {
-                    "name": name,
-                    "href": str(item.get("href") or "").strip(),
-                }
-            )
-            continue
-        name = str(item).strip()
-        if not name:
-            continue
-        hidden_attacks.append({"name": name, "href": ""})
+    hidden_attacks = _combat_hidden_attacks(character_detail.get("hidden_attacks"), for_json=False)
     equipment_rows = [dict(item or {}) for item in list(equipment_state_manager.get("rows") or [])]
     item_use_actions = [dict(item or {}) for item in list(character_detail.get("item_use_actions") or [])]
     arcane_armor_state = (
@@ -501,26 +509,14 @@ def build_combat_character_workspace_sections_payload(
     action_features: list[dict[str, Any]] = []
     bonus_action_features: list[dict[str, Any]] = []
     reaction_features: list[dict[str, Any]] = []
+    features_by_activation = {
+        "action": action_features, "bonus_action": bonus_action_features, "reaction": reaction_features,
+    }
     feature_groups = _inert_historical_feature_groups(character_detail.get("feature_groups"))
-    for group in feature_groups:
-        group_title = str(group.get("title") or "Features").strip() or "Features"
-        for feature in iter_feature_entries(group.get("entries")):
-            feature_payload = dict(feature or {})
-            if feature_payload.get("suppressed_historical"):
-                continue
-            combat_availability = dict(feature_payload.get("combat_availability") or {})
-            if combat_availability and not bool(combat_availability.get("available", True)):
-                continue
-            activation_type = str(feature_payload.get("activation_type") or "").strip().lower()
-            serialized = serialize_combat_workspace_feature(feature_payload, group_title=group_title)
-            if not serialized["name"]:
-                continue
-            if activation_type == "action":
-                action_features.append(serialized)
-            elif activation_type == "bonus_action":
-                bonus_action_features.append(serialized)
-            elif activation_type == "reaction":
-                reaction_features.append(serialized)
+    for activation_type, group_title, feature_payload in _iter_combat_features(feature_groups):
+        serialized = serialize_combat_workspace_feature(feature_payload, group_title=group_title)
+        if serialized["name"] and activation_type in features_by_activation:
+            features_by_activation[activation_type].append(serialized)
 
     attacks = [
         {
@@ -533,16 +529,7 @@ def build_combat_character_workspace_sections_payload(
         for item in list(character_detail.get("attacks") or [])
         if isinstance(item, dict) and str(item.get("name") or "").strip()
     ]
-    hidden_attacks = []
-    for item in list(character_detail.get("hidden_attacks") or []):
-        if isinstance(item, dict):
-            name = str(item.get("name") or "").strip()
-            href = str(item.get("href") or "").strip()
-        else:
-            name = str(item or "").strip()
-            href = ""
-        if name:
-            hidden_attacks.append({"name": name, "href": href})
+    hidden_attacks = _combat_hidden_attacks(character_detail.get("hidden_attacks"), for_json=True)
 
     feature_group_summaries = [
         {

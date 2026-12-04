@@ -13,12 +13,11 @@ from .campaign_content_service import (
     prepare_campaign_page_write,
 )
 from .campaign_wiki_safety import build_dm_player_wiki_removal_safety_index
-from .campaign_session_service import ALLOWED_SESSION_ARTICLE_IMAGE_EXTENSIONS
 from .image_publish import prepare_published_article_image
-from .input_limits import IngressLimitError, MAX_INGRESS_FILE_BYTES, validate_markdown_value
+from .input_limits import MAX_INGRESS_FILE_BYTES, validate_markdown_value
 from .managed_wiki_images import allocate_managed_wiki_image_path
 from .repository import slugify
-from .player_wiki_reconciliation import PlayerWikiCreateConflict, PreparedManagedImage
+from .player_wiki_reconciliation import PlayerWikiCreateConflict, PlayerWikiStalePageConflict, PreparedManagedImage
 from .session_article_publisher import (
     SESSION_ARTICLE_SECTION_TARGETS,
     SessionArticleAlreadyPublishedError,
@@ -47,6 +46,7 @@ class PlayerWikiFormInput:
     body_markdown: str = ""
     published: str = ""
     source_session_article_id: str = ""
+    expected_generation: str = ""
 
     def as_mapping(self) -> dict[str, str]:
         return asdict(self)
@@ -62,12 +62,6 @@ class RawPlayerWikiImageInput:
 @dataclass(frozen=True)
 class PlayerWikiDeleteInput:
     confirm_delete: str = ""
-
-
-@dataclass(frozen=True)
-class _ValidatedPlayerWikiImage:
-    filename: str
-    data_blob: bytes
 
 
 @dataclass(frozen=True)
@@ -134,7 +128,7 @@ def normalize_dm_player_wiki_page_type(value: str) -> str:
 def build_dm_player_wiki_form(campaign: Any, *, record: Any = None, form_data: Mapping[str, Any] | None = None) -> dict[str, object]:
     data = form_data if form_data is not None else {}
     if data:
-        reveal_after_session = str(data.get("reveal_after_session") or campaign.current_session)
+        reveal_after_session = str(data.get("reveal_after_session", campaign.current_session))
         try:
             _normalize_nonnegative_int(reveal_after_session, field_label="Reveal after session")
             invalid_reveal_after_session = ""
@@ -148,7 +142,7 @@ def build_dm_player_wiki_form(campaign: Any, *, record: Any = None, form_data: M
             "subsection": str(data.get("subsection") or ""),
             "summary": str(data.get("summary") or ""),
             "aliases": str(data.get("aliases") or ""),
-            "display_order": str(data.get("display_order") or "10000"),
+            "display_order": str(data.get("display_order", "10000")),
             "reveal_after_session": reveal_after_session,
             "invalid_reveal_after_session": invalid_reveal_after_session,
             "source_ref": str(data.get("source_ref") or ""),
@@ -158,6 +152,7 @@ def build_dm_player_wiki_form(campaign: Any, *, record: Any = None, form_data: M
             "body_markdown": str(data.get("body_markdown") or ""),
             "published": str(data.get("published") or "") == "1",
             "source_session_article_id": str(data.get("source_session_article_id") or ""),
+            "expected_generation": str(data.get("expected_generation") or ""),
         }
 
     if record is not None:
@@ -180,6 +175,7 @@ def build_dm_player_wiki_form(campaign: Any, *, record: Any = None, form_data: M
             "body_markdown": record.body_markdown,
             "published": bool(metadata.get("published", page.published)),
             "source_session_article_id": "",
+            "expected_generation": str(record.committed_revision or ""),
         }
 
     target = SESSION_ARTICLE_SECTION_TARGETS["Notes"]
@@ -268,36 +264,20 @@ def normalize_dm_player_wiki_form(campaign: Any, *, form_data: PlayerWikiFormInp
     return page_ref, metadata, body_markdown
 
 
-def _validate_player_wiki_image_upload(
-    raw_upload: RawPlayerWikiImageInput | None,
-) -> _ValidatedPlayerWikiImage | None:
-    if raw_upload is None:
-        return None
-    filename = Path(raw_upload.filename.strip()).name
-    if not filename:
-        return None
-    if Path(filename).suffix.lower() not in ALLOWED_SESSION_ARTICLE_IMAGE_EXTENSIONS:
-        raise ValueError("Wiki page images must be PNG, JPG, GIF, or WEBP files.")
-    if (
-        raw_upload.declared_length is not None
-        and raw_upload.declared_length > MAX_INGRESS_FILE_BYTES
-    ) or len(raw_upload.data_blob) > MAX_INGRESS_FILE_BYTES:
-        raise IngressLimitError("Wiki page images must stay under 8 MB.")
-    if not raw_upload.data_blob:
-        raise ValueError("Uploaded wiki page images cannot be empty.")
-    return _ValidatedPlayerWikiImage(filename=filename, data_blob=raw_upload.data_blob)
-
-
 def prepare_dm_player_wiki_image_upload(
     campaign: Any,
     page_ref: str,
     metadata: dict[str, object],
     raw_upload: RawPlayerWikiImageInput | None,
 ) -> PreparedManagedImage | None:
-    upload = _validate_player_wiki_image_upload(raw_upload)
-    if upload is None:
+    if raw_upload is None:
         return None
-    converted_filename, data_blob = prepare_published_article_image(upload.filename, upload.data_blob)
+    filename = Path(raw_upload.filename.strip()).name
+    if not filename:
+        return None
+    converted_filename, data_blob = prepare_published_article_image(
+        filename, raw_upload.data_blob, declared_length=raw_upload.declared_length,
+    )
     asset_ref, asset_path = allocate_managed_wiki_image_path(
         campaign.assets_dir, Path(converted_filename).suffix
     )
@@ -459,6 +439,13 @@ def create_player_wiki_page(campaign: Any, actor_user_id: int, form_data: Player
 
 
 def update_player_wiki_page(campaign: Any, actor_user_id: int, existing_record: Any, form_data: PlayerWikiFormInput, image_upload: RawPlayerWikiImageInput | None, dependencies: PlayerWikiMutationDependencies) -> PlayerWikiUpdateResult:
+    if existing_record is None:
+        raise PlayerWikiStalePageConflict("The saved page is no longer available.")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", form_data.expected_generation):
+        raise PlayerWikiStalePageConflict("This editor needs a saved page version before it can save.")
+    expected_generation = int(form_data.expected_generation)
+    if existing_record.committed_revision != expected_generation:
+        raise PlayerWikiStalePageConflict("The saved page changed after you opened this editor.")
     page_ref, metadata, body_markdown = normalize_dm_player_wiki_form(
         campaign, form_data=form_data, existing_record=existing_record
     )
@@ -477,6 +464,8 @@ def update_player_wiki_page(campaign: Any, actor_user_id: int, existing_record: 
         page_store=dependencies.page_store,
         expected_updated_at=existing_record.updated_at,
     )
+    if prepared_page.committed_revision != expected_generation:
+        raise PlayerWikiStalePageConflict("The saved page changed while the edit was being prepared.")
     if dependencies.reconciler is None:
         raise RuntimeError("Player wiki forward reconciliation is not configured.")
     record = dependencies.reconciler.mutate(
@@ -533,7 +522,7 @@ def delete_player_wiki_page(campaign: Any, campaign_slug: str, actor_user_id: in
         campaign,
         records,
         session_articles=dependencies.session_service.list_articles(campaign_slug),
-        character_records=dependencies.character_repository.list_characters(campaign_slug),
+        character_records=dependencies.character_repository.list_character_page_reference_records(campaign_slug),
     ).get(existing_record.page_ref, {})
     blockers = tuple(safety.get("hard_delete_blockers", []) or [])
     if blockers:

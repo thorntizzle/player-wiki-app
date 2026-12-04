@@ -6,15 +6,11 @@ or adopt a spell into a character. Ordinary transport audits remain separate.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
 from html import escape
 import json
-import re
 
-from .db import get_db
 from .rich_text import sanitize_rich_markdown
-from .systems_mutations import systems_transaction
-from .systems_service import SystemsPolicyValidationError, _systems_service_cache_clear
+from .systems_service import SystemsPolicyValidationError
 
 
 PROFILE_FIELDS = frozenset({"level", "school", "ritual", "casting_time", "range",
@@ -236,74 +232,3 @@ def spell_narrative(metadata, body, main, higher):
     body["entries"] = [main]
     body["entries_higher_level"] = [higher] if higher else []
     return main + ("\n\n### At Higher Levels\n\n" + higher if higher else "")
-
-
-@dataclass
-class _SpellWrite:
-    service: object
-    connection: object
-    campaign_slug: str
-    library: object
-    source_id: str
-    previous: object
-    previous_override: object
-    retain_visibility: bool
-    prepared_item_page_ref: str = ""
-    prepared_item_page: object = None
-    active: bool = True
-
-
-def spell_write_library(context, service, campaign_slug, source, entry_key, slug):
-    if (type(context) is not _SpellWrite or not context.active
-            or context.service is not service or context.connection is not get_db()
-            or not context.connection.in_transaction or context.campaign_slug != campaign_slug
-            or context.library.library_slug != source.library_slug or context.source_id != source.source_id
-            or context.previous.entry_key != entry_key or context.previous.slug != slug):
-        raise RuntimeError("Spell save context is no longer current or owned.")
-    return context.library
-
-
-def save_custom_spell_edit(service, campaign_slug, entry_slug, *, expected_entry, **values):
-    """Preserve current server fields under the same entry/override write owner."""
-    target_type = re.sub(r"[^a-z0-9_]+", "", str(values.get("entry_type") or "").strip().lower())
-    # Published-page preparation can seed its mirror; finish it before ownership.
-    page_ref = str(values.get("source_page_ref") or "").strip()
-    page = None
-    if page_ref:
-        if target_type != "item" or len(page_ref) > 500:
-            _fail("Only item entries can link a bounded published item page reference.")
-        page = service._get_campaign_item_page_record(campaign_slug, page_ref)
-        if page is None:
-            _fail("Choose a valid published item page before saving item mechanics.")
-    with systems_transaction():
-        library_slug = service.get_campaign_library_slug(campaign_slug)
-        library = service.store.get_library(library_slug)
-        previous = service.store.get_entry_by_slug(library_slug, entry_slug)
-        if (library is None or previous is None or previous.entry_type != "spell"
-                or any(getattr(previous, key) != getattr(expected_entry, key)
-                       for key in ("id", "library_slug", "source_id", "entry_key", "entry_type", "slug"))):
-            _fail("That custom spell identity changed; reload before editing.")
-        if target_type != "spell" and structured_spell_metadata(dict(previous.metadata or {})):
-            _fail("Structured spell rules cannot be moved to another entry type by editing prose.")
-        source = service.store.get_source(library_slug, previous.source_id)
-        if (source is None or source.license_class != "custom_campaign"
-                or dict(previous.metadata or {}).get("custom_campaign_slug", "") not in ("", campaign_slug)):
-            _fail("Choose a spell owned by this campaign.")
-        override = service.store.get_campaign_entry_override(campaign_slug, previous.entry_key)
-        if override is not None and override.library_slug != library_slug:
-            _fail("That spell override belongs to another library.")
-        retain = not str(values.get("visibility") or "").strip()
-        if retain:
-            values["visibility"] = ((override.visibility_override if override is not None else None)
-                                    or ("dm" if previous.dm_heavy else "players"))
-        context = _SpellWrite(service, get_db(), campaign_slug, library, source.source_id,
-                              previous, override, retain, page_ref, page)
-        try:
-            entry = service._save_custom_campaign_entry(
-                campaign_slug, source=source, entry_key=previous.entry_key, slug=previous.slug,
-                is_enabled_override=override.is_enabled_override if override is not None else None,
-                _spell_write=context, **values)
-        finally:
-            context.active = False
-    _systems_service_cache_clear()
-    return entry

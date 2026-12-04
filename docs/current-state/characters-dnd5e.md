@@ -8,6 +8,14 @@ Last updated: 2026-11-04
 
 ## Current User-Facing Behavior
 
+External Proficiency Review shows the same parsed acquisition category, kind,
+and origin used to prepare the save. Adding a new proficiency or confirming
+an existing observation uses the same Review in the browser and API.
+
+Live Create and Level Up carry pending preview regions until a response
+renders them. A failed live response shows the manual refresh action, which
+reloads current form inputs using the ordinary preview page.
+
 Selected Systems backgrounds project their unique current narrative features
 into the shared Sheet, Session, Combat and markdown presentation. A missing
 stored companion does not require adding a feature to the character: the
@@ -42,7 +50,9 @@ reconstruction, change play state or migrate existing characters.
 Spell-slot availability is derived from source-backed pools. Class progression
 continues to own its ordinary slots; feature/item contributions retain their
 source, owner, capacity, used count and lifecycle separately. Combined totals
-never select a source to spend. Unsupported or unqualified contributions remain
+never select a source to spend. An old unassigned usage row can bind only to
+one declared class lane at that level. Conflicting rows remain saved and withhold
+usage changes, available-slot totals, and automatic refills for that level. Unsupported or unqualified contributions remain
 retained and read-only, with unknown combined totals where applicable.
 Pool identity conflicts apply across the entire pool, including different slot
 levels and retained unqualified base-slot observations. The shared qualification
@@ -184,10 +194,34 @@ lifecycle contract.
 ## Current Authoring And Support Matrix
 
 - Native DND-5E create, edit, level-up, progression repair, and retraining are DND-5E-only.
+- Browser and API authoring share the Character workflows for Create confirmation,
+  Level Up intent and candidate preparation, Advanced Editor saves, Progression
+  Repair context, and Retraining publication. Editor and Retraining use the
+  same visible-page and Systems catalogs. Retraining previews build the linked
+  choices, and a full editor context supplies the saved fields for a standard
+  retraining action. Publication retains its independent source, access, and
+  revision checks. Each transport applies its own form, response, and recovery
+  contract.
 - Native base-class boundary is explicit: PHB base classes plus the TCE Artificer lane.
 - Supported subordinate non-PHB rows include current accepted SCAG, XGE, EGW, and DMG rows when attached to supported base classes.
 - Native level-up is one level at a time through level 20 and can advance an existing class row or add a class row when the support matrix allows it.
+  Browser and API Level Up previews reuse the eligibility result and builder
+  page inputs obtained for that request. For a ready committed Systems catalog,
+  the browser's live preview uses one source snapshot for eligibility and the
+  inputs needed by the requested regions. A stale observation asks the user to
+  refresh. Full forms still render all regions, and submissions run the full
+  eligibility and reserved publication checks.
 - Native advancement projects the selected ability increase, proficiency bonus, attacks, HP and managed resources together for preview and save. Legal validated ability-base and level-derived proficiency transitions renew their existing current-source ownership through the normal pending proof and confirmed audit; copied numeric markers remain insufficient.
+- Systems feat bonuses to HP per level, initiative, speed, and passive checks
+  come from the current qualified feat's `feat_stat_effects` metadata. Built-in
+  compatibility requires the exact core publication, including library, entry
+  key, source and slug. A matching title conveys only display text. Distinct
+  qualified feat owners each contribute their declared amount.
+  Native advancement applies a new HP-per-level benefit at the new total level
+  and increases retained qualified benefits by one level. When a source can
+  no longer qualify the result, reads retain the saved totals and current HP
+  observations for manager review. An affected reconstructed Level Up preview
+  asks for source review before showing a prospective HP total.
 - Advancement preview and its strict producer derive equipment effects from the same SQLite activation state. Durable updates retain unchanged physical source rows and existing resource bootstrap observations; deriving an equipped item bonus does not rewrite those rows, increase the bootstrap count or restore current uses.
 - Prospective ability minima default to zero for each unspecified ability, preserving scores below 10 and explicit zero. Recognized native or currently qualified skill choices, including `none`, take precedence over bonus inference during recalculation. Qualified feature grants still apply afterwards; missing or invalid legacy labels retain numeric recovery behavior.
 - The selected class/subclass spine includes exact unconditional source grants through attained levels. Bundled direct references without a choice count are grants only when their complete identity resolves unambiguously within that selected source; genuine choices stay explicit. Managed family members deduplicate by source, class row and member while preserving saved feature/tracker identities. Conflicting owners are refused.
@@ -196,11 +230,51 @@ lifecycle contract.
 - Saved resource `notes` remain retained text and need not equal current derived descriptions during native validation or resource-recipe qualification. Every mechanical, source, owner and observation check remains in force, and proof recipes still bind their current derived content. Qualified shared read projections display current managed-resource notes without rewriting saved text, counters or reset behavior; unqualified and manual resources retain their existing handling.
 - If advancement restores a previously omitted historical managed resource, its current count must be entered explicitly between zero and the proved maximum. Existing counts are preserved; growing a maximum never refills a pool. Psionic Energy uses twice total-character proficiency bonus, with its die size based on Fighter level; Recovery, Telekinetic Movement and attained Psi-Powered Leap retain separate free-use trackers.
 - Native create and level-up preserve text, ability inputs and HP-gain inputs across full-page refresh and validation/error rendering. In committed-source mode, a Systems background's narrative feature must match the selected background and its current extracted text; that companion link grants no independent mechanics.
+- Current class and background proficiency, replacement tool grants and automatic tool expertise qualify before sheet presentation. Ordinary and prepared Quick views use the qualified result. Retained labels and acquisition history stay on the raw Character even when current source or custody withholds their effective grant.
 - Supported background musical-instrument choices use exact enabled `INS` item references and persist their background owner in `profile.background_choices`. Native create, Advanced Editor, reopen and advancement preserve the selection. Existing characters can add a missing choice through Advanced Editor without replaying starting equipment. Instrument proficiency and carrying the instrument are separate. Other open tool families such as gaming sets and artisan tools retain their existing coverage limits.
 - Reconstruction uses that same typed background-instrument contract to explicitly bind an already retained tool proficiency. It preserves an existing typed choice, requires complete current source selections, and grants no inventory. Current instrument references and source content participate in reconstructed tool authority; missing, disabled, changed or mismatched choices refuse qualification. The catalog must already contain the background's structured instrument grant; reconstruction does not repair missing Systems data.
 - Committed-source updates retain the exact existing advancement-history prefix as inert history, including references predating progression repair. New history class/subclass references must match their unique current class row; a new subclass reference also proves its actual Systems parent class/source, including an otherwise unchanged parent link. Creation has no retained-history exception. Historical references do not grant current mechanics, and source/currentness/CAS checks still apply under publication lock.
 - Progression repair resolves ambiguous imported class/subclass/species/background links and converts legacy imported spell marks to durable spell flags.
+  Browser and API displays reuse one readiness result for the repair form
+  and its links. The form loads the sources needed for its selectors and
+  retained spell marks.
+  Browser and API saves share repair preparation, state merge, and publication.
+  Before the committed write, Progression Repair rechecks the acting credential
+  and the current campaign Character and Session management authority under
+  the writer reservation. The committed definition retains the repair event
+  in its progression history. Recovery forms and detailed save receipts
+  require current manager access. If access changes after a valid commit,
+  the response confirms the save with a generic receipt.
+- A duplicate native Create returns HTTP 409 and preserves the existing Character. Baseline confirmation runs after the Character commits and rechecks the acting account, credential, and current campaign authority and rereads that committed Character and state before recording the verified audit. A failed confirmation leaves the original publication intact and reports that its baseline needs manager review.
+- Standard Advanced Editor saves, Level Up, Progression Repair, Retraining, and batch sheet edits require a nonnegative integer expected revision in JSON. Specialized Advanced Editor actions retain their own revision contracts. Browser forms retain their text revision field. A Progression Repair publication conflict returns 409 in both transports and directs the caller to inspect the current Character before submitting again.
+- The ordinary Advanced Editor full save shares candidate construction, source
+  authority and state reconciliation across browser and API. It checks the
+  saved equipment identities first and pairs new manual items with inventory
+  rows before deriving their effects. The Inventory and Equipment routes
+  accept new manual item IDs even when the item name contains a slash.
+  The committed writer rechecks the current credential and Character edit
+  permission before publishing the definition and state together. The
+  response checks access before returning protected recovery or saved details.
+  Browser recovery copies submitted visible Advanced Editor values, including
+  penalty targets and feature and equipment selections. The recovery page
+  flags shortened, duplicate, or omitted form values. Request tokens,
+  revisions, and hidden row identifiers stay outside the draft.
+  A confirmed save can return a minimal receipt if access changes afterward.
+  API personal-text-only saves keep their state-only revision behavior.
+- New recoverable maximum-HP penalties reduce the effective cap while
+  retaining the saved unpenalized maximum and its source authorization.
+  Applying a penalty clamps current HP to the new cap. Removing it restores
+  the applicable maximum and preserves current HP. Older penalty rows that
+  already changed the stored number keep their historical interpretation.
 - Retraining is intentionally narrow: it supports persisted structured choices on existing linked custom features, not generic rebuilds or full respec.
+  Linked ritual-book replacement uses the book's current eligible spell choices and
+  a stable spell identity. Saves and repeats preserve the remaining Character facts,
+  progression proof, play state, and exact import bytes. The committed edit records
+  the acting account and generation. An actual replacement advances the existing
+  edit revision so an older form cannot overwrite it. Repeat saves of the same
+  selection keep the edit revision. The submit evaluates the current rules.
+  Publication refuses source or access changes after candidate preparation and
+  refuses an older edit revision.
 
 ## Authoritative Ability Inputs And Conditional Recovery
 
@@ -209,9 +283,13 @@ lifecycle contract.
   applied bonus/minimum layers, and provenance separately from effective
   `stats.ability_scores`. Native creation and fresh import seed explicit inputs;
   advancement updates inputs rather than treating displayed output as an edit.
-  Explicit zero is a score. Capped bonuses, minima, and penalties are applied
-  from those inputs so repeated normalization and penalty recovery do not
-  compound prior output or invent an inverse through saturation.
+  Explicit zero is a score. Level Up can increase a confirmed pre-penalty
+  zero when there is no modeled minimum. A positive minimum at or above the
+  confirmed input still requires recovery before an improvement. Browser
+  preview and submit report this recovery refusal as HTTP 400.
+  Capped bonuses, minima, and penalties are applied from authoritative inputs
+  so repeated normalization and penalty recovery do not compound prior output
+  or invent an inverse through saturation.
 - Legacy inverse recovery is used only when unambiguous. A zero hidden by a
   recoverable penalty, a score at/below a modeled minimum after adding back
   penalties, or bonus saturation at 20 can require confirmation; a negative
@@ -241,15 +319,44 @@ lifecycle contract.
 
 ## Current Guided Character Update Contract
 
+- A retained Character operation hold returns HTTP 409 from Reconstruction for
+  campaign managers, with a link to Source Repair and the review form unavailable.
+  View As uses the ordinary 404 for a held target. The hold remains in place
+  until it is resolved through the existing repair workflow.
 - Existing supported single-class DND-5E characters have a manager reconstruction mode on this same surface after committed-source admission and activation. An unactivated installation refuses with explanatory guidance before character changes. The mode records an existing-target origin; it does not create a replacement character or replay earlier level-ups.
 - App admins and campaign DMs can open the manager-only `/campaigns/<campaign-slug>/characters/<character-slug>/update-preview` route for DND-5E characters. They can compose exact source-backed campaign feature or equipment grants, approved items from enabled Systems sources, and safe relinks from one unlinked equipment row to one exact source.
 - Assigned-player access to the Advanced Editor does not grant this manager workflow, and observers cannot use it. An app admin using View As can inspect a visibly read-only GET surface, while the global authorization boundary blocks POST.
 - The compose, review, and apply flow is server-rendered and works without JavaScript. It accepts only bounded operation choices and quantities; caller-supplied replacement definition, state, YAML, JSON, digest, or other unknown fields are rejected. Apply accepts only the reviewed token plus its intent and CSRF fields.
 - Review is a pure, zero-write preview. Ordinary grant operations expose sanitized operation status, state-impact and diagnostic summaries plus features, equipment/inventory, spells, attacks, Armor Class and resources. Reconstruction additionally exposes build and play-state consequences: original-input evidence, permanent/source owners, exact HP contribution policy, explicit mappings, unresolved choices and retained manual clauses. Blocked work receives no Apply token. Responses carrying manager diagnostics or review tokens use private/no-store and no-referrer headers.
 - Each Character Update catalog enumeration reuses its loaded campaign and captured effective actor/campaign visibility while retaining the base Systems entry, enablement, override, source and approval checks. With committed source authority, item access does not reload the repository per item. Reconstruction uses the campaign freshly loaded for its proof and rechecks committed source/admission identities, Systems revision, visibility and actor privileges after exact Character evidence and before signing Review. Drift or an old read transaction refuses the token; unrelated session inserts do not invalidate the source basis. Apply retains fresh recomputation and publication checks. This establishes source behavior, not a measured runtime guarantee.
+- Reconstruction resolves artisan and instrument choices from the eligible
+  item type for each source declaration. Proficiency checks fetch the artisan
+  domain only when a current source declares a slot that uses it. The native
+  candidate derives equipment from its exact Systems links.
+- Signed Reconstruction Review compares the qualified current proposal,
+  campaign configuration, original inputs, source-owner decisions and numeric
+  bases across requests. A Systems change that leaves those proofs equal can
+  preserve the Review. Preparation and publication still check the full
+  source snapshot, including under the write reservation.
+- A committed Reconstruction preparation can share the validated activation, detached campaign settings and stock Systems policy cache identities inside its own guarded read-only SQLite snapshot. Publication rechecks the source and exact Character binding before and under its write reservation. Each preparation owns a fresh snapshot. The scope closes before a write or post-commit readback.
+- Reconstruction and retained language decisions seal their submitted operation and its
+  qualified source facts directly. Their Review and reserved Apply rebuild the operation's
+  proof without enumerating the ordinary grant, item and relink choices. The independent
+  source snapshot, actor, Character state and publication checks still apply. A Review
+  issued with the previous catalog basis needs a fresh Review before Apply.
+- Signed ordinary Guided Review binds the selected source records, campaign
+  configuration, exact proposed Character and state, and current qualification.
+  Unrelated catalog changes can preserve that Review. The comparison uses
+  the approved page inputs behind each pending resource marker. Apply issues
+  the actual marker in its current source snapshot and validates the full
+  authority during preparation and publication.
+- A Guided page resource grant qualifies its tracker against the current approved page and its owning feature. The feature carries its activation type. The resource template carries its reviewed capacity, reset rule, and initial value. The new state row and its numeric authorization commit with the reviewed grant.
+  A saved grant can retain its effective resource after unrelated Systems changes.
+  The same committed campaign configuration, approved page generation, owner
+  payload, template and exact original audit proof must still qualify.
 - A `READY` review issues a canonical HMAC-SHA256 `cu1` token that expires after ten minutes. The bounded token is actor-, campaign-, and character-bound and attests the normalized operations; exact definition/import bytes and SQLite state tuple; source, policy, and prepared-native foundations; planner version and state impact; and candidate and semantic digests. It carries no replacement source bodies, file paths, secrets, CSRF data, or audit payload.
 - Apply reauthorizes the manager, rejects incomplete or recovery-protected targets, reloads without initializing missing state, and recomputes the accepted operations exactly once from authoritative inputs. Any token, actor, target, operation, definition/import, state revision/serialized bytes/timestamp/updater, source, policy, native foundation, planner, candidate, or semantic drift returns `refused_stale` before publication. A reviewed no-op remains `unchanged` with no coordinator call, write, or audit.
-- A changed accepted plan crosses the publication boundary once through `CharacterPublicationCoordinator`. `preserve_exact` keeps the entire SQLite state tuple unchanged. `reconcile_required` can only append the reviewed new resource or inventory rows, cannot change existing or opaque state, and advances the state revision once.
+- A changed accepted plan crosses the publication boundary once through the Character publication coordinator. Preserve-exact updates keep the complete SQLite state tuple. Reconciled state appends the reviewed resource or inventory rows and advances the state revision once. An existing valid equipment activation marker adds exactly the reviewed new inventory identities, with all existing and opaque state retained. Guided native authoring preserves saved spell observations and keeps newly calculated spell choice ledgers and diagnostics in the read projection. Review and publication qualify the same prospective state.
 - A known activation prerequisite refused before publication returns an explicit prerequisite refusal with no business changes. Anticipated numeric-projection or HP-recipe failures detected before publication reservation return `failed`; failures after reservation or during readback retain the conservative uncertain classification. Generic exceptions do not prove a zero-write failure, and an uncertain receipt does not assert which publication phase was reached.
 - Definition, import metadata, and allowed state are treated as one journal-backed character publication. The initial `BEGIN IMMEDIATE` transaction records the desired state and private recovery row before the exact `definition.yaml` and `import.yaml` bytes are published forward. Active `prepared`, `repository_pending`, or `conflict` rows hide and protect the character; ordinary-request recovery accepts exact prior or already-desired evidence, completes forward, and deletes the row after authoritative refresh. Third-party or missing evidence becomes a retained conflict rather than a rollback or overwrite. This provides forward completion across SQLite and campaign files, not a cross-store atomic transaction.
 - Apply records one `character_update_applied` audit with sanitized metadata, including planner/candidate/review identities, state impact, and operation count. The audit is inserted in the same transaction that advances the journal to `repository_pending`, so recovery cannot duplicate it. If the actor account is later deleted, the retained journal truthfully nulls that foreign-key actor reference while preserving event type and metadata; prepared recovery may then write the one null-actor audit, repository-pending recovery writes none, and a retained conflict manufactures no audit.
@@ -257,6 +364,29 @@ lifecycle contract.
 - The accepted 5B presentation is integrated on `main`: product commit `d1420896ef11e8c41ea66c6814b81542725e1427` and documentation commit `d3abe2fe2f2c90fb96786d3f1a316c83ba0f1ecc` are ancestors of the accepted `161db863694057be31da0d3ff1ee627216269a29` integration checkpoint. This establishes accepted source and integration, not deployment or ordinary-use evidence; the [recorded deployment boundary](ops-deploy.md#current-fly-deployment-shape) remains separate. It keeps the same route and 5A apply contract: no endpoint, persistence, session receipt, schema/migration, API/CLI, or player-facing surface was added, and the existing manager authorization, assigned-player denial, View As GET-only behavior, CSRF fields, private no-store responses, campaign isolation, apply-once semantics, and readback classifications remain unchanged.
 - In that accepted local candidate, a `READY` review becomes a one-shot confirmation naming the Character, reviewed operation count, and plain-language state effect. Its primary action is `Confirm and apply update once`, followed by `Back to edit` and `Cancel and return`; apply still submits only CSRF, `intent=apply`, and the reviewed token. A `NO_OP` review immediately returns a `No changes needed` receipt without issuing a token or calling the coordinator, writing data, or recording an audit.
 - The local receipts map the six engine results honestly: `Update confirmed`/200, `No changes needed`/200, `Review no longer current`/409, `Equipment activation needs repair`/409, `Update not applied`/500, and `Outcome not confirmed`/503. They expose only the Character display name, captured reviewed-operation count, plain-language state handling, the captured sanitized six-category semantic scope, and canonical links to inspect the Character or return to the roster. Tokens, digests, internal classifications, identifiers, revisions, timestamps, audit/journal data, paths, YAML/JSON, source bodies, and secrets are not rendered.
+- Repeating an authenticated, already-used Guided Apply token returns the stale receipt before rebuilding the proof. The stale receipt uses the Character name and normal navigation. Fresh Applies still verify the receipt and all reviewed inputs before publication.
+- Guided Apply and Source Repair use indexed review digests to locate audit receipts.
+  Each route checks its own actor, Character, and outcome before recognizing a receipt.
+  Existing audit records retain their original metadata.
+- Historical numeric and manual readers load candidate audit events for the
+  current Character, then apply the existing witness checks in audit order.
+  Page Feature grants still require the matching Guided receipt. The manual
+  Reconstruction input check compares the same candidates as its loader.
+  Metadata that may contain a legacy proof reaches the original Python checks.
+- Ordinary Guided Review and Apply reload the selected sources, competing
+  normalized targets and exact-name relink candidates. Review resolves the
+  chooser's existing opaque values from source identities before retrieving
+  item details. The chooser and errors shown in the editor still list every
+  eligible operation. The signed proof and the reserved recheck bind the selected
+  choices and the current Character authority snapshot.
+- Baseline and proposed native derivation in Guided Review and Apply load the
+  enabled Systems item records referenced by each effective Character projection.
+  Exact-key and unique-slug matching carry forward the builder's ordering
+  and ambiguity rules. Profile and spell derivation use the same sources
+  as the shared builder. Numeric authority also uses exact equipment references
+  when the ordinary DND-5E Systems provider handles Review, publication or
+  readback. Each publication check rebuilds authority against its own current
+  source observation.
 - An unconfirmed receipt labels the semantic material as reviewed scope rather than current truth, warns against refreshing, resubmitting, or preparing a new review before inspection, and offers no retry/apply/fresh-preview action. The confirmation and all receipts are server-rendered and work with JavaScript disabled or enabled. The accepted browser contract preserves one shared-shell `main` landmark, labelled static sections, visible keyboard focus, first-error focus after the loading curtain clears, correct heading order, mobile one-column actions, and no horizontal overflow at `1280x900` and `390x800`.
 
 ## Existing-Character Native Foundation Contract
@@ -274,6 +404,11 @@ Recording a completed advancement retains its original typed import fields, warn
 - The existing reviewed-source proof binds genuine regenerated native output, signed Review, actor/action/target, actual original generation and raw state revision, complete typed frames and current source/configuration. Coordinator, publisher preflight and reserved rebuild repeat the checks; durable state must match the reviewed frame. Valid-marker no-plan renewal can change only independently proved capacities and must preserve the entire reviewed desired frame through ordinary preparation, including unknown fields. An absent-marker renewal that changes any state field refuses. Ordinary updates, new inputs and genuine reconstruction retain their separate strict contracts; no source-only acceptance establishes a successful publication.
 - Reconstruction requires explicit original ability scores and original, confirmed or reconstructed provenance, with separate permanent species, feat and advancement layers. Displayed/capped totals and old inverse-derived records do not establish the original input. Unknown source choices remain explicit; they issue no dependent grant or formula and do not become numeric zero. Exact current class/subclass sources and actual attainment determine grants; retained later-level descriptions remain unqualified history.
 - The versioned HP recipe retains exact physical aggregates, covered levels and provenance, reference Constitution, included continuing owners/corrections and separately known later events. Fractional means are not rounded and individual historical rolls are not invented. The adopted reconstruction policy uses maximum Hit Die contributions for levels one through three followed by the accepted pool. Other native characters retain their existing HP policy. A later known whole gain keeps its actual meaning when raw method/roll is unknown; a new native advancement appends a genuine event with an explicit bounded physical contribution. Current Constitution and each qualified continuing layer apply once.
+- HP qualification and both advancement paths require the complete declared
+  retained history before evaluating any prospective event. Level-up events
+  in the recipe continuation have exact integer from, to, and target levels.
+  A missing retained entry or invalid level withholds qualified HP and blocks
+  that advancement while preserving the stored history and play state.
 - Aggregate qualification precedes its arithmetic. Unknown or conflicting Constitution withholds HP without evaluating the recipe or blocking independently qualified aggregates; genuine zero remains a number. A negative Constitution modifier still requires individual contributions when a nonmaximum accepted pool cannot prove minimum-one arithmetic. Read projection contains an anticipated recipe-domain failure with generic manager-review guidance and does not expose exception details.
 - Retained whole HP gains remain exact when current and reference Constitution modifiers match, without being relabeled as physical rolls. A changed modifier requires qualified Hit Die bounds and a uniquely determined minimum-one result across all compatible physical contributions; ambiguous or inconsistent evidence refuses recalculation. Explicit single physical gains and maximum pools apply the minimum per level. Determinate changes remain supported, historical observations and current HP stay untouched, and aggregate pools do not supply invented individual rolls.
 - A recipe combining retained whole level-up gains with a nonempty continuing-effect ledger refuses as ambiguous: the stored whole gains do not establish which effects they already include. Retained notes alone do not create that ambiguity. Empty-ledger retained gains and continuing ledgers with only subsequent physical events retain their meanings. Reconstructed advancement preview and strict construction share the prospective physical event, current permanent Constitution and continuing ledger, including a newly selected effect owner. An empty or invalid physical input displays a pending maximum; strict construction refuses it. Ordinary nonrecipe HP inputs retain their existing convention and current HP remains independently owned.
@@ -283,7 +418,7 @@ Recording a completed advancement retains its original typed import fields, warn
 - Ingress preserves identity, assignment, URLs, personal content, original import/history evidence, stable physical item/spell/resource owners and portrait reference/bytes. It preserves the entire SQLite state tuple and definition-owned current selections, including damaged/current/temp HP, spent uses/slots/Hit Dice, quantities, activation/hand modes, charges, currency, prepared marks and unknown/absent/null/opaque observations. It initializes, refills, rests or clamps nothing. New definitions can remain explicitly uninitialized/table-managed when valid; ambiguous owners or incompatible current/max consequences block ingress for a separate disposition.
 - An existing state without the equipment-activation schema marker can be reconstructed only under matching current reconstruction proof and exact physical-owner compatibility. Review and both publication boundaries use the same prerequisite. The marker remains absent, missing hand modes remain absent, and no item is implicitly equipped or attuned. A malformed marker, ambiguous or changed owner, altered observation, or unauthenticated mapping still refuses. This exception does not migrate equipment state or relax ordinary equipment-edit requirements.
 - An already-valid activation marker keeps its original unique ID-list order and valid membership representation. Reconstruction does not require the sorted list emitted by the marker producer or normalize the retained marker. Invalid schema, duplicate or malformed IDs, incomplete activation rows and changed observations still refuse.
-- One reconstruction preparation can reuse detached materialization of fully observed repository/source and audit inputs. Each lookup still observes its current validation inputs; mirror/configuration/image custody checks remain fresh. Refresh and publication-reservation preparations start a separate scope. Candidate-specific authority is rebuilt as its candidate and witnesses change, and source, permission, assignment and exact-state drift still refuses publication. This reuse is a source behavior, not a measured runtime guarantee.
+- One reconstruction preparation can reuse detached materialization of fully observed repository/source and audit inputs. Each lookup still observes its current validation inputs; mirror/configuration/image custody checks remain fresh. Refresh and publication-reservation preparations start a separate scope. Candidate-specific authority is rebuilt as its candidate and witnesses change. Within the same guarded snapshot, ordinary Systems providers can retain the authority just built when spell formula resolution returns the exact unchanged candidate. Each independent refresh and reservation still checks source, permission, assignment and exact state before publication. This reuse is a source behavior, not a measured runtime guarantee.
 - The bounded form accepts typed build/source choices and HP inputs, not replacement definitions/state or caller-supplied origins/proofs. Fresh Apply reauthorizes actor/access/assignment and binds the prior generation, definition/import, full state tuple, current source/configuration/policy, inputs/recipe and semantic result. Copied markers or source_type grant nothing. Only the matching confirmed committed generation/audit establishes durable origin custody; the pending prospective proof remains internal to reserved publication. Current effect qualification still requires its actual current source basis.
 - A trusted pending reconstruction refresh supplies prospective numeric authority before ordinary candidate projection, both before and under publication reservation. Its exact actor, generation, candidate, state, source and policy checks remain required; serialized reconstruction labels cannot select this path. This is a source contract, not evidence that a reconstruction has completed on a runtime target.
 - Shared reconstruction composition, native edit, advancement and requalification merge owned derived outputs onto retained raw containers; sanitized read projections do not replace original feature/equipment/spell observations or unknown fields. Supported new native tool/language slots carry validated selections or explicit unresolved placeholders, without choosing from retained labels or changing earlier input/history. Missing or changed current sources withhold dependent mechanics truthfully.
@@ -328,6 +463,7 @@ Recording a completed advancement retains its original typed import fields, warn
 - The spell-retirement and aggregate-transition checks share the same current proof-bound same-owner authentication decision. Adding that approved source metadata does not retire the physical owner or require removing its retained spell/source-row IDs, owner links or prepared marks. The decision is rechecked under publication reservation; it does not mint a spell grant or exempt an unrelated owner. Ordinary removal and unproved relinking retain their existing retirement, aggregate and charge safeguards.
 - Reconstructed aggregate baseline digests bind their actual linked current class/feature/page/item payloads rather than the global Systems revision. Native Save preserves retained unknown resource bootstrap observations; known numeric observations still require compatible bounds. Source withdrawal or an incompatible owner/max does not become a saved-total fallback.
 - Reconstructed aggregate recipes omit uniquely identified, source-unlinked retained descriptions only from their private arithmetic frame after current authority has suppressed those mechanics. Their original rows and repair status remain visible. Missing or duplicate identities, unresolved linked sources, current class/gear/ability dependencies and unsupported adjustments still withhold qualification. Suppressed feature names cannot activate named mechanical rules. Current approved option payloads are not reinterpreted as historical adjustments during this recipe check.
+- Ordinary native requalification records source-bound proofs using the same audit format as reconstructed native requalification. It checks its generated carrying, movement and other aggregate outputs through durable read arithmetic before it issues Review. A missing current input such as species size requires source repair before publishing those aggregates.
 - Reconstructed native requalification checks every newly issued automatic baseline aggregate and recipe HP through the same current recipe used by durable readers before issuing its prospective result. This uses an ephemeral output-pending authority, retains the real input and witness objects, and cannot manufacture historical aggregate custody. Current item casting and prepared-item context strings are freshly derived outputs of that same binder; they may change from the raw authority's empty context while all other input, source and custody references remain unchanged. Both original and derived contexts must be plain strings. A valid saved authorization alone never substitutes for this prospective recipe check. Explicit manager-only manual output keeps its separate existing contract. Source acceptance and disposable coverage do not establish successful saved-reader or UI qualification.
 - Requalification remains bounded to historical audited owners and supported managed resource templates. An unchanged manual, unmodeled or unsupported page-owned template can still block renewal; it does not receive an invented witness. This limit does not authorize dropping that owner, changing its observations or treating its pending mechanics as effective.
 - Reconstruction can add missing feature/template class ownership only when current typed source records prove one exact class, subclass and attained registered resource relationship. Initial and final issuance repeat that proof; pending publication and the durable prior/new generation join bind the exact additive ownership mapping. Existing nonempty owners, reset policy, display citations, original seeds and all raw play-state observations remain retained.
@@ -362,7 +498,7 @@ Recording a completed advancement retains its original typed import fields, warn
 - Managed native ownership uses a stable source/base-formula basis independently of mutable item activation. The confirmed audit binds the historical raw template and seed. Native creation and advancement independently validate the complete current template before issuing proof and at confirmed readback; a stable basis alone cannot attest a maximum. Current read, state validation and rest calculations derive the effective capacity separately, and rest previews label that same capacity.
 - Item relink confirmation compares the exact reviewed row after the publisher's prescribed clearing of the selected item's attunement and unknown charges. Every other field and the durable audit/currentness checks remain exact. A committed operation with a failed confirmation is inspected before continuation and is not reapplied merely because its response was an error.
 - Source Repair enumerates its complete catalogue through the existing request-scoped Character read view after one library initialization per enumeration. Exact entry, source, override, actor and campaign visibility checks retain the manager's existing policy; the read view's stricter character-authoring eligibility does not replace that visibility policy. Campaign visibility settings reuse the existing request cache without eagerly reloading unused defaults.
-- New native creation binds class features and their resource templates to the initial class row. Confirmed native create/level-up audits can qualify generated baseline stats and proficiency rows against current Systems revision, source choices, class rows, features, linked current Mechanics-page revisions and authoritative ability inputs. Equipment dependencies follow the target mechanics; ordinary shield activation retains unrelated skill and movement owners, while current AC is recalculated from qualified gear and ability inputs. State-only HP/resource/note saves do not replace those owners. Changed source inputs fail closed; a marker or native label alone remains insufficient. During level-up, qualified prior skill choices and validated new choices survive the in-memory derivation before the ordinary pending publication proof and confirmed audit establish the resulting values. Hit Dice retain absolute current counts as their level-derived maximum grows; level-up implies no rest recovery.
+- New native creation binds class features and their resource templates to the initial class row. New ordinary create and level-up audits qualify generated baseline stats and proficiency rows against the exact eligible species, background, class and feature sources, linked current Mechanics pages and verified ability inputs. Older audit proofs can still qualify under their original Systems revision. Equipment dependencies follow the target mechanics; ordinary shield activation retains unrelated skill and movement owners, while current AC is recalculated from qualified gear and ability inputs. State-only HP/resource/note saves do not replace those owners. Changed source inputs fail closed; a marker or native label alone remains insufficient. During level-up, qualified prior skill choices and validated new choices survive the in-memory derivation before the ordinary pending publication proof and confirmed audit establish the resulting values. Hit Dice retain absolute current counts as their level-derived maximum grows; level-up implies no rest recovery.
 - Read-time projection derives current effective values without rewriting the raw definition or SQLite state. If current source authority cannot prove a component, the presenter exposes its stored value as a labeled table reference and withholds that component from effective automation.
 - Native automatic AC, initiative, speed, passive checks and carrying limits are historical outputs, not intentional fixed manual overrides. Their confirmed audit origin establishes eligibility for a current formula; each result still requires its current source, ability, skill, equipment and other relevant inputs. Equipment activation changes those qualified results without changing the stored totals or spent resources. Direct manager numeric attestations retain their fixed manual contract. Native maintenance and advancement use the same current qualification before recalculating mechanics.
 - Effective normalization primes a detached authority view from owned, resolved durable ability inputs before formula consumers run. Exact base/pre-penalty records, current modeled bonuses/minima and recoverable penalties supply these values; stored derived totals, unresolved recovery, conflicting owners and transient overrides cannot become base-input proof. Durable tracker inputs remain separate from temporary effects.
@@ -387,12 +523,45 @@ Recording a completed advancement retains its original typed import fields, warn
   Exact commit `2ae1d0b4e6f866c727266cfe43b78c6f3cfedec1` is on protected
   `main` and `origin/main`; it is not deployed.
 - Shared derivation covers proficiency, saves, skills, passive checks, initiative, speed, carrying capacity, max HP when provenance exists, spell DC/attack, slot progression, Armor Class, attacks, and resource templates.
+  Creation and Level Up preserve a zero Perception, Insight, or Investigation
+  bonus when calculating its passive check. An absent bonus uses the ability modifier.
+- Campaign `character_option.spells` and modeled `spell_grant` rows use the
+  explicit `always_prepared` and `ritual` flags when present. When absent, preparation looks for `alwaysPrepared`
+  and then `prepared`. Ritual looks for `is_ritual`. Both flags accept
+  booleans, 0 and 1, and the affirmative strings `1`, `true`, and `yes`.
+  Preparation also recognizes `always`, `prepared`, and `always prepared`.
+  String matching ignores surrounding whitespace and case. Null, unrecognized
+  values, and negative flags supply no benefit from that grant. Independent
+  spell sources remain eligible under their existing rules. Exact historical
+  resource and item source checks can reproduce the prior spell-flag encoding
+  from the current page to preserve existing proofs. Authoring retains the
+  saved option for an unchanged linked tracker feature with that exact historical
+  representation. Effective flags still come from the current spell rules.
 - Campaign `character_option` metadata supports structured `mechanic_effects` rows for modeled mechanics. Legacy string `modeled_effects` remain supported and are normalized into structured rows while preserving legacy effect keys for existing builder paths.
 - Campaign `character_option.resource` grants are also mirrored as structured `resource_template` mechanic effects. Scaled resources such as Wild Magic's half-level Wild Die derive from metadata, keep their scaling payload on generated trackers, and do not require parsing descriptive page prose.
 - DND mutable state includes HP/temp HP, per-die-size Hit Dice pools, exhaustion level, resources, spell-slot usage by slot lane, equipment state, inventory quantity, currency, notes, and feature states such as Arcane Armor and Divine Avatar Forms. A Character-page batch validates and applies explicit state changes before one final-HP Avatar transition and one persist, so the transition observes the batch's final HP.
 - Divine Avatar Forms is a versioned, registry-backed stateful campaign mechanic. DND-5E sheets receive individual forms through structured `divine_avatar_form_grant` mechanic rows; the exact `mechanics/divine-avatar-forms` page reference remains a narrow compatibility grant for Avatar of Mourning v1. Display titles never grant the mechanic, unknown systems are denied, and adding a future adapter does not implicitly grant that form to existing sheets. Versioned mutable state owns the single active-form identity while preserving opaque future form data.
 - Avatar of Mourning activation requires the character to be conscious and below half hit points, grants non-stacking temporary HP, and restores spell slots. While active, an uncached transient derivation pass sets effective Wisdom to exactly 26 and applies AC +4 plus the additive +3 spell attack/save-DC bonus. The stored definition and true Wisdom are never replaced; when the form ends, or when an updated stored Wisdom is read, the inactive sheet immediately derives from that current true score. Projection failures fail closed before persistence and in presentation, while a structurally valid active form retains a permission-gated safe End action. Form actions require explicit confirmation and retain a bounded correction/action audit. Ending applies exhaustion, starts the 40-day cooldown, and creates a persistent pending table-resolution record for the single radiant-damage instance; resolution records the actual table-applied total but does not mutate HP automatically.
-- `scripts/export_dnd_character_sheet.py` exports visible DND-5E character sheets to Markdown for a single character or all visible DND-5E characters in a campaign. The export uses the same presenter-normalized definition plus SQLite mutable state as the read sheet and intentionally omits image assets.
+- Standalone Avatar actions commit a changed Character state with the Combat
+  and Session revisions. A failure in either notification rolls back the
+  Character and both live updates. A revision-checked action with no state
+  change leaves the three revisions intact.
+- `scripts/export_dnd_character_sheet.py` exports a single DND-5E sheet or all
+  visible DND-5E sheets in a campaign. It uses the read-sheet presenter, definition
+  and SQLite state. The output is operator presentation Markdown with source
+  provenance. Standalone and campaign reference exports identify the presentation
+  format in a Markdown comment. Character Markdown import rejects marked exports
+  and earlier exports with the presentation layout before initializing
+  storage or publishing a Character. A configured filename or title-fragment
+  lookup reads committed settings from temporary, byte-verified SQLite files
+  so preflight leaves the installed database and its companions untouched.
+  Reimport uses the original source sheet.
+- A single sheet defaults to stdout. File or directory output requires a fresh
+  destination. A directory includes `manifest.json` mapping each exact Character
+  slug to its Markdown filename. A campaign reference package records the exact
+  slug and the Markdown, structured and resolved-Systems paths in its existing
+  Character index. These paths share one artifact stem per slug. Stems retain
+  portable lowercase slugs and use a bounded digest-based name for other slugs.
 - Hit Dice max pools derive from class-row levels and hit-die metadata; current counts stay in SQLite. Long rests restore expended Hit Dice equal to half total character level, capped by pool maximum, and do not auto-heal HP. Rest confirmation fields let the user set final Current HP and current Hit Dice after the modeled rest recovery before applying the rest.
 - State reconciliation treats unlabeled legacy spell-slot rows as migration-only once tracked slot lanes exist.
 - Artificer active infusion state lives on targeted equipment rows as normalized `active_infusions`. Known infusions derive from modeled Artificer Infusions feature rows and known-infusion summaries, while active capacity derives from Artificer level.
@@ -404,6 +573,7 @@ Recognized literal learned-cantrip/count-exemption clauses contribute only their
 - DND-5E reads build one effective source-authority view from the current approved Systems or published campaign-page source, the character's exact link or selection, and reconciled SQLite equipment activation. Saved spell, feature-manager, item-option, and source-row copies are historical provenance, not proof of an automatic grant. Stale explicit links do not fall back to matching titles. Conflicting current source records pause only their disputed effects and require manager attention; unrelated verified grants continue.
 - A legacy spell whose source cannot be verified stays visible for table play with `NEEDS REPAIR` on Character, Session Character, Combat, presented JSON, and exports. It supplies no automatic source row, spell bonus, always-prepared status, or free-use entitlement. An independently manager-authorized entry is labeled `MANUAL`; its versioned authorization binds the character, entry or row, metric or availability, manager action, and audit provenance. A generic manual label or import cannot authorize it. Managers can preview the gained and lost effects of an exact relink before a guarded apply.
 - Never-activated sheets retain saved spell badges and the normal Current/Preparation split for rows without source-authority status; activated provisional rows retain repair labels and their table-use visibility.
+- Ordinary native spell formulas bind the exact class or grant source, casting ability, score, proficiency bonus and expected value. A prior epoch-based formula can remain effective when its original committed audit and marker prove those same current inputs. An unrelated catalog edit does not renew or rewrite the stored proof.
 - Effective spell attack and save DC values retain per-row, per-metric `spell_metric_provenance`. Approved typed `spellcasting_modifiers` from currently active items apply only to proven formula rows. An imported or manual total without proven formula provenance stays final, even if its number matches the formula; the sheet discloses that item bonuses are not automated for it. A sourced `final_override` wins over formula and item effects, while an `adjustment` adds only to proven formula and applicable item effects. Divine Avatar's transient bonus applies once after effective base math without changing saved definition values.
 - Formula qualification applies to owned spell rows before deriving the single-class summary. That summary agrees with its qualified row without needing a separate empty-row witness; multiple class rows retain an ambiguous summary. Item actions consume that qualified unique DC, while supported imported/manual final summaries keep their existing contract.
 - A metric withheld by current source authority remains unavailable even when historical provenance contains a final override or an item or transient effect applies. An authorized metric with a sourced final override retains that override.
@@ -411,12 +581,28 @@ Recognized literal learned-cantrip/count-exemption clauses contribute only their
 
 - Shared-slot multiclass spellcasting is limited to supported `full`, `1/2`, `artificer`, and currently supported `1/3` subclass-only lanes.
 - Warlock Pact Magic remains a separate lane.
-- Subclass-only spellcasting requires supported Systems metadata or bundled fallback coverage for PHB Eldritch Knight and Arcane Trickster.
+- Class spell progression follows its selected Systems row. Bundled tables
+  cover the matching PHB 2014 classes and the PHB Eldritch Knight and Arcane
+  Trickster. A declared empty table stays empty. New imports preserve table
+  presence. Older stock PHB imports that stored an empty placeholder keep
+  their bundled schedule. Ordinary leveled spell choices require slots at
+  that class level. Cantrip choices use their own progression. Shared
+  multiclass slots use their own bundled reference. Level-up preview uses
+  the resolved source for each retained caster, including separate Pact
+  Magic lanes. A source revision can require review of existing spell
+  selections before advancement. The sheet keeps those saved selections
+  readable. A legacy sheet without class source links can still use saved
+  preparation marks to distinguish its Current and Preparation views.
 - Spell add/update/remove actions route through an explicit target class row.
 - Combat and Session Character consume the Current spell set. Unprepared ordinary candidates stay in Preparation; provisional legacy spells stay visible for table or GM use with `NEEDS REPAIR`. There is no one-click per-spell Cast control.
 - Current prepared marks persist on definition spell rows through guarded spell management. This differs from SQLite-backed spell-slot usage and resource pools; preparation's logical role in table play does not change its existing physical storage contract.
 - Always-prepared grants stay out of manual prepared counts and should not render as separate source-package cards when each spell card already carries the badge.
 - Always-prepared grants require current verified source authority. Historical flags and legacy imported source labels such as `Cleric (Always Prepared)` may remain in the raw definition but do not authenticate an effective always-prepared or free-use entitlement.
+- Qualified item spell reads use the Systems declaration contract. A
+  malformed flag or unlock withholds the item's spell benefits and casting
+  choices. Saved spell observations remain available for review. Typed
+  false stays false, and valid legacy markers still supply their documented
+  defaults when the corresponding boolean is absent.
 - Spell detail popups show `At Higher Levels` upcasting mechanics from presenter spell payloads when available and suppress the section when not present.
 
 ### Present Spell Reconstruction For Prepared Casters
@@ -444,19 +630,35 @@ Recognized literal learned-cantrip/count-exemption clauses contribute only their
 - Equipment-state controls are narrower than Inventory: weapons, armor, and qualifying magic items belong on Equipment; general gear remains Inventory-only unless durable metadata says otherwise.
 - Existing supplemental Inventory and Advanced Editor HTML/JSON note edits update the exact item's definition and current SQLite inventory through the normal guarded publication path. An omitted note preserves both copies; an explicit empty clears. Editor fields show current inventory notes. Submitting an unchanged current note preserves a different historical definition note, so unrelated edits do not rewrite it. Unknown or ambiguous item identities refuse the note change. Built-in editor equipment remains read-only.
 - Armor Class derives from equipped armor/shield state when durable equipment metadata is specific enough.
+  Character sheets and Combat share the qualified equipment inputs. Equipment
+  support checks reuse the same linked item for metadata and profiles, and an
+  AC calculation uses the same equipped profiles for dependencies and value.
 - The PHB Dual Wielder feat contributes +1 Armor Class once while current qualified equipment facts prove two distinct melee weapons wielded one-handed, one in each hand. The conditional bonus requires positive current quantities, explicit valid activation and current feat/item authority; a shield, two-handed mode, ambiguous identity or unavailable authority cannot grant it. It does not require Two-Weapon Fighting or weapon proficiency. The current derived value changes with equipment state while saved historical AC remains intact; fixed direct-MANUAL AC retains its existing behavior.
 - Linked Systems armor metadata should be repaired in the Systems library rather than patched with character-side title parsing.
+- A declared weapon bonus of zero is effective. Attack and damage use their
+  own declared bonus when present, followed by the shared weapon bonus and
+  the legacy title fallback.
 - Generated weapon attacks carry stable equipment refs, mode keys, and variant labels. Ordinary equipment saves retain exact catalog references. Ammunition selections use the referenced catalog unit and selected-unit weight, while later inventory quantity remains mutable state. The catalogue adds no automatic ammunition consumption or attack resolution.
 - Lawful weapon variants share applicable item bonuses; two-handed alternatives exclude one-handed Dueling. Approved typed `weapon_extra_damage` rows append bounded unconditional dice and damage types once per generated attack. Full and scoped projections pass the same relevant item catalogue to derivation and final numeric qualification.
 - Quick Reference hides linked weapon attacks when source items are not equipped and respects explicit wield modes, using the same eligible item catalogue as derivation. Explicit SQLite unequipped state remains a visibility veto; reads do not repair conflicting stored activation fields.
 - Armorer Arcane Armor is mutable character state at `feature_states.arcane_armor.enabled`; it gates Guardian Thunder Gauntlets and Defensive Field availability.
 - Eligible Artificers get an Equipment-page Infusions lane. Active selections target eligible nonmagical inventory/equipment items; `Enhanced Defense` is automated as a +1 AC defensive rule while the infused armor or shield is equipped, and unsupported active infusion effects remain visible as active note-only rows instead of silent partial automation.
-- Supported magic weapon/item effects require equipped state, and attunement-gated effects require attunement.
+- Effective equipment requires an exact inventory row with a positive integer
+  quantity. A zero-quantity item retains its saved activation fields and
+  source status. Restoring a physical unit resumes its eligible effects.
+  Supported magic weapon and item effects require equipped state, and
+  attunement-gated effects require attunement.
 - Approved campaign-owned Systems `item` mechanics now use the same item metadata paths as shared DND item rows for supported weapons, armor, attunement, spell grants, resource modifiers, defensive rules, attack reminders, and spell-slot-funded item-use actions.
 - Campaign item rows with `draft`, `manual_review`, or `reference_only` mechanics review status are visible as Systems entries but do not drive attacks, Armor Class, spell grants, resource math, or item-use automation.
 - Approved `item_capabilities` v1 declares a finite physical-item use counter on the existing inventory `charges_current`/`charges_max` pair, one exact item-spell casting variation, and bounded attuned passive/rest clauses. Source ownership/capacity/reset is independent of current availability. A null pair stays unrecorded; only an explicitly confirmed manager operation can initialize it. Known current uses use the existing authenticated inventory mutation/CAS path (`operation=item_uses`); maximum is source-owned. Duplicate physical/catalog identities, stacks, malformed pairs and changed incompatible source rules withhold positive control without clamping, default-full initialization or equip/attune refills. A previous source-clearing marker remains historical provenance; later qualified admission and ordinary count preservation do not erase it or replay a rest.
 - The closed `item_capabilities` v2 source contract adds separate fixed-level free and minimum-slot paid casting modes, plus optional original-caster spell storage. Each mode binds an exact current spell key, activation, timing, components and any first-seen reaction declaration. One physical item's free mode owns its counter independently of paid casting. Paid casting spends one selected qualified class or granted slot atomically; free casting requires known remaining uses and spends no slot. Reads never initialize unknown availability. Item access adds no class spellbook, known or prepared choice. Target eligibility, component fulfillment, checks and effects remain table managed; a lore-check spell does not acquire a class-header save DC.
-- Spell storage uses optional top-level SQLite state `item_spell_storage`, keyed by exact physical ID. Absence means unrecorded, distinct from a manager-confirmed empty baseline. An exact current source capability supplies the level budget; the latest actor-bound audit checkpoint for that physical item authenticates the saved contents across source bases. Unproved, malformed or changed-source observations remain stored but withhold positive control. A self-store atomically spends a selected qualified slot and freezes the spell's original class-caster ability modifier, save DC, attack bonus, source fingerprints and slot level. Automatic self-store currently accepts qualified ordinary class spell choices with proved prepared/known access and owner metrics; it does not substitute a class header for a feature/item's distinct casting path. Other actual caster paths can be recorded through the explicitly confirmed manager external-casting observation, with complete original facts and costs recorded separately. Casting from storage removes one selected entry and spends no wearer slot; later wearer/class changes never recalculate stored caster values. Ordinary edits, imports, advancement, reconstruction, rests and equipment/source changes preserve the entire ledger, including spent-state custody. This source contract does not admit any particular Systems declaration, initialize a character baseline or establish an exercised cast.
+- Spell storage uses optional top-level SQLite state `item_spell_storage`, keyed by exact physical ID. Absence means unrecorded, distinct from a manager-confirmed empty baseline. An exact current source capability supplies the level budget; the latest actor-bound storage operation for that physical item authenticates the saved contents across source bases. Ordinary item casts have their own spend receipts and do not renew storage custody. Unproved, malformed or changed-source observations remain stored but withhold positive control. A self-store atomically spends a selected qualified slot and freezes the spell's original class-caster ability modifier, save DC, attack bonus, source fingerprints and slot level. Automatic self-store currently accepts qualified ordinary class spell choices with proved prepared/known access and owner metrics; it does not substitute a class header for a feature/item's distinct casting path. Other actual caster paths can be recorded through the explicitly confirmed manager external-casting observation, with complete original facts and costs recorded separately. Casting from storage removes one selected entry and spends no wearer slot; later wearer/class changes never recalculate stored caster values. Ordinary edits, imports, advancement, reconstruction, rests and equipment/source changes preserve the entire ledger, including spent-state custody. This source contract does not admit any particular Systems declaration, initialize a character baseline or establish an exercised cast.
+  Ordinary Character authority binds only the declared item spell modes, qualified self-store choices, and exact spell keys from witnessed ledgers. The manager Inventory selector loads the enabled campaign spell catalog for display. A confirmed external observation rechecks only the selected spell under the existing writer reservation before saving its exact source fingerprints and original caster metrics. Binding compares the stored Systems key verbatim, including surrounding whitespace on retained entries.
+  Inventory lists compatible slot choices separately for each qualified
+  self-store spell. Native and prepared Inventory respect the current
+  spell level, caster's pool, available slots, and remaining item capacity.
+  The reserved writer repeats the compatibility check before spending.
+  Current spell-storage and prepared-ammunition reads locate the latest possible witness for each qualified physical item by campaign, Character and action family. The original audit row still supplies proof. Ordinary casts remain in history and stay outside the indexed storage-witness lookup. Unclassified or ambiguous history and an incomplete locator schema use the retained scoped validator, preserving its fail-closed behavior across owners and source changes.
 - Item daily/dawn recovery follows the existing campaign long-rest convention while retaining source wording and exact amounts. The supported v1 counter is fixed full recovery; dice/partial recharge is not silently converted to full. Uses reset only on a real applicable rest. Preview and application share the same source-owned counter and Hit Die recovery calculations. An attuned item can add a qualified recovery allowance beyond the base half-level amount, capped by missing verified dice; no Hit Die capacity growth or qualification of unknown pools occurs.
 - The bounded source casting variation uses highest owned qualified spell-slot capacity, including exhausted slots, with no slot expenditure. Its current source ability plus qualified PB derives the save DC; class-specific modifiers cannot leak from a generic class header. Typed per-level damage/half-save/no-wakeup clauses remain distinct from canonical spell rules; target, roll and condition resolution is table managed. Explicit attuned-only ward/recovery clauses stay active while unequipped and turn off when unattuned; independent bonuses retain their previous activation requirements.
 - Existing manager Source Repair can authenticate an exact page-only physical item to its unique current approved Systems/page relation without replacing that physical object. Its signed proposal and reserved recheck preserve the complete definition except the additive Systems reference, the original page context, and the complete current state. Genuine source replacements retain ordinary claim retirement and clearing. This code contract does not prove any particular isolated/live adoption or exercised casting/rest.
@@ -508,18 +710,73 @@ unchanged.
 - Preserve page-backed species/background/feat selections, campaign `character_option`, and `character_progression` overlays through native edit, level-up, and reimport.
 - Reimports preserve stable ids, curated `page_ref` and `systems_ref` links, class-row order, custom display names, spell links, tracker identity, spent tracker state, safe native-managed overlays, and native-progression-managed source rows.
 - Reimport precedence favors native progression over stale imports.
-- Existing-target CLI `import` and `pdf-import` require both character YAML
-  files and the SQLite state row. Complete targets use the durable update
-  journal as `markdown_import` or `pdf_import`; partial targets, and targets
-  that remain active or conflicted after recovery, fail closed for explicit
-  repair without further mutation.
+- The Markdown CLI requires a usable value from a supported sheet section
+  before database initialization or target recovery. For an existing
+  Character, a missing or blank sheet value retains the saved value, including
+  the name when a partial source has no Sheet Name. A supplied row updates
+  only its supplied values and retains other saved rows. Ambiguous identity
+  matches refuse the import. Numeric cells take a number. Use `--` to skip a
+  level in the ordered spell slot list. Fenced examples remain prose. Use the
+  Character editor for supported explicit clears.
+- Markdown and PDF reimports retain the existing Character's managed portrait,
+  caption, and alt text. Use the Character Portrait page to change or remove it.
+- On a prepared installation, existing-target CLI `import` and `pdf-import`
+  require the current committed definition and import metadata and the SQLite
+  state row. The YAML mirrors follow the committed generation. Legacy offline
+  targets require the YAML pair and the SQLite state row.
+  A partial target requires explicit repair before import. The legacy
+  update journal records `markdown_import` and `pdf_import` operations.
+  A target with an active or conflicted legacy operation remains held for
+  recovery or review.
+  Legacy offline reads and publication also require the import sidecar to
+  declare the exact campaign and Character once each. Missing, repeated,
+  or different ownership values require repair. Keep the original sidecar
+  for review. Offline runtime preparation and committed Character use check
+  the same declaration. YAML merges may supply provenance fields. A merge that
+  adds an ownership declaration requires repair. Archive backups can retain
+  the exact bytes of a previously admitted pair pending repair. Player rosters
+  and prepared Character directories can still list other valid Characters.
+  Wiki page removal checks use the committed definition reference and keep
+  any page deletion blockers while the sidecar needs repair.
+- Reimport carries a retained override or tracker identity when its strongest
+  match has one owner on each side. A parser-generated name and position
+  cannot establish ownership among duplicate observations. Ambiguous or
+  reused matches stop publication before a saved Character is replaced.
+  A matched row keeps its retained links when a new match names another source.
+- PDF source linking checks the enabled catalog for normalized exact titles
+  and recognized aliases, using applicable class and subclass evidence. An
+  ambiguous match leaves the row unlinked and appears in the pilot report
+  with its candidate sources. An ambiguous profile link, including a
+  subclass inferred from a feature, stops import for review. PDF import
+  rechecks the Systems catalog revision and authoritative campaign settings
+  under the publication write reservation. Classic offline PDF matching
+  uses the observed campaign file directly. Review the sheet again if that
+  basis changes.
+- `pdf-import` and `pdf-pilot` require a usable value in a supported PDF form
+  field for class and level, Armor Class, maximum HP, or an ability score. Blank
+  exports and PDFs containing only a name or unrelated annotations are refused
+  before database initialization or draft output. Other sheet fields may remain
+  blank.
+- `pdf-pilot` requires an existing SQLite database. It opens only a verified
+  temporary copy of the database and its WAL, when present, to prepare
+  draft matches. Use a stable copy if the inputs change during capture or
+  a nonempty rollback journal is present. The command publishes all five verified
+  draft files together and prints the resulting directory. By default each
+  run has a unique destination under `.local/character_pdf_pilots/`.
+  An explicit `--output-dir` must name a new directory outside the PDF,
+  the captured and configured database paths and their companions, and
+  campaign source paths including a separately configured Character
+  Markdown source directory. The pilot asks for a fresh run if the
+  settings or campaign source paths change during matching. Use different
+  destinations to compare runs.
 - Reimports preserve the exact SQLite revision, serialized state, update
   timestamp, and updating actor when reconciliation is unchanged, and advance
-  the revision once when reconciliation changes state. Interrupted publication
-  recovers forward only from exact prior or already-desired bytes; missing or
-  third-party bytes remain retained conflicts and are neither reconstructed nor
-  overwritten. Active reimports remain hidden and support recovery after
-  restart or verified backup restore.
+  the revision once when reconciliation changes state. Prepared installations
+  use the committed mirror queue to converge the YAML pair after publication.
+  Interrupted legacy operations recover forward only from exact prior or
+  already-desired bytes. Missing or third-party bytes remain a retained
+  conflict. Held legacy operations support recovery after restart or verified
+  backup restore.
 
 ## Known Limits
 
@@ -541,7 +798,11 @@ unchanged.
 - `player_wiki/character_native_requalification.py`
 - `player_wiki/character_spell_reconstruction.py`
 - `player_wiki/character_source_reads.py`
-- `player_wiki/character_builder.py`
+- `player_wiki/character_builder.py` owns Create and the shared native model projection.
+- `player_wiki/character_builder_progression.py` owns Level Up and Progression Repair. It imports shared Builder helpers by name.
+- `player_wiki/character_builder_progression_state.py` owns native advancement history and common class-row helpers.
+- `player_wiki/character_builder_spell_rules.py` owns the shared spell progression calculations.
+- `player_wiki/character_builder_spell_preparation.py` resolves and applies row-scoped automatic spell preparation.
 - `player_wiki/character_editor.py`
 - `player_wiki/character_importer.py`
 - `player_wiki/character_pdf_importer.py`
@@ -558,6 +819,13 @@ unchanged.
 - `scripts/export_dnd_character_sheet.py`
 
 ### Authenticated optional language outcomes
+
+The signed language Review follows the qualified slots, language and
+ability-input bases, campaign settings, and exact prior Character.
+An unrelated Systems edit leaves the Review usable when those inputs
+still match. Apply rebuilds current authority and compares it again
+under the publication reservation. Saved audit receipts retain their
+original witness format.
 
 The existing language Review can also confirm one full **already observed external
 language** together with explicit declines of unused unresolved optional slots.
@@ -978,7 +1246,27 @@ Shared feature tool choices admit `anyGamingSet` only with an exact positive cou
 
 Class and subclass features can declare bounded fixed proficiency grants and ordinary native choice domains. Native creation and advancement accrue these grants through the shared typed parser. Reconstruction instead qualifies retained matching labels: a newly declared fixed grant does not silently add a missing armor, weapon, tool, language or skill observation. Unsupported or incomplete retained choices remain unresolved. Grants require current attained source/class/member ownership, not a feature title or copied prose.
 
+Shared Systems source admission requires nonempty proficiency labels after
+normalization. Native Character Create and Level Up validate one set of
+simultaneous feature choices per category. Two feature choices for the same
+proficiency cannot be saved together. Offered electives and save-time
+validation account for unconditional fixed grants from all features in the
+same acquisition. The acquisition stores valid choices with their original
+owners, and replay checks retained frames individually.
+A replacement still needs an independently established proficiency before
+the combined feature choices. Create uses starting proficiencies and Level
+Up uses the prior Character.
+
 A conditional tool declaration can grant a named tool or, when already proficient, one different artisan tool. Native acquisition uses prior proficiency inputs and retains its source-bound branch. Reconstruction requires explicit branch confirmation and an independently owned retained prerequisite source for a replacement; current totals alone do not establish acquisition chronology. Unresolved tool branches do not remove independent fixed armor or other-category grants.
+
+For a saved native replacement tool that is still unknown in ordinary
+DND-5E authority, the read can qualify it from confirmed acquisition
+history. This path requires the exact current feature and attained class row,
+the retained branch and its current domain, and an independently effective
+prerequisite tool. Independently effective proofs, including confirmed
+creation authorizations, retain their own qualification rules. The read
+preserves saved proficiencies, earlier choices and play state. Prepared
+Character data uses the same result and refreshes after a producer change.
 
 The explicit `expertise: [{"allProficientTools": true}]` capability expands automatically over qualified tool proficiencies, including later acquired tools. It creates no per-tool player choices. Retrospective adoption preserves the complete original expertise observation, source/class identity and independent reconstruction audit custody. Later native acquisition uses the native advancement proof. Current read projection derives expertise only from an authenticated current capability and effective tool proficiency grants; it does not rewrite saved observations. Existing named and selected expertise continues separately.
 

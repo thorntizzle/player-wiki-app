@@ -14,6 +14,7 @@ import sqlite3
 from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
+from .character_audit_history import manual_audit_candidates, numeric_audit_candidates
 from .db import get_db
 from .character_models import CharacterDefinition
 
@@ -32,6 +33,15 @@ class NativeAggregateWitness(dict):
 
     def __init__(self, witness: Mapping[str, Any], *, origin: tuple[Any, ...]):
         super().__init__(deepcopy(dict(witness)))
+        self.origin = origin
+
+
+class NativeFormulaOrigin(dict):
+    """A formula's original source snapshot, authenticated by the durable reader."""
+
+    def __init__(self, marker, basis, snapshot, *, origin):
+        super().__init__(formula_authorization=deepcopy(marker), formula_basis=basis,
+                         source_snapshot_digest=snapshot)
         self.origin = origin
 
 
@@ -65,7 +75,7 @@ class NativeSpellChoiceDecision(dict):
 def action_witness_comparison(witnesses):
     """Detached equality data, never a witness, cache value or source authority.
 
-    Audit readers return plain mappings or these three exact private wrappers.
+    Audit readers return plain mappings or an exact private wrapper.
     Their complete origin is part of freshness, including migration receipts.
     Keep generic source freeze/thaw strict; no trusted object is reconstructed.
     """
@@ -82,7 +92,7 @@ def action_witness_comparison(witnesses):
         kind = type(witness)
         if kind is dict:
             compared.append(("plain", freeze(witness)))
-        elif kind in (NativeAggregateWitness, NativeSpellChoiceDecision, NativeGrantCustody, NativeSpellReconstructionFact, NativeElectiveDecision, PendingElectiveOutcome, ExternalProficiencyCustody, PendingExternalProficiency):
+        elif kind in (NativeAggregateWitness, NativeSpellChoiceDecision, NativeFormulaOrigin, NativeGrantCustody, NativeSpellReconstructionFact, NativeElectiveDecision, PendingElectiveOutcome, ExternalProficiencyCustody, PendingExternalProficiency):
             if set(vars(witness)) != {"origin"}:
                 raise SourceReadConflict("Action witness provenance envelope is unavailable.")
             compared.append(("trusted", kind, freeze(dict.copy(witness)), freeze(witness.origin)))
@@ -315,7 +325,8 @@ def _verified_native_creation_spell_choices(connection, campaign, character, aud
     return tuple(result)
 
 
-def _native_aggregate_origins(db, campaign_slug, character_slug, row, metadata, witnesses, *, prior_witnesses=(), require_complete=False):
+def _native_aggregate_origins(db, campaign_slug, character_slug, row, metadata, witnesses, *,
+                              prior_witnesses=(), require_complete=False, formula_origins=None):
     """Keep exact historical producer custody separate from current arithmetic."""
     from .character_source_authority import NATIVE_BASELINE_FIELDS, numeric_target_values, numeric_value_digest
     from .character_native_requalification import _generation
@@ -347,13 +358,18 @@ def _native_aggregate_origins(db, campaign_slug, character_slug, row, metadata, 
             ).fetchall()]
             if len(candidates) > 512:
                 raise ValueError("Native generation aliases need a separately bounded review.")
+            from .committed_source_store import cached_history_yaml_mappings
+            cached_mappings = cached_history_yaml_mappings(tuple(
+                candidate["primary_bytes"] for candidate in candidates
+            ))
             matches = []
             for candidate in candidates:
                 if type(candidate.get("revision")) is not int or candidate["revision"] < 1:
                     continue
                 try:
                     current_payload, receipt = _generation(
-                        db, campaign_slug, character_slug, digest, row["actor_user_id"], index=[candidate],
+                        db, campaign_slug, character_slug, digest, row["actor_user_id"],
+                        index=[candidate], cached_mappings=cached_mappings,
                     )
                 except (TypeError, ValueError, KeyError):
                     continue
@@ -400,6 +416,11 @@ def _native_aggregate_origins(db, campaign_slug, character_slug, row, metadata, 
     if generation is not None:
         from .character_feature_proficiency_grants import recovered_native_custody
         result.extend(recovered_native_custody(db, historical, aliases, row, metadata, prior_witnesses))
+        if (formula_origins is not None
+                and row["event_type"] in {"character_native_created", "character_native_leveled"}
+                and (historical.campaign_slug, historical.character_slug) == (campaign_slug, character_slug)):
+            formula_origins.extend(_native_formula_origins(
+                campaign_slug, character_slug, row, metadata, result, stored, values, aliases))
     return result
 
 
@@ -1110,22 +1131,16 @@ def load_verified_numeric_actions(campaign_slug: str, character_slug: str, *,
     """Load only actor-bound manager/native audit records, never copied YAML labels."""
     try:
         db = connection if connection is not None else get_db()
-        rows = db.execute(
-            """SELECT id,actor_user_id, event_type, metadata_json FROM auth_audit_log
-               WHERE campaign_slug = ? AND character_slug = ?
-                 AND event_type IN ('character_update_applied', 'character_page_feature_grant_confirmed',
-                                    'character_native_created', 'character_native_leveled', 'character_native_spell_selected',
-                                    'character_native_edited')
-               ORDER BY id ASC""",
-            (campaign_slug, character_slug),
-        ).fetchall()
+        rows = numeric_audit_candidates(db, campaign_slug, character_slug)
     except Exception:
         if strict:
             raise SourceRepairError("Numeric audit proof is unavailable.")
         return ()
     witnesses: list[dict[str, Any]] = []
     origins: list[dict[str, Any]] = []
-    requalification_history: dict[str, Any] = {}
+    formula_origins: list[NativeFormulaOrigin] = []
+    from .character_native_requalification import _RequalificationBatchCache
+    requalification_history = _RequalificationBatchCache()
     confirmed_updates: set[tuple[int, str, str]] = set()
     for row in rows:
         if row["event_type"] != "character_update_applied":
@@ -1147,7 +1162,7 @@ def load_verified_numeric_actions(campaign_slug: str, character_slug: str, *,
         numeric_admitted = False
         decisions_admitted = False
         row_witnesses = []
-        row_history = dict(requalification_history)
+        row_history = requalification_history.copy()
         # The validator replaces entries in this mapping before it can refuse.
         # Shared history and already accepted witness objects remain read-only.
         if "accepted_batches" in row_history:
@@ -1351,7 +1366,8 @@ def load_verified_numeric_actions(campaign_slug: str, character_slug: str, *,
                 try:
                     finalized = _native_aggregate_origins(
                         db, campaign_slug, character_slug, row, metadata, row_witnesses,
-                        prior_witnesses=tuple(witnesses), require_complete=decision_event)
+                        prior_witnesses=tuple(witnesses), require_complete=decision_event,
+                        formula_origins=None if include_origin else formula_origins)
                     row_origins = []
                     if include_origin and finalized:
                         metadata_sha256 = hashlib.sha256(raw_metadata.encode("utf-8")).hexdigest()
@@ -1371,7 +1387,38 @@ def load_verified_numeric_actions(campaign_slug: str, character_slug: str, *,
     if include_origin:
         return tuple(origins)
     return (*witnesses, *_load_transition_actions(db, campaign_slug, character_slug,
-                                                   strict=strict))
+                                                   strict=strict), *formula_origins)
+
+
+def _native_formula_origins(campaign, character, row, metadata, witnesses, stored, values, aliases):
+    """Preserve the ordinary witness and separately recover its committed origin."""
+    from .character_source_authority import numeric_value_digest
+    snapshot = metadata.get("source_snapshot_digest")
+    raw = row["metadata_json"]
+    if not _sha256_hex(snapshot) or type(raw) is not str:
+        return ()
+    formulas = [(w["authorization"], w["source_basis_digest"]) for w in witnesses
+                if type(w) is dict and _sha256_hex(w.get("source_basis_digest"))
+                and isinstance(w.get("authorization"), dict)
+                and w["authorization"].get("target_kind") == "spell_metric"]
+    if not formulas:
+        return ()
+    try:
+        if _strict_grant_audit_json(raw) != metadata:
+            return ()
+    except (TypeError, ValueError):
+        return ()
+    origin = (campaign, character, row["id"], row["actor_user_id"],
+              hashlib.sha256(raw.encode("utf-8")).hexdigest(), aliases)
+    stored_formulas = [marker for marker in stored if isinstance(marker, dict)
+                       and marker.get("target_kind") == "spell_metric"]
+    return tuple(
+        NativeFormulaOrigin(marker, basis, snapshot, origin=origin)
+        for marker, basis in formulas
+        if [saved for saved in stored_formulas if saved.get("target_id") == marker["target_id"]] == [marker]
+        and (key := ("spell_metric", marker["target_id"], "formula")) in values
+        and numeric_value_digest(values[key]) == marker["value_digest"]
+    )
 
 
 def _load_transition_actions(connection: sqlite3.Connection, campaign_slug: str,
@@ -1976,7 +2023,10 @@ def record_confirmed_native_creation_witness(
     actor_id: int, auth_store: object,
     acquisition_context: Any = None,
 ) -> bool:
-    """Audit only after durable create/readback; failure leaves UNKNOWN."""
+    """Verify and stage a baseline audit in the reserved confirmation transaction."""
+    connection = get_db()
+    if not connection.in_transaction:
+        return False
     from .character_source_authority import (build_reconciled_source_authority,
                                              numeric_target_values, numeric_value_digest)
     from .character_update_apply import canonical_digest
@@ -2010,6 +2060,21 @@ def record_confirmed_native_creation_witness(
             or not all(_sha256_hex(value) for value in source_basis_digests.values())):
         return False
     try:
+        from .character_models import CharacterImportMetadata
+        from .character_store import CharacterStateStore
+        from .committed_character_publication import _verified_character_pair
+
+        campaign_slug = readback_definition.campaign_slug
+        source, saved_definition, saved_import = _verified_character_pair(
+            connection, campaign_slug, character_slug,
+        )
+        saved_state = CharacterStateStore().get_state(campaign_slug, character_slug)
+        if (source is None or source["revision"] != readback_record.committed_revision
+                or source["actor_user_id"] != actor_id
+                or CharacterDefinition.from_dict(saved_definition) != readback_definition
+                or CharacterImportMetadata.from_dict(saved_import) != readback_record.import_metadata
+                or saved_state != readback_record.state_record):
+            return False
         systems_service, campaign_page_records = load_current_source_context()
         grant_receipt = _native_grant_confirmation_receipt(
             expected_definition, readback_record, acquisition_context, actor_id,
@@ -2079,7 +2144,7 @@ def record_confirmed_native_creation_witness(
                 and marker.get("target_id") == f"spell_choice:{spell_id}"),
                 verified_numeric_actions=witnesses) == "active" for spell_id, raw in typed.items()))
     try:
-        existing = get_db().execute(
+        existing = connection.execute(
             """SELECT metadata_json FROM auth_audit_log
                WHERE event_type = 'character_native_created'
                  AND campaign_slug = ? AND character_slug = ?""",
@@ -2088,7 +2153,7 @@ def record_confirmed_native_creation_witness(
         for row in existing:
             metadata = json.loads(row["metadata_json"] or "{}")
             if metadata.get("action_id") == expected_action:
-                witnesses = load_verified_numeric_actions(campaign_slug, character_slug)
+                witnesses = load_verified_numeric_actions(campaign_slug, character_slug, connection=connection)
                 return confirmed_creation(witnesses)
         auth_store.insert_audit_event(
             event_type="character_native_created",
@@ -2104,9 +2169,9 @@ def record_confirmed_native_creation_witness(
                 "source_basis_digests": dict(source_basis_digests),
                 "source_snapshot_digest": source_snapshot_digest,
             }, grant_receipt),
-            commit=True,
+            commit=False,
         )
-        witnesses = load_verified_numeric_actions(campaign_slug, character_slug)
+        witnesses = load_verified_numeric_actions(campaign_slug, character_slug, connection=connection)
         return confirmed_creation(witnesses)
     except Exception:
         return False
@@ -2132,13 +2197,8 @@ def _load_verified_manual_actions(campaign_slug: str, character_slug: str, *,
                                  strict: bool = False) -> tuple[dict[str, Any], ...]:
     """Read only journal-produced, actor-bound audit witnesses for this Character."""
     try:
-        rows = (connection if connection is not None else get_db()).execute(
-            """SELECT actor_user_id, metadata_json FROM auth_audit_log
-               WHERE event_type = 'character_update_applied'
-                 AND campaign_slug = ? AND character_slug = ?
-               ORDER BY id ASC""",
-            (campaign_slug, character_slug),
-        ).fetchall()
+        db = connection if connection is not None else get_db()
+        rows = manual_audit_candidates(db, campaign_slug, character_slug)
     except Exception:
         if strict:
             raise SourceRepairError("Manual audit proof is unavailable.")

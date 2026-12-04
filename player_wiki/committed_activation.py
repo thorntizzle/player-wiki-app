@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from copy import deepcopy
 from contextlib import closing
 from datetime import UTC, datetime
@@ -11,13 +12,14 @@ from pathlib import Path
 from pathlib import PurePosixPath
 
 from .backup_archive import (DEFAULT_LIMITS, BackupArchiveError, _is_reparse_point,
-                             _scan_campaign_files,
-                             create_backup_archive_v2, inspect_backup_archive)
+                             _scan_campaign_files, _validate_relative_path,
+                             write_backup_archive, inspect_backup_archive)
 from .committed_publication import CommittedSourceConflict, active
+from .committed_schema_support import COMMITTED_SCHEMA_MAX
 from .committed_source_store import (_classify, _decode_mapping,
                                      _legacy_enum_values_valid, _validate_config_payload,
                                      _validated_character_dir)
-from .migrations import inspect_migration_ledger
+from .migrations import MigrationError, inspect_migration_ledger
 from .snapshot_coherence import inspect_snapshot_coherence
 from .campaign_content_service import validated_campaign_asset_media_type
 from .character_assets import validate_character_portrait_asset_ref
@@ -39,12 +41,14 @@ from .campaign_visibility import is_valid_visibility, normalize_visibility_choic
 from .campaign_page_store import CampaignPageStore
 from .systems_service import BUILTIN_LIBRARY_CATALOG
 from .systems_store import SystemsStore
-from .system_policy import default_systems_library_slug
+from .system_policy import resolve_systems_library_slug, systems_library_matches_ruleset
 from .committed_character_publication import (_create_source_links, _create_source_proof,
                                               _exact_systems_link, MAX_CREATE_SOURCE_LINKS)
 from .runtime_lease import acquire_exclusive_state_lease, RuntimeStateLeaseError
 from .snapshot_coherence import SnapshotCoherenceError
 from .legacy_page_exclusion import proved_exclusions
+
+_ACTIVATION_MARKER_VERSION = 18
 
 
 class ActivationRefused(ValueError):
@@ -90,6 +94,29 @@ def _connection(path: Path, *, readonly: bool):
     return connection
 
 
+def _canonical_mirror_dir(campaign_path: Path, value: object) -> str | None:
+    """Validate the spelling of a portable configured root before admitting sources."""
+    relative = _validated_character_dir(value)
+    if relative is None:
+        return None
+    try:
+        _validate_relative_path(f"{campaign_path.name}/{relative}", DEFAULT_LIMITS)
+    except BackupArchiveError:
+        return None
+    try:
+        resolved = (campaign_path / relative).resolve(strict=True)
+    except FileNotFoundError:
+        # Empty or absent roots have no source evidence to admit.
+        return relative
+    if not resolved.is_dir():
+        return None
+    try:
+        actual = resolved.relative_to(campaign_path.resolve(strict=True)).as_posix()
+    except ValueError:
+        return None
+    return relative if actual == relative else None
+
+
 def _rows_digest(rows) -> str:
     """Keep private evidence in the identity without exposing row content."""
     payload = [tuple(row) for row in rows]
@@ -104,15 +131,17 @@ class _PinnedSystems:
                  config_revision: int, config_sha256: str, *, projected: bool,
                  character_read: bool = False):
         self.slug = slug
-        self.library_slug = default_systems_library_slug(
-            config.get("systems_library") or config["system"])
+        self.library_slug = resolve_systems_library_slug(config["system"], config.get("systems_library"))
+        if self.library_slug is None:
+            raise ValueError("Systems library does not prove the campaign ruleset")
         revision = connection.execute(
             "SELECT token FROM systems_revision WHERE singleton=1").fetchone()
         library = connection.execute(
             "SELECT * FROM systems_libraries WHERE library_slug=?", (self.library_slug,)
         ).fetchone()
-        if revision is None or library is None:
-            raise ValueError("Systems proof unavailable")
+        if (revision is None or library is None or library["status"] != "active"
+                or not systems_library_matches_ruleset(config["system"], library["system_code"])):
+            raise ValueError("Systems library does not prove the campaign ruleset")
         self.revision = str(revision[0])
         self.config_sha256 = config_sha256
         self.config_revision = config_revision
@@ -482,12 +511,18 @@ def _current_publication_pair(definition: CharacterDefinition,
 
 def _inventory(connection: sqlite3.Connection, campaigns_dir: Path, *,
                include_proofs: bool = False) -> dict[str, object]:
+    from .campaign_cutover_exporter import CampaignCutoverExportError, _inspect_supported_schema
+
     if not connection.in_transaction:
         raise ActivationRefused("Readiness needs a pinned SQLite snapshot.")
     try:
         ledger = inspect_migration_ledger(connection)
-        if not ledger.is_current or ledger.applied_version != 18 or active(connection):
-            raise ActivationRefused("The target is not a trusted closed v18 database.")
+        # The marker's format stays at v18 as the application schema advances.
+        if not ledger.is_current or not 18 <= ledger.applied_version <= COMMITTED_SCHEMA_MAX:
+            raise ActivationRefused("Activation requires the current supported database schema.")
+        if active(connection):
+            raise ActivationRefused("The target already uses committed source authority.")
+        _inspect_supported_schema(connection, ledger.applied_version)
         if not _legacy_enum_values_valid(connection):
             raise ActivationRefused("Legacy enum proof is invalid.")
         files = _scan_campaign_files(campaigns_dir, DEFAULT_LIMITS)
@@ -552,6 +587,18 @@ def _inventory(connection: sqlite3.Connection, campaigns_dir: Path, *,
             if reason or settings is None:
                 issue(slug,"config","",reason or "invalid_config")
                 continue
+            configured_library = parsed.get("systems_library", "")
+            library_slug = resolve_systems_library_slug(settings.system_code, configured_library)
+            library = connection.execute(
+                "SELECT system_code,status FROM systems_libraries WHERE library_slug=?", (library_slug,),
+            ).fetchone() if library_slug is not None else None
+            if not library_slug or (
+                library is not None and not systems_library_matches_ruleset(settings.system_code, library[0])
+            ):
+                issue(slug, "config", "", "systems_library_ruleset_mismatch")
+            elif (library is None and configured_library.strip()
+                  or library is not None and library["status"] != "active"):
+                issue(slug, "config", "", "systems_library_unavailable")
             configs[slug] = (parsed, settings)
             expected = {(slug,"config","")}
             source_file_paths.add(f"{slug}/campaign.yaml")
@@ -559,15 +606,24 @@ def _inventory(connection: sqlite3.Connection, campaigns_dir: Path, *,
                 expected.add((slug,"character",row[0]))
             for row in connection.execute("SELECT page_ref FROM campaign_pages WHERE campaign_slug=?",(slug,)):
                 expected.add((slug,"page",row[0]))
-            content_dir = _validated_character_dir(parsed.get("player_content_dir", "content"))
-            if content_dir is None:
-                issue(slug,"config","","unsafe_content_root")
+            campaign_path = campaigns_dir / slug
+            content_dir = _canonical_mirror_dir(campaign_path, parsed.get("player_content_dir", "content"))
+            character_dir = _canonical_mirror_dir(campaign_path, settings.character_dir)
+            asset_dir = _canonical_mirror_dir(campaign_path, parsed.get("asset_dir", "assets"))
+            if content_dir is None or character_dir is None or asset_dir is None:
+                issue(slug,"config","","noncanonical_source_path")
                 continue
             prefix = f"{slug}/{content_dir}/"
+            folded_prefix = prefix.casefold()
             for path in file_map:
-                if path.startswith(prefix) and path.endswith(".md"):
-                    expected.add((slug,"page",path[len(prefix):-3]))
-            character_root = campaigns_dir/slug/settings.character_dir
+                folded = path.casefold()
+                if not folded.startswith(folded_prefix) or not folded.endswith(".md"):
+                    continue
+                if not path.startswith(prefix) or not path.endswith(".md"):
+                    issue(slug,"page",path,"noncanonical_source_path")
+                    continue
+                expected.add((slug,"page",path[len(prefix):-3]))
+            character_root = campaign_path / character_dir
             if character_root.is_dir():
                 for child in character_root.iterdir():
                     if child.is_dir():
@@ -602,6 +658,7 @@ def _inventory(connection: sqlite3.Connection, campaigns_dir: Path, *,
                     (secondary is not None and hashlib.sha256(secondary).hexdigest() != row["secondary_sha256"])):
                 issue(*key,"invalid_generation_digest")
                 continue
+            # The enum preflight above holds for this pinned readiness snapshot.
             reason = _classify(connection,slug,kind,ref,primary,secondary)
             if reason:
                 issue(*key,reason)
@@ -807,8 +864,15 @@ def _inventory(connection: sqlite3.Connection, campaigns_dir: Path, *,
                 scope NOT IN ('campaign','wiki','systems','session','combat','characters','dm_content')
                 LIMIT 1""").fetchone():
             issue("","visibility","","invalid_visibility")
-        for table in ("character_reconciliation_operations","character_deletion_operations",
-                      "player_wiki_reconciliation_operations","player_wiki_deletion_operations"):
+        for kind in ("reconciliation", "deletion"):
+            held = connection.execute(
+                "SELECT campaign_slug,character_slug FROM character_operation_holds "
+                "WHERE kind=? ORDER BY campaign_slug,character_slug LIMIT 101",
+                (kind,),
+            ).fetchall()
+            for campaign_slug, character_slug in held:
+                issue(campaign_slug, "character", character_slug, f"pending_character_{kind}_operations")
+        for table in ("player_wiki_reconciliation_operations", "player_wiki_deletion_operations"):
             if connection.execute(f"SELECT 1 FROM {table} WHERE state IN ('prepared','repository_pending','conflict') LIMIT 1").fetchone():
                 issue("","journal","",f"pending_{table}")
         for table in ("committed_source_publications","committed_source_outbox","committed_source_mirrors"):
@@ -825,7 +889,8 @@ def _inventory(connection: sqlite3.Connection, campaigns_dir: Path, *,
                     for x in coherence["file_dispositions"]):
                 issue("","source",path,"unadmitted_file_source")
         issues.sort(key=lambda x:(x["campaign_slug"],x["kind"],x["ref"],x["reason_code"]))
-        basis = {"campaigns":slugs,"coherence":coherence["canonical_sha256"],
+        basis = {"database_schema_version": ledger.applied_version,
+                 "campaigns":slugs,"coherence":coherence["canonical_sha256"],
                  "excluded_legacy_pages": sorted((key, proof["path"], proof["sha256"],
                                                    proof["marker"]) for key, proof in excluded.items()),
                  "authority":authority_evidence,
@@ -838,7 +903,8 @@ def _inventory(connection: sqlite3.Connection, campaigns_dir: Path, *,
         if include_proofs:
             result["_transition_proofs"] = tuple(transition_proofs)
         return result
-    except (sqlite3.Error, CommittedSourceConflict, SnapshotCoherenceError, BackupArchiveError) as exc:
+    except (sqlite3.Error, MigrationError, CommittedSourceConflict, SnapshotCoherenceError,
+            BackupArchiveError, CampaignCutoverExportError) as exc:
         raise ActivationRefused("Committed readiness proof is unavailable.") from exc
 
 
@@ -865,13 +931,14 @@ def activate(*, db_path: Path, campaigns_dir: Path, backup_root: Path,
 
 
 def _activate_locked(db: Path, campaigns: Path, backup_root: Path,
-                     readiness_sha256: str) -> dict[str,object]:
+                     readiness_sha256: str, *,
+                     on_verified_backup: Callable[[Path], None] | None = None) -> dict[str,object]:
     before = inspect_activation(db_path=db,campaigns_dir=campaigns)
     if not before["ready"] or before["readiness_sha256"] != readiness_sha256:
         raise ActivationRefused("Readiness is blocked or stale.")
     now = datetime.now(UTC).isoformat()
     try:
-        archive = create_backup_archive_v2(db_path=db,campaigns_dir=campaigns,
+        archive = write_backup_archive(db_path=db,campaigns_dir=campaigns,
             backup_root=backup_root,archive_basename=f"pre-activation-{datetime.now(UTC):%Y%m%dT%H%M%S%fZ}.zip",
             created_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),verified_committed=True)
         verified = inspect_backup_archive(archive.archive_path)
@@ -879,6 +946,8 @@ def _activate_locked(db: Path, campaigns: Path, backup_root: Path,
         raise ActivationRefused("Verified preactivation backup is unavailable.") from exc
     if verified.archive_path != archive.archive_path or not verified.manifest_hashes_verified:
         raise ActivationRefused("Verified preactivation backup is unavailable.")
+    if on_verified_backup is not None:
+        on_verified_backup(archive.archive_path)
     with closing(_connection(db,readonly=False)) as connection:
         connection.execute("PRAGMA synchronous=FULL")
         if int(connection.execute("PRAGMA synchronous").fetchone()[0]) < 2:
@@ -907,7 +976,7 @@ def _activate_locked(db: Path, campaigns: Path, backup_root: Path,
             cursor = connection.execute("""UPDATE committed_source_activation
                 SET activated=1,activated_at=?,coverage_version=1
                 WHERE singleton=1 AND activated=0 AND activated_at IS NULL
-                AND coverage_version=0 AND schema_version=18""",(now,))
+                AND coverage_version=0 AND schema_version=?""",(now, _ACTIVATION_MARKER_VERSION))
             if cursor.rowcount != 1 or not active(connection):
                 raise ActivationRefused("One-way activation proof failed.")
             try:
@@ -925,7 +994,7 @@ def _activate_locked(db: Path, campaigns: Path, backup_root: Path,
             readback.execute("BEGIN")
             marker = readback.execute("""SELECT activated,activated_at,coverage_version,schema_version
                 FROM committed_source_activation WHERE singleton=1""").fetchone()
-            if (marker is None or tuple(marker)!=(1,now,1,18) or not active(readback)):
+            if (marker is None or tuple(marker)!=(1,now,1,_ACTIVATION_MARKER_VERSION) or not active(readback)):
                 raise ActivationUncertain("Activation committed but readback did not confirm it.")
             actual_proofs = [(row[0],row[1],hashlib.sha256(row[2].encode()).hexdigest())
                 for row in readback.execute("""SELECT campaign_slug,character_slug,metadata_json

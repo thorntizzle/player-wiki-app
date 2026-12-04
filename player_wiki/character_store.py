@@ -46,7 +46,7 @@ def source_write_transaction(*, campaign_slug=None):
         raise
     token = _source_writer_connection.set(connection)
     from .campaign_rules_settings import writer_started, writer_ended
-    from .db import rules_writer_finalization
+    from .source_transaction import rules_writer_finalization
     try:
         writer_started(connection, campaign_slug)
         yield connection
@@ -102,14 +102,8 @@ def source_writer_reserved(connection: sqlite3.Connection) -> bool:
 
 _UNPROTECTED_STATE_WRITE = """
     NOT EXISTS (
-        SELECT 1 FROM character_reconciliation_operations
+        SELECT 1 FROM character_operation_holds
         WHERE campaign_slug = ? AND character_slug = ?
-          AND state IN ('prepared', 'repository_pending', 'conflict')
-    )
-    AND NOT EXISTS (
-        SELECT 1 FROM character_deletion_operations
-        WHERE campaign_slug = ? AND character_slug = ?
-          AND state IN ('prepared', 'repository_pending', 'conflict')
     )
 """
 
@@ -285,38 +279,13 @@ class CharacterStateStore:
         if not unique_slugs:
             return set()
         placeholders = ", ".join("?" for _ in unique_slugs)
-        parameters = (campaign_slug, *unique_slugs)
-        try:
-            rows = get_db().execute(
-                f"""
-                SELECT DISTINCT character_slug FROM (
-                    SELECT campaign_slug, character_slug, state
-                    FROM character_reconciliation_operations
-                    UNION ALL
-                    SELECT campaign_slug, character_slug, state
-                    FROM character_deletion_operations
-                ) AS active_character_operations
-                WHERE campaign_slug = ?
-                  AND character_slug IN ({placeholders})
-                  AND state IN ('prepared', 'repository_pending', 'conflict')
-                ORDER BY character_slug ASC
-                """,
-                parameters,
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            if "no such table: character_deletion_operations" not in str(exc).lower():
-                raise
-            rows = get_db().execute(
-                f"""
-                SELECT DISTINCT character_slug
-                FROM character_reconciliation_operations
-                WHERE campaign_slug = ?
-                  AND character_slug IN ({placeholders})
-                  AND state IN ('prepared', 'repository_pending', 'conflict')
-                ORDER BY character_slug ASC
-                """,
-                parameters,
-            ).fetchall()
+        rows = get_db().execute(
+            f"""
+            SELECT DISTINCT character_slug FROM character_operation_holds
+            WHERE campaign_slug = ? AND character_slug IN ({placeholders})
+            """,
+            (campaign_slug, *unique_slugs),
+        ).fetchall()
         return {str(row["character_slug"]) for row in rows}
 
     def initialize_state_if_missing(
@@ -325,18 +294,21 @@ class CharacterStateStore:
         state: dict[str, Any],
         *,
         updated_by_user_id: int | None = None,
+        commit: bool = True,
     ) -> CharacterStateWriteResult:
         from .committed_publication import active
         if active():
             raise CharacterStateUnavailableError(
                 "Committed Character state can only be created with its definition publication."
             )
+        connection = get_db()
+        if not commit and not connection.in_transaction:
+            raise RuntimeError("Joined Character state initialization requires a caller transaction.")
         existing = self.get_state(definition.campaign_slug, definition.character_slug)
         if existing is not None:
             return CharacterStateWriteResult(record=existing, created=False)
 
         prepared = self.prepare_initial_state(definition, state)
-        connection = get_db()
         # A definition loaded before deletion/publication is not permission to
         # recreate mutable state. The owner coordinator uses its separate insert
         # primitive while journaling; this is the ordinary initialization path.
@@ -352,13 +324,14 @@ class CharacterStateStore:
                 definition.campaign_slug, definition.character_slug,
                 prepared.state_json, isoformat(utcnow()), updated_by_user_id,
                 definition.campaign_slug, definition.character_slug,
-                definition.campaign_slug, definition.character_slug,
             ),
         )
         if cursor.rowcount != 1:
-            connection.rollback()
+            if commit:
+                connection.rollback()
             raise CharacterStateUnavailableError("Character state initialization conflict.")
-        connection.commit()
+        if commit:
+            connection.commit()
         created = self.get_state(definition.campaign_slug, definition.character_slug)
         if created is None:
             raise RuntimeError("Failed to initialize character state")
@@ -387,7 +360,6 @@ class CharacterStateStore:
             (
                 definition.campaign_slug, definition.character_slug,
                 definition.campaign_slug, definition.character_slug,
-                definition.campaign_slug, definition.character_slug,
             ),
         ).fetchone()
         if row is None or not row["state_writable"]:
@@ -414,9 +386,17 @@ class CharacterStateStore:
         prepared_item_intent: Any | None = None,
         assignment_intent: Any | None = None,
     ) -> CharacterStateRecord:
-        from .committed_publication import active
-        if active() and not source_writer_reserved(get_db()):
-            raise CharacterStateConflictError("Character source writer reservation is unavailable.")
+        from .committed_publication import _config_system_code, active
+        from .system_policy import require_character_mechanics_write
+
+        require_character_mechanics_write(definition.system)
+        connection = get_db()
+        if active(connection):
+            if not source_writer_reserved(connection):
+                raise CharacterStateConflictError("Character source writer reservation is unavailable.")
+            ruleset = _config_system_code(definition.campaign_slug, connection=connection)
+            if ruleset != definition.system:
+                raise CharacterStateConflictError("Character ruleset must match its campaign.")
         # Activation callers may omit previous_state. The durable preimage,
         # never a caller-supplied copy, owns contribution preservation.
         from .character_spell_slots import validate_slot_grant_transition
@@ -485,8 +465,6 @@ class CharacterStateStore:
                 expected_revision,
                 definition.campaign_slug,
                 definition.character_slug,
-                definition.campaign_slug,
-                definition.character_slug,
             ),
         )
         if cursor.rowcount != 1:
@@ -498,7 +476,6 @@ class CharacterStateStore:
                     WHERE campaign_slug = ? AND character_slug = ?
                 ) AND ({_UNPROTECTED_STATE_WRITE})""",
                 (definition.campaign_slug, definition.character_slug,
-                 definition.campaign_slug, definition.character_slug,
                  definition.campaign_slug, definition.character_slug),
             ).fetchone()[0]
             if commit:
@@ -521,27 +498,6 @@ class CharacterStateStore:
         if record is None:
             raise RuntimeError("Character state disappeared after update")
         return record
-
-    def delete_state(self, campaign_slug: str, character_slug: str) -> CharacterStateRecord | None:
-        from .committed_publication import active
-        if active():
-            raise CharacterStateUnavailableError(
-                "Committed Character state can only be deleted with its definition publication."
-            )
-        existing = self.get_state(campaign_slug, character_slug)
-        if existing is None:
-            return None
-
-        connection = get_db()
-        connection.execute(
-            """
-            DELETE FROM character_state
-            WHERE campaign_slug = ? AND character_slug = ?
-            """,
-            (campaign_slug, character_slug),
-        )
-        connection.commit()
-        return existing
 
     def _map_state(self, row: sqlite3.Row | None) -> CharacterStateRecord | None:
         if row is None:

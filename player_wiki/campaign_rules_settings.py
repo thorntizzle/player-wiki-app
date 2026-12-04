@@ -9,6 +9,8 @@ import sqlite3
 
 from flask import g, has_app_context
 
+from .source_transaction import source_callbacks_are_opaque
+
 ABI = 'campaign-rules-settings/v1'
 _bound = ContextVar('campaign_rules_settings', default=None)
 SCHEMA_SQL = '''
@@ -87,6 +89,21 @@ def project(settings):
     return text
 
 
+def _effective_settings(payload: str) -> dict[str, object]:
+    from .system_policy import resolve_systems_library_slug
+
+    data = json.loads(payload)
+    if (
+        not isinstance(data, dict) or not isinstance(data.get('system'), str)
+        or not isinstance(data.get('systems_library'), str)
+        or not isinstance(data.get('systems_sources'), list)
+    ):
+        raise ValueError('Invalid rules settings projection')
+    # Keep the v1 payload and its digest intact for existing immutable attestations.
+    data['systems_library'] = resolve_systems_library_slug(data['system'], data['systems_library'])
+    return data
+
+
 def stamp(connection, campaign, revision, primary):
     from .committed_source_store import _decode_mapping
     # Publishing remains native for unusual legacy values: a nonpreparable stamp
@@ -99,10 +116,10 @@ def stamp(connection, campaign, revision, primary):
         (campaign, 'config', '', revision, hashlib.sha256(primary).hexdigest(), payload))
 
 
-def _audit(connection, actor, campaign, event):
+def _audit(connection, actor, campaign, event, *, metadata=None):
     from .auth_store import isoformat, utcnow
     connection.execute('INSERT INTO main.auth_audit_log(event_type,actor_user_id,campaign_slug,metadata_json,created_at) VALUES (?,?,?,?,?)',
-                       (event, actor, campaign, '{}', isoformat(utcnow())))
+                       (event, actor, campaign, json.dumps(metadata or {}, sort_keys=True), isoformat(utcnow())))
 
 
 def authorize_actor(actor, campaign):
@@ -115,6 +132,40 @@ def authorize_actor(actor, campaign):
         raise ValueError('Current campaign manager authorization is required')
 
 
+def _preparable_settings(settings):
+    payload = project(settings)
+    parsed = _effective_settings(payload)
+    if parsed['system'] != 'DND-5E':
+        raise ValueError('Prepared rules settings v1 supports DND-5E only')
+    for row in parsed['systems_sources']:
+        if type(row) is not dict or type(row.get('source_id')) is not str or ('enabled' in row and type(row['enabled']) is not bool) or ('default_visibility' in row and type(row['default_visibility']) is not str):
+            raise ValueError('Unsupported source defaults; native settings remain available')
+    return payload, parsed
+
+
+def _preparation_choices(connection, campaign, payload, digest, selected_id):
+    """Keep the existing selection and expose at most one compatible choice."""
+    selected = None
+    if selected_id is not None:
+        selected = connection.execute(
+            "SELECT id, created_at, (abi=? AND digest=? AND payload_json=?) AS compatible "
+            "FROM main.campaign_rules_preparations WHERE campaign_slug=? AND id=?",
+            (ABI, digest, payload, campaign, selected_id),
+        ).fetchone()
+        if selected is not None and selected["compatible"]:
+            return (selected,)
+    compatible = None
+    if payload is not None:
+        # Use the campaign/ID index for a stable representative of equivalent
+        # immutable rows. The digest narrows candidates before the exact check.
+        compatible = connection.execute(
+            "SELECT id, created_at, 1 AS compatible FROM main.campaign_rules_preparations "
+            "WHERE campaign_slug=? AND abi=? AND digest=? AND payload_json=? ORDER BY id LIMIT 1",
+            (campaign, ABI, digest, payload),
+        ).fetchone()
+    return tuple(item for item in (selected, compatible) if item is not None)
+
+
 def prepare(connection, campaign, actor):
     from .committed_publication import config, active
     from .auth_store import isoformat, utcnow
@@ -124,28 +175,50 @@ def prepare(connection, campaign, actor):
         raise ValueError('Committed campaign settings are required')
     authorize_actor(actor,campaign)
     source, settings = config(campaign, connection=connection)
-    payload = project(settings)
-    parsed = json.loads(payload)
-    if parsed['system'] != 'DND-5E':
-        raise ValueError('Prepared rules settings v1 supports DND-5E only')
-    for row in parsed['systems_sources']:
-        if type(row) is not dict or type(row.get('source_id')) is not str or ('enabled' in row and type(row['enabled']) is not bool) or ('default_visibility' in row and type(row['default_visibility']) is not str):
-            raise ValueError('Unsupported source defaults; native settings remain available')
+    payload, parsed = _preparable_settings(settings)
     # Complete existing native catalog maintenance before owning preparation.
     from flask import current_app
-    current_app.extensions['systems_service'].ensure_builtin_library_seeded(parsed['systems_library'])
-    identifier = uuid.uuid4().hex
+    systems = current_app.extensions['systems_service']
+    library = parsed['systems_library']
+    if not library or systems.get_campaign_library_slug(campaign) != library:
+        raise ValueError('The campaign library is unavailable for its ruleset')
+    systems.ensure_builtin_library_seeded(library)
+    digest = hashlib.sha256(payload.encode()).hexdigest()
     connection.execute('BEGIN IMMEDIATE')
     try:
         authorize_actor(actor,campaign)
         locked, _ = config(campaign, connection=connection)
         if locked['revision'] != source['revision']:
             raise ValueError('Campaign settings changed before preparation')
-        if connection.execute('SELECT 1 FROM main.campaign_rules_config_projections WHERE campaign_slug=? AND config_revision=?',(campaign,source['revision'])).fetchone() is None:
-            stamp(connection,campaign,source['revision'],source['primary_bytes'])
-        connection.execute('INSERT INTO main.campaign_rules_preparations VALUES (?,?,?,?,?,?,?,?)',
-            (identifier,campaign,source['revision'],payload,hashlib.sha256(payload.encode()).hexdigest(),ABI,isoformat(utcnow()),actor))
-        _audit(connection,actor,campaign,'campaign_rules_prepared')
+        if not catalog_ready(connection, parsed['systems_library'], parsed['system']):
+            raise ValueError('The campaign Systems library is unavailable for prepared settings')
+        projection_query = (
+            'SELECT config_sha256, payload_json FROM main.campaign_rules_config_projections '
+            'WHERE campaign_slug=? AND config_revision=?'
+        )
+        projection_key = (campaign, locked['revision'])
+        projection = connection.execute(projection_query, projection_key).fetchone()
+        if projection is None:
+            stamp(connection, campaign, locked['revision'], locked['primary_bytes'])
+            projection = connection.execute(projection_query, projection_key).fetchone()
+        if (projection is None or projection['config_sha256'] != locked['primary_sha256']
+                or projection['payload_json'] != payload):
+            raise ValueError('The current campaign rules projection does not match its settings')
+        selection = connection.execute(
+            'SELECT preparation_id FROM main.campaign_rules_selections WHERE campaign_slug=?', (campaign,),
+        ).fetchone()
+        selected_id = selection['preparation_id'] if selection is not None else None
+        choices = _preparation_choices(connection, campaign, payload, digest, selected_id)
+        matching = next((choice for choice in choices if choice['compatible']), None)
+        if matching is None:
+            identifier = uuid.uuid4().hex
+            connection.execute('INSERT INTO main.campaign_rules_preparations VALUES (?,?,?,?,?,?,?,?)',
+                (identifier,campaign,source['revision'],payload,digest,ABI,isoformat(utcnow()),actor))
+        else:
+            identifier = matching['id']
+        _audit(connection, actor, campaign, 'campaign_rules_prepared', metadata={
+            'preparation_id': identifier, 'config_revision': locked['revision'], 'reused': matching is not None,
+        })
         connection.commit()
     except BaseException:
         connection.rollback(); raise
@@ -162,6 +235,23 @@ def select(connection, campaign, identifier, expected_serial, actor, *, enabled=
         actual=row['serial'] if row is not None else 0
         if type(expected_serial) is not int or expected_serial!=actual:
             raise ValueError('Rules selection changed; refresh before continuing')
+        if enabled:
+            from .committed_publication import active
+
+            if not active(connection):
+                raise ValueError('Committed campaign settings are required')
+            preparation = connection.execute(
+                'SELECT payload_json, digest, abi FROM main.campaign_rules_preparations '
+                'WHERE campaign_slug=? AND id=?', (campaign, identifier),
+            ).fetchone()
+            if (
+                preparation is None or preparation['abi'] != ABI
+                or hashlib.sha256(preparation['payload_json'].encode()).hexdigest() != preparation['digest']
+            ):
+                raise ValueError('The selected rules preparation is unavailable or incompatible')
+            settings = _effective_settings(preparation['payload_json'])
+            if not catalog_ready(connection, settings['systems_library'], settings['system']):
+                raise ValueError('The campaign Systems library is unavailable for prepared settings')
         if row is None:
             connection.execute('INSERT INTO main.campaign_rules_selections VALUES (?,?,1,?)',(campaign,identifier,int(enabled)))
         else:
@@ -194,18 +284,19 @@ def writer_started(connection, campaign=None):
     if campaign is None:
         return
     row=connection.execute('SELECT p.payload_json FROM main.campaign_rules_selections s JOIN main.campaign_rules_preparations p ON p.id=s.preparation_id AND p.campaign_slug=s.campaign_slug WHERE s.campaign_slug=? AND s.enabled=1',(campaign,)).fetchone()
-    if row is None or vars(connection).get('_source_read_callbacks',False):
+    if row is None or source_callbacks_are_opaque(connection):
         return
-    from .db import install_rules_writer_guard, remove_rules_writer_guard
+    from .source_transaction import install_rules_writer_guard, remove_rules_writer_guard
     if not install_rules_writer_guard(connection):
         return
-    if not catalog_ready(connection,json.loads(row['payload_json'])['systems_library']):
+    settings = _effective_settings(row['payload_json'])
+    if not catalog_ready(connection, settings['systems_library'], settings['system']):
         remove_rules_writer_guard(connection)
         _metric('healing_native')
 
 
 def writer_ended(connection):
-    from .db import remove_rules_writer_guard
+    from .source_transaction import remove_rules_writer_guard
     try:
         remove_rules_writer_guard(connection)
     finally:
@@ -221,8 +312,8 @@ def resolve(campaign):
     writer=source_writer_reserved(connection)
     if source_writer_owned(connection) and not writer:
         _metric('unfenced_native');return None
-    from .db import _rules_guard
-    guard=_rules_guard(connection)
+    from .source_transaction import current_source_guard
+    guard=current_source_guard(connection)
     if writer and (guard is None or g.get('_rules_writer_campaign')!=campaign):
         _metric('unfenced_native');return None
     if guard is not None and guard.failed:
@@ -249,11 +340,12 @@ def resolve(campaign):
     if not active(connection):
         raise CommittedSourceConflict('Prepared settings require admitted committed authority')
     result=RulesInput(campaign,row['serial'],row['preparation_id'],row['payload_json'],row['revision'],row['primary_sha256'])
-    if not catalog_ready(connection, json.loads(result.payload)['systems_library']):
+    settings = _effective_settings(result.payload)
+    if not catalog_ready(connection, settings['systems_library'], settings['system']):
         _metric('healing_native');return None
     from .character_store import source_writer_reserved
     if source_writer_reserved(connection):
-        if vars(connection).get('_source_read_callbacks',False):
+        if source_callbacks_are_opaque(connection):
             _metric('opaque_connection_native');return None
         old=g.setdefault('_rules_write_receipts',{}).get(campaign)
         receipt=(connection,guard,result.serial,result.preparation)
@@ -289,7 +381,9 @@ def policy(campaign):
     value=_bound.get()
     if value is None or value.campaign!=campaign:
         return None
-    data=json.loads(value.payload)
+    data = _effective_settings(value.payload)
+    if data['systems_library'] is None:
+        return None
     _metric('policy_admissions')
     return (data['system'],data['systems_library'],data['systems_sources'],
             {'revision':value.source_revision,'primary_sha256':value.source_sha})
@@ -300,9 +394,10 @@ def before_dml(connection,campaign):
     receipt=g.get('_rules_write_receipts',{}).get(campaign)
     if receipt is None:return
     from .character_store import CharacterStateConflictError, source_writer_reserved
-    from .db import _rules_guard, get_db
-    if (receipt[0] is not connection or get_db() is not connection or receipt[1] is not _rules_guard(connection)
-        or receipt[1].failed or not source_writer_reserved(connection) or vars(connection).get('_source_read_callbacks',False)):
+    from .db import get_db
+    from .source_transaction import current_source_guard
+    if (receipt[0] is not connection or get_db() is not connection or receipt[1] is not current_source_guard(connection)
+        or receipt[1].failed or not source_writer_reserved(connection) or source_callbacks_are_opaque(connection)):
         raise CharacterStateConflictError('Prepared rules calculation lost its original writer; refresh')
     row=connection.execute('SELECT serial,preparation_id,enabled FROM main.campaign_rules_selections WHERE campaign_slug=?',(campaign,)).fetchone()
     if row is None or not row['enabled'] or (row['serial'],row['preparation_id'])!=receipt[2:]:
@@ -314,60 +409,145 @@ def before_commit(connection):
         for campaign in g.get('_rules_write_receipts',{}):before_dml(connection,campaign)
 
 
-def register_routes(app):
-    from flask import abort, request, redirect, url_for, render_template_string, flash
-    from .auth import can_manage_campaign_content
-    from .auth import get_current_user
+@dataclass(frozen=True)
+class RulesSettingsOverview:
+    supported: bool
+    can_prepare: bool
+    label: str
+    detail: str = ""
+    selected: sqlite3.Row | None = None
+    choices: tuple[sqlite3.Row, ...] = ()
+
+
+def manager_rules_settings_overview(campaign_slug, *, include_choices=False):
+    from flask import current_app
+    from .committed_publication import CommittedSourceConflict, active, config, read_snapshot
     from .db import get_db
-    from .auth import campaign_scope_access_required
-    @app.route('/campaigns/<campaign_slug>/manager-tools/rules-settings',methods=['GET','POST'])
+    from .system_policy import normalize_system_code
+
+    @read_snapshot
+    def inspect():
+        connection = get_db()
+        try:
+            if not active(connection):
+                return RulesSettingsOverview(False, False, "Settings unavailable",
+                                             "Committed campaign settings are required.")
+            source, settings = config(campaign_slug, connection=connection)
+        except CommittedSourceConflict:
+            return RulesSettingsOverview(False, False, "Settings unavailable",
+                                         "The current campaign settings could not be verified.")
+        if normalize_system_code(settings.get("system", "")) != "DND-5E":
+            return RulesSettingsOverview(False, False, "DND-5E only",
+                                         "Preparation is available for DND-5E campaigns.")
+        selected = connection.execute(
+            "SELECT * FROM main.campaign_rules_selections WHERE campaign_slug=?", (campaign_slug,),
+        ).fetchone()
+        choices = ()
+        if include_choices:
+            projection = connection.execute(
+                "SELECT payload_json FROM main.campaign_rules_config_projections "
+                "WHERE campaign_slug=? AND config_revision=?", (campaign_slug, source["revision"]),
+            ).fetchone()
+            payload = projection["payload_json"] if projection is not None else None
+            digest = hashlib.sha256(payload.encode()).hexdigest() if payload is not None else None
+            selected_id = selected["preparation_id"] if selected is not None else None
+            choices = _preparation_choices(connection, campaign_slug, payload, digest, selected_id)
+        selected_enabled = selected is not None and selected["enabled"]
+        can_prepare = False
+        label, detail = "Current campaign settings", ""
+        try:
+            _, parsed = _preparable_settings(settings)
+        except ValueError:
+            label, detail = "Preparation unavailable", "The current campaign settings cannot be prepared."
+        else:
+            library = parsed["systems_library"]
+            systems = current_app.extensions["systems_service"]
+            can_prepare = bool(library and systems.get_campaign_library_slug(campaign_slug) == library
+                               and catalog_ready(connection, library, parsed["system"]))
+            if not can_prepare:
+                label = "Catalog unavailable"
+                detail = "The campaign Systems catalog must be ready before settings can be prepared."
+        if selected_enabled:
+            try:
+                effective = resolve(campaign_slug)
+            except (CommittedSourceConflict, ValueError):
+                label = "Selection unavailable"
+                detail = "The selected preparation could not be verified. You can explicitly deactivate it."
+            else:
+                if effective is not None:
+                    label, detail = "Prepared settings active", ""
+                elif label == "Catalog unavailable":
+                    detail = "Current campaign settings are in use while the catalog is unavailable."
+        return RulesSettingsOverview(True, can_prepare, label, detail, selected, choices)
+
+    return inspect()
+
+
+def register_routes(app):
+    from flask import abort, current_app, flash, redirect, render_template, request, url_for
+    from .auth import campaign_scope_access_required, can_manage_campaign_content, get_current_user
+    from .db import get_db
+
+    @app.route('/campaigns/<campaign_slug>/manager-tools/rules-settings', methods=['GET', 'POST'])
     @campaign_scope_access_required('campaign')
     def campaign_rules_settings(campaign_slug):
-        if not can_manage_campaign_content(campaign_slug):abort(403)
-        user=get_current_user()
-        if user is None:abort(403)
-        c=get_db()
-        if request.method=='POST':
-            action=request.form.get('action')
+        if not can_manage_campaign_content(campaign_slug):
+            abort(403)
+        user = get_current_user()
+        if user is None:
+            abort(403)
+        if request.method == 'POST':
+            connection = get_db()
+            action = request.form.get('action')
             try:
-                if action=='prepare':prepare(c,campaign_slug,user.id)
-                elif action in ('activate','deactivate'):
-                    select(c,campaign_slug,request.form.get('preparation_id',''),int(request.form.get('expected_serial','')),user.id,enabled=action=='activate')
-                else:abort(400)
-            except (ValueError,RuntimeError,sqlite3.IntegrityError) as exc:flash(str(exc),'error')
-            return redirect(url_for('campaign_rules_settings',campaign_slug=campaign_slug))
-        choices=c.execute('SELECT id,created_at FROM main.campaign_rules_preparations WHERE campaign_slug=? ORDER BY created_at DESC',(campaign_slug,)).fetchall()
-        selected=c.execute('SELECT * FROM main.campaign_rules_selections WHERE campaign_slug=?',(campaign_slug,)).fetchone()
-        return render_template_string('''<h1>Rules settings</h1><p>Catalogs, Character state and access remain live.</p>
-        <p>{{ 'Active' if selected and selected.enabled else 'Native settings' }}</p>
-        <form method="post">{{ csrf_input() }}<button name="action" value="prepare">Prepare current settings</button></form>
-        {% for item in choices %}<form method="post">{{ csrf_input() }}<input type="hidden" name="preparation_id" value="{{ item.id }}"><input type="hidden" name="expected_serial" value="{{ selected.serial if selected else 0 }}"><span>{{ item.id }}</span><button name="action" value="activate">Activate</button>{% if selected and selected.enabled and selected.preparation_id==item.id %}<button name="action" value="deactivate">Deactivate</button>{% endif %}</form>{% endfor %}''',choices=choices,selected=selected)
+                if action == 'prepare':
+                    prepare(connection, campaign_slug, user.id)
+                    flash("Rules settings prepared.", "success")
+                elif action in ('activate', 'deactivate'):
+                    select(connection, campaign_slug, request.form.get('preparation_id', ''),
+                           int(request.form.get('expected_serial', '')), user.id,
+                           enabled=action == 'activate')
+                    message = "Rules settings activated." if action == 'activate' else "Rules settings deactivated."
+                    flash(message, "success")
+                else:
+                    abort(400)
+            except ValueError as exc:
+                flash(str(exc), 'error')
+            except (RuntimeError, sqlite3.IntegrityError):
+                flash("Rules settings could not be updated. Refresh and try again.", "error")
+            return redirect(url_for('campaign_rules_settings', campaign_slug=campaign_slug))
+        campaign = current_app.extensions["repository_store"].get().get_campaign(campaign_slug)
+        if campaign is None:
+            abort(404)
+        return render_template(
+            "campaign_rules_settings.html", campaign=campaign, active_nav="manager_tools",
+            rules=manager_rules_settings_overview(campaign_slug, include_choices=True),
+        )
 
 
-def catalog_ready(connection, library):
+def catalog_ready(connection, library, system="DND-5E"):
+    if not library:
+        return False
+    from .system_policy import systems_library_matches_ruleset
     from .systems_service import BUILTIN_LIBRARY_CATALOG
     from .dnd5e_rules_reference import (DND5E_RULES_REFERENCE_SOURCE_ID,
         DND5E_RULES_REFERENCE_SENTINEL_ENTRY_KEY, DND5E_RULES_REFERENCE_VERSION,
         build_dnd5e_rules_reference_entries)
     from .systems_store import SystemsStore
     store=SystemsStore()
-    if connection.execute('SELECT 1 FROM main.systems_libraries WHERE library_slug=?',(library,)).fetchone() is None:return False
+    row = connection.execute(
+        'SELECT system_code, status FROM main.systems_libraries WHERE library_slug=?', (library,),
+    ).fetchone()
+    if (row is None or row[1] != 'active' or not systems_library_matches_ruleset(system, row[0])):
+        return False
     expected=BUILTIN_LIBRARY_CATALOG.get(library)
     if expected is None:return True
     ids={r[0] for r in connection.execute('SELECT source_id FROM main.systems_sources WHERE library_slug=?',(library,)).fetchall()}
     if any(row['source_id'] not in ids for row in expected['sources']):return False
-    sentinel=store.get_entry_seed_metadata(library,DND5E_RULES_REFERENCE_SENTINEL_ENTRY_KEY)
-    count=store.count_entries_for_source(library,DND5E_RULES_REFERENCE_SOURCE_ID)
+    sentinel = store.get_entry_seed_metadata(
+        library, DND5E_RULES_REFERENCE_SENTINEL_ENTRY_KEY, connection=connection,
+    )
+    count = store.count_entries_for_source(library, DND5E_RULES_REFERENCE_SOURCE_ID, connection=connection)
     return (sentinel is not None and sentinel['source_id']==DND5E_RULES_REFERENCE_SOURCE_ID
         and sentinel['seed_version']==DND5E_RULES_REFERENCE_VERSION
         and count==len(build_dnd5e_rules_reference_entries()))
-
-
-def reset_restored_selections(path):
-    """Called on the private staged DB before its new publication evidence seals."""
-    import sqlite3
-    from contextlib import closing
-    with closing(sqlite3.connect(path)) as connection:
-        if connection.execute("SELECT 1 FROM sqlite_schema WHERE name='campaign_rules_selections'").fetchone() is not None:
-            connection.execute('UPDATE main.campaign_rules_selections SET enabled=0,serial=serial+1 WHERE enabled=1')
-            connection.commit()

@@ -79,6 +79,7 @@ def register_auth_invite_setup_route(
                     ),
                     user_agent=request.user_agent.string or None,
                     ip_address=request.remote_addr,
+                    expected_auth_version=user.auth_version,
                 )
                 dependencies.begin_browser_session(raw_token)
                 flash("Account setup complete.", "success")

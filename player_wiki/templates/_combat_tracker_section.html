@@ -226,6 +226,7 @@
                       type="number"
                       name="movement_remaining"
                       value="{{ combatant.movement_remaining or 0 }}"
+                      {% if not combatant.character_slug %}min="0" max="{{ combatant.movement_total }}"{% endif %}
                       aria-label="Remaining movement for {{ combatant.name }}"
                     >
                     <span class="combat-inline-divider">/</span>

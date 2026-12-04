@@ -11,11 +11,13 @@ from .character_spell_grants import (
     ACQUISITION_FIELD, TRUSTED_ACQUISITION_KEY, GrantContractError,
     resolve_acquisition_intent,
 )
-from .character_source_repair import (
-    SourceRepairError,
-    prepare_native_creation_authorizations,
-    record_confirmed_native_creation_witness,
+from .character_creation import (
+    Dnd5eCreationSources,
+    build_dnd5e_creation_candidate,
+    prepare_dnd5e_creation,
+    publish_dnd5e_creation,
 )
+from .character_store import CharacterStateConflictError
 from .system_policy import (
     CHARACTER_ROUTE_LANE_DND5E,
     CHARACTER_ROUTE_LANE_XIANXIA,
@@ -92,9 +94,12 @@ def register_character_create_submit_api_route(
         if acquisition_context is not None:
             values[ACQUISITION_FIELD] = acquisition_token
             values[TRUSTED_ACQUISITION_KEY] = acquisition_context
-        markers = ()
-        source_basis_digests = {}
-        source_snapshot_digest = ""
+
+        def reload_authorized_campaign():
+            current_campaign, access_error = dependencies.ensure_character_authoring_access(campaign_slug)
+            return current_campaign if access_error is None else None
+
+        witnessed = None
         try:
             if lane == CHARACTER_ROUTE_LANE_XIANXIA:
                 create_context = dependencies.build_xianxia_character_create_context(
@@ -112,6 +117,9 @@ def register_character_create_submit_api_route(
                 initial_state = dependencies.build_xianxia_character_initial_state(
                     definition, values
                 )
+                record = dependencies.write_new_character_record(
+                    campaign_slug, definition, import_metadata, initial_state,
+                )
             elif lane == CHARACTER_ROUTE_LANE_DND5E:
                 campaign_page_records = dependencies.list_builder_campaign_page_records(
                     campaign_slug, campaign
@@ -122,42 +130,29 @@ def register_character_create_submit_api_route(
                     values,
                     campaign_page_records=campaign_page_records,
                 )
-                builder_ready = bool(
-                    builder_context.get("class_options")
-                    and builder_context.get("species_options")
-                    and builder_context.get("background_options")
+                definition, import_metadata = build_dnd5e_creation_candidate(
+                    campaign_slug, builder_context, values,
+                    build_definition=dependencies.build_level_one_character_definition,
+                    finalize_definition=lambda candidate: dependencies.finalize_character_definition_for_write(
+                        campaign_slug, candidate, mode="historical",
+                    ),
                 )
-                if not builder_ready:
-                    return dependencies.json_error(
-                        "The native character builder needs a supported base class plus enabled Systems species and backgrounds first.",
-                        400,
-                        code="validation_error",
-                    )
-                definition, import_metadata = (
-                    dependencies.build_level_one_character_definition(
-                        campaign_slug,
-                        builder_context,
-                        values,
-                    )
+                sources = Dnd5eCreationSources(
+                    campaign_slug, lambda: current_app.extensions["systems_service"],
+                    dependencies.list_visible_character_page_records, reload_authorized_campaign,
                 )
-                definition = dependencies.finalize_character_definition_for_write(
-                    campaign_slug, definition, mode="historical"
+                prepared = prepare_dnd5e_creation(
+                    definition, import_metadata, dependencies.build_initial_state(definition),
+                    load_source_context=lambda: sources.load(campaign),
+                    acquisition_context=acquisition_context,
                 )
-                initial_state = dependencies.build_initial_state(definition)
-                try:
-                    definition, markers, source_basis_digests, source_snapshot_digest = prepare_native_creation_authorizations(
-                        definition, initial_state,
-                        systems_service=current_app.extensions["systems_service"],
-                        campaign_page_records=dependencies.list_visible_character_page_records(
-                            campaign_slug, campaign
-                        ),
-                        acquisition_context=acquisition_context,
-                    )
-                except SourceRepairError:
-                    from .committed_publication import active
-                    if active():
-                        raise
-                    markers = ()
+                record, witnessed = publish_dnd5e_creation(
+                    prepared,
+                    publish=lambda *args, **kwargs: dependencies.write_new_character_record(
+                        campaign_slug, *args, **kwargs,
+                    ),
+                    sources=sources, actor_id=actor_id, get_auth_store=dependencies.get_auth_store,
+                )
             else:
                 return dependencies.json_error(
                     dependencies.native_character_create_unsupported_message(
@@ -166,51 +161,15 @@ def register_character_create_submit_api_route(
                     400,
                     code="unsupported_campaign_system",
                 )
-            record = dependencies.write_new_character_record(
-                campaign_slug,
-                definition,
-                import_metadata,
-                initial_state,
-                **({"updated_by_user_id": actor_id} if lane == CHARACTER_ROUTE_LANE_DND5E else {}),
-            )
         except CharacterBuildError as exc:
             return dependencies.json_error(str(exc), 400, code="validation_error")
         except FileExistsError as exc:
             return dependencies.json_error(str(exc), 409, code="character_exists")
+        except CharacterStateConflictError as exc:
+            return dependencies.json_error(str(exc), 409, code="state_conflict")
         except (CharacterStateValidationError, TypeError, ValueError) as exc:
             return dependencies.json_error(str(exc), 400, code="validation_error")
 
-        witnessed = None
-        if lane == CHARACTER_ROUTE_LANE_DND5E:
-            witnessed = False
-            if markers:
-                try:
-                    def load_current_source_context():
-                        current_campaign, access_error = dependencies.ensure_character_authoring_access(
-                            campaign_slug
-                        )
-                        if access_error is not None or current_campaign is None:
-                            raise SourceRepairError("Manager authorization changed after creation.")
-                        return (
-                            current_app.extensions["systems_service"],
-                            dependencies.list_visible_character_page_records(campaign_slug, current_campaign),
-                        )
-
-                    witnessed = record_confirmed_native_creation_witness(
-                        expected_definition=definition,
-                        initial_state=initial_state,
-                        readback_record=record,
-                        markers=markers,
-                        source_basis_digests=source_basis_digests,
-                        source_snapshot_digest=source_snapshot_digest,
-                        load_current_source_context=load_current_source_context,
-                        actor_id=actor_id,
-                        auth_store=dependencies.get_auth_store(),
-                        acquisition_context=acquisition_context,
-                    )
-                except Exception:
-                    # Creation succeeded; a failed audit must not suggest retry.
-                    witnessed = False
         return jsonify(
             {
                 "ok": True,

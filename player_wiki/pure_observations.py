@@ -743,6 +743,59 @@ def _thaw(value):
     return visit(value, 0)
 
 
+_STOCK_THAW = _thaw
+_STOCK_THAW_CODE = _thaw.__code__
+_STOCK_CONTENT_CACHE = _CACHE
+_STOCK_CONTENT_LOCK = _LOCK
+
+
+def cached_stock_yaml_mappings(values: tuple[bytes, ...], *, parse) -> dict[bytes, dict]:
+    """Detach a complete batch of existing YAML hits under the stock policy."""
+    if (type(values) is not tuple or not 2 <= len(values) <= _MAX_ENTRIES
+            or _thaw is not _STOCK_THAW or _thaw.__code__ is not _STOCK_THAW_CODE
+            or _CACHE is not _STOCK_CONTENT_CACHE or _LOCK is not _STOCK_CONTENT_LOCK
+            or not stock_yaml_parser_unchanged(parse)):
+        return {}
+    with _LOCK:
+        hits = []
+        seen = set()
+        for raw in values:
+            if type(raw) is not bytes or not _MIN_INPUT <= len(raw) <= _MAX_INPUT:
+                return {}
+            if raw in seen:
+                continue
+            seen.add(raw)
+            try:
+                key = raw.decode("utf-8")
+            except UnicodeError:
+                return {}
+            entry = _CACHE.get(key)
+            if entry is None:
+                # The ordinary decoder can invoke codec callbacks. Require
+                # complete admission before reusing any later mapping.
+                return {}
+            hits.append((raw, key, entry))
+        for _, key, _ in hits:
+            _CACHE.move_to_end(key)
+    try:
+        mappings = {}
+        for raw, _, entry in hits:
+            if (type(entry) is not tuple or len(entry) != 2 or type(entry[1]) is not int
+                    or not 0 < entry[1] <= _MAX_BYTES):
+                raise ValueError("Invalid parsed envelope")
+            value = _thaw(entry[0])
+            if type(value) is not dict:
+                return {}
+            mappings[raw] = value
+    except (IndexError, KeyError, TypeError, ValueError, RecursionError):
+        clear_pure_content()
+        return {}
+    if (_thaw is not _STOCK_THAW or _thaw.__code__ is not _STOCK_THAW_CODE
+            or not stock_yaml_parser_unchanged(parse)):
+        return {}
+    return mappings
+
+
 def clear_pure_content():
     """Drop content only; never perform an I/O, proof, transaction or callback."""
     global _CHARGE

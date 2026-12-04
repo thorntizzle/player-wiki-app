@@ -264,6 +264,12 @@ path. Eligibility is rechecked rather than cached as a positive verdict.
   Its compatibility registrar preserves the supported bare Flask endpoint
   identifiers and one-rule-per-method/path behavior. `app.py` retains Session's
   shared context, rendering, serialization, composition, and dependency wiring.
+  Browser and API Session recipient choices use `player_choices.py`. Effective
+  player Character ownership is resolved by `auth.py`.
+  `character_page_records.py` applies the Character source selection rules through
+  each transport's visible-page reader. That selection loads bodies and excludes
+  the Sessions section. Wiki and Session resolve existing file assets through
+  `asset_delivery.py`. Each transport owns its presentation and provider bindings.
   The Character registrar family owns all 86 Character rules and 93
   method/path contracts across 65 registrar modules, with transport parity
   covered by 68 dedicated transport test modules. `character_routes.py`
@@ -271,29 +277,49 @@ path. Eligibility is rechecked rather than cached as a positive verdict.
   registrar modules attach to the existing API Blueprint. Character service,
   repository, state, presenter, and persistence ownership remains unchanged.
   Twelve Auth registrar modules own all 13 Auth rules and 15 method/path
-  contracts; `auth.py` retains request hooks, shared auth/access helpers,
-  dependency wiring, and one direct route decorator. `admin.py` retains 14
-  browser rules, `admin_api_routes.py` owns 12 Admin API rules, and
+  contracts. `auth.py` owns identity loading, shared auth/access helpers,
+  account route dependency wiring, and one direct route decorator.
+  `admin.py` retains 14 browser rules, `admin_api_routes.py` owns 12 Admin API rules, and
   `campaign_visibility_routes.py` owns four campaign-visibility rules, for a
   singular 30-rule/30-contract Admin boundary.
-  `player_wiki/db.py` registers database
-  teardown, `player_wiki/auth.py` registers identity/account handlers and
-  request hooks, and `player_wiki/admin.py` registers Admin handlers.
+  `player_wiki/request_lifecycle.py` registers the global request, response,
+  teardown, and error handlers. Request admission runs the capture gate,
+  diagnostics, request body checks, identity loading, publication recovery,
+  and any opted-in prepared Character admission in that order. Flask runs
+  response and teardown callbacks in reverse registration order. Database,
+  identity, CSRF, security headers, and prepared Character behavior remain
+  owned by their existing modules. `static_assets.py` owns the per-app
+  version cache used by template URLs and static response caching.
+  `player_wiki/api_errors.py` owns the API v1 prefix and JSON error envelope.
+  The global 404 handler uses that envelope for unmatched API v1 URLs and for
+  endpoint failures that reach it. Browser 404s use the HTML recovery page.
+  The global 413 handler also uses the envelope for paths below `/api/v1/`.
   `player_wiki/api.py` creates and registers the `/api/v1` Blueprint. It retains
-  the shared API serializers, authorization and error boundaries, repository and
+  the shared API serializers, authorization, repository and
   service and importer/store composition, request helpers and decorators, the
   remaining nonmoved Systems JSON routes, and cross-domain JSON handlers.
+  `combat_routes.py` owns browser Combat command and Combat Character routes.
+  Its wiring receives the browser's bound service and presentation callbacks.
+  `combat_character.py` owns Combat Character target checks, state actions,
+  equipment publication, and the Character views used by Combat and Play.
+  `combat_api.py` assembles Combat reads and commands on the existing API
+  Blueprint. `dm_content_routes.py` owns DM Content browser pages, their view
+  context, and staged-article commands. `dm_content_api.py` owns the DM Content
+  JSON reads, statblock commands, and condition commands. Combat and DM Content
+  API handlers resolve the active service through the Flask extension binding
+  at request time. The existing endpoint names and methods apply to each route.
   `player_wiki/session_api_routes.py` owns 13 live-session JSON handlers and
   explicit registrations on that existing API Blueprint. `api.py` retains the
   Session serializers, shared request/auth/error helpers, service composition,
   and registrar dependency wiring. Character, Auth, and Admin API registrar
   families also attach their extracted handlers to this existing Blueprint;
   they do not create alternate public API roots.
-  `player_wiki/systems_api_routes.py` owns 15 Systems handlers and registers
-  their 16 rules on that existing Blueprint: seven read handlers across eight
+  `player_wiki/systems_api_routes.py` owns 16 Systems handlers and registers
+  their 17 rules on that existing Blueprint: eight read handlers across nine
   GET rules plus eight mutation handlers for source policy, entry overrides,
   custom-entry create/update/archive/restore, campaign item-mechanics import,
-  and app-admin DND-5E ingest. The two additional reads are the app-admin-only,
+  and app-admin DND-5E ingest. Systems Control is a Systems-manager read for
+  the custom-entry receipt link. The two import reads are the app-admin-only,
   read-only import-run list and detail transports. The two landing/search rules intentionally share
   the supported `api.systems_index` endpoint; the other registrations preserve their existing
   `api.systems_import_run_list`, `api.systems_import_run_detail`,
@@ -335,9 +361,10 @@ and behavior.
 Reuse preserves the full first initializing load and access ordering, one
 consumed action attempt, Session eligibility/active timing, ended flash before
 inactive URL validation, and private protected/unavailable 409 before new return
-validation. Action classification, guarded revision CAS/protection, feedback,
-vitals success-only invalidations and unexpected/post-commit propagation stay in
-their existing sequence without retry. Only campaign/definition navigation facts
+validation. Action classification, revision and protection checks, feedback,
+and unexpected errors stay in their existing sequence without an automatic
+retry. Vitals refresh revisions commit with the Character save.
+Only campaign/definition navigation facts
 are extracted; page aliases/fallbacks, mode, anchors, Session character query and
 optional return values retain their normalization. Source/visibility/protection,
 campaign/system/spellcasting and missing-state observations formerly made by the
@@ -424,9 +451,22 @@ Foundation completion claim follows.
   initialization, delegating ordered schema evolution to `migrations.py`.
   Domain stores own SQL access for auth, page records, character state,
   Session, Combat, DM Content, and Systems data.
-- `CharacterRepository` reads stable character definitions from campaign files
-  and combines them with mutable SQLite state from `CharacterStateStore`.
-- `character_reconciliation.py` commits either revision-1 new-character state
+- `player_wiki/source_transaction.py` owns the active source transaction guard,
+  lexical prepared Rules finalization, and failed-source connection disposal.
+  The shared SQLite facade records execution and transaction metrics and
+  enforces the active guard through a private authorizer setter.
+- `player_wiki/sqlite_read_proof.py` owns the stock SQLite transport and
+  adapter identities for committed read producers. Page snapshot ownership,
+  Character pair validation, and live-read fallback remain with the source
+  producers. A configured or opaque connection uses the ordinary read path.
+- `CharacterRepository` combines the committed SQLite definition and import
+  metadata with mutable SQLite state from `CharacterStateStore`. The committed
+  publisher owns browser mutations and the mirror queue owns file convergence.
+  Character updates qualify portrait changes, persist the state CAS, and
+  append reviewed page-feature witnesses through bounded operations in the
+  original publication reservation. Deferred mirror replay follows commit.
+- The retained pre-activation Character compatibility coordinator in
+  `character_reconciliation.py` commits either revision-1 new-character state
   or an interactive update's next expected state revision together with a
   `prepared` recovery row in one `BEGIN IMMEDIATE` transaction before atomic
   `definition.yaml` then `import.yaml` publication. Interactive updates retain
@@ -494,6 +534,12 @@ Foundation completion claim follows.
   already match. Unchanged rows keep their creation and update timestamps;
   sync-state bookkeeping still runs. Inserts, content changes, missing-page
   deletion and direct-save timestamp behavior retain their existing semantics.
+- `committed_source_store.append_publication_rows` writes the matching generation,
+  current pointer, admission, journal, and outbox under the config/page or Character
+  publication reservation. Config installs its Rules Settings stamp before the pointer
+  advances, and Character installs its portrait proof at the same point. The journal
+  retains desired bytes and digests alongside the immutable generation for recovery
+  and snapshot verification. Character publications retain the primary and import pair.
 - Activated committed-source campaign settings reuse pure YAML decoding within
   one HTTP request for at most eight exact byte payloads of at most 64 KiB each.
   Every read still resolves the current admitted generation, verifies its digest
@@ -507,11 +553,13 @@ Foundation completion claim follows.
   Each call still reads current config/page admission and digests, checks the
   system, selects the projection and compares every expected field. Returned
   projections are detached; rows, permissions and proof verdicts are not cached.
-- Committed repository construction does not scan filesystem mirrors. Every
-  activated `RepositoryStore.status()` call observes current admitted config,
-  content and asset paths in a read snapshot for the legacy `/healthz`
-  diagnostics. Explicit page-sync observations, manager page-repair checks and
-  publication/recovery file checks retain their independent paths.
+- Committed repository construction leaves filesystem mirror observations to
+  explicit diagnostics. An activated `RepositoryStore.status()` call observes
+  admitted config, content and asset paths in a read snapshot. Public `/healthz`
+  returns status, version, and build ID directly from application metadata.
+  The matched `/api/v1/app` endpoint and the health probes skip request recovery.
+  Explicit page-sync observations, manager page-repair checks and publication
+  and recovery file checks retain their independent paths.
 - Builtin Systems library preparation uses the existing request cache only
   under a fresh durable revision and selected library identity. Selection and
   entry/source policy remain current; preparation that changes the revision
@@ -730,12 +778,15 @@ Foundation completion claim follows.
   inspection boundary for active Player Wiki publication and deletion journals.
   `ops.py` and `local.ps1` expose it as the reconciliation dry-run command; it
   does not share the mutation or recovery authority of the coordinators.
+  The retained inspection and reconciliation paths use the same pure digest
+  comparison. Prepared-runtime Wiki publication and mirror recovery use
+  committed-source generations and the outbox, outside the legacy page lock map.
 - `player_wiki_reconciliation_operations.py` owns the separate CLI-only,
   backup-gated execution boundary for one exact Player Wiki journal operation.
-  It serializes through the runtime lease, requires stable current-version-14
-  inspection before and after a verified-v2 backup, delegates the selected
-  action to the existing publication or deletion coordinator, and proves
-  terminal journal deletion without taking over coordinator mutation authority.
+  This retained operation is scoped to schema 14. It takes the runtime
+  lease and requires stable schema-14 inspection before and after its verified
+  v2 safety backup. It delegates the selected action to the publication or
+  deletion coordinator and verifies terminal journal deletion.
   It adds no UI, API, live, bulk, policy, schema, or character-journal surface.
 
 ## Runtime And Recovery Boundary
@@ -744,12 +795,13 @@ Foundation completion claim follows.
   Gunicorn worker against the SQLite volume. The runtime lease serializes
   state-changing operational workflows; it is not a substitute for a
   multi-writer database architecture.
-- Restore publication over an existing, nonempty target requires a
-  transaction-correlated prebackup and durable journal; an empty target
-  intentionally creates no prebackup. Rehearsal uses a nonempty synthetic
-  target so the verified-v2 prebackup path is always exercised. Startup fails
-  closed when an interrupted transaction needs recovery, and operators must
-  inspect, resume, or roll back through the recovery CLI.
+- Restore publishes through a durable journal. An existing database, including
+  a schema-only one, requires a transaction-correlated safety backup before
+  publication. A genuinely absent target has no database, SQLite sidecars, or
+  campaign files and can be restored without that backup. Rehearsal uses a
+  matching synthetic database and exercises the verified v3 safety backup.
+  An interrupted transaction blocks startup pending inspection and recovery
+  through the restore CLI.
 - Liveness is dependency-free; readiness reports database, migration, storage,
   and campaign availability without self-healing or initializing storage. The
   `/healthz`, `/livez`, and `/readyz` paths bypass Player Wiki, character
@@ -759,17 +811,18 @@ Foundation completion claim follows.
   seams, not the Blueprint/use-case extraction planned for Phase 3.
 - Backup and restore preserve active Player Wiki publication/deletion rows and
   active character publication/update/reimport/content-API/portrait/deletion
-  rows. The archive format remains verified v2 while the current schema
-  registry is version 14. Supported self-consistent older producer ledgers
-  validate and restore with current-app evidence and `migration_required=True`; later
-  `manage.py init-db` advances them to version 14 before server startup.
+  rows. Direct restore and rehearsal require verified v3. A self-consistent
+  older v3 archive can restore to a genuinely absent target and report pending
+  migrations. Use the checks and preparation steps in the
+  [recovery contract](ops-deploy.md#backup-migration-and-recovery-contract)
+  before serving the restored installation.
   The revision table travels with the database snapshot; a restored opaque
   token describes restored data, not monotonic progression. Campaign cutover
   seals that table for runtime custody and requires all 21 exact revision
   triggers from trusted application SQL, refusing missing, altered, or extra
   triggers rather than allowing arbitrary executable source schema.
   Current-version portrait rows retain their private desired image bytes
-  through verified-v2 backup/restore and resume forward recovery.
+  through verified v3 backup and restore and resume forward recovery.
   Current-version deletion rows retain exact metadata-only recovery evidence
   and resume forward recovery; captured file bytes remain only in their
   private same-parent tombstones.
@@ -781,8 +834,8 @@ Foundation completion claim follows.
   updates. An out-of-band external file mutation after the relevant final
   authority check is treated as a new external authority event rather than part
   of the completed app-owned operation.
-- Automatic wiki publication/deletion and Character publication/deletion
-  recovery skips the matched Flask `static` endpoint, exact probe/favicon
+- Automatic committed-mirror recovery and pre-activation Wiki recovery skip the
+  matched Flask `static` endpoint, exact probe/favicon
   paths and the existing mechanics-impact endpoints. Campaign assets, Session
   article images and Character portraits remain eligible because they use
   application state and access controls. Static-looking dynamic paths and
@@ -790,12 +843,12 @@ Foundation completion claim follows.
   Recovery is request-driven: app construction does not drain these journals,
   skipped static requests leave pending work unchanged, and the next eligible
   application request attempts bounded recovery. There is no idle-drain promise.
-- Guided Character apply adds no dedicated character-journal inspection or
-  repair command. Eligible application requests retain the existing bounded
-  character-publication recovery trigger, which can finish exact `prepared` or
-  `repository_pending` apply rows forward. A `conflict` stays hidden and
-  protected for manual repair; the Player Wiki reconciliation CLI remains
-  deliberately unable to expose or mutate character-journal evidence.
+- Pre-activation Character operations stay outside request recovery.
+  `character_operation_holds` retains only the keys and statuses needed for
+  committed protection and manager repair. Backup and restore preserve the
+  original Character journal rows, including the evidence an operator needs to
+  review a held operation. The Player Wiki reconciliation CLI covers Wiki
+  journals only.
 - The reconciliation dry run inspects only active journal-owned work. It checks
   the complete versioned migration/table/index inventory before filters, reads
   SQLite in `mode=ro` and query-only mode with committed-WAL awareness, and
@@ -1021,7 +1074,16 @@ within-value relationships. The request-local cache admits inputs up to
 256 KiB, at most 64 entries, 32,768 unique nodes and depth 64, with a conservative
 16 MiB retained-charge limit. Oversized, deep, unsupported, nonfinite or
 nonmapping values and copy-recursion failures retain uncached behavior.
-Parser exceptions are never cached. There is no process-global retention.
+Parser exceptions stay on the ordinary parser path. This general retention
+lives on the current request.
+
+Eligible HTTP configuration reads look up exact bytes in their own request-local
+mapping cache. A miss delegates through the mapping reader to the general
+committed-YAML loader. A miss in the general ordinary YAML cache enters the
+parser path, where eligible stock inputs can reuse the process-wide pool of
+frozen content by exact text. The pool thaws content for the caller. Every
+source generation, admission, and visibility proof retains its own scope.
+[Operational cache bounds](ops-deploy.md)
 
 The strict reader preserves original YAML values and exceptions. The existing
 mapping reader retains its dict-or-None conversion and original failure tuple.

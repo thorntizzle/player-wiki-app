@@ -1,13 +1,15 @@
 """Pure, item-scoped interpretation of fixed spell-support leaves.
 
 The parser retains the outer unlock level separately from inner ``_`` wrappers.
-Callers choose whether diagnostics reject a new import or quarantine a legacy
-read. No database, catalog, or importer state is consulted here.
+One declaration contract applies to admission and reads. Callers reject
+diagnostics on changed input and keep malformed saved rules available for
+review without granting their effects.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from math import isfinite
 import json
 import re
 from typing import Any
@@ -54,16 +56,23 @@ class SpellSupportParseResult:
     source_declarations: tuple[tuple[int, str, str, str], ...] = ()
 
 
+_FLAG_FIELDS = {
+    "ritual": ("ritual", "is_ritual"),
+    "bonus_known": ("bonus_known", "is_bonus_known"),
+    "always_prepared": (
+        "is_always_prepared", "always_prepared", "isAlwaysPrepared", "alwaysPrepared", "prepared",
+    ),
+}
+
+
 _SEMANTIC_KEYS = {
     "_", "spell", "value", "title", "slug", "spell_source", "source",
     "spell_source_row_id", "spell_source_row_kind", "spell_source_row_title",
     "spell_source_ability_key", "spell_source_mode",
     "spell_source_spell_list_class_name", "grant_source_label",
     "spell_access_type", "access_type", "spell_access_uses", "access_uses",
-    "spell_access_reset_on", "access_reset_on", "mark", "bonus_known",
-    "is_bonus_known", "ritual", "is_ritual", "is_always_prepared",
-    "always_prepared", "isAlwaysPrepared", "alwaysPrepared", "prepared",
-    "category", "kind",
+    "spell_access_reset_on", "access_reset_on", "mark", "category", "kind",
+    *(alias for aliases in _FLAG_FIELDS.values() for alias in aliases),
 }
 _ABILITY_NAMES = {
     "strength": "str", "dexterity": "dex", "constitution": "con",
@@ -106,12 +115,52 @@ def _spell_key(selector: str) -> str:
 
 
 def _availability(key: Any) -> int | None | bool:
-    if str(key).strip() == "_":
-        return None
-    if isinstance(key, int):
+    if type(key) is int and 0 <= key <= 20:
         return key
-    match = re.search(r"(\d+)", str(key or "").strip())
-    return int(match.group(1)) if match else False
+    if type(key) is str:
+        if key == "_":
+            return None
+        if re.fullmatch(r"(?:[0-9]|1[0-9]|20)", key):
+            return int(key)
+    return False
+
+
+def _flag_diagnostics(payload: dict[str, Any], path: str) -> list[SpellSupportDiagnostic]:
+    issues = []
+    for name, keys in _FLAG_FIELDS.items():
+        values: set[bool] = set()
+        for key in keys:
+            if key not in payload:
+                continue
+            value = payload[key]
+            field = f"{path}.{key}"
+            if type(value) is not bool:
+                issues.append(SpellSupportDiagnostic("invalid_boolean_flag", field, ""))
+            elif values and value not in values:
+                issues.append(SpellSupportDiagnostic(f"conflicting_{name}_aliases", field, ""))
+            else:
+                values.add(value)
+    return issues
+
+
+def _declared_flag(payload: dict[str, Any], flag: str) -> bool | None:
+    for key in _FLAG_FIELDS[flag]:
+        if key in payload:
+            return payload[key] is True
+    return None
+
+
+def _spell_flags(payload: dict[str, Any], mark: str) -> tuple[bool, bool, bool, str]:
+    ritual = _declared_flag(payload, "ritual") is True
+    bonus_known = _declared_flag(payload, "bonus_known")
+    always_prepared = _declared_flag(payload, "always_prepared")
+    # Retain the old mark and category input conventions only when the
+    # corresponding typed declaration is absent.
+    if bonus_known is None and _lookup(mark) in {"known", "cantrip"}:
+        bonus_known, mark = True, ""
+    if always_prepared is None:
+        always_prepared = _lookup(payload.get("category") or payload.get("kind")) == "prepared"
+    return ritual, bonus_known is True, always_prepared, mark
 
 
 def _field_diagnostics(payload: dict[str, Any], path: str) -> list[SpellSupportDiagnostic]:
@@ -123,6 +172,10 @@ def _field_diagnostics(payload: dict[str, Any], path: str) -> list[SpellSupportD
 
     values: dict[str, list[tuple[str, str]]] = {}
     issues: list[SpellSupportDiagnostic] = []
+    for key in ("spell_access_uses", "access_uses"):
+        count = payload.get(key)
+        if type(count) is float and not isfinite(count):
+            issues.append(SpellSupportDiagnostic("nonfinite_access_uses", f"{path}.{key}", ""))
     for prefix, source in source_fields:
         if prefix in payload and nonblank(source) and not isinstance(source, dict):
             issues.append(SpellSupportDiagnostic("invalid_source", f"{path}.{prefix}", ""))
@@ -217,23 +270,13 @@ def _source_fields(raw: Any, inherited: dict[str, Any] | None = None) -> dict[st
         if access_type == "free_cast":
             try:
                 uses = int(payload.get("spell_access_uses", payload.get("access_uses")) or 0)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 uses = 0
             result["access_uses"] = max(uses, 0)
             result["access_reset_on"] = str(
                 payload.get("spell_access_reset_on") or payload.get("access_reset_on") or ""
             ).strip()
     return result
-
-
-def _flag(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)) and value in {0, 1}:
-        return bool(value)
-    if isinstance(value, str):
-        return _lookup(value) in {"1", "true", "yes", "always", "prepared"}
-    return False
 
 
 def _record(raw: Any, support: dict[str, Any], availability: int | None,
@@ -248,14 +291,7 @@ def _record(raw: Any, support: dict[str, Any], availability: int | None,
         return None
     effective = _source_fields(payload, support)
     mark = str(payload.get("mark") or "").strip() if isinstance(raw, dict) else "Granted"
-    bonus_known = bool(payload.get("bonus_known") or payload.get("is_bonus_known"))
-    if not bonus_known and _lookup(mark) in {"known", "cantrip"}:
-        bonus_known, mark = True, ""
-    prepared = _lookup(payload.get("category") or payload.get("kind")) == "prepared" or any(
-        _flag(payload.get(key)) for key in (
-            "is_always_prepared", "always_prepared", "isAlwaysPrepared", "alwaysPrepared", "prepared"
-        )
-    )
+    ritual, bonus_known, prepared, mark = _spell_flags(payload, mark)
     details = tuple(sorted(
         (str(key), json.dumps(value, sort_keys=True, ensure_ascii=True, default=str))
         for key, value in payload.items() if key not in _SEMANTIC_KEYS
@@ -278,7 +314,7 @@ def _record(raw: Any, support: dict[str, Any], availability: int | None,
         access_reset_on=effective.get("access_reset_on", ""),
         mark=mark,
         always_prepared=prepared,
-        ritual=bool(payload.get("ritual") or payload.get("is_ritual")),
+        ritual=ritual,
         bonus_known=bonus_known,
         details=details,
         origin=origin,
@@ -287,13 +323,9 @@ def _record(raw: Any, support: dict[str, Any], availability: int | None,
 
 
 def parse_item_spell_support(
-    blocks: Any, *, strict: bool = False, origin: str = ""
+    blocks: Any, *, origin: str = ""
 ) -> SpellSupportParseResult:
-    """Return supported fixed leaves and privacy-safe structural diagnostics.
-
-    ``strict`` is the admission policy hint; diagnostics are returned in both
-    modes so tolerant callers can show review and withhold ambiguous grants.
-    """
+    """Return fixed leaves and structural diagnostics for the same declaration contract."""
     records: list[SpellSupportRecord] = []
     diagnostics: list[SpellSupportDiagnostic] = []
     source_declarations: list[tuple[int, str, str, str]] = []
@@ -302,33 +334,52 @@ def parse_item_spell_support(
         diagnostics.append(SpellSupportDiagnostic(code, path, origin))
 
     def walk(value: Any, support: dict[str, Any], availability: int | None,
-             invalid: bool, path: str, block_index: int) -> None:
+             invalid: bool, path: str, block_index: int, *, emit: bool) -> None:
         if isinstance(value, list):
             for index, child in enumerate(value):
-                walk(child, support, availability, invalid, f"{path}[{index}]", block_index)
+                walk(child, support, availability, invalid, f"{path}[{index}]", block_index, emit=emit)
         elif isinstance(value, dict):
+            flags = _flag_diagnostics(value, path)
             diagnostics.extend(replace(diagnostic, origin=origin)
-                               for diagnostic in _field_diagnostics(value, path))
+                               for diagnostic in [*_field_diagnostics(value, path), *flags])
+            invalid = invalid or bool(flags)
             effective = _source_fields(value, support)
             source_id = effective.get("source_row_id", "")
-            if source_id:
+            if emit and source_id:
                 source_declarations.append((
                     block_index, source_id, effective.get("source_row_kind", "source"),
                     effective.get("source_row_title", ""),
                 ))
             if "_" in value:
-                walk(value["_"], effective, availability, invalid, f"{path}._", block_index)
+                walk(value["_"], effective, availability, invalid, f"{path}._", block_index, emit=emit)
             record = _record(value, support, availability, invalid, origin, path)
-            if record:
+            if record and emit:
                 records.append(record)
-            elif "_" not in value and value:
+            elif record is None and "_" not in value and value:
                 issue("unsupported_leaf", path)
         elif isinstance(value, str):
             record = _record(value, support, availability, invalid, origin, path)
-            if record:
+            if record and emit:
                 records.append(record)
         elif value not in (None, "", [], {}):
             issue("unsupported_leaf", path)
+
+    def walk_branch(raw: Any, support: dict[str, Any], path: str, block_index: int,
+                    *, invalid: bool, emit: bool) -> None:
+        if raw in (None, "", [], {}):
+            return
+        if not isinstance(raw, dict):
+            issue("malformed_outer_map", path)
+            walk(raw, support, None, True, path, block_index, emit=emit)
+            return
+        for unlock_index, (key, value) in enumerate(raw.items()):
+            unlock = _availability(key)
+            leaf_path = f"{path}[{unlock_index}]"
+            if unlock is False:
+                issue("unknown_unlock", leaf_path)
+                walk(value, support, None, True, leaf_path, block_index, emit=emit)
+            else:
+                walk(value, support, unlock, invalid, leaf_path, block_index, emit=emit)
 
     if not isinstance(blocks, list):
         if blocks not in (None, "", [], {}):
@@ -339,8 +390,9 @@ def parse_item_spell_support(
         if not isinstance(block, dict):
             issue("malformed_block", path)
             continue
+        flags = _flag_diagnostics(block, path)
         diagnostics.extend(replace(diagnostic, origin=origin)
-                           for diagnostic in _field_diagnostics(block, path))
+                           for diagnostic in [*_field_diagnostics(block, path), *flags])
         block_support = _source_fields(block)
         block_source_id = block_support.get("source_row_id", "")
         if block_source_id:
@@ -351,24 +403,15 @@ def parse_item_spell_support(
         has_grants = "grants" in block
         branch = "grants" if has_grants else "fixed"
         raw = block.get(branch)
-        if has_grants and "fixed" in block and block.get("grants") not in (None, "", [], {}) and block.get("fixed") not in (None, "", [], {}):
-            issue("shadowed_fixed", path)
-        if raw in (None, "", [], {}):
-            continue
-        if not isinstance(raw, dict):
-            issue("malformed_outer_map", f"{path}.{branch}")
-            walk(raw, _source_fields(block), None, True, f"{path}.{branch}", index)
-            continue
-        support = _source_fields(block)
-        for unlock_index, (key, value) in enumerate(raw.items()):
-            unlock = _availability(key)
-            leaf_path = f"{path}.{branch}[{unlock_index}]"
-            if unlock is False:
-                if value not in (None, "", [], {}):
-                    issue("unknown_unlock", leaf_path)
-                    walk(value, support, None, True, leaf_path, index)
-                continue
-            walk(value, support, unlock, False, leaf_path, index)
+        if has_grants and "fixed" in block:
+            shadowed = block["fixed"]
+            if raw not in (None, "", [], {}) and shadowed not in (None, "", [], {}):
+                issue("shadowed_fixed", path)
+            # An empty grants branch can suppress valid legacy fixed leaves.
+            # Their declarations still need validation and supply no effects.
+            walk_branch(shadowed, block_support, f"{path}.fixed", index,
+                        invalid=bool(flags), emit=False)
+        walk_branch(raw, block_support, f"{path}.{branch}", index, invalid=bool(flags), emit=True)
     return SpellSupportParseResult(
         tuple(records), tuple(diagnostics), tuple(dict.fromkeys(source_declarations))
     )

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+from hashlib import sha256
 from html import unescape
 from html.parser import HTMLParser
 import re
 from typing import Any
 
+from .character_markdown_format import PRESENTATION_MARKDOWN_MARKER
 from .character_models import CharacterRecord
+from .character_path_safety import validate_character_slug
 from .character_presenter import present_character_detail
 from .models import Campaign
 from .system_policy import is_dnd_5e_system
@@ -15,9 +19,24 @@ class CharacterMarkdownExportError(ValueError):
     pass
 
 
-def export_filename_for_character(record: CharacterRecord) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", record.definition.character_slug).strip("-")
-    return f"{slug or 'character'}.md"
+def character_export_stems(slugs: Iterable[str]) -> dict[str, str]:
+    """Plan stable artifact stems with room for .md and .json extensions."""
+    stems = {}
+    assigned = set()
+    for slug in slugs:
+        validate_character_slug(slug)
+        # Keep portable lowercase names and reserve "~" for encoded identities.
+        if len(slug) <= 250 and re.fullmatch(r"[a-z0-9._-]+", slug):
+            stem = slug
+        else:
+            hint = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")[:60].rstrip("-")
+            identity = sha256(slug.encode("utf-8")).hexdigest()
+            stem = f"~{hint or 'character'}-{identity}"
+        if stem in assigned:
+            raise CharacterMarkdownExportError("Character export artifact names are ambiguous.")
+        assigned.add(stem)
+        stems[slug] = stem
+    return stems
 
 
 def render_dnd_character_markdown(
@@ -43,7 +62,7 @@ def render_dnd_character_markdown(
         )
     elif character.get("state_revision") != record.state_record.revision:
         raise CharacterMarkdownExportError("Presented character state revision does not match the export record.")
-    lines: list[str] = []
+    lines = [PRESENTATION_MARKDOWN_MARKER, ""]
     definition = record.definition
 
     _heading(lines, 1, character.get("name") or definition.name)

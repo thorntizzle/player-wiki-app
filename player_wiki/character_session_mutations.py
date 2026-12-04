@@ -24,6 +24,100 @@ def parse_session_expected_revision(raw_value: str) -> int:
     return int(raw_value)
 
 
+def read_character_json_revision(value: Any) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("Supply the current integer sheet revision.")
+    return value
+
+
+def read_character_edit_text(payload: dict[str, Any], field: str) -> str:
+    value = payload.get(field)
+    if type(value) is not str:
+        raise ValueError(f"{field} requires text. Send an empty string to clear it.")
+    return value
+
+
+def read_character_edit_flag(payload: dict[str, Any], field: str, *, default: bool | None = None) -> bool:
+    value = payload.get(field, default)
+    if type(value) is not bool:
+        raise ValueError(f"{field} must be a JSON boolean.")
+    return value
+
+
+def apply_inventory_mutation(
+    record, item_id: str, payload, *,
+    campaign_slug: str, expected_revision: Any, user_id: int,
+    get_character_state_service: Callable[..., Any],
+    can_manage_campaign_content: Callable[[str], bool],
+    is_xianxia_system: Callable[[str], bool],
+    html: bool = False,
+    raw_json: bytes | None = None,
+) -> CharacterStateRecord:
+    """Apply the admitted Inventory action with its existing request decoder."""
+    from flask import abort
+    from . import character_item_actions as actions
+    from . import character_item_casting as casting
+    from . import character_item_prepared as prepared
+
+    operation = payload.get("operation")
+    if html:
+        operations = payload.getlist("operation")
+    else:
+        actions.validate_json_dispatch(payload, raw_json)
+        operations = (operation,)
+    if actions.OPERATION in operations:
+        confirmed = actions.request_confirmation(payload, html=html, raw_json=raw_json)
+        return get_character_state_service().use_item_action(
+            record, item_id, expected_revision=expected_revision,
+            confirm_attack=confirmed, updated_by_user_id=user_id,
+        )
+    if actions.REACTION_OPERATION in operations:
+        values = actions.reaction_values(payload, html=html, raw_json=raw_json)
+        return get_character_state_service().use_item_action(
+            record, item_id, expected_revision=expected_revision,
+            reaction_values=values, updated_by_user_id=user_id,
+        )
+    if any(type(value) is str and value in prepared.OPERATIONS for value in operations):
+        values = prepared.request_values(payload, html=html, raw_json=raw_json)
+        manager = can_manage_campaign_content(campaign_slug)
+        if operation == "prepared_observe" and not manager:
+            abort(403)
+        return get_character_state_service().prepared_item_action(
+            record, item_id, operation=operation, expected_revision=expected_revision,
+            values=values, manager_authorized=manager, updated_by_user_id=user_id,
+        )
+    if type(operation) is str and operation in casting.OPERATIONS:
+        manager = can_manage_campaign_content(campaign_slug)
+        if operation in {"storage_initialize", "storage_external"} and not manager:
+            abort(403)
+        return get_character_state_service().item_spell_action(
+            record, item_id, operation=operation,
+            expected_revision=int(expected_revision), updated_by_user_id=user_id,
+            values=casting.request_values(payload, html=html), manager_authorized=manager,
+        )
+    if operation == "item_uses":
+        confirm = payload.get("confirm_unrecorded") == "yes" if html else payload.get("confirm_unrecorded") is True
+        manager = can_manage_campaign_content(campaign_slug)
+        if confirm and not manager:
+            abort(403)
+        return get_character_state_service().update_item_uses(
+            record, item_id, expected_revision=int(expected_revision),
+            current=payload.get("current"), confirm_unrecorded=confirm,
+            manager_authorized=manager, updated_by_user_id=user_id,
+        )
+    if operation not in (None, "", "quantity"):
+        raise ValueError("Choose a supported inventory operation.")
+    if is_xianxia_system(record.definition.system):
+        update_quantity = get_character_state_service().update_xianxia_inventory_quantity
+    else:
+        update_quantity = get_character_state_service().update_inventory_quantity
+    return update_quantity(
+        record, item_id, expected_revision=int(expected_revision),
+        quantity=payload.get("quantity"), delta=payload.get("delta"),
+        updated_by_user_id=user_id,
+    )
+
+
 def execute_character_session_mutation(
     campaign_slug: str, character_slug: str, *,
     admission: CharacterSessionAdmission, request_identity: object,
@@ -34,8 +128,8 @@ def execute_character_session_mutation(
 
     Access and HTTP responses remain adapter responsibilities. Unexpected
     exceptions propagate: a persistence or commit failure proves neither a
-    rollback nor safe replay, and response/invalidation work is outside this
-    exception boundary just as it is in the route adapter.
+    rollback nor safe replay. The action owns persistence and any atomic
+    side effects. The adapter owns HTTP response construction.
     """
     _, record = validate_session_admission(
         admission, campaign_slug, character_slug,

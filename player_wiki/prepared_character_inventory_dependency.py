@@ -17,6 +17,7 @@ from ._native_read_policy import (
     _capture_function_recipe, _function_recipe_matches,
     _capture_class_recipe, _class_recipe_matches,
 )
+from ._prepared_character_stock_recipes import ITEM_METADATA_RECIPES, SIGNED_SECTION_RECIPES
 from .committed_publication import CommittedSourceConflict
 from .prepared_character_live import LiveOverlayUnavailable
 from . import prepared_character_inventory as _inventory
@@ -441,10 +442,10 @@ _RECIPE_NAMES = (
         "_resolve_item_body_candidate_index", "materialize_dnd_character_read_page_records",
         "_materialize_dnd_character_read_page_records", "_matching_ref_indexes", "_matching_item_title_indexes",
         "_item_title_candidates", "_normalized_page_ref", "_record_ref_aliases")),
-    (_mechanics, ("project_item_use_actions", "project_item_use_action", "resolve_projected_item_metadata",
+    (_mechanics, ("project_item_use_actions", "project_item_use_action",
         "resolve_attack_linked_item_refs", "resolve_attack_equipped_state", "_attack_matches_weapon_wield_mode",
-        "armorer_thunder_gauntlets_have_free_hands", "armorer_item_occupies_hand", "normalize_attack_equipment_refs",
-        "normalize_page_ref_slug", "build_attack_name_candidates", "build_equipment_name_candidates", "dedupe_values",
+        "armorer_item_occupies_hand", "normalize_attack_equipment_refs",
+        "build_attack_name_candidates", "build_equipment_name_candidates", "dedupe_values",
         "present_arcane_armor_state", "_active_item_effect_entries", "merge_state_with_definition",
         "resolve_item_equipped_state")),
     (_presenter, ("_count_projected_dnd_item_actions", "_dnd_character_section_counts_from_projection")),
@@ -455,23 +456,27 @@ _RECIPE_NAMES = (
     (_authority, ("_current_payload", "numeric_value_digest")),
     (_authority.SourceAuthority, ("spell_property_item_entries",)),
     (_models.CharacterDefinition, ("to_dict",)),
-    (_item_mechanics, ("normalize_weapon_extra_damage", "campaign_item_character_metadata",
-        "is_campaign_item_mechanics_metadata", "campaign_item_mechanics_is_approved")),
+    (_item_mechanics, ("normalize_weapon_extra_damage",)),
     (_armor, ("projection", "qualified", "stored", "validate", "current_contract", "custody", "_entry", "supported_rule", "digest", "canonical")),
     (_assignments, ("_inventory_basis",)),
     (_service, ("merge_state_with_definition", "build_inventory_state", "validate_state")),
     (_state_service, ("validate_state",)),
-    (_writes, ("_basis", "_canonical", "_digest", "_avatar_counter_kind", "_native_policies", "_native_inventory_quantity_policies")),
+    (_writes, ("_avatar_counter_kind", "_native_policies", "_native_inventory_quantity_policies")),
     (_resources, ("checked_rows",)),
     (_store, ("_encode", "_unique_object", "_reject_json_constant", "equipment_observation_basis",
-        "_equipment_source_token", "read_inventory_dependency_pair", "verify_section", "current_token", "current_live_state")),
+        "_equipment_source_token", "read_inventory_dependency_pair", "current_live_state")),
     (_signing, ("verify_section", "_verifiable", "_mac", "_key", "producer_identity_available")),
     (_context, ("_ordinary_qualification_bodies", "_plain_recipe")),
     (_full, ("native_policy", "check_section", "_named_bindings", "_bindings_match")),
     (_inventory, ("native_policy",)),
 )
-_RECIPES = tuple((owner, name, _capture_function_recipe(vars(owner).get(name)))
-                 for owner, names in _RECIPE_NAMES for name in names)
+_RECIPES = (
+    _writes._INVENTORY_STATE_BASIS_RECIPES + ITEM_METADATA_RECIPES + SIGNED_SECTION_RECIPES
+    + tuple(
+        (owner, name, _capture_function_recipe(vars(owner).get(name)))
+        for owner, names in _RECIPE_NAMES for name in names
+    )
+)
 _MODULES = tuple((name, globals()[name]) for name in (
     "_inventory", "_full", "_writes", "_store", "_resources", "_context", "_authority", "_mechanics",
     "_activation", "_equipment", "_derivation", "_builder", "_pages", "_presenter", "_armor",
@@ -499,7 +504,7 @@ _ALIASES = tuple((owner, name, origin, original, vars(origin).get(original)) for
     (_mechanics, "is_campaign_item_mechanics_metadata", _item_mechanics, "is_campaign_item_mechanics_metadata"),
     (_equipment, "normalize_weapon_extra_damage", _item_mechanics, "normalize_weapon_extra_damage"),
     (_derivation, "_resolve_item_support_metadata", _equipment, "_resolve_item_support_metadata"),
-    (_derivation, "_resolve_armor_profile", _equipment, "_resolve_armor_profile"),
+    (_derivation, "_equipped_armor_profiles", _equipment, "_equipped_armor_profiles"),
     (_derivation, "_normalize_equipment_payloads", _equipment, "_normalize_equipment_payloads"),
     (_derivation, "_item_effect_metadata", _equipment, "_item_effect_metadata"),
     (_derivation, "_item_effect_is_active", _equipment, "_item_effect_is_active"),

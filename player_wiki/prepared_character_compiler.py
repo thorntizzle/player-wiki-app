@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 import json
+import sqlite3
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -32,6 +34,7 @@ from . import prepared_character_store as store
 from .character_models import CharacterDefinition, CharacterRecord
 from .character_repository import CharacterRepository
 from .character_store import CharacterStateStore
+from .character_source_authority import preparation_authority_row_indexes
 from .character_source_reads import SourceReadConflict, native_character_source_context
 from .db import SourceReadConnectionFatal, get_db
 from .rich_text import preparation_rich_html_cache
@@ -570,7 +573,7 @@ def _compile_inventory(campaign, record, *, reader, pages, shell):
         raise
 
 
-def _compile_inventory_full(app, campaign, record, *, pages, inventory, projection):
+def _compile_inventory_full(app, campaign, record, *, reader, pages, inventory, projection):
     """Publish the complete native manager and manager-only external choices."""
     if inventory is None or projection is None:
         return None
@@ -591,7 +594,7 @@ def _compile_inventory_full(app, campaign, record, *, pages, inventory, projecti
             force_external=False)
         manager = _json_value(builder(campaign.slug, campaign, record,
             campaign_page_records=pages, _prepared_search_url=search_url), allow_markup=True)
-        result = build_section(record, projection, inventory, manager)
+        result = build_section(record, projection, inventory, manager, systems_service=reader)
         return result if _native_full_inventory_manager_builder(app) is builder else None
     except (UnsupportedFullInventory, LiveOverlayUnavailable):
         return None
@@ -631,8 +634,12 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
     from .character_equipment_state import build_record_equipment_support_lookup
     from .systems_service import ordinary_selected_character_phase
 
-    with native_character_source_context(record, systems_service=service,
-            purpose="selected-character-read") as (phase, reader, pages, _owner):
+    with (
+        native_character_source_context(
+            record, systems_service=service, purpose="selected-character-read",
+        ) as (phase, reader, pages, _owner),
+        preparation_authority_row_indexes(),
+    ):
         if phase is None or not ordinary_selected_character_phase(reader):
             raise PreparedCompileError("unsupported_source_context")
         # Explicit worker ownership shares the same complete qualification
@@ -753,7 +760,7 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
         # Pane warnings retain the native scoped message/order. The separate
         # Issues section still reports union-scope repair work.
         sections["issues"] = {"count": len(issues), "entries": _json_value(issues)}
-        from .character_builder import native_level_up_readiness
+        from .character_builder_progression import native_level_up_readiness
         readiness = native_level_up_readiness(reader, campaign_slug, record.definition,
                                               campaign_page_records=pages)
         readiness = {"status": str(readiness.get("status") or "").strip(),
@@ -820,7 +827,7 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
         if inventory is not None:
             sections["inventory"] = inventory
         full_inventory = _compile_inventory_full(app, campaign, record,
-            pages=inventory_pages, inventory=inventory, projection=inventory_projection)
+            reader=reader, pages=inventory_pages, inventory=inventory, projection=inventory_projection)
         if full_inventory is not None:
             sections["inventory_full"] = full_inventory
         print(json.dumps({"event": "prepared_inventory_eligibility",
@@ -1009,16 +1016,104 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
     return sections, issues, live_observation
 
 
-def compile_sections(app, campaign_slug: str, character_slug: str) -> tuple[dict, list]:
-    """Compile real native inputs in a normal app context, without publishing."""
-    with preparation_rich_html_cache():
-        sections, issues, _live = _compile_sections(app, campaign_slug, character_slug)
-    return sections, issues
+def _retryable_sqlite_contention(exc):
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    return isinstance(code, int) and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+class CampaignSummaryRetry:
+    """Keep prerequisite backoff local to the worker or operator watch loop."""
+
+    def __init__(self):
+        self._failures: dict[str, tuple[str | None, float, float]] = {}
+        self.last_broad_campaign: str | None = None
+
+    @property
+    def campaign_cursor(self) -> str | None:
+        # Source churn can lift a cooldown, but must not let that campaign
+        # consume every limit-one batch while others wait.
+        return self.last_broad_campaign if self._failures else None
+
+    def deferred_campaigns(self, connection, campaign_slug) -> tuple[str, ...]:
+        from .prepared_campaign_availability import campaign_token
+
+        now = time.monotonic()
+        deferred = []
+        for campaign, (token, _, due) in self._failures.items():
+            if now >= due or (campaign_slug is not None and campaign != campaign_slug):
+                continue
+            try:
+                if campaign_token(connection, campaign) == token:
+                    deferred.append(campaign)
+            except sqlite3.OperationalError as exc:
+                if not _retryable_sqlite_contention(exc):
+                    raise
+                deferred.append(campaign)
+        return tuple(deferred)
+
+    def prepare(self, app, connection, campaign) -> bool:
+        from .prepared_campaign_availability import campaign_token, prepare_summary, read_summary
+
+        old_token, delay, due = self._failures.get(campaign, (None, 0.0, 0.0))
+        token = old_token
+        try:
+            token = campaign_token(connection, campaign)
+            if token != old_token:
+                delay, due = 0.0, 0.0
+            if time.monotonic() < due:
+                return False
+            if read_summary(connection, campaign) is not None or prepare_summary(app, campaign):
+                self._failures.pop(campaign, None)
+                return True
+        except sqlite3.OperationalError as exc:
+            if not _retryable_sqlite_contention(exc):
+                raise
+            if time.monotonic() < due:
+                return False
+        delay = min(30.0, max(2.0, delay * 2.0))
+        self._failures[campaign] = (token, delay, time.monotonic() + delay)
+        return False
+
+
+def _attempt_pending_head(app, connection, campaign, character, expected_token, worker_id):
+    """Run the guarded claim, native compilation and publication for one observation."""
+    attempt = str(uuid4())
+    owner = attempt if worker_id is None else f"{worker_id}:{attempt}"
+    token = store.claim(connection, campaign, character, owner, expected_token=expected_token)
+    if token is None:
+        return "skipped"
+    try:
+        with preparation_rich_html_cache():
+            sections, issues, live = _compile_sections(app, campaign, character, expected_token=token)
+        published = store.publish(connection, campaign, character, owner, token, sections, issues,
+                                  live_observation=live)
+    except SourceReadConnectionFatal:
+        # A quarantined handle cannot safely record even failure metadata.
+        raise
+    except Exception as exc:
+        if isinstance(exc, SourceReadConflict) or _retryable_sqlite_contention(exc):
+            try:
+                store.release(connection, campaign, character, owner, token)
+            except sqlite3.OperationalError as release_error:
+                # The existing lease expiry leaves the same input eligible.
+                if not _retryable_sqlite_contention(release_error):
+                    raise
+            return "stale"
+        code = exc.code if type(exc) is PreparedCompileError else "compile_failed"
+        store.fail(connection, campaign, character, owner, token, code)
+        return "failed"
+    if published:
+        return "published"
+    store.release(connection, campaign, character, owner, token)
+    return "stale"
 
 
 def drain_pending(app, limit: int = 2, *, campaign_slug: str | None = None,
                   character_slugs: tuple[str, ...] = (),
-                  worker_id: str | None = None) -> dict[str, int]:
+                  worker_id: str | None = None,
+                  summary_retry: CampaignSummaryRetry | None = None) -> dict[str, int]:
     """Attempt one bounded batch; retain only safe, aggregate outcome counts.
 
     Each claim gets a new UUID, including another attempt in the same process.
@@ -1037,7 +1132,8 @@ def drain_pending(app, limit: int = 2, *, campaign_slug: str | None = None,
         raise ValueError("Prepared worker identity must contain 32 lowercase hexadecimal characters.")
     connection = _require_worker_context(app)
     _native_services(app)
-    from .prepared_campaign_availability import prepare_summary
+    if summary_retry is None:
+        summary_retry = CampaignSummaryRetry()
 
     summary = {"examined": 0, "claimed": 0, "published": 0,
                "stale": 0, "failed": 0, "skipped": 0}
@@ -1045,40 +1141,20 @@ def drain_pending(app, limit: int = 2, *, campaign_slug: str | None = None,
     # Scope selection precedes availability preparation and claiming, so an
     # explicitly selected prototype never charges unrelated characters/errors.
     selected_heads = store.pending_heads(connection, limit=limit,
-        campaign_slug=campaign_slug, character_slugs=character_slugs)
+        campaign_slug=campaign_slug, character_slugs=character_slugs,
+        deferred_campaigns=summary_retry.deferred_campaigns(connection, campaign_slug),
+        after_campaign=summary_retry.campaign_cursor if campaign_slug is None else None)
     for head in selected_heads:
         summary["examined"] += 1
         campaign, character = head["campaign_slug"], head["character_slug"]
+        if campaign_slug is None:
+            summary_retry.last_broad_campaign = campaign
         if campaign not in prepared_campaigns:
-            prepared_campaigns[campaign] = prepare_summary(app, campaign)
-        attempt = str(uuid4())
-        owner = attempt if worker_id is None else f"{worker_id}:{attempt}"
-        token = store.claim(connection, campaign, character, owner)
-        if token is None:
+            prepared_campaigns[campaign] = summary_retry.prepare(app, connection, campaign)
+        if not prepared_campaigns[campaign]:
             summary["skipped"] += 1
             continue
-        summary["claimed"] += 1
-        try:
-            if not prepared_campaigns[campaign]:
-                raise PreparedCompileError("campaign_unavailable")
-            with preparation_rich_html_cache():
-                sections, issues, live = _compile_sections(app, campaign, character, expected_token=token)
-            published = store.publish(connection, campaign, character, owner, token, sections, issues,
-                                      live_observation=live)
-        except SourceReadConnectionFatal:
-            # A quarantined handle cannot safely record even failure metadata.
-            raise
-        except SourceReadConflict:
-            store.release(connection, campaign, character, owner, token)
-            summary["stale"] += 1
-        except Exception as exc:
-            code = exc.code if type(exc) is PreparedCompileError else "compile_failed"
-            store.fail(connection, campaign, character, owner, token, code)
-            summary["failed"] += 1
-        else:
-            if published:
-                summary["published"] += 1
-            else:
-                store.release(connection, campaign, character, owner, token)
-                summary["stale"] += 1
+        outcome = _attempt_pending_head(app, connection, campaign, character, head["token"], worker_id)
+        summary["claimed"] += int(outcome != "skipped")
+        summary[outcome] += 1
     return summary

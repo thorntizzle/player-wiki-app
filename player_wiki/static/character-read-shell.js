@@ -27,22 +27,16 @@
       return normalized || "quick";
     };
 
-    const toPathFromUrl = (rawUrl) => {
-      try {
-        const url = new URL(rawUrl, window.location.origin);
-        return url.pathname || window.location.pathname;
-      } catch (_error) {
-        return window.location.pathname;
-      }
-    };
-
     const parseModeAndPageFromUrl = (rawUrl) => {
       try {
         const url = new URL(rawUrl, window.location.origin);
         const params = new URLSearchParams(url.search);
         const requestedPage = params.get("page");
+        const mode = normalizeMode(params.get("mode"));
+        const rest = String(params.get("confirm_rest") || "").trim().toLowerCase();
         return {
-          mode: normalizeMode(params.get("mode")),
+          mode,
+          confirmRest: mode === "session" && ["short", "long"].includes(rest) ? rest : "",
           page: normalizeSubpage(requestedPage || "quick"),
           hash: url.hash || "",
           path: url.pathname || window.location.pathname,
@@ -51,6 +45,7 @@
       } catch (_error) {
         return {
           mode: normalizeMode(shellRoot.dataset.characterReadShellMode || "read"),
+          confirmRest: "",
           page: normalizeSubpage(shellRoot.dataset.characterReadShellPage || "quick"),
           hash: window.location.hash || "",
           path: window.location.pathname,
@@ -59,17 +54,20 @@
       }
     };
 
-    const buildCharacterReadHref = ({ mode, page, path, hash }) => {
+    const buildCharacterReadHref = ({ mode, page, path, hash, confirmRest }) => {
       const searchParams = new URLSearchParams();
       const normalizedMode = normalizeMode(mode);
       const normalizedPage = normalizeSubpage(page);
-      if (normalizedMode === "session") {
+      if (normalizedMode === "session" || confirmRest) {
         searchParams.set("mode", "session");
       }
       searchParams.set("page", normalizedPage);
+      if (confirmRest) searchParams.set("confirm_rest", confirmRest);
       const query = searchParams.toString();
       return `${path || window.location.pathname}${query ? `?${query}` : ""}${hash || ""}`;
     };
+
+    let mountedRestConfirmation = parseModeAndPageFromUrl(window.location.href).confirmRest;
 
     const getPanel = () => shellRoot.querySelector("[data-character-read-shell-panel]");
     const getSectionContent = () => shellRoot.querySelector("[data-character-read-section-content]");
@@ -261,11 +259,10 @@
     const getShellState = () => {
       return {
         mode: normalizeMode(shellRoot.dataset.characterReadShellMode || "read"),
+        confirmRest: mountedRestConfirmation,
         subpage: normalizeSubpage(shellRoot.dataset.characterReadShellPage || "quick"),
       };
     };
-
-    const makePanelSnapshotState = (href) => parseModeAndPageFromUrl(href);
 
     const isTrackableField = (field) => {
       if (field instanceof HTMLInputElement) {
@@ -551,8 +548,9 @@
       }
     };
 
-    const syncShellState = ({ mode, subpage, page }) => {
-      const nextMode = normalizeMode(mode);
+    const syncShellState = ({ mode, subpage, page, confirmRest = "" }) => {
+      const nextMode = confirmRest ? "read" : normalizeMode(mode);
+      mountedRestConfirmation = confirmRest;
       const nextSubpage = normalizeSubpage(subpage || page);
       shellRoot.dataset.characterReadShellMode = nextMode;
       shellRoot.dataset.characterReadShellPage = nextSubpage;
@@ -690,12 +688,12 @@
     if (initialPanelState.mode !== "read") {
       return;
     }
-    const initialState = makePanelSnapshotState(window.location.href);
-    syncActiveNav(initialState.page);
+    const initialState = parseModeAndPageFromUrl(window.location.href);
+    syncActiveNav(initialPanelState.subpage);
     const sectionMountedStateCache = new Map();
     const initializedAutosubmitForms = new WeakSet();
-    const initializedSpellcastingSearchForms = new WeakSet();
-    const initializedSystemsItemSearchForms = new WeakSet();
+    const resumeCharacterSearch = new WeakMap();
+    const characterSearchFormSelector = "[data-character-spell-search-form], [data-character-systems-item-search-form]";
     const initializedSpellcastingViewSwitches = new WeakSet();
     const buildAutosubmitFormState = (form) => {
       if (!(form instanceof HTMLFormElement)) {
@@ -781,6 +779,102 @@
         });
       }
     };
+    const initCharacterSearch = (form, {
+      searchInput, resultsSelect, status, buildUrl, resultValue,
+      emptyLabel, prompt, searching, noMatches, matchLabel, failure,
+    }) => {
+      if (!(searchInput instanceof HTMLInputElement) || !(resultsSelect instanceof HTMLSelectElement)
+          || !(status instanceof HTMLElement)) {
+        return;
+      }
+
+      let activeSearch = null;
+      let timer = 0;
+      let awaitingResults = false;
+
+      const resetResults = (message) => {
+        const option = document.createElement("option");
+        option.value = "";
+        option.textContent = emptyLabel;
+        resultsSelect.replaceChildren(option);
+        resultsSelect.disabled = true;
+        status.textContent = message;
+      };
+
+      const renderResults = (results, message) => {
+        if (!Array.isArray(results) || !results.length) {
+          resetResults(message || noMatches);
+          return;
+        }
+        const options = results.map((result) => {
+          const option = document.createElement("option");
+          option.value = String(resultValue(result));
+          option.textContent = String(result.select_label || result.title || "");
+          return option;
+        });
+        resultsSelect.replaceChildren(...options);
+        resultsSelect.selectedIndex = 0;
+        resultsSelect.disabled = false;
+        status.textContent = message || matchLabel(results.length);
+      };
+
+      const run = async (term, controller) => {
+        const ownsSelection = () => activeSearch === controller && form.isConnected
+          && searchInput.value.trim() === term;
+        try {
+          if (!ownsSelection()) return;
+          const response = await fetch(buildUrl(term), {
+            headers: {
+              "X-Requested-With": "XMLHttpRequest",
+              "Accept": "application/json",
+            },
+            cache: "no-store",
+            credentials: "same-origin",
+            signal: controller.signal,
+          });
+          if (!ownsSelection()) return;
+          if (!response.ok) {
+            awaitingResults = false;
+            resetResults(failure);
+            return;
+          }
+          const { results, message } = await response.json();
+          if (!ownsSelection()) return;
+          renderResults(results, typeof message === "string" ? message : "");
+          awaitingResults = false;
+        } catch (error) {
+          if (ownsSelection() && error?.name !== "AbortError") {
+            awaitingResults = false;
+            resetResults(failure);
+          }
+        } finally {
+          if (activeSearch === controller) activeSearch = null;
+        }
+      };
+
+      const queueSearch = () => {
+        window.clearTimeout(timer);
+        activeSearch?.abort();
+        activeSearch = null;
+        const term = searchInput.value.trim();
+        awaitingResults = term.length >= 2;
+        resetResults(awaitingResults ? searching : prompt);
+        if (!awaitingResults) return;
+        const controller = new AbortController();
+        activeSearch = controller;
+        timer = window.setTimeout(() => run(term, controller), 250);
+      };
+
+      searchInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") event.preventDefault();
+      });
+      searchInput.addEventListener("input", queueSearch);
+      resumeCharacterSearch.set(form, () => {
+        if (awaitingResults && !activeSearch) queueSearch();
+      });
+      resetResults(status.textContent || prompt);
+    };
+
     const initPanelScriptForms = (scope) => {
       if (!(scope instanceof Element)) {
         return;
@@ -887,271 +981,78 @@
         }
       }
 
-      const castSearchForms = Array.from(scope.querySelectorAll("[data-character-spell-search-form]"));
-      for (const form of castSearchForms) {
-        if (!(form instanceof HTMLFormElement) || initializedSpellcastingSearchForms.has(form)) {
-          continue;
+      for (const form of scope.querySelectorAll(characterSearchFormSelector)) {
+        if (!(form instanceof HTMLFormElement) || resumeCharacterSearch.has(form)) continue;
+        if (form.hasAttribute("data-character-spell-search-form")) {
+          const searchUrl = form.dataset.characterSpellSearchUrl;
+          if (!searchUrl) continue;
+          const kind = form.dataset.characterSpellSearchKind || "spell";
+          const targetClassRowId = form.dataset.characterSpellSearchTargetRow || "";
+          initCharacterSearch(form, {
+            searchInput: form.querySelector("[data-character-spell-query]"),
+            resultsSelect: form.querySelector("[data-character-spell-results]"),
+            status: form.querySelector("[data-character-spell-status]"),
+            buildUrl: (term) => {
+              const params = new URLSearchParams({ kind, q: term });
+              if (targetClassRowId) params.set("target_class_row_id", targetClassRowId);
+              return searchUrl + "?" + params.toString();
+            },
+            resultValue: (result) => result.selection_value || result.entry_slug || "",
+            emptyLabel: form.dataset.characterSpellSearchEmptyLabel || "Search to load matching spells",
+            prompt: form.dataset.characterSpellSearchPrompt || "Type at least 2 letters to search eligible class spells.",
+            searching: "Searching spells...",
+            noMatches: "No eligible class spells matched that search.",
+            matchLabel: (count) => "Found " + count + " matching spells.",
+            failure: "Could not search spells right now.",
+          });
+        } else {
+          const searchUrl = form.dataset.characterSystemsItemSearchUrl;
+          if (!searchUrl) continue;
+          initCharacterSearch(form, {
+            searchInput: form.querySelector("[data-character-systems-item-query]"),
+            resultsSelect: form.querySelector("[data-character-systems-item-results]"),
+            status: form.querySelector("[data-character-systems-item-status]"),
+            buildUrl: (term) => searchUrl + "?q=" + encodeURIComponent(term),
+            resultValue: (result) => result.entry_slug || "",
+            emptyLabel: "Search to load matching items",
+            prompt: "Type at least 2 letters to search enabled Systems items.",
+            searching: "Searching Systems items...",
+            noMatches: "No enabled Systems items matched that search.",
+            matchLabel: (count) => "Found " + count + " matching Systems items.",
+            failure: "Could not search Systems items right now.",
+          });
         }
-        initializedSpellcastingSearchForms.add(form);
-
-        const searchInput = form.querySelector("[data-character-spell-query]");
-        const resultsSelect = form.querySelector("[data-character-spell-results]");
-        const status = form.querySelector("[data-character-spell-status]");
-        const searchUrl = form.dataset.characterSpellSearchUrl || "";
-        const searchKind = form.dataset.characterSpellSearchKind || "spell";
-        const targetClassRowId = form.dataset.characterSpellSearchTargetRow || "";
-        const emptyLabel = form.dataset.characterSpellSearchEmptyLabel || "Search to load matching spells";
-        const promptText = form.dataset.characterSpellSearchPrompt || "Type at least 2 letters to search eligible class spells.";
-        if (
-          !(searchInput instanceof HTMLInputElement)
-          || !(resultsSelect instanceof HTMLSelectElement)
-          || !(status instanceof HTMLElement)
-          || !searchUrl
-        ) {
-          continue;
-        }
-
-        let searchAbortController = null;
-        let searchTimerId = 0;
-
-        const resetResults = (message) => {
-          resultsSelect.innerHTML = "";
-          const option = document.createElement("option");
-          option.value = "";
-          option.textContent = emptyLabel;
-          resultsSelect.append(option);
-          resultsSelect.disabled = true;
-          status.textContent = message || promptText;
-        };
-
-        const renderResults = (results, message) => {
-          if (!Array.isArray(results) || !results.length) {
-            resetResults(message || "No eligible class spells matched that search.");
-            return;
-          }
-          resultsSelect.innerHTML = "";
-          for (const result of results) {
-            const option = document.createElement("option");
-            option.value = String(result.selection_value || result.entry_slug || "");
-            option.textContent = String(result.select_label || result.title || "");
-            resultsSelect.append(option);
-          }
-          resultsSelect.disabled = false;
-          resultsSelect.selectedIndex = 0;
-          status.textContent = message || `Found ${results.length} matching spells.`;
-        };
-
-        const runSearch = async () => {
-          const query = searchInput.value.trim();
-          if (searchAbortController) {
-            searchAbortController.abort();
-          }
-          if (query.length < 2) {
-            resetResults(promptText);
-            return;
-          }
-
-          searchAbortController = new AbortController();
-          status.textContent = "Searching spells...";
-          try {
-            const params = new URLSearchParams({
-              kind: searchKind,
-              q: query,
-            });
-            if (targetClassRowId) {
-              params.set("target_class_row_id", targetClassRowId);
-            }
-            const response = await fetch(
-              `${searchUrl}?${params.toString()}`,
-              {
-                headers: {
-                  "X-Requested-With": "XMLHttpRequest",
-                  "Accept": "application/json",
-                },
-                cache: "no-store",
-                credentials: "same-origin",
-                signal: searchAbortController.signal,
-              },
-            );
-            if (!response.ok) {
-              resetResults("Could not search spells right now.");
-              return;
-            }
-
-            const payload = await response.json();
-            renderResults(payload.results, typeof payload.message === "string" ? payload.message : "");
-          } catch (error) {
-            if (error instanceof DOMException && error.name === "AbortError") {
-              return;
-            }
-            resetResults("Could not search spells right now.");
-          } finally {
-            searchAbortController = null;
-          }
-        };
-
-        searchInput.addEventListener("keydown", (event) => {
-          if (event.key === "Enter") {
-            event.preventDefault();
-          }
-        });
-        searchInput.addEventListener("input", () => {
-          window.clearTimeout(searchTimerId);
-          searchTimerId = window.setTimeout(runSearch, 250);
-        });
-
-        resetResults(status.textContent || promptText);
-      }
-
-      const systemsSearchForms = Array.from(scope.querySelectorAll("[data-character-systems-item-search-form]"));
-      for (const form of systemsSearchForms) {
-        if (!(form instanceof HTMLFormElement) || initializedSystemsItemSearchForms.has(form)) {
-          continue;
-        }
-        initializedSystemsItemSearchForms.add(form);
-
-        const searchInput = form.querySelector("[data-character-systems-item-query]");
-        const resultsSelect = form.querySelector("[data-character-systems-item-results]");
-        const status = form.querySelector("[data-character-systems-item-status]");
-        const searchUrl = form.dataset.characterSystemsItemSearchUrl || "";
-        if (
-          !(searchInput instanceof HTMLInputElement)
-          || !(resultsSelect instanceof HTMLSelectElement)
-          || !(status instanceof HTMLElement)
-          || !searchUrl
-        ) {
-          continue;
-        }
-
-        let searchAbortController = null;
-        let searchTimerId = 0;
-
-        const resetResults = (message) => {
-          resultsSelect.innerHTML = "";
-          const option = document.createElement("option");
-          option.value = "";
-          option.textContent = "Search to load matching items";
-          resultsSelect.append(option);
-          resultsSelect.disabled = true;
-          status.textContent = message;
-        };
-
-        const renderResults = (results, message) => {
-          if (!Array.isArray(results) || !results.length) {
-            resetResults(message || "No enabled Systems items matched that search.");
-            return;
-          }
-          resultsSelect.innerHTML = "";
-          for (const result of results) {
-            const option = document.createElement("option");
-            option.value = String(result.entry_slug || "");
-            option.textContent = String(result.select_label || result.title || "");
-            resultsSelect.append(option);
-          }
-          resultsSelect.disabled = false;
-          resultsSelect.selectedIndex = 0;
-          status.textContent = message || `Found ${results.length} matching Systems items.`;
-        };
-
-        const runSearch = async () => {
-          const query = searchInput.value.trim();
-          if (searchAbortController) {
-            searchAbortController.abort();
-          }
-          if (query.length < 2) {
-            resetResults("Type at least 2 letters to search enabled Systems items.");
-            return;
-          }
-
-          searchAbortController = new AbortController();
-          status.textContent = "Searching Systems items...";
-          try {
-            const response = await fetch(`${searchUrl}?q=${encodeURIComponent(query)}`, {
-              headers: {
-                "X-Requested-With": "XMLHttpRequest",
-                "Accept": "application/json",
-              },
-              cache: "no-store",
-              credentials: "same-origin",
-              signal: searchAbortController.signal,
-            });
-            if (!response.ok) {
-              resetResults("Could not search Systems items right now.");
-              return;
-            }
-
-            const payload = await response.json();
-            renderResults(payload.results, typeof payload.message === "string" ? payload.message : "");
-          } catch (error) {
-            if (error instanceof DOMException && error.name === "AbortError") {
-              return;
-            }
-            resetResults("Could not search Systems items right now.");
-          } finally {
-            searchAbortController = null;
-          }
-        };
-
-        searchInput.addEventListener("keydown", (event) => {
-          if (event.key === "Enter") {
-            event.preventDefault();
-          }
-        });
-        searchInput.addEventListener("input", () => {
-          window.clearTimeout(searchTimerId);
-          searchTimerId = window.setTimeout(runSearch, 250);
-        });
-
-        resetResults("Type at least 2 letters to search enabled Systems items.");
       }
     };
 
-    const makeSubmitState = () => {
-      const { mode, subpage } = getShellState();
-      return {
-        mode,
-        subpage,
-        href: buildCharacterReadHref({
-          mode,
-          page: subpage,
-          path: toPathFromUrl(window.location.href),
-          hash: window.location.hash || "",
-        }),
-        mountedState: null,
-      };
-    };
+    // popstate changes the address before the requested pane can be admitted.
+    let mountedHistory;
+    let restoringHistory = null;
+    const historyEntryKey = () => window.navigation?.currentEntry?.key;
 
     const cacheSectionState = (stateKey, section, mountedState = null) => {
+      // Returning to a confirmation must read current server values.
+      if (parseModeAndPageFromUrl(stateKey).confirmRest) return;
       sectionMountedStateCache.set(stateKey, {
         section,
         mountedState,
       });
     };
 
-    const getHistoryKey = (rawUrl) => {
-      const stateFromUrl = parseModeAndPageFromUrl(rawUrl);
-      return buildCharacterReadHref({
-        mode: stateFromUrl.mode,
-        page: stateFromUrl.page,
-        path: stateFromUrl.path,
-        hash: stateFromUrl.hash,
-      });
-    };
+    const getHistoryKey = (rawUrl) => buildCharacterReadHref(parseModeAndPageFromUrl(rawUrl));
 
-    const cacheCurrentSection = ({ captureMutableState = false } = {}) => {
+    const cacheCurrentSection = () => {
       const section = getSectionContent();
       if (!section) {
         return;
       }
-      const snapshot = makeSubmitState();
-      snapshot.mountedState = captureMutableState
-        ? captureMountedState(section)
-        : captureLiveMountedState(section);
-      cacheSectionState(snapshot.href, section, snapshot.mountedState);
-      return snapshot;
+      const href = mountedHistory.state.characterReadHref;
+      const mountedState = captureLiveMountedState(section);
+      cacheSectionState(href, section, mountedState);
+      return { href, mountedState };
     };
 
-    const commitHistory = ({ canonical, replace }) => {
+    const commitHistory = ({ canonical, replace, address = canonical }) => {
       const canonicalState = parseModeAndPageFromUrl(canonical);
       const state = {
         characterReadMode: canonicalState.mode,
@@ -1159,11 +1060,81 @@
         characterReadHref: canonical,
       };
       if (replace) {
-        window.history.replaceState(state, "", canonical);
+        window.history.replaceState(state, "", address);
       } else {
-        window.history.pushState(state, "", canonical);
+        window.history.pushState(state, "", address);
       }
-      return canonical;
+      mountedHistory = { href: window.location.href, state, key: historyEntryKey() };
+    };
+
+    const restoreMountedHistory = async (intent) => {
+      const mounted = mountedHistory;
+      const landedAt = window.location.href;
+      const landedKey = historyEntryKey();
+      const canTraverse = mounted.key && landedKey && mounted.key !== landedKey
+        && typeof window.navigation.traverseTo === "function";
+      const stillLanded = () => intent === navigationIntent && window.location.href === landedAt
+        && historyEntryKey() === landedKey;
+      const replaceLandedEntry = () => {
+        // The pane's ordinary links still let the user retry the destination.
+        if (stillLanded()) {
+          window.history.replaceState(mounted.state, "", mounted.href);
+          mountedHistory = { ...mounted, key: historyEntryKey() };
+        }
+      };
+      if (!canTraverse) {
+        replaceLandedEntry();
+        return;
+      }
+
+      const restoration = { key: mounted.key, intent, queued: null, newerTraversal: null };
+      const afterNavigateDispatch = () => new Promise(resolve => window.setTimeout(resolve, 0));
+      // A newer browser traversal can start before its popstate updates the
+      // address or the shell's intent. A canceled return must yield to it.
+      const watchTraversal = (event) => {
+        if (event.navigationType === "traverse" && event.info !== restoration) {
+          restoration.newerTraversal = event;
+        }
+      };
+      // Publish the gate before traverseTo can dispatch a native navigate event.
+      restoration.done = Promise.resolve().then(async () => {
+        if (intent !== navigationIntent) return;
+        const navigation = window.navigation;
+        navigation.addEventListener("navigate", watchTraversal);
+        try {
+          const { committed, finished } = navigation.traverseTo(mounted.key, { info: restoration });
+          await Promise.all([committed, finished]);
+        } catch (_error) {
+          // Chrome can reject the return between listeners for the newer
+          // navigate event. Give that event time to finish dispatching.
+          await afterNavigateDispatch();
+          // The newer event can also be canceled before it changes the address.
+          // Wait for it to commit or abort before deciding whether to repair.
+          while (stillLanded()) {
+            const observed = restoration.newerTraversal;
+            if (!observed || observed.defaultPrevented || observed.signal.aborted) break;
+            await new Promise(resolve => {
+              const listening = new AbortController();
+              const settle = () => {
+                listening.abort();
+                resolve();
+              };
+              const options = { once: true, signal: listening.signal };
+              navigation.addEventListener("currententrychange", settle, options);
+              observed.signal.addEventListener("abort", settle, options);
+              window.addEventListener("pagehide", settle, options);
+            });
+            await afterNavigateDispatch();
+            if (restoration.newerTraversal === observed) break;
+          }
+          if (restoringHistory === restoration) restoringHistory = null;
+          replaceLandedEntry();
+        } finally {
+          navigation.removeEventListener("navigate", watchTraversal);
+        }
+      });
+      restoringHistory = restoration;
+      await restoration.done;
     };
 
     const updateHistory = ({ href, replace }) => commitHistory({
@@ -1186,6 +1157,9 @@
       section.replaceWith(state.section);
       syncShellState(targetState);
       restoreLiveMountedState(state.section, state.mountedState);
+      for (const form of state.section.querySelectorAll(characterSearchFormSelector)) {
+        resumeCharacterSearch.get(form)?.();
+      }
       return true;
     };
 
@@ -1203,6 +1177,7 @@
       const responseUrl = parseModeAndPageFromUrl(responseHref || window.location.href);
       const canonicalHref = buildCharacterReadHref({
         mode: parsed.responseMode,
+        confirmRest: responseUrl.confirmRest,
         page: parsed.responseSubpage,
         path: fallbackPath || responseUrl.path || window.location.pathname,
         hash: responseUrl.hash,
@@ -1210,9 +1185,12 @@
 
       const mountedContent = parsed.responseContent;
       const draftTransfers = [];
+      const ownSave = committedSaveRefresh;
+      const ownSaveMatches = ownSave && Number(responseRevision(parsed)) === ownSave.revision;
       try {
         section.replaceWith(mountedContent);
-        restoreDrafts(mountedContent, draftSections.get(canonicalHref), draftTransfers);
+        restoreDrafts(mountedContent, draftSections.get(canonicalHref), draftTransfers,
+          ownSaveMatches ? ownSave.intent : null);
         initPanelScriptForms(mountedContent);
       } catch (error) {
         rollbackDraftTransfers(draftTransfers);
@@ -1433,10 +1411,17 @@
       inventoryFeedback.set(intent.key, { intent, phase });
       refreshInventoryFeedback();
     };
+    const formRevision = (form) => form.querySelector("input[name='expected_revision']")?.value ?? null;
+    const capturedDraftRevision = (form) => form.dataset.characterDraftRevision ?? formRevision(form);
+    const revisionBeforeOwnSave = (intent, revision) => {
+      const expected = intent?.payload.get("expected_revision");
+      const previous = Number(expected);
+      return expected && Number.isSafeInteger(previous) && Number(revision) === previous + 1 ? expected : null;
+    };
     const captureDrafts = (section, acknowledged = null) => {
       if (!section) return [];
       acknowledged = acknowledged || committedSaveRefresh?.intent;
-      return Array.from(section.querySelectorAll("form")).map((form) => {
+      return Array.from(section.querySelectorAll("form:not([data-character-rest-confirmation])")).map((form) => {
         const key = formKey(form);
         const values = captureFormFields(form).filter((value) => {
           const queued = pendingMutations.findLast((intent) => intent.key === key);
@@ -1452,7 +1437,7 @@
           if (!queued && reference === acknowledged && submitted && sameValue(submitted.value, value.value)) return false;
           return isDirtyField(value.field) || (submitted && !sameValue(submitted.value, value.value));
         });
-        return { key, values };
+        return { key, values, revision: capturedDraftRevision(form) };
       }).filter((draft) => draft.values.length);
     };
     const rollbackDraftTransfers = (transfers) => {
@@ -1466,10 +1451,23 @@
       }
       transfers.length = 0;
     };
-    const restoreDrafts = (section, drafts, transfers) => {
+    const restoreDrafts = (section, drafts, transfers, acknowledged = null) => {
       for (const draft of drafts || []) {
         const form = matchingForm(section, draft.key);
         if (!form) continue; // Never restore an editor removed by an access change.
+        const renderedRevision = formRevision(form);
+        if (renderedRevision !== null && draft.revision !== null && draft.revision !== renderedRevision
+          && draft.revision !== revisionBeforeOwnSave(acknowledged, renderedRevision)) {
+          // The form represents new server values. Retained fields are local
+          // content whose write must still be checked against its own revision.
+          form.dataset.characterDraftRevision = draft.revision;
+          const notice = document.createElement("p");
+          notice.className = "meta";
+          notice.dataset.characterDraftRevisionNotice = "";
+          notice.setAttribute("role", "status");
+          notice.textContent = "This draft is from an earlier sheet revision. Copy it, then reload and review the current values before saving.";
+          form.append(notice);
+        }
         for (const value of draft.values) {
           const field = editableFields(form).filter((candidate) => (
             candidate.name === value.name && candidate.type === value.type
@@ -1493,11 +1491,20 @@
         }
       }
     };
-    const rememberDrafts = (acknowledged = null) => {
+    const rememberCachedDrafts = (acknowledged = null) => {
       for (const [href, entry] of sectionMountedStateCache) {
         draftSections.set(href, captureDrafts(entry.section, acknowledged));
       }
+    };
+    const rememberDrafts = (acknowledged = null) => {
+      rememberCachedDrafts(acknowledged);
       draftSections.set(getHistoryKey(window.location.href), captureDrafts(getSectionContent(), acknowledged));
+    };
+    const expireCachedSections = (revision, previous, acknowledged = null) => {
+      if (revision && (!previous || Number(revision) > Number(previous))) {
+        rememberCachedDrafts(acknowledged);
+        sectionMountedStateCache.clear();
+      }
     };
     const admitResponse = (parsed, response, { allowAction = false } = {}) => {
       if (!parsed || parsed.responseMode !== "read") return false;
@@ -1637,6 +1644,8 @@
       if (!mount) recovery.append(parsed.responseContent);
     };
     const mountMutationResponse = (parsed, href, acknowledged = null) => {
+      const revision = responseRevision(parsed);
+      const previous = revisionFromNodes(getPanel(), getPanel()?.querySelector(".character-header"));
       const oldSection = getSectionContent();
       flushAutosubmits(oldSection);
       const mountedState = captureMountedState(oldSection);
@@ -1646,7 +1655,6 @@
         .map((node) => ({ node, attributes: Array.from(node.attributes).map((attr) => [attr.name, attr.value]), children: Array.from(node.childNodes) }));
       const flashes = document.querySelector("[data-flash-stack-root]");
       const priorFlash = flashes?.innerHTML;
-      const priorHistory = { href: window.location.href, state: window.history.state };
       const priorShell = getShellState();
       const priorCache = new Map(sectionMountedStateCache);
       const draftTransfers = [];
@@ -1656,10 +1664,12 @@
         if (!reconcileCommonChrome(parsed)) throw new Error("Character chrome could not be mounted");
         restoreDrafts(parsed.responseContent, drafts, draftTransfers);
         replaceFlashStack(parsed.flashStackHtml);
-        updateHistory({ href, replace: true });
         syncShellState(parseModeAndPageFromUrl(href));
         restoreMountedState(parsed.responseContent, mountedState, { restoreFieldValues: false });
+        expireCachedSections(revision, previous, acknowledged);
         cacheSectionState(href, parsed.responseContent, null);
+        updateHistory({ href, replace: true });
+        draftSections.delete(href);
         return parsed.responseContent;
       } catch (error) {
         rollbackDraftTransfers(draftTransfers);
@@ -1672,7 +1682,6 @@
         if (flashes) flashes.innerHTML = priorFlash;
         sectionMountedStateCache.clear();
         for (const [key, value] of priorCache) sectionMountedStateCache.set(key, value);
-        window.history.replaceState(priorHistory.state, "", priorHistory.href);
         syncShellState(priorShell);
         restoreMountedState(oldSection, mountedState, { restoreFieldValues: false });
         // A safe reconciliation may complete before the next animation frame.
@@ -1760,12 +1769,15 @@
       window.clearTimeout(Number(form.dataset.characterAutosubmitTimer || "0"));
       form.dataset.characterAutosubmitTimer = "0";
       const payload = buildSubmitPayload(form, submitter);
+      const draftRevision = form.dataset.characterDraftRevision;
+      if (draftRevision !== undefined && payload.has("expected_revision")) payload.set("expected_revision", draftRevision);
       const key = formKey(form);
       const fingerprint = fingerprintPayload(payload);
       const lastForForm = pendingMutations.findLast((intent) => intent.key === key)
         || (activeMutation?.key === key ? activeMutation : null)
         || (committedSaveRefresh?.intent.key === key ? committedSaveRefresh.intent : null);
-      if (lastForForm?.fingerprint === fingerprint) return;
+      if (lastForForm?.fingerprint === fingerprint
+        && lastForForm.payload.get("expected_revision") === payload.get("expected_revision")) return;
       form.dataset.characterAutosubmitState = buildAutosubmitFormState(form);
       const inventoryId = inventoryRequestId(form, payload);
       const intent = {
@@ -1802,12 +1814,32 @@
       !mountedSectionTransition && intent.navigationIntent === navigationIntent
       && intent.href === getHistoryKey(window.location.href) && section?.contains(intent.form)
     );
+    const advanceQueuedRevision = (intent, revision) => {
+      // Only this tab's confirmed next revision can advance an intent captured
+      // against the same inputs. A read may include another writer's changes.
+      const expected = revisionBeforeOwnSave(intent, revision);
+      if (expected === null) return;
+      for (const queued of pendingMutations) {
+        if (!queued.form.hasAttribute("data-character-rest-confirmation")
+          && queued.payload.get("expected_revision") === expected) {
+          queued.payload.set("expected_revision", String(revision));
+        }
+      }
+    };
     const advanceMountedSaveRevision = (intent, revision, rebaseAutosubmit) => {
       rememberDrafts(intent);
+      advanceQueuedRevision(intent, revision);
       mutationEpoch += 1;
       sectionMountedStateCache.clear();
       knownRevision = String(revision);
+      const previous = revisionBeforeOwnSave(intent, revision);
       for (const field of getPanel().querySelectorAll("input[name='expected_revision']")) {
+        const form = field.form;
+        if (form?.hasAttribute("data-character-rest-confirmation")) continue;
+        if (form?.dataset.characterDraftRevision === previous) {
+          delete form.dataset.characterDraftRevision;
+          form.querySelector("[data-character-draft-revision-notice]")?.remove();
+        }
         field.value = knownRevision;
         rebaseAutosubmit?.(field, knownRevision);
       }
@@ -1933,16 +1965,7 @@
       // form/nav nodes out of their response document. Settle only that receipt.
       if (!receipt || committedSaveRefresh !== receipt || accessBlocked
         || publicationConflictPending || !revision || Number(revision) < receipt.revision) return;
-      // A newer read cannot authorize rebasing an older queued write. Keep
-      // the last owned commit as its CAS input, including on any later retry.
-      // The server then supplies the ordinary protected conflict and drafts.
-      if (Number(revision) > receipt.revision) {
-        for (const queued of pendingMutations) {
-          if (queued.payload.has("expected_revision")) {
-            queued.pinnedExpectedRevision ??= String(receipt.revision);
-          }
-        }
-      }
+      advanceQueuedRevision(receipt.intent, receipt.revision);
       knownRevision = revision;
       setInventoryFeedback(receipt.intent, "saved");
       const hasNewerDrafts = captureDrafts(getSectionContent()).length > 0;
@@ -1964,8 +1987,6 @@
       form.dataset.characterReadSubmitting = "1";
       form.setAttribute("aria-busy", "true");
       setInventoryFeedback(intent, "saving");
-      const expectedRevision = intent.pinnedExpectedRevision ?? knownRevision;
-      if (expectedRevision && intent.payload.has("expected_revision")) intent.payload.set("expected_revision", expectedRevision);
       mutationEpoch += 1;
       try {
         const actionPath = new URL(intent.action).pathname;
@@ -2047,8 +2068,8 @@
           }
           return;
         }
-        // Legacy HTML may retain its original confirmation/queue behavior, but
-        // only this protocol's strict receipt can paint local Inventory Saved.
+        // Preserve legacy HTML feedback. A later read cannot prove which
+        // writer advanced a revision and cannot rebase another queued write.
         setInventoryFeedback(intent, "unknown");
         const refresh = await retryBusyPostSaveRefresh(response, intent.href, intent.action);
         response = refresh.response;
@@ -2122,42 +2143,49 @@
       void updateHistoryFromSubpage(navigation);
     };
 
-    const updateHistoryFromSubpage = async ({ href, replaceHistory = false, fromHistory = false, forceRefresh = false }) => {
+    const updateHistoryFromSubpage = async (destination) => {
+      const { href, replaceHistory = false, fromHistory = false, forceRefresh = false } = destination;
+      const restoration = restoringHistory;
+      if (restoration && !fromHistory) {
+        // A newer pane may publish from cache. Let the browser finish moving
+        // before the latest section selection starts from that History entry.
+        const queued = { observedTraversal: restoration.newerTraversal };
+        restoration.queued = queued;
+        try {
+          await restoration.done;
+        } catch (_error) {
+          // The new selection can still run if History refused recovery.
+        }
+        if (restoration.queued !== queued || restoration.intent !== navigationIntent
+          || restoration.newerTraversal !== queued.observedTraversal) return;
+      }
       flushAutosubmits(getSectionContent());
       deferredNavigation = null;
-      navigationIntent += 1;
+      const intent = ++navigationIntent;
       const readEpoch = mutationEpoch;
       const targetState = parseModeAndPageFromUrl(href);
       const currentState = getShellState();
       cancelActiveSubpageRequest();
-      if (!forceRefresh && !committedSaveRefresh
-        && currentState.mode === targetState.mode && currentState.subpage === targetState.page) {
-        if (fromHistory || replaceHistory) {
+      if (!forceRefresh && !committedSaveRefresh && !(fromHistory && targetState.confirmRest)
+        && currentState.mode === targetState.mode && currentState.subpage === targetState.page
+        && currentState.confirmRest === targetState.confirmRest) {
+        if (fromHistory || replaceHistory || window.location.href !== mountedHistory.href) {
           syncShellState(currentState);
           updateHistory({ href: targetState.href, replace: true });
         }
         return;
       }
 
-      const targetKey = buildCharacterReadHref({
-        mode: targetState.mode,
-        page: targetState.page,
-        path: targetState.path,
-        hash: targetState.hash,
-      });
+      const targetKey = buildCharacterReadHref(targetState);
       const committedSection = getSectionContent();
+      const committedRevision = revisionFromNodes(getPanel(), getPanel()?.querySelector(".character-header"));
       const committedSnapshot = cacheCurrentSection();
       if (committedSaveRefresh) {
         rememberDrafts();
         sectionMountedStateCache.clear();
       }
-      if (!committedSaveRefresh && restoreFromCache(targetKey, targetState)) {
-        if (!fromHistory) {
-          commitHistory({
-            canonical: targetKey,
-            replace: replaceHistory,
-          });
-        }
+      if (!forceRefresh && !committedSaveRefresh && restoreFromCache(targetKey, targetState)) {
+        commitHistory({ canonical: targetKey, replace: fromHistory || replaceHistory });
         refreshInventoryFeedback();
         return;
       }
@@ -2211,15 +2239,12 @@
           return;
         }
         const refreshingSave = committedSaveRefresh;
-        const refreshRevision = refreshingSave && parsed ? responseRevision(parsed) : "";
-        if (refreshingSave && (!response.ok || !admitResponse(parsed, response)
-          || !refreshRevision || Number(refreshRevision) < refreshingSave.revision)) {
+        const revision = parsed ? responseRevision(parsed) : "";
+        if ((refreshingSave && (!response.ok || !admitResponse(parsed, response)
+          || !revision || Number(revision) < refreshingSave.revision))
+          || (revision && committedRevision && Number(revision) < Number(committedRevision))) {
           showUnavailableAfterRequest = true;
           return;
-        }
-        if (parsed && (!activeMutation || queuePaused)) {
-          const revision = responseRevision(parsed);
-          if (revision && (!knownRevision || Number(revision) >= Number(knownRevision))) knownRevision = revision;
         }
         admittedMount = !!parsed;
         const switched = loadPanelFromResponseText(responseText, response.url, {
@@ -2235,7 +2260,7 @@
         }
         const transitionToken = beginMountedSectionTransition({
           controller,
-          committedHref: committedSnapshot?.href || getHistoryKey(window.location.href),
+          committedHref: committedSnapshot?.href || mountedHistory.state.characterReadHref,
           committedSection,
           committedMountedState: committedSnapshot?.mountedState || null,
           stagedSection: switched.content,
@@ -2258,11 +2283,7 @@
           .map((node) => ({ node, attributes: Array.from(node.attributes).map((attr) => [attr.name, attr.value]), children: Array.from(node.childNodes) }));
         const priorFlash = document.querySelector("[data-flash-stack-root]")?.innerHTML;
         const priorCache = new Map(sectionMountedStateCache);
-        const priorHref = committedSnapshot?.href || getHistoryKey(window.location.href);
-        const priorShell = parseModeAndPageFromUrl(priorHref);
-        const priorHistory = getHistoryKey(window.location.href) === priorHref ? window.history.state : {
-          characterReadMode: priorShell.mode, characterReadSubpage: priorShell.page, characterReadHref: priorHref,
-        };
+        const priorShell = parseModeAndPageFromUrl(mountedHistory.state.characterReadHref);
         mountedSectionTransition.rollbackPublication = () => {
           for (const backup of priorChrome) {
             for (const attr of Array.from(backup.node.attributes)) backup.node.removeAttribute(attr.name);
@@ -2272,7 +2293,6 @@
           replaceFlashStack(priorFlash);
           sectionMountedStateCache.clear();
           for (const [key, value] of priorCache) sectionMountedStateCache.set(key, value);
-          window.history.replaceState(priorHistory, "", priorHref);
           syncShellState(priorShell);
         };
         let chromeReconciled = false;
@@ -2291,16 +2311,15 @@
         }
 
         const shellStateFromHref = getHistoryKey(switched.href);
-        if (fromHistory || replaceHistory) {
-          updateHistory({ href: shellStateFromHref, replace: true });
-        } else {
-          updateHistory({ href: shellStateFromHref, replace: false });
-        }
         syncShellState(parseModeAndPageFromUrl(shellStateFromHref));
+        expireCachedSections(revision, committedRevision);
         cacheSectionState(shellStateFromHref, switched.content, null);
+        commitHistory({ canonical: shellStateFromHref, replace: fromHistory || replaceHistory });
         draftSections.delete(shellStateFromHref);
         completeMountedSectionTransition(transitionToken);
-        finishCommittedSaveRefresh(refreshingSave, refreshRevision);
+        if (revision && (!activeMutation || queuePaused)
+          && (!knownRevision || Number(revision) >= Number(knownRevision))) knownRevision = revision;
+        finishCommittedSaveRefresh(refreshingSave, revision);
         refreshInventoryFeedback();
       } catch (error) {
         rollbackMountedSectionTransition(controller);
@@ -2313,13 +2332,23 @@
         }
         window.location.assign(targetState.href);
       } finally {
-        clearSubpageBusy(controller);
-        if (showUnavailableAfterRequest) {
-          showSubpageUnavailable();
+        if (showUnavailableAfterRequest && intent === navigationIntent
+          && (window.location.href !== mountedHistory.href || historyEntryKey() !== mountedHistory.key)) {
+          try {
+            await restoreMountedHistory(intent);
+          } catch (_error) {
+            // The browser can deny History writes during a document transition.
+          }
         }
-        resumeDeferredNavigation();
-        if (queuePaused && !accessBlocked) {
-          showRecovery("Inspect the current sheet before repeating the action. Queued changes are paused.");
+        if (intent === navigationIntent) {
+          clearSubpageBusy(controller);
+          if (showUnavailableAfterRequest) {
+            showSubpageUnavailable();
+          }
+          resumeDeferredNavigation();
+          if (queuePaused && !accessBlocked) {
+            showRecovery("Inspect the current sheet before repeating the action. Queued changes are paused.");
+          }
         }
       }
     };
@@ -2374,29 +2403,45 @@
       cache: sectionMountedStateCache,
     };
 
+    // The server may mount a fallback section for a direct URL or alias.
+    // Keep that address on initial load, and key the pane by what is mounted.
+    commitHistory({
+      canonical: buildCharacterReadHref({
+        ...initialState,
+        mode: initialPanelState.mode,
+        page: initialPanelState.subpage,
+        confirmRest: initialPanelState.confirmRest,
+      }),
+      replace: true,
+      address: initialState.href,
+    });
     cacheCurrentSection();
     initPanelScriptForms(shellRoot);
-    const initialCanonicalHref = getHistoryKey(window.location.href);
-    window.history.replaceState(
-      {
-        characterReadMode: initialState.mode,
-        characterReadSubpage: initialState.page,
-        characterReadHref: initialCanonicalHref,
-      },
-      "",
-      initialState.href,
-    );
 
     const panel = getPanel();
     if (panel) {
-      syncActiveNav(initialState.page);
+      syncActiveNav(initialPanelState.subpage);
     }
 
     shellRoot.addEventListener("click", clickHandler);
     shellRoot.addEventListener("submit", submitHandler);
     shellRoot.addEventListener("input", refreshInventoryFeedback);
     shellRoot.addEventListener("change", refreshInventoryFeedback);
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted && parseModeAndPageFromUrl(window.location.href).confirmRest) {
+        window.location.reload();
+      }
+    });
     window.addEventListener("popstate", () => {
+      const restoration = restoringHistory;
+      restoringHistory = null;
+      const entryKey = historyEntryKey();
+      if (restoration && !restoration.newerTraversal && restoration.key === entryKey) return;
+      const queuedTraversal = restoration?.queued?.observedTraversal;
+      // A section selected after this traversal started will read from the
+      // landed entry once the browser settles.
+      if (queuedTraversal && queuedTraversal === restoration.newerTraversal
+        && queuedTraversal.destination.key === entryKey) return;
       const stateHref = window.history.state && typeof window.history.state.characterReadHref === "string"
         ? window.history.state.characterReadHref
         : window.location.pathname + window.location.search + window.location.hash;

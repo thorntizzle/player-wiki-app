@@ -118,7 +118,7 @@ def starting_grant(metadata, category):
     return starting.get(category)
 
 
-def grant_contract(definition, owners, *, item_catalog=None):
+def grant_contract(definition, owners, *, item_catalog=None, load_artisan_options=None):
     from . import character_builder as builder
     from .character_builder_constants import SKILL_LABELS, STANDARD_LANGUAGE_OPTIONS, UNRESTRICTED_LANGUAGE_OPTIONS, COMMON_TOOL_PROFICIENCY_OPTIONS
     from .repository import normalize_lookup
@@ -134,7 +134,7 @@ def grant_contract(definition, owners, *, item_catalog=None):
                           if normalize_lookup(name) not in {normalize_lookup(value) for value in communications}]
     domains = {"skills": list(SKILL_LABELS.values()), "tools": list(COMMON_TOOL_PROFICIENCY_OPTIONS),
                "languages": ordinary_languages}
-    from .character_feature_proficiency_grants import gaming_set_options
+    from .character_feature_proficiency_grants import artisan_tool_names, gaming_set_options
     gaming = gaming_set_options()
 
     def blocks(value):
@@ -178,8 +178,7 @@ def grant_contract(definition, owners, *, item_catalog=None):
                 elif key == "anyGamingSet" and category == "tools":
                     domain, count = gaming, value
                 elif key == "anyArtisansTool" and category == "tools":
-                    domain = [row["value"] for row in builder._tool_proficiency_options(
-                        item_catalog or {}, artisan_only=True)]
+                    domain = artisan_tool_names(item_catalog, load_artisan_options)
                     count = value
                 elif key == "anyMusicalInstrument" and identity == "background" and category == "tools":
                     # The shared native instrument contract owns its typed INS
@@ -202,7 +201,8 @@ def grant_contract(definition, owners, *, item_catalog=None):
             fixed["languages"] += [builder._humanize_proficiency_value(name, category="languages") for name in block]
         if entry.entry_type in {"classfeature", "subclassfeature"}:
             from .character_feature_proficiency_grants import contract
-            feature_fixed, feature_slots = contract(entry, item_catalog=item_catalog)
+            options = {"load_artisan_options": load_artisan_options} if load_artisan_options is not None else {}
+            feature_fixed, feature_slots = contract(entry, item_catalog=item_catalog, **options)
             for category, names in feature_fixed.items():
                 fixed[category].extend(names)
             slots.extend({**slot, "owner": identity} for slot in feature_slots)
@@ -225,8 +225,8 @@ def grant_contract(definition, owners, *, item_catalog=None):
     return fixed, slots
 
 
-def choice_fields(definition, owners, values, *, item_catalog=None, service=None):
-    _fixed, slots = grant_contract(definition, owners, item_catalog=item_catalog)
+def choice_fields(definition, owners, values, *, service=None, **catalog):
+    _fixed, slots = grant_contract(definition, owners, **catalog)
     fields = []
     for index, slot in enumerate(slots):
         name = f"feature_proficiency_{index}"
@@ -300,16 +300,7 @@ def optional_weapon_rule(definition, class_entry, option, service):
                 for label in group["entries"] if label == rule.title]
     if len(declared) != 1 or declared[0].get("name") != "Level 1":
         return None
-    progression = service.build_class_feature_progression_for_class_entry(
-        definition.campaign_slug, current, include_embedded_cards=False)
-    if type(progression) is not list:
-        return None
-    members = [(group, member) for group in progression if isinstance(group, dict) and type(group.get("feature_rows")) is list
-               for member in group["feature_rows"] if isinstance(member, dict)
-               and getattr(member.get("entry"), "entry_key", None) == rule_key]
-    if (len(members) != 1 or members[0][0].get("level") != 1
-            or members[0][1].get("is_progression_spine") is not True
-            or members[0][1].get("entry") != rule):
+    if service.has_unique_class_progression_member(definition.campaign_slug, current, rule, level=1) is not True:
         return None
     text = builder._flatten_entry_markdown(rule.body.get("entries")).strip()
     if not text:
@@ -378,9 +369,9 @@ def refresh_continuation_choices(definition, service, *, elective_witnesses=()):
     from .character_language_electives import outcome_rows
     outcome_positions = {(row["owner_id"], "languages", row["position"]) for row in outcome_rows(definition)}
     owners = current_owners(definition, service)
-    from .character_read_foundation import read_item_catalog_for_definition
-    catalog = read_item_catalog_for_definition(definition, systems_service=service, campaign_page_records=[])
-    _fixed, slots = grant_contract(definition, owners, item_catalog=catalog)
+    from .character_read_foundation import read_item_catalog_for_definition, reconstruction_artisan_arguments
+    catalog = reconstruction_artisan_arguments(definition, service, [], read_item_catalog_for_definition)
+    _fixed, slots = grant_contract(definition, owners, **catalog)
     counts = {}
     refreshed = {}
     for index, slot in enumerate(slots):
@@ -444,9 +435,9 @@ def validate_current(definition, service, *, elective_witnesses=(), skill_adopti
     from . import character_builder as builder
     from .repository import normalize_lookup
     owners = current_owners(definition, service)
-    from .character_read_foundation import read_item_catalog_for_definition
-    catalog = read_item_catalog_for_definition(definition, systems_service=service, campaign_page_records=[])
-    fixed, slots = grant_contract(definition, owners, item_catalog=catalog)
+    from .character_read_foundation import read_item_catalog_for_definition, reconstruction_artisan_arguments
+    catalog = reconstruction_artisan_arguments(definition, service, [], read_item_catalog_for_definition)
+    fixed, slots = grant_contract(definition, owners, **catalog)
     optional_weapons_invalid = False
     optional_basis = []
     try:
@@ -473,7 +464,7 @@ def validate_current(definition, service, *, elective_witnesses=(), skill_adopti
     species_slots_complete = True
     if conditional_languages:
         species = [(identity, entry) for identity, entry in owners if identity == "species"]
-        species_fixed, species_slots = grant_contract(definition, species, item_catalog=catalog)
+        species_fixed, species_slots = grant_contract(definition, species, **catalog)
         prior_languages = list(species_fixed["languages"])
         language_slots = [slot for slot in species_slots if slot["category"] == "languages"]
         selected = choices.get("reconstruction:species:languages", [])

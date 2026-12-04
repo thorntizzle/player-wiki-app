@@ -1,7 +1,14 @@
 {% extends "base.html" %}
-{% block title %}Reconstruct native build | {{ character.name }}{% endblock %}
+{% block title %}Reconstruct native build{% if not operation_held %} | {{ character.name }}{% endif %}{% endblock %}
 {% block content %}
 <div class="page-stack">
+  {% if operation_held %}
+  <section class="card state-panel state-panel--error" aria-labelledby="reconstruction-held-title">
+    <h1 id="reconstruction-held-title">Reconstruction needs manager repair</h1>
+    <p>Resolve the pending Character operation before reviewing this build.</p>
+    <a class="ghost-button" href="{{ url_for('character_source_repair_view', campaign_slug=campaign.slug, character_slug=held_character_slug) }}">Open Character Source Repair</a>
+  </section>
+  {% else %}
   <header class="card">
     <p class="eyebrow">Character Update · Native reconstruction</p>
     <h1>Reconstruct {{ character.name }}'s current build</h1>
@@ -90,6 +97,7 @@
       </fieldset>
       {% if not preview_only %}<button type="submit">Review reconstruction without saving</button>{% endif %}
     </form>
+  {% endif %}
   {% endif %}
 </div>
 {% endblock %}
