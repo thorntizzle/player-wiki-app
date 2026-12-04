@@ -3126,6 +3126,11 @@ MIGRATIONS: tuple[Migration, ...] = (
     ),
 )
 
+_LARGE_BUILT_IN_SCHEMA_PROGRAMS = frozenset(
+    migration.payload.schema_sql for migration in MIGRATIONS
+    if len(migration.payload.schema_sql) > _SQL_SPLIT_CACHE_MAX_CHARS
+)
+
 
 @dataclass(frozen=True)
 class MigrationLedgerInspection:
@@ -3682,10 +3687,11 @@ def _apply_transform(context: MigrationContext, transform: TransformSpec) -> Non
 
 
 def _split_sql_statements(sql_script: str) -> tuple[str, ...]:
-    # Cache immutable programs only; custom inputs keep the dynamic legacy path.
+    # Keep the size limit for caller-supplied SQL. Larger built-in programs
+    # are a fixed set, and registry checks need their statements on every request.
     if (
         type(sql_script) is str
-        and len(sql_script) <= _SQL_SPLIT_CACHE_MAX_CHARS
+        and (len(sql_script) <= _SQL_SPLIT_CACHE_MAX_CHARS or sql_script in _LARGE_BUILT_IN_SCHEMA_PROGRAMS)
         and type(sqlite3) is ModuleType
         and sqlite3 is _NATIVE_SQLITE_MODULE
         and vars(sqlite3).get("complete_statement") is _NATIVE_COMPLETE_STATEMENT
@@ -3694,7 +3700,7 @@ def _split_sql_statements(sql_script: str) -> tuple[str, ...]:
     return _parse_sql_statements(sql_script)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=32 + len(_LARGE_BUILT_IN_SCHEMA_PROGRAMS))
 def _cached_split_sql_statements(sql_script: str) -> tuple[str, ...]:
     # No mutable bindings or database facts participate in the cached producer.
     return _parse_sql_statements(sql_script, _NATIVE_COMPLETE_STATEMENT)
