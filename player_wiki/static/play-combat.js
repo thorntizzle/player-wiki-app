@@ -109,6 +109,7 @@
     if (!ready() || request) return;
     const ownGeneration = generation;
     const controller = new AbortController(); request = controller;
+    const startedAt = performance.now();
     const staleTimer = window.setTimeout(() => {
       if (ready() && ownGeneration === generation) showStaleBoard();
     }, staleAfterMs);
@@ -116,6 +117,7 @@
       controller.abort();
     }, pollDeadlineMs);
     let accessLost = false;
+    let completed = false;
     try {
       const headers = {'X-Requested-With': 'XMLHttpRequest'};
       if (revision && token) {
@@ -131,6 +133,7 @@
       if (!ready() || ownGeneration !== generation || controller.signal.aborted) return;
       if (!hasBoardPayload(payload)) throw new Error("Invalid Combat response");
       mountBoard(payload);
+      completed = true;
     } catch {
       if (!ready() || ownGeneration !== generation) return;
       if (accessLost) {
@@ -148,7 +151,9 @@
       window.clearTimeout(deadline);
       if (request === controller) request = null;
       if (ready() && ownGeneration === generation) {
-        timer = window.setTimeout(refresh, pollInterval());
+        const interval = pollInterval();
+        const elapsed = completed && interval === activePollIntervalMs ? performance.now() - startedAt : 0;
+        timer = window.setTimeout(refresh, Math.max(0, Math.ceil(interval - elapsed)));
       }
     }
   };

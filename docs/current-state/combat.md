@@ -136,9 +136,12 @@ Last updated: 2026-11-29
   An unchanged response is `changed: false` and does not replace the mounted
   workspace; a changed response applies the appropriate partials and restores
   the active state. A draft, focus, or selected file protects only its affected control fragment; other Combat fragments continue to advance on the same schedule. The latest deferred fragment catches up when protection ends while preserving selection, scroll, and permission-loss behavior.
-- Play Combat polls one second after a completed read while a current
-  combatant is set, and every three seconds between encounters. A read still
-  running after five seconds shows a status message over the last board.
+- While a current combatant is set, a successful Play Combat poll schedules
+  the next read one second after it started. If the read takes longer, the
+  next poll waits until it finishes. Failed reads retry after the regular
+  interval, and between encounters polls wait three seconds after completion.
+  A read still running after five seconds shows a status message over the
+  last board.
   The browser cancels after 15 seconds and resumes the regular cadence.
   A successful read clears the status, and an access denial clears the
   board. A pending edit can retain its draft while the live board waits to
