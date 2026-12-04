@@ -48,7 +48,6 @@ class CombatObservationCache:
                 observed = self._observer.execute("PRAGMA main.data_version").fetchone()[0]
                 if self._version is None or self._version[1] != observed:
                     self._version = (self._observer, observed)
-                    self._play_poll_receipts.clear()
                     self._wiki_image_media_types.clear()
                 return self._version
             except (OSError, sqlite3.Error):
@@ -71,6 +70,8 @@ class CombatObservationCache:
     def play_poll_receipt(self, version, viewer):
         with self._lock:
             if version is self._version:
+                # The caller must compare the saved version or prove the
+                # scoped board inputs on its current snapshot.
                 return self._play_poll_receipts.get(viewer)
         return None
 
@@ -80,7 +81,7 @@ class CombatObservationCache:
                 return
             if viewer not in self._play_poll_receipts and len(self._play_poll_receipts) >= 24:
                 self._play_poll_receipts.pop(next(iter(self._play_poll_receipts)))
-            self._play_poll_receipts[viewer] = receipt
+            self._play_poll_receipts[viewer] = (version, receipt)
 
     def wiki_image_media_type(self, version, source):
         with self._lock:

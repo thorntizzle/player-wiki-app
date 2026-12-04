@@ -5,25 +5,28 @@ import hashlib
 import json
 import sqlite3
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from typing import Any
 
-from flask import abort, current_app, url_for, g, request
+from flask import abort, current_app, flash, url_for, g, request
 from yaml import YAMLError
 
+from . import auth as _auth
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
-from .auth import (campaign_systems_search_visibilities, can_access_own_character,
+from .auth import (_current_request_credential_active, campaign_systems_search_visibilities, can_access_own_character,
                    can_access_campaign_scope, can_manage_campaign_dm_content,
-                   can_manage_campaign_combat, get_current_user, get_authenticated_user,
+                   can_manage_campaign_combat, campaign_scope_access_required, get_current_user, get_authenticated_user,
                    get_current_memberships, get_auth_store, clear_campaign_visibility_cache,
-                   get_campaign_access_facts)
+                   get_campaign_access_facts, get_campaign_role, get_current_auth_source)
 from .auth_store import AuthStore
 from .campaign_combat_service import CampaignCombatService, CampaignCombatValidationError, project_player_combatant
 from .campaign_combat_store import CampaignCombatStore
 from .character_models import CharacterRecord
 from .character_store import CharacterStateConflictError
 from .combat_models import CampaignCombatantRecord, CampaignCombatTrackerRecord, combat_turn_order_key
-from .committed_publication import active, combat_read_proof, CommittedSourceConflict, proved_play_poll_version
+from .committed_publication import (
+    active, combat_page_basis, combat_read_proof, CommittedSourceConflict, proved_play_poll_version,
+)
 from .db import (get_db, rollback_source_read_connection, quarantine_source_read_connection)
 from .system_policy import supports_combat_tracker
 from .character_source_reads import SourceReadConflict
@@ -54,6 +57,43 @@ _PLAY_POLL_METHODS = tuple(
 )
 _PLAY_POLL_PROJECT = _capture_function_recipe(project_player_combatant)
 _PLAY_POLL_OWN = _capture_function_recipe(can_access_own_character)
+_PLAY_POLL_VISIBILITY_METHODS = tuple(
+    (name, _capture_function_recipe(vars(AuthStore)[name]))
+    for name in ("list_campaign_visibility_settings", "_map_visibility_setting")
+)
+_PLAY_POLL_SCOPE_POLICY = tuple(
+    (name, _capture_function_recipe(vars(_auth)[name]))
+    for name in (
+        "campaign_scope_access_required", "can_access_campaign_route_scope", "can_access_campaign_scope",
+        "get_campaign_access_facts", "get_repository_store", "get_auth_store",
+        "get_effective_campaign_visibility", "get_campaign_scope_visibility", "get_campaign_visibility_settings",
+        "get_campaign_default_scope_visibility", "get_campaign_default_visibility_settings",
+        "build_default_campaign_visibility_by_scope", "most_private_visibility", "role_satisfies_visibility",
+        "get_current_user", "get_campaign_role", "get_current_memberships", "access_decision",
+        "campaign_integrity_unavailable_response",
+    )
+)
+
+
+@campaign_scope_access_required("combat")
+def admit_play_combat_route(*, campaign_slug):
+    """Run the ordinary route gate and return only its denial response."""
+
+
+def native_play_combat_poll_scope(campaign_slug):
+    """Only move stock visibility reads into the query-only board snapshot."""
+    from .committed_publication import _native_page_proof, _snapshot_connection_supported
+
+    connection = get_db()
+    store = get_auth_store()
+    return (not connection.in_transaction and _snapshot_connection_supported(connection)
+            and _native_page_proof(campaign_slug) and not current_app.url_default_functions
+            and all(_function_recipe_matches(recipe, vars(_auth).get(name))
+                    for name, recipe in _PLAY_POLL_SCOPE_POLICY)
+            and type(store) is AuthStore and "__getattribute__" not in vars(AuthStore)
+            and "__getattr__" not in vars(AuthStore)
+            and all(name not in vars(store) and _function_recipe_matches(recipe, vars(AuthStore).get(name))
+                    for name, recipe in _PLAY_POLL_VISIBILITY_METHODS))
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +102,7 @@ class PlayCombatPollReceipt:
     token: str
     manager: bool
     portraits: tuple[tuple[str, str], ...] = ()
+    player_basis: tuple | None = None
 
     def matches(self, headers):
         return should_short_circuit_live_response(
@@ -112,6 +153,57 @@ def _play_poll_portraits_current(connection, campaign_slug, portraits):
         # The full Character read owns error classification and the response.
         return False
     return True
+
+
+def _play_poll_portrait_proofs_current(connection, campaign_slug, portraits):
+    # A different database version previously caused the full Character read,
+    # including current raster validation. Keep that validation for portraits.
+    from .committed_character_publication import portrait_bytes
+
+    try:
+        for character_slug, asset in portraits:
+            proved = portrait_bytes(campaign_slug, character_slug, connection=connection)
+            if proved is None or proved[0] != asset:
+                return False
+    except _CHARACTER_READ_FAILURES:
+        return False
+    return True
+
+
+def _play_board_inputs(service, campaign_slug):
+    tracker = service.store.get_tracker(campaign_slug) or CampaignCombatTrackerRecord.empty(campaign_slug)
+    combatants = service.store.list_combatants(campaign_slug)
+    conditions = service.list_conditions_by_combatant(
+        campaign_slug, combatant_ids=[row.id for row in combatants],
+    )
+    return tracker, combatants, conditions
+
+
+def _player_poll_basis(connection, campaign_slug, board_inputs, owned):
+    from .character_combat_facts import has_native_rules_basis
+    from .combat_observation_cache import combat_character_input_version
+
+    tracker, combatants, conditions = board_inputs
+    if len(combatants) > 64 or sum(map(len, conditions.values())) > 256 or len(owned) > 16:
+        return None
+    # Rules overrides have a separate authority chain. Continue using the
+    # database-wide receipt for those campaigns and for the manager board.
+    try:
+        if not has_native_rules_basis(connection, campaign_slug):
+            return None
+        pages = combat_page_basis(campaign_slug, connection)
+        if pages is None:
+            return None
+        sources = tuple(combat_character_input_version(connection, campaign_slug, slug) for slug in owned)
+    except sqlite3.Error:
+        return None
+    if None in sources:
+        return None
+    return (
+        astuple(tracker), tuple(astuple(row) for row in combatants),
+        tuple((key, tuple(astuple(row) for row in rows)) for key, rows in sorted(conditions.items())),
+        tuple(owned.items()), pages, sources,
+    )
 
 
 def is_play_combat_board_action():
@@ -284,17 +376,25 @@ def build_play_combat_read(campaign_slug: str) -> dict[str, object]:
     return context
 
 
-def poll_play_combat_read(campaign_slug, headers):
-    receipt, context = _read_play_combat(campaign_slug, poll_headers=headers)
+def poll_play_combat_read(campaign_slug, headers, *, check_route_access=False):
+    receipt, context = _read_play_combat(
+        campaign_slug, poll_headers=headers, check_route_access=check_route_access,
+    )
     return receipt, None if receipt.matches(headers) else context
 
 
-def _read_play_combat(campaign_slug, *, poll_headers=None):
+def _read_play_combat(campaign_slug, *, poll_headers=None, check_route_access=False):
     connection = get_db()
     binding = None
+    promote = False
 
     def observe(read_character):
-        nonlocal binding
+        nonlocal binding, promote
+        if check_route_access:
+            clear_campaign_visibility_cache(campaign_slug)
+            denial = admit_play_combat_route(campaign_slug=campaign_slug)
+            if denial is not None:
+                abort(denial)
         # Do not infer source authority from a mode flag or a cached verdict.
         activated = active(connection)
         if not activated:
@@ -309,9 +409,14 @@ def _read_play_combat(campaign_slug, *, poll_headers=None):
         if actor is not None and (store.get_user_by_id(actor.id) != actor
                 or store.list_memberships_for_user(actor.id) != get_current_memberships()):
             abort(403)
-        clear_campaign_visibility_cache(campaign_slug)
+        if not check_route_access:
+            clear_campaign_visibility_cache(campaign_slug)
         campaign = get_campaign_access_facts(campaign_slug)
-        if campaign is None or not supports_combat_tracker(campaign.system):
+        if campaign is None:
+            abort(404)
+        if not supports_combat_tracker(campaign.system):
+            if poll_headers is not None:
+                flash(f"Combat tracker support for {campaign.system or 'this system'} is not available yet.", "error")
             abort(404)
         if not can_access_campaign_scope(campaign_slug, "combat"):
             abort(403)
@@ -323,17 +428,42 @@ def _read_play_combat(campaign_slug, *, poll_headers=None):
             connection, service, store, campaign_slug, actor, authenticated, manager,
             can_browse_npcs=can_browse_npcs, npc_visibilities=npc_visibilities,
         )
+        board_inputs = None
+        owned = None
+        player_basis = None
+        use_player_basis = (not manager and actor is not None and actor == authenticated
+                            and get_campaign_role(campaign_slug) == "player"
+                            and get_current_auth_source() == "browser_session")
+
+        def player_inputs():
+            nonlocal board_inputs, owned, player_basis
+            board_inputs = _play_board_inputs(service, campaign_slug)
+            owned = {row.character_slug: can_access_own_character(campaign_slug, row.character_slug)
+                     for row in board_inputs[1] if row.is_player_character and row.character_slug}
+            player_basis = _player_poll_basis(connection, campaign_slug, board_inputs, owned)
+
         if poll_headers is not None and binding is not None:
             cache, version, viewer = binding
-            saved = cache.play_poll_receipt(version, viewer)
-            if (saved is not None and saved.matches(poll_headers)
-                    and _play_poll_portraits_current(connection, campaign_slug, saved.portraits)):
-                return saved, None
-        tracker = service.store.get_tracker(campaign_slug) or CampaignCombatTrackerRecord.empty(campaign_slug)
-        combatants = service.store.list_combatants(campaign_slug)
-        conditions = service.list_conditions_by_combatant(
-            campaign_slug, combatant_ids=[row.id for row in combatants],
-        )
+            cached = cache.play_poll_receipt(version, viewer)
+            if cached is not None:
+                saved_version, saved = cached
+                if saved.matches(poll_headers) and _play_poll_portraits_current(connection, campaign_slug, saved.portraits):
+                    if saved_version is version:
+                        return saved, None
+                    if use_player_basis and saved.player_basis is not None:
+                        player_inputs()
+                        if (player_basis == saved.player_basis
+                                and _play_poll_portrait_proofs_current(connection, campaign_slug, saved.portraits)):
+                            if not _current_request_credential_active(actor.id, store):
+                                abort(403)
+                            promote = True
+                            return saved, None
+        if board_inputs is None:
+            if binding is not None and use_player_basis:
+                player_inputs()
+            else:
+                board_inputs = _play_board_inputs(service, campaign_slug)
+        tracker, combatants, conditions = board_inputs
         npc_details = combat_npc_detail_arguments(
             campaign_slug, combatants, visible_to=npc_visibilities, is_admin=bool(actor and actor.is_admin),
         ) if can_browse_npcs else {}
@@ -369,7 +499,8 @@ def _read_play_combat(campaign_slug, *, poll_headers=None):
             visible = manager or row.is_player_character or row.player_detail_visible
             href = ""
             if (row.is_player_character and row.character_slug
-                    and (manager or can_access_own_character(campaign_slug, row.character_slug))):
+                    and (manager or (owned[row.character_slug] if owned is not None
+                                     else can_access_own_character(campaign_slug, row.character_slug)))):
                 href = url_for("campaign_play_view", campaign_slug=campaign_slug,
                     view="character", character=row.character_slug, combatant=row.id, page="overview")
             npc_args = npc_details.get(row.id)
@@ -407,7 +538,7 @@ def _read_play_combat(campaign_slug, *, poll_headers=None):
         token = hashlib.sha256(json.dumps({"version": "play-read-1", "campaign": campaign_slug,
             "actor": actor.id if actor is not None else None, "manager": manager, "round": round_number,
             "rows": rows}, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
-        receipt = PlayCombatPollReceipt(revision, token, manager, tuple(portraits))
+        receipt = PlayCombatPollReceipt(revision, token, manager, tuple(portraits), player_basis)
         return receipt, {
             "play_combat_campaign_slug": campaign_slug, "play_combat_round": round_number,
             "play_combat_rows": rows, "play_combat_manager": manager,
@@ -417,7 +548,7 @@ def _read_play_combat(campaign_slug, *, poll_headers=None):
     try:
         with _combat_read_view(connection) as read_character:
             receipt, context = observe(read_character)
-        if binding is not None and context is not None:
+        if binding is not None and (context is not None or promote):
             cache, version, viewer = binding
             cache.remember_play_poll(version, viewer, receipt)
         return receipt, context

@@ -155,16 +155,21 @@ Last updated: 2026-11-29
   Adding a condition also checks the displayed tracker revision inside
   the writer transaction.
 - Each Play read pins a current SQLite snapshot and checks the actor and
-  campaign access. A conditional poll can reuse the exact viewer's board
-  receipt if the request matches its revision and token and the same SQLite
-  version is proved. This skips roster, conditions, Character loads and
-  projection while rechecking any external portrait path. A normal poll or
-  the query-only board read after Advance can establish that receipt.
-  Receipts retain the revision, token, manager flag and portrait references.
-  A new database version or an unavailable proof uses the full observation.
-  The projected Character values can be reused across encounter writes
-  when current Character, campaign
-  and Systems source epochs, the Character baseline epoch, and the
+  campaign access. The stock poll runs its route scope check and ruleset
+  check in the board's snapshot. They share one proof of the committed
+  campaign pages and settings without loading the full campaign graph. A
+  conditional poll can reuse the viewer's board receipt when the request
+  matches its revision and token. On the same SQLite version it skips
+  roster, condition, and Character reads after checking portrait paths.
+  After a write, a signed-in player using native rules can reuse the
+  receipt when the current credential, board rows, conditions, Character
+  ownership and source inputs, and any portrait proofs still match.
+  Managers and other viewers use the full observation after a write.
+  When the scoped source inputs cannot be proved, the poll uses the full
+  observation.
+  With native rules, the projected Character values can be reused across
+  encounter writes when current Character, campaign and Systems source
+  epochs, the Character baseline epoch, and the
   activation marker all match. This path verifies the installed
   invalidation schema. Otherwise reuse requires the same database version.
   The committed Advance response and its player polls share this cache.

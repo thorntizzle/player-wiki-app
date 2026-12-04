@@ -725,17 +725,31 @@ def build_play_combat_board_payload(campaign_slug: str) -> dict[str, object]:
             "html": render_template("_play_combat_reference.html", **context)}
 
 
-@campaign_scope_access_required("combat")
 def campaign_play_combat_reference(campaign_slug: str):
+    from .committed_publication import CommittedSourceConflict
+    from .play_combat_read import admit_play_combat_route, native_play_combat_poll_scope, poll_play_combat_read
+
     dependencies = _dependencies()
-    if dependencies.require_supported_combat_system(campaign_slug) is None:
-        abort(404)
     is_poll = request.args.get("poll") == "1"
+    check_ruleset = dependencies.require_supported_combat_system
+    can_defer = current_app.extensions.get("_can_check_play_poll_campaign_in_snapshot")
+    try:
+        native_ruleset = bool(is_poll and can_defer and can_defer(check_ruleset))
+    except CommittedSourceConflict:
+        # The ordinary scope gate owns committed-source integrity responses.
+        native_ruleset = False
+    check_route_access = native_ruleset and native_play_combat_poll_scope(campaign_slug)
+    if not check_route_access:
+        denial = admit_play_combat_route(campaign_slug=campaign_slug)
+        if denial is not None:
+            return denial
+    if not native_ruleset and check_ruleset(campaign_slug) is None:
+        abort(404)
     state_check_started_at = time.perf_counter()
     if is_poll:
-        from .play_combat_read import poll_play_combat_read
-
-        receipt, context = poll_play_combat_read(campaign_slug, request.headers)
+        receipt, context = poll_play_combat_read(
+            campaign_slug, request.headers, check_route_access=check_route_access,
+        )
     else:
         context = build_play_combat_reference(campaign_slug)
     state_check_ms = (time.perf_counter() - state_check_started_at) * 1000

@@ -201,12 +201,13 @@ def reuse_combat_character_projection(record, build):
     if request.endpoint in {
         "campaign_play_view", "campaign_play_combat_reference", "campaign_combat_advance_turn",
     }:
+        from .character_combat_facts import has_native_rules_basis
         from .combat_observation_cache import combat_character_input_version
 
-        # The combat overlay and audience are always read from this request's
-        # snapshot. Only the independent Character source calculation can wait
-        # until the next source, Systems, or Character-state change.
-        input_version = combat_character_input_version(proof.connection, campaign_slug, character_slug)
+        # Rules overrides can change independently of the Character source
+        # epochs. Only native calculations can use those epochs across writes.
+        if has_native_rules_basis(proof.connection, campaign_slug):
+            input_version = combat_character_input_version(proof.connection, campaign_slug, character_slug)
 
     if proof.reserved:
         # A reserved writer can only consume an already completed read result

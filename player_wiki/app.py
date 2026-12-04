@@ -2822,6 +2822,13 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 and _snapshot_connection_supported(connection)
                 and _checked_hp_bindings(service, checked_hp_recipe))
 
+    def native_play_combat_campaign_repository():
+        from .repository_store import _ordinary_wiki_store
+
+        return (get_repository is native_wiki_repository
+                and app.extensions.get("repository_store") is repository_store
+                and _ordinary_wiki_store(repository_store))
+
     def load_play_combat_character_pair(connection, campaign_slug, character_slug, *, linked):
         """Load one Character and its numeric authority inside the Play read."""
         from .character_source_reads import SourceReadConflict
@@ -2853,12 +2860,20 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             return record, service.current_authority(record)
         if not active(connection):
             raise SourceReadConflict("Play Character lost committed source authority.")
-        campaign = repository_store.get().get_campaign(campaign_slug)
-        if campaign is None:
-            raise ValueError("Character numeric authority is unavailable.")
+
+        def load_authority_campaign():
+            campaign = repository_store.get().get_campaign(campaign_slug)
+            if campaign is None:
+                raise ValueError("Character numeric authority is unavailable.")
+            return campaign
+
+        # Configured providers still own their campaign lookup on every read.
+        campaign = None if not linked and native_play_combat_campaign_repository() else load_authority_campaign()
+
         def build_authority():
             value = prospective_character_numeric_authority(
-                campaign, record.definition, record.state_record.state,
+                campaign if campaign is not None else load_authority_campaign(),
+                record.definition, record.state_record.state,
                 record.state_record.revision, state_action_record=record,
             )
             if (value is None or value.state_revision != record.state_record.revision
@@ -2923,6 +2938,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 and load_play_combat_character_pair.__code__ is play_combat_pair_body
                 and native_play_combat_character_inputs(
                     connection, app.extensions["character_repository"], app.extensions["character_state_service"])
+                and native_play_combat_campaign_repository()
                 and _can_reuse_verified_pair(connection))
 
     app.extensions["_play_combat_poll_sources_native"] = play_combat_poll_sources_native
@@ -4574,6 +4590,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             )
             return None
         return campaign
+
+    def can_check_play_poll_campaign_in_snapshot(check_ruleset):
+        return (check_ruleset is require_supported_combat_system
+                and native_play_combat_campaign_repository() and committed_source_active())
+
+    app.extensions["_can_check_play_poll_campaign_in_snapshot"] = can_check_play_poll_campaign_in_snapshot
 
     def campaign_supports_native_character_tools(campaign) -> bool:
         return supports_native_character_tools(getattr(campaign, "system", ""))
