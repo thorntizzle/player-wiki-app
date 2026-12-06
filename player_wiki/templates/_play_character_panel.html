@@ -1,5 +1,7 @@
 {# One canonical Play Character renderer; capabilities are native-issued. #}
 {% if play_combat_character %}
+  {% from '_destructive_confirmation.html' import destructive_confirmation %}
+  {% from '_play_combat_action_fields.html' import action_fields %}
   {% if session_character_fragment | default(false) %}
     <section class="flash-stack" data-session-character-flash-stack>{% include '_flash_stack.html' %}</section>
   {% endif %}
@@ -10,8 +12,26 @@
        data-session-character-active-session="0"
        data-session-character-projection="{{ combat_character_state_token }}"
        data-session-character-access="{{ combat_live_view_token }}">
-    <a href="{{ play_character_canonical_url }}" aria-current="page">Character</a>
+    {% if can_view_full_character_sheet and full_character_sheet_url %}
+      <a class="ghost-button" href="{{ full_character_sheet_url }}">Open full sheet</a>
+    {% endif %}
     <p class="meta">Character actions use current Combat access. Session-only sections stay in their own authorized view.</p>
+    {% if can_manage_campaign_combat(campaign.slug) %}
+      {% set combatant_id = play_combat_character.combatant_id %}
+      <section id="play-character-encounter" aria-labelledby="play-character-encounter-heading" tabindex="-1">
+        <h3 id="play-character-encounter-heading">Encounter</h3>
+        {% call destructive_confirmation(
+          'play-character-remove-' ~ combatant_id,
+          url_for('campaign_combat_delete_combatant', campaign_slug=campaign.slug, combatant_id=combatant_id),
+          'Remove from encounter', 'Remove ' ~ selected_combatant.name ~ ' from the encounter?',
+          'This removes the participant and their encounter conditions. Their Character sheet and assignment stay available.',
+          'Check the initiative board before repeating this action.', 'Remove from encounter', risk='lower',
+          fallback_cancel_url=play_character_canonical_url
+        ) %}
+          {{ action_fields() }}
+        {% endcall %}
+      </section>
+    {% endif %}
     {% include '_combat_character_snapshot.html' %}
     {% with combat_workspace_title="Character sections", combat_workspace_meta="Current tracked Character" %}
       {% include '_combat_player_workspace_sections.html' %}

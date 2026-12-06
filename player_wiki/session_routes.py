@@ -20,6 +20,7 @@ from flask import (
     send_file,
     url_for,
 )
+from markupsafe import Markup
 
 from .auth import (
     can_access_campaign_scope,
@@ -34,7 +35,6 @@ from .auth import (
     get_current_auth_source,
     get_current_user,
     get_current_user_preferences,
-    get_campaign_role,
     get_auth_store,
     has_current_request_read_identity,
 )
@@ -50,7 +50,6 @@ from .campaign_session_service import (
 )
 from .committed_publication import read_snapshot
 from .session_article_publisher import SessionArticlePublishError
-from .session_models import SESSION_ARTICLE_SOURCE_KIND_SYSTEMS
 from .session_source_presenter import (
     LEGACY_WIKI_IMAGE_OMISSION_NOTICE,
     build_session_article_source_search_results,
@@ -60,6 +59,7 @@ from .session_chat_read import is_session_chat_history_request, read_chat_state
 from .session_manager_poll import MANAGER_STATE_HEADER, bind_manager_poll_dependencies, read_manager_poll
 from .session_presenter import present_session_record, retain_session_article_draft
 from .session_projection import present_session_chat_page
+from .play_navigation import play_workspace_views
 
 
 session = Blueprint("session", __name__)
@@ -108,24 +108,11 @@ def _dependencies() -> SessionRouteDependencies:
 
 
 def _play_allowed_views(campaign):
-    campaign_slug = campaign.slug
-    allowed = set()
-    session_access = can_access_campaign_scope(campaign_slug, "session")
-    if session_access:
-        allowed.update(("session", "character"))
-    elif (get_current_user() is not None and get_campaign_role(campaign_slug) == "player"
-          and can_access_campaign_scope(campaign_slug, "campaign")
-          and get_auth_store().list_character_assignments_for_user(
-              get_current_user().id, campaign_slug=campaign_slug)):
+    allowed = set(play_workspace_views(campaign))
+    if ("combat" in allowed and "combatant" in request.args
+            and request.args.get("view") in (None, "", "character")
+            and can_manage_campaign_combat(campaign.slug)):
         allowed.add("character")
-    from .system_policy import supports_combat_tracker
-    if can_access_campaign_scope(campaign_slug, "combat") and supports_combat_tracker(campaign.system):
-        allowed.add("combat")
-        if "combatant" in request.args and can_manage_campaign_combat(campaign_slug):
-            allowed.add("character")
-    from .play_npcs import can_open_play_npcs
-    if can_open_play_npcs(campaign):
-        allowed.add("npcs")
     return allowed
 
 
@@ -136,8 +123,7 @@ def play_shell_context(context, *, pane, allowed=None):
     if pane not in allowed:
         abort(404)
     return dict(context, play_pane=pane, play_allowed=allowed, active_nav="play",
-                play_can_manage_session=can_manage_campaign_session(campaign.slug),
-                play_can_manage_characters=can_access_campaign_scope(campaign.slug, "characters"))
+                play_can_manage_session=can_manage_campaign_session(campaign.slug))
 
 
 def campaign_play_view(campaign_slug: str):
@@ -175,9 +161,16 @@ def _render_campaign_play(campaign_slug: str, *, read_linked_character=None):
     if pane == "character":
         return _render_play_character(campaign_slug, allowed, combat_character, read_linked_character)
     context = {"campaign": campaign}
+    status_code = 200
     if pane == "npcs":
         from .play_npcs import build_play_npc_context
-        context.update(build_play_npc_context(campaign))
+
+        npc_context = build_play_npc_context(campaign)
+        if npc_context is None:
+            context["play_npc_detail_unavailable"] = True
+            status_code = 404
+        else:
+            context.update(npc_context)
     elif pane != "combat":
         context = _dependencies().build_campaign_session_shell_context(
             campaign_slug, active_pane=pane,
@@ -189,8 +182,7 @@ def _render_campaign_play(campaign_slug: str, *, read_linked_character=None):
     document = render_template("play.html", **play_shell_context(context, pane=pane, allowed=allowed))
     if pane != "npcs":
         return document
-    from flask import make_response
-    response = make_response(document)
+    response = make_response(document, status_code)
     response.headers["Cache-Control"] = "private, no-store"
     return response
 
@@ -266,25 +258,31 @@ def render_active_session_chat_history(campaign_slug: str):
     clear_campaign_visibility_cache(campaign_slug)
     if not can_access_campaign_scope(campaign_slug, "session"):
         abort(404)
-    viewer = get_current_user()
-    manager = can_manage_campaign_session(campaign_slug)
 
     dependencies = _dependencies()
+
+    def unavailable():
+        return render_template(
+            "session_chat_history.html", campaign=dependencies.load_campaign_context(campaign_slug),
+            history_unavailable=True, active_nav="session",
+        ), 404
+
     service = dependencies.get_campaign_session_service()
     active_session = service.get_active_session(campaign_slug)
     if active_session is None or request.args.getlist("history") != [str(active_session.id)]:
-        abort(404)
+        return unavailable()
     before_id = None
     if "before" in request.args:
         before_id = request.args.get("before", type=int)
         if len(request.args.getlist("before")) != 1 or before_id is None or not 0 < before_id <= 2**63 - 1:
-            abort(404)
+            return unavailable()
+    viewer = get_current_user()
     page = service.read_message_page(
         active_session.id, viewer_user_id=viewer.id if viewer is not None else None,
-        can_manage_session=manager, before_message_id=before_id,
+        can_manage_session=can_manage_campaign_session(campaign_slug), before_message_id=before_id,
     )
     if page is None:
-        abort(404)
+        return unavailable()
     messages, has_older = page
     campaign = dependencies.load_campaign_context(campaign_slug)
     presented = present_session_chat_page(
@@ -584,7 +582,7 @@ def campaign_session_convert_article_submit(campaign_slug: str, article_id: int)
         )
 
     flash(
-        f"Session article converted into published wiki content. It will appear once the campaign reaches session {options.reveal_after_session}.",
+        f"Handout scheduled for session {options.reveal_after_session}.",
         "success",
     )
     return redirect(
@@ -828,10 +826,9 @@ def campaign_session_create_article(campaign_slug: str):
     article_mode = dependencies.normalize_session_article_form_mode(
         request.form.get("article_mode", "manual")
     )
-    source_kind = ""
     mutation_succeeded = False
     try:
-        _, article_mode, source_kind, legacy_image_omitted = (
+        article, article_mode, _, legacy_image_omitted = (
             dependencies.create_session_article_from_request(
                 campaign_slug,
                 created_by_user_id=user.id,
@@ -840,16 +837,16 @@ def campaign_session_create_article(campaign_slug: str):
     except CampaignSessionValidationError as exc:
         flash(str(exc), "error")
     else:
-        if article_mode == "wiki":
-            if source_kind == SESSION_ARTICLE_SOURCE_KIND_SYSTEMS:
-                flash("Systems entry pulled into the session store.", "success")
-            else:
-                message = "Published wiki page pulled into the session store."
-                if legacy_image_omitted:
-                    message += f" {LEGACY_WIKI_IMAGE_OMISSION_NOTICE}"
-                flash(message, "success")
-        else:
-            flash("Session article saved to the session store.", "success")
+        staged_url = url_for("campaign_session_dm_view", campaign_slug=campaign_slug, dm_view="staged")
+        flash(
+            Markup('{} staged. <a href="{}" data-session-staged-handoff '
+                   'data-session-dm-switch="1" data-session-dm-switch-target="staged">View staged handouts</a>').format(
+                article.title, staged_url,
+            ),
+            "success",
+        )
+        if legacy_image_omitted:
+            flash(LEGACY_WIKI_IMAGE_OMISSION_NOTICE, "warning")
         mutation_succeeded = True
 
     return dependencies.respond_to_campaign_session_mutation(
@@ -918,9 +915,14 @@ def campaign_session_post_message(campaign_slug: str):
     draft = request.form.get("body", "")
     recipient_scope = request.form.get("recipient_scope", "global").strip().lower()
     recipient_user_id = request.form.get("recipient_user_id") or None
+    expected_values = request.form.getlist("expected_session_id")
+    expected_session_id = (
+        int(expected_values[0])
+        if len(expected_values) == 1 and re.fullmatch(r"[1-9][0-9]{0,18}", expected_values[0])
+        else None
+    )
     try:
-        expected_values = request.form.getlist("expected_session_id")
-        if len(expected_values) != 1 or re.fullmatch(r"[1-9][0-9]{0,18}", expected_values[0]) is None:
+        if expected_session_id is None:
             raise SessionMessageConflictError(
                 "This draft has no valid Session identity. Copy your message, then reopen Session before posting again."
             )
@@ -931,7 +933,7 @@ def campaign_session_post_message(campaign_slug: str):
             author_user_id=user.id,
             recipient_scope=recipient_scope,
             recipient_user_id=recipient_user_id,
-            expected_session_id=int(expected_values[0]),
+            expected_session_id=expected_session_id,
         )
     except SessionMessageConflictError as exc:
         if request.headers.get("X-Requested-With") == "XMLHttpRequest":
@@ -939,17 +941,25 @@ def campaign_session_post_message(campaign_slug: str):
             return dependencies.respond_to_campaign_session_mutation(
                 campaign_slug, mutation_succeeded=False, anchor="session-chat-compose",
             ), 409
-        context = dependencies.build_campaign_session_shell_context(campaign_slug, active_pane="session")
-        audience = {"global": "Global", "dm_only": "DM only", "player": "Specific player"}.get(
-            recipient_scope, "Review audience",
+        context = dependencies.build_campaign_session_shell_context(
+            campaign_slug, active_pane="session", panel_scope="session_fragment",
         )
+        audience = {
+            "global": "Everyone who can view Session",
+            "dm_only": "DMs and app admins",
+            "player": "Specific player",
+        }.get(recipient_scope, "Review audience")
         if recipient_scope == "player":
             for choice in context.get("session_message_recipient_player_choices", ()):
                 if str(choice["user_id"]) == recipient_user_id:
-                    audience = choice["label"]
+                    audience = f'{choice["label"]} · DMs and app admins can also read this message'
                     break
-        context["session_message_recovery"] = {"body": draft, "audience": audience, "message": str(exc)}
-        response = make_response(render_template("session.html", **context), 409)
+        if expected_session_id is None:
+            reason = "unverified"
+        else:
+            reason = "replaced" if context["active_session_id"] else "ended"
+        context.update(active_nav="play", body=draft, audience=audience, reason=reason)
+        response = make_response(render_template("session_message_recovery.html", **context), 409)
         response.headers["Cache-Control"] = "private, no-store"
         return response
     except CampaignSessionValidationError as exc:

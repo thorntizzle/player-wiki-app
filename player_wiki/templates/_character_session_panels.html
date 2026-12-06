@@ -7,10 +7,14 @@
 {% set session_character_item_fallback_macro = session_character_item_fallback_macro | default(none, true) %}
 <section class="session-panels">
   {% if rest_preview and session_character_controls_scope in ["legacy", "overview"] %}
+    {% set play_rest_review = session_return_view == 'session-character' %}
+    {% set rest_cancel_url = session_surface_return_url ~ '#session-rest-' ~ rest_preview.rest_type if play_rest_review
+         else url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', page=character_subpage) %}
     <section class="card session-card">
       <div class="section-heading">
-        <h2>{{ rest_preview.label }} confirmation</h2>
+        <h2{% if play_rest_review %} id="session-rest-review" tabindex="-1"{% endif %}>{{ rest_preview.label }} confirmation</h2>
       </div>
+      <h3>Rest recovery</h3>
       {% if rest_preview.changes %}
         <ul class="plain-list rest-preview-list">
           {% for change in rest_preview.changes %}
@@ -21,7 +25,7 @@
           {% endfor %}
         </ul>
       {% else %}
-        <p>No modeled state changes will be applied by this {{ rest_preview.label.lower() }}.</p>
+        <p>No automatic recovery.</p>
       {% endif %}
       {% if rest_preview.skipped %}
         <div class="rest-preview-skipped">
@@ -49,8 +53,13 @@
           <input type="hidden" name="return_view" value="{{ session_return_view }}">
         {% endif %}
         <input type="hidden" name="confirm_rest" value="1">
-        {% if native_character_tools_supported and not character.xianxia_read and rest_preview.adjustments %}
-          <p class="meta">Set your HP and remaining Hit Dice after resting. These values are saved when you confirm.</p>
+        {% set show_adjustments = native_character_tools_supported and not character.xianxia_read and rest_preview.adjustments %}
+        {% set editable_rest_pools = [] %}
+        {% if show_adjustments and character.hit_dice_edit_allowed and rest_preview.adjustments.hit_dice %}
+          {% set editable_rest_pools = rest_preview.adjustments.hit_dice.pools | rejectattr("can_edit", "sameas", false) | list %}
+        {% endif %}
+        {% if show_adjustments and (character.hp_edit_allowed or editable_rest_pools) %}
+          <h3>Final values</h3>
           <div class="session-vitals-form__group">
             {% if character.hp_edit_allowed %}
             <label class="session-field">
@@ -68,12 +77,11 @@
               </div>
             </label>
             {% endif %}
-            {% if character.hit_dice_edit_allowed and rest_preview.adjustments.hit_dice and rest_preview.adjustments.hit_dice.pools %}
+            {% if editable_rest_pools %}
               <div class="session-field">
                 <span>Remaining Hit Dice</span>
                 <div class="hit-dice-pool-list" aria-label="Remaining Hit Dice">
-                  {% for pool in rest_preview.adjustments.hit_dice.pools %}
-                    {% if pool.can_edit | default(true) %}
+                  {% for pool in editable_rest_pools %}
                     <label class="hit-dice-pool">
                       <span>{{ pool.label }}</span>
                       <input
@@ -87,7 +95,6 @@
                       >
                       <span>/ {{ pool.max }}</span>
                     </label>
-                    {% endif %}
                   {% endfor %}
                 </div>
               </div>
@@ -96,7 +103,7 @@
         {% endif %}
         <div class="hero-actions">
           <button type="submit">{{ rest_preview.label }}</button>
-          <a class="ghost-button" href="{% if session_return_view == 'session-character' %}{{ session_surface_return_url }}{% else %}{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', page=character_subpage) }}{% endif %}">
+          <a class="ghost-button" href="{{ rest_cancel_url }}"{% if play_rest_review %} data-session-rest-cancel{% endif %}>
             Cancel
           </a>
         </div>
@@ -104,7 +111,7 @@
       {% else %}
         <p class="meta">No verified rest change can be applied yet. The skipped values remain available as table references.</p>
         <div class="hero-actions">
-          <a class="ghost-button" href="{% if session_return_view == 'session-character' %}{{ session_surface_return_url }}{% else %}{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', page=character_subpage) }}{% endif %}">
+          <a class="ghost-button" href="{{ rest_cancel_url }}"{% if play_rest_review %} data-session-rest-cancel{% endif %}>
             Return to Character
           </a>
         </div>
@@ -177,6 +184,9 @@
       <div class="section-heading">
         <h2>Spell slots</h2>
       </div>
+      {% if session_character_form_mode == "read" %}
+        {% include "_character_autosave_hint.html" %}
+      {% endif %}
       {% for slot_pool in character.spellcasting.slot_pools %}
         {% if slot_pool.slots %}
           {% set slot_pool_title = slot_pool.title or character.spellcasting.slots_title or "Spell slots" %}
@@ -377,11 +387,7 @@
         {% if session_return_view %}
           <input type="hidden" name="return_view" value="{{ session_return_view }}">
         {% endif %}
-        <label class="field">
-          <span>Markdown note</span>
-          <textarea name="player_notes_markdown">{{ character.player_notes_markdown }}</textarea>
-        </label>
-        <button type="submit">Save note</button>
+        {% include "_character_note_field.html" %}
       </form>
     </article>
   </section>

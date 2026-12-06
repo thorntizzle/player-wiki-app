@@ -9,8 +9,7 @@
     <section class="card">
       <div class="section-heading">
         <div>
-          <h2>Native Level {{ level_up.next_level }} Advancement</h2>
-          <p class="meta">Advance an existing class row or add one new strict-martial multiclass row, then review the resulting features, resources, and hit point change before saving.</p>
+          <h2>Level {{ level_up.next_level }} choices</h2>
         </div>
         <a class="ghost-button" href="{{ level_up_back_href }}">Back to sheet</a>
       </div>
@@ -22,23 +21,18 @@
         data-live-builder-form
       >
         <input type="hidden" name="native_acquisition_intent" value="{{ level_up['values'].native_acquisition_intent }}">
-        {% with requested_regions = ('advancement', 'choice-sections') %}
+        {% with requested_regions = ('advancement', 'choice-sections', 'preview-summary') %}
           {% include '_character_level_up_builder_regions.html' %}
         {% endwith %}
-
-        <p class="meta" role="status" data-live-preview-error hidden>Live preview could not update. Use Refresh preview to refresh your options.</p>
-        <div class="builder-actions">
-          <button class="ghost-button" type="submit" formnovalidate data-live-refresh-fallback>Refresh preview</button>
-          <button type="submit" formmethod="post" name="_csrf_token" value="{{ csrf_token() }}">Save advancement</button>
-        </div>
 
         <input type="hidden" name="expected_revision" value="{{ level_up.state_revision }}">
       </form>
     </section>
   </section>
 
-  <aside class="sidebar">
-    {% with requested_regions = level_up.preview_region_ids %}
+  <aside class="sidebar level-up-preview">
+    <p class="meta level-up-preview__empty">No additional modeled changes to preview.</p>
+    {% with requested_regions = level_up.preview_region_ids | reject('equalto', 'preview-summary') | list %}
       {% include '_character_level_up_builder_regions.html' %}
     {% endwith %}
   </aside>

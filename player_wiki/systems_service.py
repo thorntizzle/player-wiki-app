@@ -1680,6 +1680,7 @@ class SystemsService(FeatureSemantics):
         can_set_private: bool,
         audit_source: str | None = None,
         prepare_receipt: Callable[[CustomEntryReceipt], _CUSTOM_ENTRY_RECEIPT] | None = None,
+        expected_editor_basis: str | None = None,
     ) -> SystemsEntryRecord | _CUSTOM_ENTRY_RECEIPT:
         require_idle_custom_entry_preparation()
         self._require_writable_campaign_systems(campaign_slug)
@@ -1705,6 +1706,7 @@ class SystemsService(FeatureSemantics):
             self, campaign_slug,
             expected_library=existing.library_slug, source_id=existing.source_id,
             expected_entry=existing, audit_source=audit_source, prepare_receipt=prepare_receipt,
+            expected_editor_basis=expected_editor_basis,
             entry_key=existing.entry_key,
             slug=existing.slug,
             title=title,

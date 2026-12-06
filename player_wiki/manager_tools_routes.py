@@ -72,9 +72,7 @@ def register_manager_tools_routes(
                 {
                     "slug": "character-updates",
                     "title": "Character Updates",
-                    "state": "Available for D&D 5E characters.",
-                    "description": "Choose a character to open its available update tools.",
-                    "action": "Choose a Character",
+                    "description": "Find a character’s editing and advancement tools.",
                     "href": url_for(
                         "character_roster_view",
                         campaign_slug=campaign_slug,
@@ -89,8 +87,7 @@ def register_manager_tools_routes(
                     "slug": "rules-settings",
                     "title": "Rules Settings",
                     "state": rules.label,
-                    "description": rules.detail or "Prepare and select campaign rules settings.",
-                    "action": "Open Rules Settings",
+                    "description": rules.detail or "Review the rules your campaign uses.",
                     "href": url_for("campaign_rules_settings", campaign_slug=campaign_slug),
                 }
             )
@@ -99,9 +96,7 @@ def register_manager_tools_routes(
                 {
                     "slug": "session-readiness",
                     "title": "Session Readiness",
-                    "state": "Five independent checks",
-                    "description": "Review current Session setup across each owning workflow.",
-                    "action": "Review Session Readiness",
+                    "description": "Check character assignments and handouts before play.",
                     "href": url_for(
                         "campaign_session_readiness_view",
                         campaign_slug=campaign_slug,
@@ -112,9 +107,7 @@ def register_manager_tools_routes(
                 {
                     "slug": "session-closeouts",
                     "title": "Session Closeouts",
-                    "state": "Available",
-                    "description": "Resume post-Session checklists or review completed closeouts.",
-                    "action": "Open Session Closeouts",
+                    "description": "Resume a post-session checklist or review completed closeouts.",
                     "href": url_for(
                         "campaign_session_closeouts_view",
                         campaign_slug=campaign_slug,
@@ -139,8 +132,7 @@ def register_manager_tools_routes(
                         "slug": "encounter-presets",
                         "title": "Encounter Presets",
                         "state": "Count unavailable",
-                        "description": "Open saved encounters to inspect the current preset list.",
-                        "action": "Open Encounter Presets",
+                        "description": "Reuse a saved encounter in Combat.",
                         "href": url_for(
                             "campaign_combat_dm_view",
                             campaign_slug=campaign_slug,
@@ -155,8 +147,7 @@ def register_manager_tools_routes(
                         "slug": "encounter-presets",
                         "title": "Encounter Presets",
                         "state": _present_preset_count(preset_count),
-                        "description": "Open saved encounters to inspect the current preset list.",
-                        "action": "Open Encounter Presets",
+                        "description": "Reuse a saved encounter in Combat.",
                         "href": url_for(
                             "campaign_combat_dm_view",
                             campaign_slug=campaign_slug,
@@ -170,9 +161,7 @@ def register_manager_tools_routes(
             {
                 "slug": "source-health",
                 "title": "Source Health",
-                "state": "Available",
-                "description": "Open the read-only source diagnostic when you need it.",
-                "action": "Open Source Health",
+                "description": "Find campaign references that need attention.",
                 "href": url_for(
                     "campaign_source_health_view",
                     campaign_slug=campaign_slug,
@@ -207,10 +196,15 @@ def register_manager_tools_routes(
         session_characters_href = url_for("campaign_play_view", view="character",
             campaign_slug=campaign_slug,
         )
-        session_content_href = url_for(
+        session_staged_href = url_for(
             "campaign_session_dm_view",
             campaign_slug=campaign_slug,
             dm_view="staged",
+        )
+        session_revealed_href = url_for(
+            "campaign_session_dm_view",
+            campaign_slug=campaign_slug,
+            dm_view="revealed",
         )
         source_health_href = url_for(
             "campaign_source_health_view",
@@ -232,14 +226,15 @@ def register_manager_tools_routes(
             active_session_row = unavailable_row(
                 slug="active-session",
                 title="Active Session",
-                action="Open Session controls",
+                action="Open session controls",
                 href=active_session_href,
             )
             session_content_row = unavailable_row(
                 slug="session-content",
                 title="Session content",
-                action="Open Session content",
-                href=session_content_href,
+                action="Open Staged handouts",
+                href=session_staged_href,
+                secondary_link=("Review revealed handouts", session_revealed_href),
             )
         else:
             active_session_row = present_active_session(
@@ -249,14 +244,15 @@ def register_manager_tools_routes(
             session_content_row = present_session_content(
                 staged_count=session_summary.staged_count,
                 revealed_count=session_summary.revealed_count,
-                href=session_content_href,
+                staged_href=session_staged_href,
+                revealed_href=session_revealed_href,
             )
 
         if not dependencies.can_access_campaign_scope(campaign_slug, "characters"):
             session_characters_row = unavailable_row(
                 slug="session-characters",
                 title="Session Characters",
-                action="Open Session Characters",
+                action="Open Play Character",
                 href=session_characters_href,
             )
         else:
@@ -281,7 +277,7 @@ def register_manager_tools_routes(
                 session_characters_row = unavailable_row(
                     slug="session-characters",
                     title="Session Characters",
-                    action="Open Session Characters",
+                    action="Open Play Character",
                     href=session_characters_href,
                 )
             else:
@@ -303,10 +299,9 @@ def register_manager_tools_routes(
                 campaign_slug,
             )
         except Exception:
-            source_health_row = unavailable_row(
-                slug="source-health",
-                title="Source Health",
-                action="Open Source Health",
+            source_health_row = present_source_health(
+                report_state="unavailable",
+                complete=False,
                 href=source_health_href,
             )
         else:
@@ -327,7 +322,7 @@ def register_manager_tools_routes(
             encounter_presets_row = unavailable_row(
                 slug="encounter-presets",
                 title="Encounter Presets",
-                action="Open Encounter Presets",
+                action="Open saved encounters",
                 href=encounter_presets_href,
             )
         else:
@@ -340,7 +335,7 @@ def register_manager_tools_routes(
                 encounter_presets_row = unavailable_row(
                     slug="encounter-presets",
                     title="Encounter Presets",
-                    action="Open Encounter Presets",
+                    action="Open saved encounters",
                     href=encounter_presets_href,
                 )
             else:

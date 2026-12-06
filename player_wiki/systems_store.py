@@ -1049,7 +1049,7 @@ class SystemsStore:
             )
             resolutions[reference] = SourceHealthResolution(
                 targets=(target,),
-                policy_destination=f"/campaigns/{campaign_slug}/dm-content?lane=systems",
+                policy_destination=f"/campaigns/{campaign_slug}/systems/control-panel",
             )
         return resolutions
 

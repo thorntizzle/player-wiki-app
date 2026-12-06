@@ -22,6 +22,10 @@ _AUTH_HTML_ENDPOINTS = frozenset(
 )
 
 _CREDENTIAL_RESPONSE_ENDPOINTS = frozenset({
+    "admin_invite_user",
+    "admin_issue_invite",
+    "admin_issue_password_reset",
+    "admin_access_link_receipt",
     "api.admin_invite_user_api",
     "api.admin_issue_invite_api",
     "api.admin_issue_password_reset_api",
@@ -42,6 +46,7 @@ _PRIVATE_DIAGNOSTIC_ENDPOINTS = MECHANICS_IMPACT_BROWSER_ENDPOINTS | {
     "campaign_session_closeout_reopen",
     "campaign_session_closeout_delete_session_history",
     "campaign_source_health_view",
+    "campaign_dm_content_preview_player_wiki_page",
     "character_update_preview_view",
 }
 _PRIVATE_DIAGNOSTIC_PATH = re.compile(
@@ -95,6 +100,7 @@ def apply_response_privacy(response) -> None:
         request.endpoint in _CREDENTIAL_RESPONSE_ENDPOINTS
         or request.endpoint in _PRIVATE_DIAGNOSTIC_ENDPOINTS
         or _PRIVATE_DIAGNOSTIC_PATH.fullmatch(request.path) is not None
+        or (response.status_code == 409 and request.endpoint == "campaign_systems_control_panel_update_shared_entry")
         or is_session_chat_history_request()
     )
     if private_document or (data_response and _request_has_private_data_context(response.status_code)):

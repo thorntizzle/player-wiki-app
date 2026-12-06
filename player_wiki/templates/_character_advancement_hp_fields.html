@@ -35,7 +35,7 @@
   {% endif %}
 {% endif %}
 <label class="field">
-  <span>{{ 'Recorded total HP increase' if level_up.completed_advancement else 'Physical Hit Die contribution' if level_up.physical_hp_input else 'Hit Point Gain' }}</span>
+  <span>{{ 'Recorded total HP increase' if level_up.completed_advancement else 'Physical Hit Die contribution' if level_up.physical_hp_input else 'HP gained this level' }}</span>
   <input type="number" name="hp_gain" min="1" value="{{ level_up['values'].hp_gain }}" placeholder="6"
     data-live-preview-trigger="{{ level_up.field_live_preview.hp_gain.live_preview_trigger }}"
     data-live-preview-regions="{{ level_up.field_live_preview.hp_gain.live_preview_regions }}"

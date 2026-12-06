@@ -140,6 +140,7 @@ def _read_authorized_chat_state(campaign_slug, *, dependencies):
     env = current_app.jinja_env
     chat = env.get_template("_session_chat_card.html").render(
         session_messages=presented, current_user_preferences=preferences, chat_is_open=True,
+        can_post_messages=can_post,
     )
     status = env.get_template("_session_status_card.html").render(
         active_session=present_session_record(active_session, message_count=len(messages)),

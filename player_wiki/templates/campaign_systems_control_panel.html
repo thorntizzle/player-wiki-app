@@ -47,25 +47,11 @@
   </section>
   {% else %}
   <section class="hero compact">
-    <p class="eyebrow">Systems control panel</p>
     <h1>Systems Settings</h1>
-    <p class="lede">
-      Configure source enablement, campaign entry overrides, custom campaign entries, shared-source imports, and import-run history.
-    </p>
   </section>
 
-  <div class="page-layout">
-    <section class="section-list">
-      {% include "_systems_management_panel.html" %}
-    </section>
-
-    <aside class="sidebar">
-      <section class="card sidebar-card">
-        <h2>Authoring Model</h2>
-        <p class="meta">Authoring model: both.</p>
-      </section>
-
-    </aside>
+  <div class="section-list">
+    {% include "_systems_management_panel.html" %}
   </div>
   {% endif %}
 {% endblock %}

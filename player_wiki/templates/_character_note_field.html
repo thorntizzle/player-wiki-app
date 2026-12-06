@@ -1,0 +1,23 @@
+{% if g.character_note_conflict %}
+  <section class="detail-card" data-character-note-conflict aria-label="Note conflict">
+    <p role="alert">This note changed while you were editing. Compare the saved note with your draft before saving again.</p>
+    <h3>Saved note</h3>
+    {% if character.player_notes_html %}
+      <div class="article-body article-body--compact">{{ character.player_notes_html | safe_rich_html }}</div>
+    {% else %}
+      <p class="meta">No saved note.</p>
+    {% endif %}
+  </section>
+{% endif %}
+<label class="field">
+  <span>{{ 'Your draft' if g.character_note_conflict else 'Character note' }}</span>
+  <textarea name="player_notes_markdown" aria-describedby="character-note-audience">{{ '\n' }}{{ character.player_notes_markdown }}</textarea>
+</label>
+<p class="meta" id="character-note-audience">
+  {% if effective_campaign_visibility_for_scope(campaign.slug, 'characters') == 'public' %}
+    This sheet is public. Anyone can read this note.
+  {% else %}
+    Anyone who can read the Character sheet can read this note.
+  {% endif %}
+</p>
+<button type="submit">{{ 'Save reviewed note' if g.character_note_conflict else 'Save note' }}</button>

@@ -5,17 +5,16 @@
 {% else %}
   <article class="campaign-global-search-preview">
     <header class="campaign-global-search-preview__header">
-      <p class="eyebrow">{{ result_kind_label }}</p>
-      <h3>{{ result_title }}</h3>
+      <h2>{{ result_title }}</h2>
       {% if result_meta %}
         <p class="meta">{{ result_meta }}</p>
       {% endif %}
+      <a class="button-link campaign-global-search-preview__action" href="{{ result_url }}">
+        {{ "Open wiki page" if result_kind == "wiki" else "Open Systems entry" }}
+      </a>
       {% if result_summary %}
         <p class="lede">{{ result_summary }}</p>
       {% endif %}
-      <p>
-        <a class="button-link" href="{{ result_url }}">Open dedicated page</a>
-      </p>
     </header>
     {% if result_image_url %}
       <figure class="article-figure">
@@ -26,7 +25,7 @@
       </figure>
     {% endif %}
     <div class="article-body article-body--compact">
-      {{ result_body_html | safe_rich_html }}
+      {{ result_body_html | wiki_article_html }}
     </div>
   </article>
 {% endif %}

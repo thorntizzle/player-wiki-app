@@ -1,0 +1,26 @@
+<aside class="notice{% if character_review.blocked %} warning{% endif %}" aria-label="Saved Character values">
+  <strong>Some saved values need review</strong>
+  <p class="meta">{{ character_review.affected_values | join(' · ') }}</p>
+  {% if character_review.blocked %}
+    <p>Editing is unavailable for {{ character_review.blocked | join(', ') }} until review.</p>
+  {% endif %}
+  {% if character_review_can_manage and g.current_auth_source != 'view_as' %}
+    <p><a href="{{ url_for('character_source_repair_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Review saved Character values</a></p>
+  {% elif character_review.blocked %}
+    <p>Ask your DM to review the saved values.</p>
+  {% endif %}
+  <details>
+    <summary>Saved values and technical details</summary>
+    <ul class="plain-list">
+      {% for row in character_review.history %}
+        <li>{{ row.label }} · Saved {{ row.raw }} · {{ row.status }}</li>
+      {% endfor %}
+      {% for warning in character_review.warnings %}
+        <li>{{ warning.message }}</li>
+      {% endfor %}
+    </ul>
+    {% if character_review.equipment_review and can_repair_equipment_activation | default(false) %}
+      <p><a href="{{ url_for('character_equipment_activation_repair_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Review equipment activation repair</a></p>
+    {% endif %}
+  </details>
+</aside>

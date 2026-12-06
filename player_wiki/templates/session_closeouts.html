@@ -23,10 +23,17 @@
     <section class="detail-grid" aria-label="Session closeouts">
       {% for summary in closeout_summaries %}
         <article class="detail-card" data-session-closeout-summary>
-          <h2>Session from {{ summary.updated_at_label }}</h2>
+          <h2>
+            {% if summary.started_at_label %}
+              Session started <time datetime="{{ summary.started_at_iso }}">{{ summary.started_at_label }}</time>
+              {% if summary.show_session_id %} · #{{ summary.session_id }}{% endif %}
+            {% else %}
+              Session #{{ summary.session_id }}
+            {% endif %}
+          </h2>
           <p><strong>{{ summary.status_label }}</strong></p>
           <p>{{ summary.resolved_count }} of {{ summary.item_count }} items resolved</p>
-          <p class="meta">Last updated {{ summary.updated_at_label }}</p>
+          <p class="meta">Last updated <time datetime="{{ summary.updated_at_iso }}">{{ summary.updated_at_label }}</time></p>
           <div class="action-group">
             <a class="button-link" href="{{ summary.href }}">{{ summary.action_label }}</a>
           </div>

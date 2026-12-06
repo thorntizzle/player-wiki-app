@@ -1,18 +1,9 @@
 <section class="read-section">
   <div class="section-heading">
-    <h2>Controls</h2>
+    <h2>{{ 'Account assignment' if character_mechanics_paused | default(false) else 'Controls' }}</h2>
   </div>
 
   <div class="detail-grid character-controls-grid">
-    <article class="detail-card">
-      <h3>Player controls</h3>
-      {% if character_controls.current_user_is_owner %}
-        <p>Player-controls workspace for {{ character.name }}.</p>
-      {% else %}
-        <p>Character management controls for campaign staff.</p>
-      {% endif %}
-    </article>
-
     {% if character_controls.can_view_assignment_details %}
     <article class="detail-card">
       <h3>Current owner</h3>
@@ -30,16 +21,27 @@
       {% else %}
         <p class="meta">No player owner assigned yet.</p>
       {% endif %}
+      {% if not character_controls.can_assign_owner %}
+        {% if character_controls.assignment %}
+          <p>Ask an app admin to change this assignment.</p>
+        {% else %}
+          <p>Ask an app admin to assign a player.</p>
+        {% endif %}
+      {% endif %}
+    </article>
+    {% elif character_controls.current_user_is_owner %}
+    <article class="detail-card">
+      <h3>Player assignment</h3>
+      <p>You’re the assigned player for this character.</p>
+      <p>Ask an app admin to change the assignment.</p>
     </article>
     {% endif %}
-  </div>
 
-  {% if character_controls.can_assign_owner %}
-    <div class="detail-grid character-controls-grid">
+    {% if character_controls.can_assign_owner %}
       <article class="detail-card">
-        <h3>Assignment controls</h3>
-        <p class="meta">Assignments require an active player membership in this campaign.</p>
+        <h3>Assign a player</h3>
         {% if character_controls.player_choices %}
+          <p class="meta">Choose an active player in this campaign.</p>
           <form
             class="stack-form"
             method="post"
@@ -48,7 +50,7 @@
             {{ csrf_input() }}
             <input type="hidden" name="mode" value="{{ 'session' if is_session_mode else 'read' }}">
             <label class="field">
-              <span>Assign owner</span>
+              <span>Player</span>
               <select name="user_id" required>
                 {% for player_choice in character_controls.player_choices %}
                   <option value="{{ player_choice.user_id }}" {% if player_choice.is_current %}selected{% endif %}>
@@ -71,25 +73,24 @@
           >
             {{ csrf_input() }}
             <input type="hidden" name="mode" value="{{ 'session' if is_session_mode else 'read' }}">
-            <button type="submit">Clear assignment</button>
+            <p class="meta" id="character-clear-assignment-impact">If this player relies on ownership to open the sheet, clearing the assignment will remove their access.</p>
+            <button type="submit" aria-describedby="character-clear-assignment-impact">Clear assignment</button>
           </form>
         {% endif %}
       </article>
-    </div>
-  {% endif %}
+    {% endif %}
+  </div>
 
   {% if character_controls.can_delete_character %}
     <div class="detail-grid character-controls-grid">
       <article class="detail-card character-controls-card--danger">
-        <h3>Delete character</h3>
-        <p>
-          Deleting a character removes the file-backed definition/import metadata, the live character state, and any
-          current assignment for this character slug.
-        </p>
+        <h3>Delete {{ character.name }}?</h3>
+        <p>This permanently removes the sheet, its saved play data and owner assignment, and any portrait stored with it.</p>
         <form
           class="stack-form"
           method="post"
           action="{{ url_for('character_controls_delete', campaign_slug=campaign.slug, character_slug=character.slug) }}"
+          data-character-delete-roster="{{ url_for('character_roster_view', campaign_slug=campaign.slug) }}"
         >
           {{ csrf_input() }}
           <input type="hidden" name="mode" value="{{ 'session' if is_session_mode else 'read' }}">

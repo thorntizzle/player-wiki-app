@@ -1,0 +1,35 @@
+<article class="article card">
+  {% set article_body, contents = body_html | wiki_article_presentation(wiki_parent_section is defined) %}
+  {% if wiki_parent_section is defined %}
+    {% include "_wiki_breadcrumb.html" %}
+  {% endif %}
+  <h1 id="wiki-article-title" tabindex="-1">{{ page.title }}</h1>
+  {% if backlinks %}
+    <a class="wiki-backlinks-jump" href="#wiki-backlinks-heading">Pages that link here</a>
+  {% endif %}
+  {% if page.summary and page.page_type not in ["item", "spell", "mechanic"] %}
+    <p class="lede">{{ page.summary }}</p>
+  {% endif %}
+  {% if contents %}
+    <details class="feature-detail wiki-article-contents">
+      <summary>On this page</summary>
+      <nav aria-label="Article contents">
+        <ul class="plain-list wiki-article-contents__links">
+          {% for anchor, title in contents %}
+            <li><a href="#{{ anchor }}">{{ title }}</a></li>
+          {% endfor %}
+        </ul>
+      </nav>
+    </details>
+  {% endif %}
+  {% if page_image_url %}
+    <figure class="article-figure article-figure--lead">
+      <img class="article-image" src="{{ page_image_url }}" alt="{{ page.image_alt or page.title }}">
+      <figcaption class="meta article-image__caption">
+        {% if page.image_caption %}<span>{{ page.image_caption }}</span>{% endif %}
+        <a href="{{ page_image_url }}">Open full-size image</a>
+      </figcaption>
+    </figure>
+  {% endif %}
+  <div class="article-body">{{ article_body }}</div>
+</article>

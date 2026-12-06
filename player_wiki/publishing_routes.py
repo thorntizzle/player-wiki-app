@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from hashlib import sha256
 from inspect import getattr_static
 from io import BytesIO
 from pathlib import Path
 from types import MethodType
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 
 from flask import Blueprint, abort, current_app, flash, g, make_response, redirect, render_template, request, send_file, url_for
 
@@ -32,6 +33,7 @@ from .incident_diagnostics import access_decision
 from .managed_wiki_images import (
     MANAGED_WIKI_IMAGE_ROOT,
     committed_wiki_page_image,
+    is_canonical_managed_wiki_image_ref,
     is_managed_wiki_asset_target,
     is_visible_managed_wiki_image,
     managed_wiki_image_path,
@@ -49,10 +51,11 @@ from .publishing_mutations import (
     update_player_wiki_page,
     unpublish_player_wiki_page,
 )
-from .repository import Repository
+from .repository import Repository, render_campaign_page_markdown
 from .repository_store import (
     RepositoryStore, has_reusable_committed_campaign_facts, public_wiki_read, reuse_committed_campaign_facts,
 )
+from .request_lifecycle import WikiPageUnavailable
 from .session_article_publisher import find_published_page_for_session_article
 
 
@@ -91,6 +94,9 @@ def build_section_view_context(
         "pages": pages,
         "top_level_pages": top_level_pages,
         "subsection_groups": ordered_subsection_groups,
+        "subsection_group_keys": {
+            name: sha256(name.encode("utf-8")).hexdigest() for name in subsection_groups
+        },
         "show_subsections": bool(subsection_groups),
         "active_nav": "wiki",
     }
@@ -254,12 +260,13 @@ def _parse_player_wiki_delete_form() -> PlayerWikiDeleteInput:
     )
 
 
-def _redirect_to_player_wiki(campaign_slug: str, *, anchor: str | None = None):
+def _redirect_to_player_wiki(campaign_slug: str, *, anchor: str | None = None, query: str | None = None):
     return redirect(
         url_for(
             "campaign_dm_content_subpage_view",
             campaign_slug=campaign_slug,
             dm_content_subpage="player-wiki",
+            q=query,
             _anchor=anchor,
         )
     )
@@ -391,12 +398,19 @@ def _send_managed_campaign_asset(campaign: Any, asset_ref: str, selected_path: P
     return response
 
 
+def _abort_unavailable_wiki(campaign_slug: str) -> NoReturn:
+    # Called after Wiki admission. The campaign home has its own scope check.
+    if can_access_campaign_scope(campaign_slug, "campaign"):
+        raise WikiPageUnavailable(url_for("campaign_view", campaign_slug=campaign_slug))
+    abort(404)
+
+
 @public_wiki_read(lambda: _get_repository is _NATIVE_ASSET_REPOSITORY)
 @campaign_scope_access_required("wiki")
 def section_view(campaign_slug: str, section_slug: str):
     context = build_section_view_context(_get_repository(), campaign_slug, section_slug)
     if context is None:
-        abort(404)
+        _abort_unavailable_wiki(campaign_slug)
     return render_template("section.html", **context)
 
 
@@ -426,7 +440,7 @@ def page_view(campaign_slug: str, page_slug: str):
         ),
     )
     if context is None:
-        abort(404)
+        _abort_unavailable_wiki(campaign_slug)
     return render_template("page.html", **context)
 
 
@@ -442,6 +456,38 @@ def campaign_dm_content_edit_player_wiki_page(campaign_slug: str, page_ref: str)
         player_wiki_edit_record=record,
     )
     return render_template("dm_content.html", **context)
+
+
+@read_snapshot
+@campaign_scope_access_required("dm_content")
+def campaign_dm_content_preview_player_wiki_page(campaign_slug: str, page_ref: str):
+    if not can_manage_campaign_content(campaign_slug):
+        abort(403)
+    campaign = _load_campaign(campaign_slug)
+    record = _get_page_record(campaign, page_ref)
+    page = record.page
+    if campaign.is_page_visible(page) or page.is_deprecated_wiki_overview:
+        abort(404)
+
+    image_url = None
+    if page.image_path:
+        if is_managed_wiki_asset_target(campaign.assets_dir, page.image_path):
+            has_image = is_canonical_managed_wiki_image_ref(page.image_path)
+        else:
+            has_image = resolve_campaign_asset_file(campaign, page.image_path) is not None
+        if has_image:
+            image_url = url_for("campaign_asset", campaign_slug=campaign.slug, asset_path=page.image_path)
+
+    return render_template(
+        "wiki_page_preview.html",
+        campaign=campaign,
+        page=page,
+        page_image_url=image_url,
+        body_html=render_campaign_page_markdown(campaign, record.body_markdown),
+        page_ref=record.page_ref,
+        player_wiki_query=request.args.get("q", "").strip(),
+        active_nav="dm_content",
+    )
 
 
 @campaign_scope_access_required("dm_content")
@@ -474,6 +520,7 @@ def campaign_dm_content_new_player_wiki_page_from_session_article(campaign_slug:
             article_image=article_image,
         ),
     )
+    context["player_wiki_session_prefill"] = True
     return render_template("dm_content.html", **context)
 
 
@@ -563,6 +610,7 @@ def campaign_dm_content_update_player_wiki_page(campaign_slug: str, page_ref: st
             "campaign_dm_content_edit_player_wiki_page",
             campaign_slug=campaign_slug,
             page_ref=result.record.page_ref,
+            q=request.args.get("q", "").strip() or None,
             _anchor="dm-content-player-wiki-editor",
         )
     )
@@ -583,10 +631,15 @@ def campaign_dm_content_unpublish_player_wiki_page(campaign_slug: str, page_ref:
         existing_record,
         _mutation_dependencies(),
     )
-    flash(f"Unpublished wiki page {record.page.title}.", "success")
+    summary = build_dm_player_wiki_page_summary(campaign, record)
+    query = request.args.get("q", "").strip()
+    if query and query.lower() not in summary["search_text"]:
+        query = ""
+    flash("Page archived.", "success")
     return _redirect_to_player_wiki(
         campaign_slug,
-        anchor=f"wiki-page-{build_dm_player_wiki_page_summary(campaign, record)['dom_id']}",
+        anchor=f"wiki-page-{summary['dom_id']}",
+        query=query or None,
     )
 
 
@@ -660,6 +713,12 @@ def _register_legacy_endpoints(state: Any) -> None:
             "/campaigns/<campaign_slug>/dm-content/player-wiki/pages/<path:page_ref>/edit",
             "campaign_dm_content_edit_player_wiki_page",
             campaign_dm_content_edit_player_wiki_page,
+            ("GET",),
+        ),
+        (
+            "/campaigns/<campaign_slug>/dm-content/player-wiki/pages/<path:page_ref>/preview",
+            "campaign_dm_content_preview_player_wiki_page",
+            campaign_dm_content_preview_player_wiki_page,
             ("GET",),
         ),
         (

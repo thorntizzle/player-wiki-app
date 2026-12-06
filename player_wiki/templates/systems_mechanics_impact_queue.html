@@ -7,7 +7,7 @@
     <header class="mechanics-review-page__header">
       <p class="eyebrow">Systems management</p>
       <h1 id="mechanics-review-title">Mechanics review</h1>
-      <p>Review bounded Systems support signals without changing entries or their consumers.</p>
+      <p>Review how entries are used by game mechanics.</p>
     </header>
 
     {% if review.state in ('error', 'stale') %}
@@ -61,25 +61,16 @@
           </div>
         {% else %}
           <div class="card mechanics-review-message" aria-labelledby="mechanics-review-empty-heading">
-            <h3 id="mechanics-review-empty-heading">No visible rows on this bounded page</h3>
-            {% if review.has_more %}
-              <p>This page is incomplete. Continue forward before treating the review queue as empty.</p>
-            {% else %}
-              <p>This bounded page has no forward continuation.</p>
-            {% endif %}
+            <h3 id="mechanics-review-empty-heading">No entries to review on this page.</h3>
           </div>
         {% endif %}
       </section>
 
       <nav class="mechanics-review-actions" aria-label="Mechanics review pagination and navigation">
-        {% if review.next_url %}<a class="primary-button" href="{{ review.next_url }}">Next bounded page</a>{% endif %}
+        {% if review.next_url %}<a class="primary-button" href="{{ review.next_url }}">Next page</a>{% endif %}
         <a class="ghost-button" href="{{ url_for('campaign_systems_control_panel_view', campaign_slug=campaign.slug) }}">Systems Settings</a>
       </nav>
-      {% if review.has_more %}
-        <p class="mechanics-review-page-state"><strong>Incomplete bounded page.</strong> More queue rows may be available.</p>
-      {% else %}
-        <p class="mechanics-review-page-state"><strong>No forward continuation.</strong> This is not a stored campaign-wide total.</p>
-      {% endif %}
+      <p class="mechanics-review-page-state">Results apply to this page only.</p>
     {% endif %}
   </section>
 {% endblock %}

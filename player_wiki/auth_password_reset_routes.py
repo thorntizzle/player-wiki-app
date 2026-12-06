@@ -9,7 +9,7 @@ from flask import Flask, current_app, flash, g, redirect, render_template, reque
 @dataclass(frozen=True)
 class AuthPasswordResetRouteDependencies:
     get_auth_store: Callable[..., object]
-    validate_password_inputs: Callable[..., object]
+    password_field_errors: Callable[[str, str], dict[str, str]]
     generate_password_hash: Callable[..., object]
     timedelta: Callable[..., object]
     begin_browser_session: Callable[..., object]
@@ -34,15 +34,14 @@ def register_auth_password_reset_route(
         if request.method == "POST":
             password = request.form.get("password", "")
             password_confirmation = request.form.get("password_confirmation", "")
-            errors = dependencies.validate_password_inputs(password, password_confirmation)
+            errors = dependencies.password_field_errors(password, password_confirmation)
             if errors:
-                for error in errors:
-                    flash(error, "error")
                 return render_template(
                     "invite_setup.html",
                     mode="reset",
                     token_valid=True,
                     page_title="Reset your password",
+                    field_errors=errors,
                     user=user,
                 ), 400
 

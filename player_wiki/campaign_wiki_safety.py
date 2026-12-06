@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import defaultdict
 import re
 
+from .models import Page
 from .repository import normalize_lookup
 from .session_article_publisher import SESSION_ARTICLE_SOURCE_REF_PREFIX
 from .session_models import (
@@ -235,11 +236,21 @@ def build_dm_player_wiki_removal_safety_index(
     return safety_index
 
 
+def wiki_publication_status_label(page: Page, *, is_visible: bool) -> str:
+    if is_visible:
+        return "Visible"
+    if not page.published:
+        return "Unpublished"
+    if page.is_deprecated_wiki_overview:
+        return "Hidden"
+    return f"Scheduled for session {page.reveal_after_session}"
+
+
 def build_dm_player_wiki_page_summary(campaign, record, *, removal_safety=None) -> dict[str, object]:
     page = record.page
     route_slug = page.route_slug
-    route_page = campaign.pages.get(route_slug)
-    is_visible = campaign.is_page_visible(route_page or page)
+    route_page = campaign.pages.get(route_slug) or page
+    is_visible = campaign.is_page_visible(route_page)
     removal_safety = dict(removal_safety or {})
     search_text = " ".join(
         str(part or "")
@@ -253,13 +264,6 @@ def build_dm_player_wiki_page_summary(campaign, record, *, removal_safety=None) 
             page.source_ref,
         )
     ).lower()
-    status_label = (
-        "Visible"
-        if is_visible
-        else "Unpublished"
-        if not page.published
-        else f"Reveals after session {page.reveal_after_session}"
-    )
     return {
         "page_ref": record.page_ref,
         "dom_id": re.sub(r"[^a-zA-Z0-9_-]+", "-", record.page_ref).strip("-") or "page",
@@ -272,7 +276,12 @@ def build_dm_player_wiki_page_summary(campaign, record, *, removal_safety=None) 
         "image_path": page.image_path,
         "published": page.published,
         "is_visible": is_visible,
-        "status_label": status_label,
+        "status_label": wiki_publication_status_label(route_page, is_visible=is_visible),
+        "scheduled_reveal_session": (
+            route_page.reveal_after_session
+            if route_page.published and not is_visible and not route_page.is_deprecated_wiki_overview
+            else None
+        ),
         "route_slug": route_slug,
         "search_text": search_text,
         "can_hard_delete": bool(removal_safety.get("can_hard_delete", True)),

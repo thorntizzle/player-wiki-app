@@ -20,10 +20,13 @@ def list_character_choices(
     repository: Any,
     character_repository: Any,
     *,
+    campaign_slugs: set[str] | None = None,
     assigned_slugs: Mapping[str, set[str]] | None = None,
 ) -> list[dict[str, str]]:
     choices: list[dict[str, str]] = []
     for campaign in sorted(repository.campaigns.values(), key=lambda item: item.title.lower()):
+        if campaign_slugs is not None and campaign.slug not in campaign_slugs:
+            continue
         if assigned_slugs is not None and campaign.slug not in assigned_slugs:
             continue
         slugs = assigned_slugs[campaign.slug] if assigned_slugs is not None else None
@@ -94,6 +97,8 @@ def get_membership_form_defaults(
 def get_assignment_form_defaults(
     args: Mapping[str, Any],
     character_choices: list[dict[str, str]],
+    *,
+    default_to_first: bool = True,
 ) -> dict[str, str]:
     requested_campaign_slug = str(args.get("edit_assignment_campaign_slug", "") or "").strip()
     requested_character_slug = str(args.get("edit_assignment_character_slug", "") or "").strip()
@@ -105,7 +110,7 @@ def get_assignment_form_defaults(
     if requested_ref and requested_ref in available_refs:
         return {"character_ref": requested_ref}
 
-    default_ref = character_choices[0]["value"] if character_choices else ""
+    default_ref = character_choices[0]["value"] if default_to_first and character_choices else ""
     return {"character_ref": default_ref}
 
 

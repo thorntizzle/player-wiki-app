@@ -14,6 +14,7 @@ CSRF_FAILURE_MESSAGE = "The request could not be verified."
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _SESSION_SETUP_ENDPOINTS = frozenset({"sign_in_submit", "invite_setup", "password_reset"})
+_ACCOUNT_PREFERENCE_ENDPOINTS = frozenset({"account_theme_update", "account_session_chat_order_update"})
 _TOKEN_BYTES = 32
 _TOKEN_LENGTH = 43
 _MAX_SUBMITTED_TOKEN_LENGTH = 256
@@ -90,7 +91,9 @@ def csrf_failure_response():
             ),
             400,
         )
-    return render_template("csrf_error.html"), 400
+    return render_template(
+        "csrf_error.html", is_account_form=request.endpoint in _ACCOUNT_PREFERENCE_ENDPOINTS
+    ), 400
 
 
 def _is_well_formed_token(value: object) -> bool:

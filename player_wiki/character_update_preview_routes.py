@@ -74,10 +74,13 @@ _UNTITLED_SOURCE_LABEL = "Untitled source"
 
 _INTENT_REVIEW = "review"
 _INTENT_BACK = "back"
+_INTENT_ADD_CHANGE = "add-change"
+_INTENT_REMOVE_LAST = "remove-last-change"
 _INTENT_CANCEL = "cancel"
 _INTENT_APPLY = "apply"
+_DRAFT_INTENTS = frozenset({_INTENT_BACK, _INTENT_ADD_CHANGE, _INTENT_REMOVE_LAST})
 _POST_INTENTS = frozenset(
-    {_INTENT_REVIEW, _INTENT_BACK, _INTENT_CANCEL, _INTENT_APPLY}
+    {_INTENT_REVIEW, _INTENT_CANCEL, _INTENT_APPLY} | _DRAFT_INTENTS
 )
 _ROW_FIELD_PATTERN = r"operation_(0|[1-9][0-9]{0,2})_(choice|quantity)"
 
@@ -658,7 +661,7 @@ def _parse_form(
         count = 1
         add_error(
             "operation-count",
-            "Choose between 1 and 128 operation rows.",
+            f"The update must have between 1 and {MAX_OPERATIONS} changes.",
         )
     else:
         count = int(raw_count)
@@ -1537,21 +1540,29 @@ def _project_plan(plan: object) -> dict[str, object]:
         for diagnostic in tuple(getattr(plan, "diagnostics", ()))
     ]
 
+    reconciliation = getattr(plan, "reconciliation", None)
+    inventory_additions = dict(getattr(reconciliation, "inventory", ()))
     semantic_rows = tuple(getattr(plan, "semantic_diff", ()))
     categories: list[dict[str, object]] = []
     for category in SemanticCategory:
-        rows_by_change: dict[ChangeKind, list[dict[str, str]]] = {
+        rows_by_change: dict[ChangeKind, list[dict[str, object]]] = {
             change: [] for change in ChangeKind
         }
         for row in semantic_rows:
             if SemanticCategory(row.category) is not category:
                 continue
             change = ChangeKind(row.change)
+            quantity = (
+                inventory_additions.get(row.identity)
+                if category is SemanticCategory.EQUIPMENT_INVENTORY and change is ChangeKind.ADDED
+                else None
+            )
             rows_by_change[change].append(
                 {
                     "label": str(row.label),
                     "before": str(row.before),
                     "after": str(row.after),
+                    "quantity": quantity,
                 }
             )
         categories.append(
@@ -1572,7 +1583,6 @@ def _project_plan(plan: object) -> dict[str, object]:
 
     status = PlanStatus(getattr(plan, "status"))
     state_impact = StateImpact(getattr(plan, "state_impact"))
-    reconciliation = getattr(plan, "reconciliation", None)
     return {
         "status": status.value,
         "status_label": _PLAN_STATUS_LABELS[status],
@@ -1681,6 +1691,7 @@ def _render_page(
     first_error: str | None = None,
     review: Mapping[str, object] | None = None,
     apply_result: Mapping[str, object] | None = None,
+    focus_added_change: bool = False,
     preview_only: bool = False,
     status_code: int = 200,
 ):
@@ -1693,8 +1704,10 @@ def _render_page(
             choice_count=len(choices),
             operation_count=operation_count,
             operation_rows=list(rows),
+            operation_limit=MAX_OPERATIONS,
             errors=dict(errors or {}),
             first_error=first_error,
+            focus_added_change=focus_added_change,
             review=dict(review or {}) if review is not None else None,
             apply_result=(
                 dict(apply_result or {}) if apply_result is not None else None
@@ -1879,6 +1892,16 @@ def register_character_update_preview_route(
                 None,
                 require_complete=require_complete,
             )
+            if intent == _INTENT_REMOVE_LAST and "operation-count" not in errors:
+                if len(rows) == 1:
+                    errors["operation-count"] = "Keep at least one change in the update."
+                    first_error = "operation-count"
+                else:
+                    removed_index = rows.pop()["index"]
+                    errors.pop(f"operation-{removed_index}-choice", None)
+                    errors.pop(f"operation-{removed_index}-quantity", None)
+                    first_error = next(iter(errors), None)
+                    operation_count = str(len(rows))
         else:
             require_complete = False
             operation_count = "1"
@@ -1918,7 +1941,16 @@ def register_character_update_preview_route(
         if submitted_choices is not None and errors:
             foundation = load_foundation()
             rows, errors, first_error = validate_choices(foundation)
-        if errors:
+        focus_added_change = False
+        if intent == _INTENT_ADD_CHANGE and not errors:
+            if len(rows) == MAX_OPERATIONS:
+                errors["operation-count"] = f"An update can contain up to {MAX_OPERATIONS} changes."
+                first_error = "operation-count"
+            else:
+                rows.append({"index": str(len(rows)), "choice": "", "quantity": "1"})
+                operation_count = str(len(rows))
+                focus_added_change = True
+        if errors or intent in _DRAFT_INTENTS:
             return _render_page(
                 campaign=campaign,
                 record=record,
@@ -1927,15 +1959,8 @@ def register_character_update_preview_route(
                 rows=rows,
                 errors=errors,
                 first_error=first_error,
-                status_code=400,
-            )
-        if intent == _INTENT_BACK:
-            return _render_page(
-                campaign=campaign,
-                record=record,
-                choices=foundation.choices,
-                operation_count=operation_count,
-                rows=rows,
+                focus_added_change=focus_added_change,
+                status_code=400 if errors else 200,
             )
 
         try:

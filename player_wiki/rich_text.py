@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from hashlib import sha256
 from html import unescape
+from html.parser import HTMLParser
 import re
 import sys
 from threading import Lock
@@ -586,6 +587,112 @@ def safe_rich_html(value: Any) -> Markup:
     """Jinja filter: sanitize first, then mark only the sanitized result as renderable HTML."""
 
     return Markup(sanitize_rich_html(value))
+
+
+class _WikiArticleLayout(HTMLParser):
+    """Insert table regions and heading links into sanitized article HTML."""
+
+    _heading_tags = {"h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self, source: str, index_headings: bool) -> None:
+        super().__init__(convert_charrefs=False)
+        self.source = source
+        self.index_headings = index_headings
+        self.line_starts = [0, *(match.end() for match in re.finditer("\n", source))]
+        self.insertions: list[tuple[int, str]] = []
+        self.table_number = 0
+        self.ids: Counter[str] = Counter()
+        self.current_heading: tuple[str, int, str | None] | None = None
+        self.heading_parts: list[str] = []
+        self.headings: list[tuple[int, str | None, str]] = []
+
+    def _offset(self) -> int:
+        line, column = self.getpos()
+        return self.line_starts[line - 1] + column
+
+    def handle_starttag(self, tag, attrs) -> None:
+        if tag == "table":
+            self.table_number += 1
+            self.insertions.append((
+                self._offset(),
+                '<div class="wiki-table-scroll" data-wiki-table-scroll tabindex="0" '
+                f'role="region" aria-label="Table {self.table_number}">',
+            ))
+        if self.index_headings:
+            element_id = dict(attrs).get("id")
+            if element_id:
+                self.ids[element_id] += 1
+            if tag in self._heading_tags:
+                self.current_heading = (tag, self._offset() + len(tag) + 1, element_id)
+                self.heading_parts.clear()
+
+    def handle_endtag(self, tag) -> None:
+        if tag == "table":
+            self.insertions.append((self.source.index(">", self._offset()) + 1, "</div>"))
+        if self.current_heading and self.current_heading[0] == tag:
+            _, offset, anchor = self.current_heading
+            title = " ".join("".join(self.heading_parts).split())
+            if title:
+                self.headings.append((offset, anchor, title))
+            self.current_heading = None
+
+    def handle_data(self, text: str) -> None:
+        if self.current_heading:
+            self.heading_parts.append(text)
+
+    def handle_entityref(self, name: str) -> None:
+        self.handle_data(unescape(f"&{name};"))
+
+    def handle_charref(self, name: str) -> None:
+        self.handle_data(unescape(f"&#{name};"))
+
+    def _index_headings(self) -> list[tuple[str, str]]:
+        contents = []
+        next_suffixes: dict[str, int] = {}
+        for offset, anchor, title in self.headings:
+            attrs = ' tabindex="-1" data-focus-on-arrival'
+            if anchor:
+                if self.ids[anchor] != 1:
+                    continue
+            else:
+                normalized = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+                slug = re.sub(r"[^a-z0-9]+", "-", normalized.lower()).strip("-")
+                base = f"wiki-topic-{slug or 'section'}"
+                anchor = base
+                suffix = next_suffixes.get(base, 2)
+                while anchor in self.ids:
+                    anchor = f"{base}-{suffix}"
+                    suffix += 1
+                next_suffixes[base] = suffix
+                self.ids[anchor] = 1
+                attrs = f' id="{anchor}"{attrs}'
+            self.insertions.append((offset, attrs))
+            contents.append((anchor, title))
+        return contents
+
+    def render(self) -> tuple[Markup, list[tuple[str, str]]]:
+        self.feed(self.source)
+        self.close()
+        contents = self._index_headings()
+        pieces = []
+        cursor = 0
+        for offset, markup in sorted(self.insertions, key=lambda insertion: insertion[0]):
+            pieces.extend((self.source[cursor:offset], markup))
+            cursor = offset
+        pieces.append(self.source[cursor:])
+        return Markup("".join(pieces)), contents if len(contents) >= 4 else []
+
+
+def wiki_article_presentation(value: Any, index_headings: bool = False) -> tuple[Markup, list[tuple[str, str]]]:
+    sanitized = sanitize_rich_html(value)
+    if "<table" in sanitized or (index_headings and re.search(r"<h[2-6](?:\s|>)", sanitized)):
+        return _WikiArticleLayout(sanitized, index_headings).render()
+    return Markup(sanitized), []
+
+
+def wiki_article_html(value: Any) -> Markup:
+    """Keep Wiki article tables bounded without changing the shared rich-text policy."""
+    return wiki_article_presentation(value)[0]
 
 
 def sanitize_nested_html_fields(value: Any, *, field_name: str = "") -> Any:

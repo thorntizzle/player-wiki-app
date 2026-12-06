@@ -14,8 +14,11 @@ from .auth import (
     campaign_systems_source_access_required,
     get_auth_store,
     get_current_user,
+    load_campaign_management_state,
     login_required,
 )
+from .campaign_visibility import VISIBILITY_LABELS, VISIBILITY_PRIVATE, normalize_visibility_choice
+from .committed_publication import read_snapshot
 from .repository import normalize_lookup
 from .campaign_page_refresh import CampaignRefreshTransactionError
 from .input_limits import IngressLimitError, spool_bounded_stream
@@ -31,7 +34,7 @@ from .systems_ingest import (
 )
 from .system_policy import supports_dnd5e_systems_import
 from .systems_access import parse_source_category_page
-from .systems_labels import SYSTEMS_ENTRY_TYPE_LABELS
+from .systems_labels import SYSTEMS_ENTRY_TYPE_LABELS, systems_entry_type_choice_labels
 from .mechanics_impact import (
     MechanicsImpactCursorError,
     MechanicsImpactQueuePayloadTooLarge,
@@ -46,7 +49,7 @@ from .mechanics_impact_presenter import (
     parse_mechanics_impact_detail_query,
     parse_mechanics_impact_queue_query,
 )
-from .systems_custom_entry_writes import SystemsCustomEntryDenied
+from .systems_custom_entry_writes import SystemsCustomEntryConflict, SystemsCustomEntryDenied
 from .systems_service import SystemsPolicyValidationError
 from .systems_mutations import (
     SystemsSourcePolicyDenied, SystemsSourcePolicyUpdate, parse_source_policy_updates,
@@ -175,6 +178,40 @@ def _build_shared_entry_form(
     }
 
 
+_SHARED_ENTRY_COMPARISON_LABELS = {
+    "title": "Title",
+    "source_page": "Source page",
+    "source_path": "Source path",
+    "player_safe_default": "Player-safe by default",
+    "dm_heavy": "DM-heavy",
+    "search_text": "Search text",
+    "metadata_json": "Metadata JSON",
+    "body_json": "Body JSON",
+    "rendered_html": "Rendered HTML",
+}
+
+
+def _shared_entry_comparison(entry, form):
+    if not any(f"shared_entry_{name}" in form for name in _SHARED_ENTRY_COMPARISON_LABELS):
+        return []
+    saved = _build_shared_entry_form(entry=entry)
+    comparison = []
+    for name, label in _SHARED_ENTRY_COMPARISON_LABELS.items():
+        field = f"shared_entry_{name}"
+        saved_value = saved[name]
+        if isinstance(saved_value, bool):
+            current = "Yes" if saved_value else "No"
+            draft = "Yes" if form.get(field) == "1" else "No"
+        elif field in form:
+            current = str(saved_value or "")
+            draft = form[field]
+        else:
+            continue
+        if current.replace("\r\n", "\n") != draft.replace("\r\n", "\n"):
+            comparison.append({"label": label, "saved": current, "draft": draft})
+    return comparison
+
+
 def _parse_shared_entry_json_field(
     raw_value: str,
     *,
@@ -259,6 +296,7 @@ def _render_shared_entry_editor(
     review: str,
     warning: Any,
     form_data: Any = None,
+    comparison: list[dict[str, str]] | None = None,
     status_code: int = 200,
 ):
     return render_template(
@@ -274,21 +312,29 @@ def _render_shared_entry_editor(
         shared_systems_entry_mechanics_warning=warning,
         shared_entry_preimage=preimage,
         shared_entry_mechanics_review=review,
+        shared_entry_comparison=comparison,
+        shared_entry_advanced_open=form_data is not None,
         active_nav="systems",
     ), status_code
 
 
-def _shared_editor_conflict(campaign_slug: str, entry_slug: str):
-    return render_template(
-        "systems_shared_entry_edit.html",
-        campaign=_dependencies().load_campaign(campaign_slug),
-        reopen_shared_entry_url=url_for(
-            "campaign_systems_control_panel_edit_shared_entry",
-            campaign_slug=campaign_slug,
-            entry_slug=entry_slug,
-        ),
-        active_nav="systems",
-    ), 409
+def _shared_editor_conflict(campaign_slug: str, entry_slug: str, *, current_editor=None):
+    if current_editor is None:
+        return render_template(
+            "systems_shared_entry_edit.html",
+            campaign=_dependencies().load_campaign(campaign_slug),
+            reopen_shared_entry_url=url_for(
+                "campaign_systems_control_panel_edit_shared_entry",
+                campaign_slug=campaign_slug,
+                entry_slug=entry_slug,
+            ),
+            active_nav="systems",
+        ), 409
+    entry, source, preimage, warning, review = current_editor
+    return _render_shared_entry_editor(
+        campaign_slug, entry, source, preimage=preimage, review=review, warning=warning,
+        comparison=_shared_entry_comparison(entry, request.form), status_code=409,
+    )
 
 
 @login_required
@@ -351,19 +397,18 @@ def campaign_systems_control_panel_update_shared_entry(
         )
     except SharedEditorDenied:
         abort(403)
-    except SharedEditorConflict:
-        return _shared_editor_conflict(campaign_slug, entry_slug)
-    except (SharedEditorReviewRequired, SystemsPolicyValidationError) as exc:
+    except (SharedEditorConflict, SharedEditorReviewRequired, SystemsPolicyValidationError) as exc:
         try:
-            entry, source, current_preimage, warning, _ = load_shared_core_editor(
+            current_editor = load_shared_core_editor(
                 service, campaign_slug, entry_slug, actor_user_id=user.id,
             )
         except SharedEditorDenied:
             abort(403)
         except (SharedEditorConflict, SystemsPolicyValidationError):
             return _shared_editor_conflict(campaign_slug, entry_slug)
-        if current_preimage != preimage:
-            return _shared_editor_conflict(campaign_slug, entry_slug)
+        entry, source, current_preimage, warning, _ = current_editor
+        if isinstance(exc, SharedEditorConflict) or current_preimage != preimage:
+            return _shared_editor_conflict(campaign_slug, entry_slug, current_editor=current_editor)
         if isinstance(exc, SharedEditorReviewRequired):
             review, warning = exc.proof, exc.warning
         flash(str(exc), "error")
@@ -457,26 +502,65 @@ def _render_custom_entry_management(
     edit_entry: Any = None,
     form_data: Any = None,
     status_code: int = 200,
+    expected_editor_basis: str | None = None,
+    edit_error: Exception | None = None,
 ):
     dependencies = _dependencies()
-    if return_to_dm_content_systems:
-        return render_template(
-            "dm_content.html",
-            **dependencies.build_dm_content_context(
+    def render():
+        if edit_entry is not None:
+            user = get_current_user()
+            authority = load_campaign_management_state(campaign_slug, user.id, scope="systems") if user else None
+            if authority is None or authority[0].is_admin != user.is_admin:
+                abort(403)
+        if return_to_dm_content_systems and _can_return_to_dm_content_systems(campaign_slug):
+            template = "dm_content.html"
+            context = dependencies.build_dm_content_context(
                 campaign_slug,
                 dm_content_subpage="systems",
                 custom_systems_edit_entry=edit_entry,
                 custom_systems_entry_form_data=form_data,
-            ),
-        ), status_code
-    return render_template(
-        "campaign_systems_control_panel.html",
-        **dependencies.build_control_context(
-            campaign_slug,
-            custom_systems_edit_entry=edit_entry,
-            custom_systems_entry_form_data=form_data,
-        ),
-    ), status_code
+            )
+        else:
+            template = "campaign_systems_control_panel.html"
+            context = dependencies.build_control_context(
+                campaign_slug,
+                custom_systems_edit_entry=edit_entry,
+                custom_systems_entry_form_data=form_data,
+            )
+        if edit_error is not None:
+            basis = context.get("custom_systems_entry_basis")
+            if not basis:
+                abort(403)
+            if isinstance(edit_error, SystemsCustomEntryConflict) or basis != expected_editor_basis:
+                saved = context["custom_systems_entry_saved_form"]
+                draft = context["custom_systems_entry_form"]
+                context["custom_systems_entry_form"] = saved
+                context["custom_systems_entry_comparison"] = _compare_custom_entry_draft(saved, draft)
+                response = make_response(render_template(template, **context), 409)
+                response.headers["Cache-Control"] = "private, no-store"
+                return response
+            flash(str(edit_error), "error")
+        return render_template(template, **context), status_code
+
+    return read_snapshot(render)() if edit_entry is not None else render()
+
+
+def _compare_custom_entry_draft(saved, draft):
+    fields = (
+        ("title", "Title", {}),
+        ("entry_type", "Entry type", SYSTEMS_ENTRY_TYPE_LABELS),
+        ("visibility", "Visibility", VISIBILITY_LABELS),
+        ("body_markdown", "Rules text (Markdown)", {}),
+        ("provenance", "Source or attribution", {}),
+        ("search_metadata", "Other search terms", {}),
+        ("spell_profile_json", "Spell profile (JSON)", {}),
+        ("spell_higher_level_markdown", "At Higher Levels", {}),
+    )
+    return [
+        {"label": label, "saved": choices.get(saved[key], saved[key]), "draft": choices.get(draft[key], draft[key])}
+        for key, label, choices in fields
+        if saved[key].replace("\r\n", "\n") != draft[key].replace("\r\n", "\n")
+    ]
 
 
 def _redirect_after_custom_entry(
@@ -485,7 +569,7 @@ def _redirect_after_custom_entry(
     return_to_dm_content_systems: bool,
     anchor: str = "systems-custom-entries",
 ):
-    if return_to_dm_content_systems:
+    if return_to_dm_content_systems and _can_return_to_dm_content_systems(campaign_slug):
         return _dependencies().redirect_to_dm_content(
             campaign_slug,
             subpage="systems",
@@ -498,6 +582,11 @@ def _redirect_after_custom_entry(
             _anchor=anchor,
         )
     )
+
+
+def _can_return_to_dm_content_systems(campaign_slug: str) -> bool:
+    user = get_current_user()
+    return user is not None and load_campaign_management_state(campaign_slug, user.id, scope="dm_content") is not None
 
 
 def _mechanics_presenter() -> MechanicsImpactPresenter:
@@ -730,7 +819,17 @@ def campaign_systems_source_type_detail(campaign_slug: str, source_id: str, entr
 @campaign_systems_entry_access_required
 def campaign_systems_entry_detail(campaign_slug: str, entry_slug: str):
     context = _dependencies().build_entry_context(campaign_slug, entry_slug)
-    return render_template("systems_entry_detail.html", **context)
+    browse_query = request.args.get("browse_q", "").strip() or None
+    try:
+        browse_page = parse_source_category_page(request.args.get("browse_page"))
+    except ValueError:
+        browse_query, browse_page = None, 1
+    return render_template(
+        "systems_entry_detail.html",
+        **context,
+        browse_query=browse_query,
+        browse_page=browse_page if browse_page > 1 else None,
+    )
 
 
 @login_required
@@ -934,7 +1033,16 @@ def campaign_systems_control_panel_update_custom_entry(
         abort(404)
 
     form = _parse_custom_entry_form()
+    proofs = request.form.getlist("custom_entry_basis")
+    basis = proofs[0] if len(proofs) == 1 else ""
     try:
+        if any(len(request.form.getlist(name)) != 1 for name in request.form):
+            raise SystemsPolicyValidationError("Submit one value for each field.")
+        if form.entry_type not in systems_entry_type_choice_labels(edit_entry.library_slug):
+            raise SystemsPolicyValidationError("Choose an available entry type before saving.")
+        visibility = normalize_visibility_choice(form.visibility)
+        if visibility not in VISIBILITY_LABELS or visibility == VISIBILITY_PRIVATE and not user.is_admin:
+            raise SystemsPolicyValidationError("Choose an available visibility before saving.")
         from .systems_spell_authoring import parse_spell_profile_form
         profile = parse_spell_profile_form(form.spell_profile_json)
         entry = systems_service.update_custom_campaign_entry(
@@ -943,24 +1051,26 @@ def campaign_systems_control_panel_update_custom_entry(
             title=form.title,
             entry_type=form.entry_type,
             provenance=form.provenance,
-            visibility=form.visibility,
+            visibility=visibility,
             search_metadata=form.search_metadata,
             body_markdown=form.body_markdown,
             spell_profile=profile, spell_higher_level_markdown=form.spell_higher_level_markdown,
             actor_user_id=user.id,
             can_set_private=bool(user.is_admin),
             audit_source="campaign_systems_control_panel",
+            expected_editor_basis=basis,
         )
     except SystemsCustomEntryDenied:
         abort(403)
-    except SystemsPolicyValidationError as exc:
-        flash(str(exc), "error")
+    except (SystemsCustomEntryConflict, SystemsPolicyValidationError) as exc:
         return _render_custom_entry_management(
             campaign_slug,
             return_to_dm_content_systems=form.return_to_dm_content_systems,
             edit_entry=edit_entry,
             form_data=form.as_form_data(),
             status_code=400,
+            expected_editor_basis=basis,
+            edit_error=exc,
         )
 
     flash(f"Custom Systems entry {entry.title} updated.", "success")

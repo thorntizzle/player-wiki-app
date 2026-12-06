@@ -4,17 +4,16 @@
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Unavailable</p>
-    <h1>That page is not available.</h1>
-    <p class="lede">
-      The content may not exist, may not be visible yet, or may not be available from your current campaign access.
-    </p>
+    <h1>This page is unavailable.</h1>
   </section>
 
   <section class="card auth-card state-panel state-panel--error" aria-labelledby="not-found-recovery-title">
     <h2 id="not-found-recovery-title" class="visually-hidden">Page recovery</h2>
-    <nav class="action-group" aria-label="Page recovery actions">
-      <a class="button-link" href="{{ url_for('campaign_picker') }}">Back to campaigns</a>
+    <nav class="action-group not-found-recovery" aria-label="Page recovery actions">
+      {% if wiki_recovery_url %}
+        <a class="button-link" href="{{ wiki_recovery_url }}">Browse this campaign’s Wiki</a>
+      {% endif %}
+      <a class="{{ 'ghost-button' if wiki_recovery_url else 'button-link' }}" href="{{ url_for('campaign_picker') }}">Back to campaigns</a>
     </nav>
   </section>
 {% endblock %}

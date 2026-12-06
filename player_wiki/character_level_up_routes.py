@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any, Callable
 
 from flask import Response, abort, current_app, flash, redirect, request, url_for
+from itsdangerous import Signer
 
 from .auth import get_authenticated_user
-from .character_ability_inputs import AbilityInputRecoveryRequired
-from .character_builder import CharacterBuildError
+from .character_ability_inputs import AbilityInputRecoveryRequired, advancement_scores
+from .character_adjustments import effective_recoverable_max_hp
+from .character_builder import CharacterBuildError, _parse_level_up_hit_point_gain
 from .character_builder_constants import LEVEL_UP_CHOICE_INPUT_REGION_IDS, LEVEL_UP_FORM_FIELDS
+from .character_hit_dice import _hit_die_faces_for_class_row
 from .character_spell_grants import GrantContractError
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError
@@ -59,6 +63,40 @@ class CharacterLevelUpRouteDependencies:
     character_publication_coordinator: object
     render_protected_character_conflict: Callable[..., object | None]
     get_auth_store: Callable[[], object]
+
+
+def _browser_advancement_review(campaign_slug, character_slug, record, context, actor_id):
+    preview = context.get("preview", {})
+    selected_class = context.get("selected_class")
+    if selected_class is None or type(preview.get("max_hp")) is not int:
+        return None
+    try:
+        entered_hp = _parse_level_up_hit_point_gain(context["values"])
+    except CharacterBuildError:
+        return None
+
+    stats = record.definition.stats or {}
+    current_max = stats.get("max_hp")
+    if type(current_max) is int:
+        current_max = effective_recoverable_max_hp(stats, current_max)
+    confirmation = False
+    if not context["physical_hp_input"] and not context["completed_advancement"]:
+        faces = _hit_die_faces_for_class_row({"class_name": selected_class.title, "metadata": selected_class.metadata})
+        constitution_modifier = (advancement_scores(stats)["con"] - 10) // 2
+        confirmation = entered_hp > max(1, faces + constitution_modifier)
+
+    reviewed = json.dumps([
+        actor_id, campaign_slug, character_slug, record.committed_revision, record.state_record.revision,
+        context["advancement_mode"], context["target_class_row_id"], context["completed_advancement"],
+        context["physical_hp_input"], context["next_level"], entered_hp, preview["class_level_text"], current_max,
+        preview["max_hp"], confirmation,
+    ], ensure_ascii=False)
+    signer = Signer(current_app.secret_key, salt="browser-advancement-review-v1")
+    return {
+        "token": signer.get_signature(reviewed).decode("ascii"),
+        "current_max": current_max,
+        "requires_confirmation": confirmation,
+    }
 
 
 def _preview_catalog_ready(systems_service, campaign_slug):
@@ -147,10 +185,7 @@ def register_character_level_up_route(
         )
         if readiness.get("status") == "repairable":
             flash(
-                str(
-                    readiness.get("message")
-                    or "This imported character needs progression repair first."
-                ),
+                "Confirm the imported sheet’s sources before leveling up.",
                 "error",
             )
             if not dependencies.can_manage_campaign_session(campaign_slug):
@@ -219,6 +254,11 @@ def register_character_level_up_route(
                 )
             )
 
+        actor = get_authenticated_user()
+        review = _browser_advancement_review(
+            campaign_slug, character_slug, record, level_up_context, getattr(actor, "id", None),
+        )
+        level_up_context["browser_advancement_review"] = review
         if request.method != "POST":
             return dependencies.render_character_level_up_page(
                 campaign_slug, character_slug, level_up_context, requested_regions=preview_regions,
@@ -230,6 +270,20 @@ def register_character_level_up_route(
 
         try:
             expected_revision = dependencies.parse_expected_revision()
+            if (expected_revision != record.state_record.revision or review is None
+                    or request.form.getlist("advancement_review") != [review["token"]]):
+                level_up_context["browser_review_message"] = (
+                    "Review the updated level and maximum HP before saving."
+                )
+                return dependencies.render_character_level_up_page(
+                    campaign_slug, character_slug, level_up_context, status_code=409,
+                )
+            if (review["requires_confirmation"]
+                    and request.form.getlist("confirm_advancement_hp") != ["yes"]):
+                level_up_context["browser_review_message"] = "Confirm the unusual HP gain before saving."
+                return dependencies.render_character_level_up_page(
+                    campaign_slug, character_slug, level_up_context, status_code=400,
+                )
 
             def load_reserved_campaign():
                 if not dependencies.has_session_mode_access(campaign_slug, character_slug):

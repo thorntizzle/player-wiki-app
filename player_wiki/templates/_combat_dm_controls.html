@@ -1,3 +1,4 @@
+{% from "_combat_tie_priority.html" import tie_priority_field %}
 <section class="card sidebar-card">
   <h2>Add combatant</h2>
   <div class="combat-add-combatant-mode-switcher" role="radiogroup" aria-label="Add combatant type">
@@ -68,13 +69,10 @@
             </select>
           </label>
           <label class="field">
-            <span>Turn value</span>
+            <span>Initiative</span>
             <input type="number" name="turn_value" placeholder="Defaults to initiative bonus">
           </label>
-          <label class="field">
-            <span>Priority</span>
-            <input type="number" name="initiative_priority" value="1" min="1">
-          </label>
+          {{ tie_priority_field('combat-add-player-priority') }}
           <button type="submit">Add player character</button>
         </form>
       {% else %}
@@ -120,13 +118,10 @@
             <input type="text" name="display_name" placeholder="Defaults to monster name">
           </label>
           <label class="field">
-            <span>Turn value</span>
+            <span>Initiative</span>
             <input type="number" name="turn_value" placeholder="Defaults to initiative bonus">
           </label>
-          <label class="field">
-            <span>Priority</span>
-            <input type="number" name="initiative_priority" value="1" min="1">
-          </label>
+          {{ tie_priority_field('combat-add-systems-priority') }}
           <button type="submit" data-systems-monster-submit disabled>Add from Systems</button>
         </form>
       </div>
@@ -160,13 +155,10 @@
               <input type="text" name="display_name" placeholder="Defaults to statblock title">
             </label>
             <label class="field">
-              <span>Turn value</span>
+              <span>Initiative</span>
               <input type="number" name="turn_value" placeholder="Defaults to statblock initiative bonus">
             </label>
-            <label class="field">
-              <span>Priority</span>
-              <input type="number" name="initiative_priority" value="1" min="1">
-            </label>
+            {{ tie_priority_field('combat-add-statblock-priority') }}
             <button type="submit">Add from DM Content</button>
           </form>
         {% else %}
@@ -193,15 +185,12 @@
           <input type="text" name="display_name" placeholder="Clockwork Hound">
         </label>
         <label class="field">
-          <span>Turn value</span>
+          <span>Initiative</span>
           <input type="number" name="turn_value" value="0">
         </label>
+        {{ tie_priority_field('combat-add-custom-priority') }}
         <label class="field">
-          <span>Priority</span>
-          <input type="number" name="initiative_priority" value="1" min="1">
-        </label>
-        <label class="field">
-          <span>Dex mod</span>
+          <span>Dexterity modifier</span>
           <input type="number" name="dexterity_modifier" value="0">
         </label>
         <label class="field">
@@ -217,7 +206,7 @@
           <input type="number" name="temp_hp" value="0">
         </label>
         <label class="field">
-          <span>Movement</span>
+          <span>Speed (ft.)</span>
           <input type="number" name="movement_total" value="30">
         </label>
         <button type="submit">Add NPC combatant</button>

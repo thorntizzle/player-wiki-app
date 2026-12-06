@@ -25,7 +25,7 @@
                 {% endif %}
               </div>
               <div class="badge-list">
-                <span class="meta-badge">Turn {{ combatant.turn_value }}</span>
+                <span class="meta-badge">Initiative {{ combatant.turn_value }}</span>
                 {% if combatant.dexterity_modifier_label %}
                   <span class="meta-badge">Dex {{ combatant.dexterity_modifier_label }}</span>
                 {% endif %}
@@ -37,7 +37,7 @@
             <div class="combat-turn-order-row__meta">
               <span>{{ combatant.source_label }}</span>
               <span>HP {{ combatant.current_hp }}/{{ combatant.max_hp }}</span>
-              <span>Move {{ combatant.movement_remaining }}/{{ combatant.movement_total }}</span>
+              <span>Move {{ combatant.movement_remaining }}/{{ combatant.movement_total }} ft.</span>
               <span>Conditions {{ combatant.conditions | length }}</span>
             </div>
           </a>

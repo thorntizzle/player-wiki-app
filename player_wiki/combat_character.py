@@ -41,7 +41,6 @@ class CombatCharacterReads:
     get_campaign_session_service: Callable[..., Any]
     can_access_session_character_surface: Callable[..., Any]
     build_campaign_combat_page_context: Callable[..., Any]
-    build_combat_subpages: Callable[..., Any]
     build_selected_combatant_state_token: Callable[..., Any]
     build_campaign_combat_status_context: Callable[..., Any]
     load_campaign_context: Callable[..., Any]
@@ -277,9 +276,6 @@ class CombatCharacterReads:
 
         selected_combatant = selected_target["combatant"] if selected_target is not None else None
         selected_record = selected_target["record"] if selected_target is not None else None
-        selected_character_slug = (
-            selected_record.definition.character_slug if selected_record is not None else None
-        )
         selected_combatant_id = (
             selected_target["combatant_record"].id if selected_target is not None else None
         )
@@ -314,14 +310,6 @@ class CombatCharacterReads:
 
         context.update(
             {
-                "combat_subpages": self.build_combat_subpages(
-                    campaign_slug,
-                    current_subpage="character",
-                    include_character_subpage=bool(allowed_target_rows),
-                    selected_combatant_id=selected_combatant_id,
-                    selected_character_combatant_id=selected_combatant_id,
-                    selected_character_slug=selected_character_slug,
-                ),
                 "selected_combatant": selected_combatant,
                 "selected_combatant_id": selected_combatant_id,
                 "combat_character_targets": accessible_targets,

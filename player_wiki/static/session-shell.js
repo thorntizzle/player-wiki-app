@@ -10,6 +10,9 @@
       : null;
 
     const switchLinks = Array.from(shellRoot.querySelectorAll("[data-session-switch='1']"));
+    const playViewLinks = shellRoot.querySelector("[data-play-view-navigation]")
+      ?.querySelectorAll("[data-session-switch-target]");
+    const sessionOpeningStatus = shellRoot.querySelector("[data-play-session-opening]");
     const panes = new Map(
       Array.from(shellRoot.querySelectorAll("[data-session-shell-pane]"))
         .map((pane) => [pane.dataset.sessionShellPane || "", pane])
@@ -29,6 +32,7 @@
     let shellViewIntentId = 0;
     let shellViewIntentTarget = "";
     let pendingPaneRead = null;
+    let sessionOpeningTimer = null;
     const isCharacterUnavailable = (pane = panes.get("character")) => (
       pane instanceof HTMLElement && pane.dataset.sessionCharacterUnavailable === "1"
     );
@@ -60,6 +64,7 @@
         if (window.__playerWikiCombatWorkspace && typeof window.__playerWikiCombatWorkspace.init === "function") {
           window.__playerWikiCombatWorkspace.init(pane);
         }
+        liveUiTools.showCharacterAutosaveHints?.(pane);
       }
       if (window.__playerWikiSessionLive && typeof window.__playerWikiSessionLive.init === "function") {
         window.__playerWikiSessionLive.init(pane);
@@ -1614,6 +1619,21 @@
       return pane.innerHTML.trim().length > 0;
     };
 
+    const updateSessionOpening = (pending) => {
+      if (!sessionOpeningStatus) return;
+      if (pending && sessionOpeningTimer === null) {
+        sessionOpeningTimer = window.setTimeout(() => {
+          sessionOpeningStatus.classList.remove("visually-hidden");
+          sessionOpeningStatus.textContent = "Opening Session…";
+        }, 250);
+      } else if (!pending && sessionOpeningTimer !== null) {
+        window.clearTimeout(sessionOpeningTimer);
+        sessionOpeningTimer = null;
+        sessionOpeningStatus.textContent = "";
+        sessionOpeningStatus.classList.add("visually-hidden");
+      }
+    };
+
     const loadPane = async (target) => {
       const pane = panes.get(target);
       if (!pane) {
@@ -1767,10 +1787,15 @@
 
     const syncSwitchButtons = (target) => {
       const nextTarget = normalizeTarget(target);
-      for (const link of switchLinks) {
-        const linkTarget = link.dataset.sessionSwitchTarget;
-        link.classList.toggle("button-link", linkTarget === nextTarget);
-        link.classList.toggle("ghost-button", linkTarget !== nextTarget);
+      for (const link of playViewLinks ?? switchLinks) {
+        const isActive = link.dataset.sessionSwitchTarget === nextTarget;
+        link.classList.toggle("button-link", isActive);
+        link.classList.toggle("ghost-button", !isActive);
+        if (isActive) {
+          link.setAttribute("aria-current", playViewLinks ? "page" : "true");
+        } else {
+          link.removeAttribute("aria-current");
+        }
       }
     };
 
@@ -1856,6 +1881,7 @@
       }
       const submitControls = Array.from(form.querySelectorAll("button, input[type='submit']"));
       form.setAttribute("aria-busy", "true");
+      liveUiTools.showCharacterAutosaveStatus?.(form, "Saving change…");
       for (const control of submitControls) {
         control.disabled = true;
       }
@@ -1868,6 +1894,7 @@
         }
         queuePausedReason = reason;
         restoreAllQueuedDrafts(characterPane);
+        liveUiTools.showCharacterAutosaveStatus?.(form, "Save unconfirmed. Check the sheet before trying again.");
       };
       try {
         const response = await fetch(action, {
@@ -1968,6 +1995,12 @@
         }
 
         const restoreState = captureCharacterPaneRestoreState(characterPane);
+        const noteField = feedbackStatus && intent.descriptor.editForm === "notes"
+          ? form.elements.namedItem("player_notes_markdown") : null;
+        // Compare with the actual submission. Blurring or returning to the
+        // old default does not make a newer local note part of that submission.
+        const newerNote = noteField instanceof HTMLTextAreaElement
+          && noteField.value !== formData.get("player_notes_markdown") ? noteField.value : null;
         const revisionChanged = Boolean(
           priorIdentity
           && (
@@ -2006,6 +2039,12 @@
           queuePausedReason = `feedback-${response.status}`;
           restoreAllQueuedDrafts(characterPane);
           const restoredForm = findMatchingForm(characterPane, intent.descriptor);
+          if (restoredForm?.querySelector("[data-character-note-conflict]")) {
+            const restoredNote = restoredForm.elements.namedItem("player_notes_markdown");
+            if (newerNote !== null && restoredNote instanceof HTMLTextAreaElement) restoredNote.value = newerNote;
+          } else {
+            liveUiTools.showCharacterAutosaveStatus?.(restoredForm, "Review this edit before saving.");
+          }
           if (
             restoredForm instanceof HTMLFormElement
             && restoredForm.matches("[data-character-autosubmit]")
@@ -2018,6 +2057,7 @@
           }
           queuePausedReason = "";
           restoreAllQueuedDrafts(characterPane);
+          liveUiTools.showCharacterAutosaveStatus?.(findMatchingForm(characterPane, intent.descriptor), "Submitted change saved.");
           scheduleQueueDrain();
         }
         const nextUrl = canonicalUrlFromCharacterFragment(
@@ -2161,7 +2201,13 @@
       shellRoot.dispatchEvent(new CustomEvent("playerWiki:session-shell-view-intent", {
         detail: { target: nextTarget },
       }));
-      const loaded = await loadPane(nextTarget);
+      updateSessionOpening(nextTarget === "session" && !isPaneLoaded(nextTarget));
+      let loaded;
+      try {
+        loaded = await loadPane(nextTarget);
+      } finally {
+        if (viewIntentId === shellViewIntentId) updateSessionOpening(false);
+      }
       if (
         viewIntentId !== shellViewIntentId
         || (
@@ -2216,7 +2262,17 @@
                   && href.searchParams.get("view") === "character")) {
             if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button === 1) return;
             event.preventDefault();
-            await showShellView("character", {url: href.href});
+            const returnToRest = candidate.hasAttribute("data-session-rest-cancel");
+            if (await showShellView("character", {url: href.href}) && returnToRest
+                && document.activeElement === document.body) {
+              const action = document.getElementById(href.hash.slice(1));
+              if (action && panes.get("character")?.contains(action)) {
+                const vitals = action.closest("details.session-character-vitals");
+                if (vitals) vitals.open = true;
+                action.focus({ preventScroll: true });
+                action.scrollIntoView({ block: "nearest" });
+              }
+            }
           }
         }
         return;
@@ -2262,6 +2318,22 @@
           { replace: true },
         );
         if (initialCharacterIdentity.confirmRest) rememberCharacterPaneUrl(window.location.href);
+      }
+      const restReview = panes.get("character")?.querySelector("#session-rest-review");
+      if (restReview) {
+        const root = document.documentElement;
+        const loadingObserver = new MutationObserver(focusRestReview);
+        function focusRestReview() {
+          if (root.classList.contains("app-loading") || root.classList.contains("app-loading-closing")) return;
+          loadingObserver.disconnect();
+          if (shellRoot.dataset.sessionShellActive === "character" && restReview.isConnected
+              && (document.activeElement === document.body || document.activeElement === restReview)) {
+            restReview.focus({ preventScroll: true });
+            restReview.scrollIntoView({ block: "start" });
+          }
+        }
+        loadingObserver.observe(root, { attributes: true, attributeFilter: ["class"] });
+        focusRestReview();
       }
     }
 
@@ -2438,6 +2510,29 @@
         .filter(([target]) => target),
     );
     const uiStateTools = window.__playerWikiLiveUiTools || null;
+    const stagedPane = panes.get("staged");
+    const stagedRoot = stagedPane?.querySelector("[data-session-staged-root]");
+    const stagedFilter = stagedPane?.querySelector("[data-session-staged-filter]");
+    const stagedSearch = stagedFilter?.querySelector('input[type="search"]');
+    const stagedFilterStatus = stagedFilter?.querySelector("[data-session-staged-filter-status]");
+    const updateStagedFilter = () => {
+      if (!stagedRoot || !stagedSearch) return;
+      const query = stagedSearch.value.trim().toLowerCase();
+      const articles = stagedRoot.querySelectorAll("[data-session-staged-title]");
+      stagedFilter.hidden = articles.length === 0 && !query;
+      let matches = 0;
+      for (const article of articles) {
+        const matchesTitle = article.dataset.sessionStagedTitle.toLowerCase().includes(query);
+        article.hidden = !matchesTitle && !article.querySelector("[data-live-authority-unavailable]");
+        if (matchesTitle) matches += 1;
+      }
+      stagedFilterStatus.hidden = !query;
+      stagedFilterStatus.textContent = query
+        ? (matches ? `${matches} matching ${matches === 1 ? "handout" : "handouts"}.` : "No staged handouts match this title.")
+        : "";
+    };
+    stagedSearch?.addEventListener("input", updateStagedFilter);
+    updateStagedFilter();
     let navigationRequestId = 0;
     const paneUiStates = new Map();
     let pointerNavigationCapture = null;
@@ -2668,6 +2763,7 @@
         if (child.parentNode === container && !retained.some(({ detail }) => detail.closest("details[data-session-article-id]") === child)) child.remove();
       }
       restoreStagedDetailKeys(container, openDetailKeys);
+      updateStagedFilter();
       return { applied: true, retainedUnmatchedDirtyForm: unmatched };
     };
 
@@ -2852,7 +2948,7 @@
         ? uiStateTools.captureViewportAnchor(dmLiveRoot)
         : null;
       const stagedReplacement = pane.dataset.sessionDmPane === "staged"
-        ? replaceStagedHtml(pane, html)
+        ? replaceStagedHtml(stagedRoot, html)
         : null;
       const articleStoreReplacement = pane.dataset.sessionDmPane === "article-store"
         ? replaceArticleStoreHtml(pane, html)

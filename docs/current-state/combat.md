@@ -4,7 +4,7 @@ Last updated: 2026-11-29
 
 ## Owns
 
-- Combat tracker setup, player combat, compatibility Combat Character, DM Status, DM encounter controls, combatant source identity, turn order, tactical edits, combat conditions, and selected-PC sheet reuse.
+- Play Combat, Play NPCs encounter controls, Encounter Setup, compatibility Combat reads, combatant source identity, turn order, tactical edits, combat conditions, and selected-PC sheet reuse.
 
 ## Current User-Facing Behavior
 
@@ -12,27 +12,64 @@ Last updated: 2026-11-29
   encounter write creates a tracker, native Combat, Play and the Combat API
   observe round 1 with revision 0 and no current turn. Character notifications
   leave an absent tracker uninitialized.
-- Player-facing `Combat` defaults to the viewer's tracked player character when one exists and keeps turn order and the jump selector above the workspace.
-- The player-facing Combat Character workspace is a single character card: the normal Combat Character header, HP/rest controls, combat movement/action-economy controls, combat-only action/feature sections, and the shared character sections live in one card flow. Players do not get a separate selected-PC selector in that card.
+- Player `/combat` bookmarks open Play Combat for DND-5E. Unsupported campaigns
+  retain the Combat availability page. The player `/combat/character` page is
+  still available for authorized tracked characters, and its poll is compatible.
 - The Play Combat reference labels an admitted PC's saved tracker HP when the current Character values need repair. Other combatants remain available, and the reference leaves the tracker and Character state untouched.
 - In the integration checkout, players and DMs share the compact Combat
-  board in Play. It shows the current turn, initiative, permitted HP, and
-  conditions. DMs can advance
-  or set the current turn, edit initiative, HP and remaining movement, and
-  add or remove conditions. The board links PCs to Play Character and
-  available NPC sources to the DM's separate Play NPCs pane. If a linked
-  statblock or Systems monster becomes unavailable to the viewer, its row
-  offers Browse NPCs. The manager's board updates on its next poll, and the
-  saved encounter state and tracker revision stay intact.
+  board in Play. Each combatant has a card with initiative, permitted HP,
+  and conditions. The current combatant is called out on its card. DMs can
+  advance or set the current turn and use **Edit** on each card to change
+  initiative, HP, remaining movement, action, bonus action, reaction, and
+  conditions. The board links PCs to Play Character and NPCs to their
+  encounter controls in Play NPCs. A linked source that becomes unavailable
+  is flagged on the board. The DM can still edit that encounter NPC.
+- The compact board shows the current actor below Initiative and Advance
+  turn, with room for long names to wrap across the board. On viewports at
+  least 30rem tall, the manager's turn controls stay at the top while the
+  board scrolls. The manager can jump from the current actor's name to its
+  row. Back to Combat from an NPC reference opened on the board returns to
+  the originating row's link when it is still available. Encounter Setup also
+  links back to the board.
+- On wide desktop screens, the Combat cards fill two or three columns in
+  initiative order, read left to right across each row. Split-screen widths
+  use a single column. On desktop, Edit opens one combatant's controls in a
+  scrollable side panel beside the initiative grid. Close editor or Escape
+  from inside the panel returns focus to that combatant's Edit control.
+  Narrower or shorter windows keep the controls inline. Sheet and statblock
+  links identify their destination beside the combatant name. A DM can edit an
+  existing PC condition in the card editor or open **Encounter removal** from
+  that editor to confirm removal in Play Character.
+- An empty Play Combat board tells players no encounter is ready yet. The DM
+  opens Encounter Setup from the Play header. Play NPCs stays available to the DM.
+- Play Combat announces a change of current combatant or round in a polite live
+  region. The first board load and updates to other combat values stay quiet.
+- The DM’s compact NPC HP controls show whether players can see that NPC’s HP.
+  Change player visibility opens that control in Play NPCs.
 - Compact Combat keeps keyboard focus on the corresponding control after a
   board update, including when a successful submission temporarily disables
   the focused button. If the control disappears, focus moves to the same row's
-  Controls summary when available, or to the Initiative heading. If the user
+  Edit summary when available, or to the Initiative heading. If the user
   moves focus while saving, the board respects that change.
-- Play NPCs can open without an encounter. It lists campaign statblocks and
-  searches available Systems monsters. It reads the selected source for
-  the statblock body and keeps its campaign or Systems visibility policy.
-  Encounter instances keep their own HP, conditions and movement.
+- Play NPCs can open without an encounter. Its search covers campaign
+  statblocks and available Systems monsters. Clear search returns to the
+  unfiltered campaign list. A bookmarked detail that becomes unavailable
+  returns a 404 with Back to NPCs for viewers who can still open the pane.
+  Campaign statblocks display their saved summary and complete authored body.
+  Systems monsters use their stored stats and action sections, including
+  conditional armor, defenses, and additional saved source text. A section
+  index links into long statblocks without collapsing their content.
+  Opening an Encounter NPC gives the statblock the wider desktop column,
+  beside the controls for vitals, conditions, source counters, movement,
+  actions, turn order and player visibility. The desktop columns scroll
+  independently so both stay in reach. Narrow screens stack the two
+  sections and link between them. Saves return to that NPC. The DM can switch
+  encounter NPCs or select the NPCs tab to return to the source library. Each
+  encounter instance keeps its own values, including when several share a
+  source. Combat managers can reach encounter controls even when DM Content is
+  private. Library browsing, full source text and source notes still require
+  their applicable access. A library statblock opened on its own is read-only.
+  The Combat board polls for encounter state without rendering statblock bodies.
 - Compatibility `Combat Character` remains available for tracked PCs.
 - Combat Character HTML and the versioned Combat API share action activation,
   availability and historical suppression rules. Each presenter formats its
@@ -42,59 +79,60 @@ Last updated: 2026-11-29
   metadata, payload rendering, or unchanged-response short-circuit evaluation. Unassigned explicit
   targets receive `403` for matching, stale, malformed, and absent polling headers; authorized
   polling and the no-selector compatibility empty state retain their existing behavior.
-- DM-only canonical `/combat/dm` Status owns selected-combatant inspection and
-  tactical editing. `/campaigns/<campaign_slug>/combat/status` retains endpoint
-  ID `campaign_combat_status_view` as a temporary GET/HEAD `302` compatibility
-  redirect to `/combat/dm`. Campaign DM/admin authorization is checked before
-  parsing or looking up a requested target; a valid authorized `combatant` is
-  preserved, and anonymous, outsider, assigned-player, and invalid-target
-  denial outcomes remain unchanged. The redirect omits `view=status`.
-  Generated canonical Status links use `/combat/dm`, while Controls links
-  retain `view=controls`.
+- Encounter Status bookmarks now redirect to Play. `/combat/status` retains the
+  `campaign_combat_status_view` endpoint and checks manager authorization before
+  resolving a target. It returns a temporary GET/HEAD `302`, like `/combat/dm`
+  and `/combat/dm?view=status`. A selected PC opens in Play Character and a
+  selected NPC opens in Play NPCs. Links without a selection open Play Combat.
+  Manager entry through `/combat` or `/combat/character` uses the same destinations.
+  `/combat/dm` and manager `/combat` fall back to the board when a selection is
+  unavailable, including after a legacy removal form deletes the selected row.
+  `/combat/status` still returns `404` for an invalid explicit selection.
 - The `/combat/status/live-state` endpoint retains endpoint ID
   `campaign_combat_status_live_state` and its existing methods, access policy,
   headers, payload, selected-detail token/skip behavior, fallback selection,
-  fault behavior, and legacy `live_url`. Its canonical `page_url` and generated
-  board links point to `/combat/dm` without `view=status`.
+  fault behavior, and legacy `live_url`. Its `page_url` and generated board links
+  still use `/combat/dm`, which now redirects to the corresponding Play view.
+  `/combat/dm/live-state` and legacy asynchronous mutations retain their existing
+  response shapes for Status and Setup callers.
 - The Status live-state poll is manager-only: campaign DM/admin authorization is checked before
   live metadata, Combat roster observation, payload rendering, or unchanged-response
   short-circuit evaluation.
-- DM-only `DM page` / controls owns setup, seeding, and cleanup.
-- `/combat/dm` defaults to the full-width `DM status` selected-combatant workspace, while `?view=controls` is a controls-only setup/seeding/cleanup view.
-- `/combat/character` remains a separate compatibility family. An explicit
+- Encounter Setup at `/combat/dm?view=controls` owns setup, seeding, and cleanup.
+  Its browser polling keeps the saved encounter selection, mode, page, and
+  fragment in the URL. The Setup controller updates its own controls. Retired
+  carousel navigation and rich Status fragment application are inactive in the
+  browser. The legacy endpoints still serialize their original fragments.
+- The player-facing `/combat/character` remains a separate compatibility family. An explicit
   `combatant` takes precedence over an authorized legacy `character=<slug>`;
   its existing access, empty-state, and invalid-target denial behavior remains
   unchanged for reassessment after the compatibility horizon.
-- The selected-combatant snapshot card groups HP, movement, action economy, active conditions, and visible source-backed NPC resources. DM Status folds editable turn focus, NPC vitals, NPC action economy, source-backed NPC resource counters, conditions, and selected-combatant removal into that selected snapshot instead of rendering separate tactical cards; selected-PC HP and action-economy edits live in the unified Combat Character workspace.
-- Integrated source slice `QOL-NPC-6B-C1` adds DM/admin-only forms to the
-  canonical DM Status snapshot for selected source-backed NPC counters. Each row
+- Play NPCs provides DM controls for selected source-backed NPC counters. Each row
   shows the resource label, current and maximum values, reset label, and source;
   the CSRF-protected form requires the current parent combatant revision and sets one
   counter to an absolute value. Recharge counters accept `0` or `1`, while
   daily and generic counters accept `0` through their source-backed maximum.
   The DM physically rolls recharge and records the result; Campaign Player Wiki
   has no roll mechanics and does not generate or retain a die result.
-- The integrated 6B browser enhancement has no controls on player or `View As`
-  surfaces. Native submission returns to the selected resource anchor. Enhanced
-  submission preserves the selected NPC, focus, document viewport, carousel,
-  and open-state context while replacing selected detail. If the response is
-  missing or malformed, local focused guidance tells the DM to refresh Combat
-  and inspect the counter before submitting again.
-- The DM Status Conditions editor stays inside the selected-snapshot control card at desktop, tablet, and mobile widths. The `Add condition` disclosure stacks its fields inside the card, condition rows keep readable names/durations, and row actions such as `Remove` stay on one line.
-- During a DM Status refresh, each active Condition editor keeps its open or closed state by Condition ID. The Add condition panel keeps its state for the selected combatant, and new editors start closed. Native detail fallbacks in the Combat Character workspace use the Character, section, and item identity for items, and the Character, spellcasting row, and linked spell reference for spells. The inventory's ammunition rules use their own disclosure key for the same physical item.
-- In DM Status and Encounter Controls, the shared encounter summary/status band owns Round, current turn, combatant count, and `Advance turn`; setup, cleanup, and DM tactical controls do not duplicate a separate tracker/status card.
-- When DM Status focuses a player character, it mounts the same unified Combat Character workspace beneath the selected-combatant snapshot. DM/admin users still select characters through the status combatant focus/carousel instead of a separate player-style selector.
+- Player and View As surfaces expose no DM counter controls. Native submission
+  returns to the selected NPC. The current round, turn, and Advance turn are on
+  the Play Combat board.
 - Selected-PC combat workspaces expose combat-specific character sections from the presented character data, including Actions, Bonus Actions, Reactions, Attacks, and Features when present, followed by shared durable sheet sections and mutable-state edits.
-- DM Status presents `Remove combatant` through a lower-risk shared confirmation: it names the selected participant and the encounter-owned conditions, resource counters, and resource notes that will be removed, while stating that linked character, statblock, Systems, and source records remain unchanged. The trigger plus final `Remove combatant` submit provide the confirmation; Cancel, Escape, and backdrop dismissal return focus to the trigger.
-- Encounter Controls presents `Clear tracker` through a higher-risk shared confirmation. It states that every combatant and encounter-owned dependent row is removed, round resets to 1, current turn is cleared, and character sheets/source records remain unchanged. The final submit requires an explicit acknowledgement. Both workflows retain visible no-JavaScript scope/consequence details and real CSRF-protected POST forms.
-- Selected-PC item and spell detail dialogs in player Combat,
-  compatibility Combat Character, and canonical DM Status
+- Play Character's **Remove from encounter** confirmation names the selected PC
+  and its encounter-only data. After confirming, the DM returns to Combat.
+  The linked sheet, saved Character state, and assignment are preserved.
+- Encounter Controls presents **Clear combat tracker?** with one Cancel
+  action. The scope identifies the encounter's combatants, conditions,
+  counters, and notes and explains the reset to round 1 with no current turn.
+  Confirming requires a browser acknowledgement before the CSRF-protected
+  POST. With JavaScript disabled, Cancel returns to Encounter Controls.
+- Selected-PC item and spell detail dialogs in player Combat and
+  compatibility Combat Character
   are bounded adopters of the accepted shared presentation lifecycle. The shared controller owns the generic
   trigger and native modal lifecycle: open, Close/Escape/backdrop dismissal, initial Close focus,
   and focus return only to a still-connected invoker.
 - The Combat workspace initializer owns scoped fail-safe gating and shared-controller retry on the
-  initial mount plus its existing `init` and `restore` seams, including canonical DM Status
-  selected-detail replacements. The `/combat/status` page redirect constructs no presentation.
+  initial mount plus its existing `init` and `restore` seams.
   Missing, no-op, or throwing shared
   initialization keeps native item and spell details visible without exposing an inert trigger;
   a later successful initialization can recover the same scope. Legacy Combat direct dialog
@@ -122,13 +160,10 @@ Last updated: 2026-11-29
   current remaining movement, clamped to derived total movement. A missing or
   changed row refuses the aggregate and rolls back the Character write;
   Character revision/protection and Combat/Session invalidations remain intact.
-- Slice 6.5 adopts the shared root-scoped async-read policy from
-  `player_wiki/templates/_live_ui_helper.html` across player Combat, Combat
-  Character, DM Status, and Encounter Controls. `combat-live.js` owns the
-  surface poll, selected-target/navigation reads, async mutation state, and
-  safe-read pause/resume; the shared policy owns one in-flight read, the
-  30-second timeout, exponential safe-read backoff capped at 30 seconds,
-  visible retry guidance, and unchanged-versus-updated settling.
+- Encounter Setup's `combat-live.js` owns its controls poll, async mutation
+  state, and safe-read pause/resume. The shared root-scoped policy owns one
+  in-flight read, the 30-second timeout, exponential read backoff, retry
+  guidance, and unchanged-versus-updated settling.
 - Combat polling uses active/idle `500/3000 ms` for player Combat, Combat
   Character, and Controls, and `1500/4000 ms` for DM Status, with a `30000 ms`
   idle threshold. Hidden roots, hidden documents, and offline windows abort or
@@ -144,8 +179,10 @@ Last updated: 2026-11-29
   last board.
   The browser cancels after 15 seconds and resumes the regular cadence.
   A successful read clears the status, and an access denial clears the
-  board. A pending edit can retain its draft while the live board waits to
-  update.
+  board. An unsaved Play Combat form keeps its values and reviewed revisions
+  while the current turn and other controls update. If the board cannot keep
+  the draft in place, it indicates the pending update and pauses turn controls.
+  Discard edits applies the latest received board.
 - A Play DM mutation returns the compact board after the ordinary domain
   write. Advance and Set current turn compare the displayed tracker revision
   inside the writer transaction and refuse stale submissions. Set current
@@ -233,7 +270,7 @@ Last updated: 2026-11-29
   claimed.
 
 - Combatants persist source identity through `source_kind` and `source_ref` so DM detail can load linked characters, DM Content statblocks, Systems monsters, or manual/missing-source fallbacks without title matching.
-- Shared turn order sorts by turn value descending, Dexterity modifier descending, DM priority ascending, then display name/id fallback.
+- Shared turn order sorts by initiative descending, Dexterity modifier descending, tie priority ascending, then display name/id fallback. Play Combat, Encounter Setup, and saved encounter forms use Initiative and Tie priority. A hint beside Tie priority explains when the lower number goes first.
 - DM or owner-player users can edit HP/temp HP where permitted.
 - Player resource/spell-slot edits and owner/DM selected-PC equipment-state edits use shared durable character-state paths and can bump combat tracker revision for live refresh.
 - Combat turn entry is transport-neutral: browser Advance, API Advance, browser/API Set Current, and compatibility views all use the same service transition. A real entry dispatches the updated tracker revision as a durable monotonic mechanic event; re-selecting the already-current combatant is a no-op. The tracker/resource update, active Divine Avatar Form event, Character state write, and Session invalidation share one SQLite transaction, so a mechanic conflict rolls the turn back instead of reporting partial success. Avatar of Mourning counts each accepted entry once, ends on its tenth counted turn, and exposes its pending table resolution before live selected-character projections refresh.
@@ -341,6 +378,12 @@ Last updated: 2026-11-29
   mark/focus the Name control. Structural envelope failures rebuild only a
   bounded minimal draft, and an oversized body fails with `413`; stale or
   conflicting writes return review/refresh guidance without retrying.
+  The saved encounter list offers paging at its opening controls and after
+  the results.
+  The read-only review opens at Saved encounters with Save and Back to edit
+  beside the reviewed values. Back to edit submits the current draft to the
+  same editor, preserving the encounter name, ordered rows, source selections,
+  and search fields. The editor requires a fresh review before saving.
 - Review resolves current accessible Character, DM Content, and Systems sources,
   normalizes the bounded rows, and issues a canonical digest. Save re-parses and
   re-prepares the draft and accepts only the matching digest; source drift,
@@ -359,9 +402,10 @@ Last updated: 2026-11-29
   additive apply review and a native CSRF-protected apply POST. Review
   first passes campaign, manager, and supported-system checks, then uses the
   mutation-capable service authorization before rematerializing current sources.
-  It presents proposed and existing combatants in separate groups and warns when
-  the tracker is not empty. Ordinary list/detail/live reads do not perform apply
-  materialization.
+  **Review additions** shows proposed and existing combatants in separate
+  groups, states the count and turn behavior, and names the final **Add** action.
+  The receipt reports the number added. Ordinary list/detail/live reads do not
+  perform apply materialization.
 - On POST, request identity loading and View As mutation denial precede CSRF;
   CSRF precedes campaign-object disclosure; campaign scope, manager, and
   supported-system checks precede service authorization and bounded payload

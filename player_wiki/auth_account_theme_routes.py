@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from flask import Flask, abort, flash, g, redirect, request, url_for
+from flask import Flask, abort, flash, g, request
 
 
 @dataclass(frozen=True)
@@ -12,6 +12,7 @@ class AuthAccountThemeRouteDependencies:
     get_current_user: Callable[..., object]
     is_valid_theme_key: Callable[..., object]
     render_account_settings_page: Callable[..., object]
+    redirect_account_settings_page: Callable[..., object]
     get_theme_preset: Callable[..., object]
     normalize_theme_key: Callable[..., object]
     get_auth_store: Callable[..., object]
@@ -39,12 +40,13 @@ def register_auth_account_theme_route(
         current_theme_key = store.get_user_preferences(user.id).theme_key
         if current_theme_key == selected_theme.key:
             flash(f"Theme already set to {selected_theme.label}.", "success")
-            return redirect(url_for("account_settings_view"))
-
-        store.set_user_theme_key(user.id, selected_theme.key)
-        g.current_theme = selected_theme
-        flash(f"Theme updated to {selected_theme.label}.", "success")
-        return redirect(url_for("account_settings_view"))
+        else:
+            store.set_user_theme_key(user.id, selected_theme.key)
+            g.current_theme = selected_theme
+            flash(f"Theme updated to {selected_theme.label}.", "success")
+        return dependencies.redirect_account_settings_page(
+            pending_chat_order=request.form.get("session_chat_order", "")
+        )
 
     app.add_url_rule(
         "/account/theme",

@@ -1,80 +1,119 @@
 {% extends "base.html" %}
 
+{% macro report_navigation(campaign, report, label, include_back_links=false) %}
+  <nav class="source-health-actions" aria-label="{{ label }}">
+    {% if report.previous_continuation %}
+      <a class="ghost-button" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug, continuation=report.previous_continuation) }}">Previous page</a>
+    {% endif %}
+    {% if report.next_continuation %}
+      <a class="button-link" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug, continuation=report.next_continuation) }}">Next page</a>
+    {% endif %}
+    {% if report.first_continuation %}
+      <a class="ghost-button" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug, continuation=report.first_continuation) }}">First page</a>
+    {% endif %}
+    <a class="ghost-button" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug) }}">Refresh report</a>
+    {% if include_back_links %}
+      <a class="ghost-button" href="{{ url_for('campaign_view', campaign_slug=campaign.slug) }}">Campaign Home</a>
+      <a class="ghost-button" href="{{ url_for('campaign_manager_tools_view', campaign_slug=campaign.slug) }}">Manager Tools</a>
+    {% endif %}
+  </nav>
+{% endmacro %}
+
+{% macro finding_card(finding, saved_encounters_url, can_manage_source_policy) -%}
+  {% set stale_encounter = finding.classification == 'stale-version' and finding.consumer.type == 'encounter-preset-entry' %}
+  <article class="source-health-finding source-health-finding--{{ finding.severity }}">
+    <div class="source-health-finding__heading">
+      <h4>{{ finding.classification_label }}</h4>
+      <span class="source-health-finding__severity">{{ finding.severity | title }}</span>
+    </div>
+    {% if stale_encounter %}
+      <p class="meta">{{ finding.consumer.surface }}</p>
+      <p>A source changed after this encounter was saved.</p>
+      {% if finding.target and saved_encounters_url %}
+        <a class="button-link" href="{{ saved_encounters_url }}">Open saved encounters</a>
+      {% endif %}
+      <details class="feature-detail">
+        <summary>Technical details</summary>
+    {% endif %}
+    <dl class="source-health-finding__details">
+      {% if not stale_encounter %}
+        <div>
+          <dt>Surface</dt>
+          <dd>{{ finding.consumer.surface }}</dd>
+        </div>
+      {% endif %}
+      <div>
+        <dt>Consumer</dt>
+        <dd><code>{{ finding.consumer.key }}</code></dd>
+      </div>
+      {% if finding.target %}
+        <div>
+          <dt>Target</dt>
+          <dd><code>{{ finding.target.identity }}</code></dd>
+        </div>
+        {% if finding.target.type %}
+          <div>
+            <dt>Target type</dt>
+            <dd>{{ finding.target.type }}</dd>
+          </div>
+        {% endif %}
+      {% endif %}
+    </dl>
+    {% if stale_encounter %}
+      </details>
+    {% endif %}
+    {% if finding.destination or not stale_encounter %}
+      <p class="source-health-finding__action">
+        {% if finding.action == 'manage_source_policy' and not can_manage_source_policy %}
+          <span>Ask an app admin to review source policy.</span>
+        {% elif finding.destination %}
+          <a class="ghost-button" href="{{ finding.destination }}{% if finding.action == 'manage_source_policy' %}#systems-source-enablement{% endif %}">{{ finding.action_label }}</a>
+        {% else %}
+          <span>{{ finding.action_label }}</span>
+        {% endif %}
+      </p>
+    {% endif %}
+  </article>
+{%- endmacro %}
+
 {% block title %}Campaign diagnostics · {{ campaign.title }}{% endblock %}
 
 {% block content %}
   <section class="source-health-page" aria-label="Source Health">
     <header class="source-health-page__header">
-      <p class="eyebrow">Campaign diagnostics</p>
       <h1>Source Health</h1>
-      <p>{{ report.message }}</p>
-      <p class="source-health-status source-health-status--{{ report.state }}">
-        <strong>{{ report.state_label }}</strong>
-      </p>
       {% if report.total is not none %}
-        <p><strong>{{ report.total }} reference checks</strong> in this generated report, including Healthy.</p>
-        <p>Generated {{ report.generation_utc }}. Page {{ report.page_number }} of {{ report.page_count }}{% if report.total %} · Checks {{ report.range_start }}–{{ report.range_end }}{% endif %}.</p>
+        <p><strong>{{ report.total }} reference check{% if report.total != 1 %}s{% endif %}</strong> · {{ report.total - report.healthy_count }} to review · {{ report.healthy_count }} passed</p>
+        <p class="meta">Generated {{ report.generation_utc }}.</p>
+        {% if report.total %}
+          <p class="meta">Page {{ report.page_number }} of {{ report.page_count }} · Checks {{ report.range_start }}–{{ report.range_end }}</p>
+        {% endif %}
+      {% else %}
+        <p class="source-health-status source-health-status--{{ report.state }}">
+          <strong>{{ report.state_label }}</strong>
+        </p>
+        <p>{{ report.message }}</p>
       {% endif %}
+      {{ report_navigation(campaign, report, 'Report actions', include_back_links=not report.findings) }}
     </header>
 
     {% if report.findings %}
       <section class="source-health-findings" aria-labelledby="source-health-findings-heading">
         <h2 id="source-health-findings-heading">Reference checks</h2>
-        <div class="source-health-findings__grid">
-          {% for finding in report.findings %}
-            <article class="source-health-finding source-health-finding--{{ finding.severity }}">
-              <div class="source-health-finding__heading">
-                <h3>{{ finding.classification_label }}</h3>
-                <span class="source-health-finding__severity">{{ finding.severity | title }}</span>
-              </div>
-              <dl class="source-health-finding__details">
-                <div>
-                  <dt>Surface</dt>
-                  <dd>{{ finding.consumer.surface }}</dd>
-                </div>
-                <div>
-                  <dt>Consumer</dt>
-                  <dd><code>{{ finding.consumer.key }}</code></dd>
-                </div>
-                {% if finding.target %}
-                  <div>
-                    <dt>Target</dt>
-                    <dd><code>{{ finding.target.identity }}</code></dd>
-                  </div>
-                  {% if finding.target.type %}
-                    <div>
-                      <dt>Target type</dt>
-                      <dd>{{ finding.target.type }}</dd>
-                    </div>
-                  {% endif %}
-                {% endif %}
-              </dl>
-              <p class="source-health-finding__action">
-                {% if finding.destination %}
-                  <a class="ghost-button" href="{{ finding.destination }}">{{ finding.action_label }}</a>
-                {% else %}
-                  <span>{{ finding.action_label }}</span>
-                {% endif %}
-              </p>
-            </article>
-          {% endfor %}
-        </div>
+        {% set attention_checks = report.findings | rejectattr('classification', 'equalto', 'healthy') | list %}
+        {% set passed_checks = report.findings | selectattr('classification', 'equalto', 'healthy') | list %}
+        {% for group_id, label, findings in [('attention', 'Need attention', attention_checks), ('passed', 'Passed', passed_checks)] if findings %}
+          <section aria-labelledby="source-health-{{ group_id }}-heading">
+            <h3 id="source-health-{{ group_id }}-heading">{{ label }}</h3>
+            <div class="source-health-findings__grid">
+              {% for finding in findings %}
+                {{ finding_card(finding, saved_encounters_url, can_manage_source_policy) }}
+              {% endfor %}
+            </div>
+          </section>
+        {% endfor %}
       </section>
+      {{ report_navigation(campaign, report, 'Report actions at end', include_back_links=true) }}
     {% endif %}
-
-    <nav class="source-health-actions" aria-label="Source Health actions">
-      {% if report.previous_continuation %}
-        <a class="ghost-button" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug, continuation=report.previous_continuation) }}">Previous page</a>
-      {% endif %}
-      {% if report.next_continuation %}
-        <a class="button-link" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug, continuation=report.next_continuation) }}">Next page</a>
-      {% endif %}
-      {% if report.first_continuation %}
-        <a class="ghost-button" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug, continuation=report.first_continuation) }}">First page</a>
-      {% endif %}
-      <a class="ghost-button" href="{{ url_for('campaign_source_health_view', campaign_slug=campaign.slug) }}">Refresh report</a>
-      <a class="ghost-button" href="{{ url_for('campaign_view', campaign_slug=campaign.slug) }}">Campaign Home</a>
-      <a class="ghost-button" href="{{ url_for('campaign_manager_tools_view', campaign_slug=campaign.slug) }}">Manager Tools</a>
-    </nav>
   </section>
 {% endblock %}

@@ -1,51 +1,60 @@
-<article class="card session-composer-card" id="session-chat-compose">
+{% if can_post_messages and chat_is_open %}
+{% from "_session_draft_recovery.html" import return_to_play, session_draft_guidance %}
+<article class="card session-composer-card" id="session-chat-compose" tabindex="-1">
   <h2>Send message</h2>
-  {% if can_post_messages and chat_is_open %}
-    <form
-      method="post"
-      action="{{ url_for('campaign_session_post_message', campaign_slug=campaign.slug) }}"
-      class="stack-form"
-      data-session-async
-      data-session-composer-form
-      aria-describedby="session-chat-compose-feedback"
-    >
-      {{ csrf_input() }}
-      <input type="hidden" name="expected_session_id" value="{{ active_session_id }}">
-      <div id="session-chat-compose-feedback" data-session-form-feedback></div>
-      <label class="field">
-        <span>Audience</span>
-        <select name="recipient_scope" id="session-chat-audience-select">
-          <option value="global">Global</option>
-          <option value="dm_only">DM only</option>
-          <option value="player">Specific player</option>
-        </select>
-      </label>
-      <label class="field">
-        <span>Player</span>
-        <select name="recipient_user_id" id="session-chat-recipient-select">
-          {% if session_message_recipient_player_choices %}
-            {% for choice in session_message_recipient_player_choices %}
-              <option value="{{ choice.user_id }}">{{ choice.label }}</option>
-            {% endfor %}
-          {% else %}
-            <option value="" disabled selected>No players available</option>
-          {% endif %}
-        </select>
-      </label>
-      <label class="field">
-        <span>Message</span>
-        <textarea
-          name="body"
-          rows="5"
-          placeholder="Share a plan, question, or reaction with the table."
-          required
-        ></textarea>
-      </label>
-      <button type="submit">Post to chat</button>
-    </form>
-  {% elif chat_is_open %}
-    <p>Observers can watch the live session feed, but only players and the DM can post messages.</p>
-  {% else %}
-    <p>The chat composer unlocks as soon as the DM begins a session.</p>
-  {% endif %}
+  <form
+    method="post"
+    action="{{ url_for('campaign_session_post_message', campaign_slug=campaign.slug) }}"
+    class="stack-form"
+    data-session-async
+    data-session-composer-form
+    aria-describedby="session-chat-compose-feedback"
+  >
+    {{ csrf_input() }}
+    <input type="hidden" name="expected_session_id" value="{{ active_session_id }}">
+    <div id="session-chat-compose-feedback" data-session-form-feedback></div>
+    <div class="field">
+      <label for="session-chat-audience-select"><span>Audience</span></label>
+      <select name="recipient_scope" id="session-chat-audience-select">
+        <option value="global">Everyone who can view Session</option>
+        <option value="dm_only">DMs and app admins</option>
+        <option value="player">Specific player</option>
+      </select>
+    </div>
+    <div class="field" data-session-recipient-field>
+      <label for="session-chat-recipient-select"><span>Player</span></label>
+      <select name="recipient_user_id" id="session-chat-recipient-select" aria-describedby="session-chat-recipient-help">
+        {% if session_message_recipient_player_choices %}
+          <option value="" disabled selected>Choose a player</option>
+          {% for choice in session_message_recipient_player_choices %}
+            <option value="{{ choice.user_id }}">{{ choice.label }}</option>
+          {% endfor %}
+        {% else %}
+          <option value="" disabled selected>No players available</option>
+        {% endif %}
+      </select>
+      <small class="meta" id="session-chat-recipient-help">DMs and app admins can also read this message.</small>
+    </div>
+    <label class="field">
+      <span>Message</span>
+      <textarea
+        name="body"
+        rows="5"
+        placeholder="Share a plan, question, or reaction with the table."
+        required
+      ></textarea>
+    </label>
+    <button type="submit">Post to chat</button>
+    <div data-session-draft-recovery hidden
+         data-ended="{{ session_draft_guidance('ended') }}"
+         data-replaced="{{ session_draft_guidance('replaced') }}"
+         data-unverified="{{ session_draft_guidance('unverified') }}">
+      <div class="hero-actions">
+        <button class="ghost-button" type="button" data-session-copy-draft>Copy message</button>
+        {{ return_to_play(campaign.slug) }}
+      </div>
+      <small class="meta" role="status" data-session-copy-status></small>
+    </div>
+  </form>
 </article>
+{% endif %}

@@ -15,65 +15,114 @@
   data-session-character-projection="{{ session_character_identity.projection | default('') }}"
   data-session-character-access="{{ session_character_identity.access | default('') }}"
 >
-  <div class="page-layout session-layout">
+  {% set use_full_sheet_width = character and not character.xianxia_read and not can_manage_session %}
+  <div class="page-layout session-layout{% if use_full_sheet_width %} session-layout--single{% endif %}">
     <section class="session-column">
+      {% if session_character_cards and (not character or (character.xianxia_read and not can_manage_session and session_character_cards|length > 1)) %}
+        <section class="card session-column" aria-labelledby="session-character-chooser-title">
+          <h2 id="session-character-chooser-title">{{ 'Choose a character' if can_manage_session else 'Choose one of your characters' }}</h2>
+          <div class="action-group">
+            {% for card in session_character_cards %}
+              <a class="{{ 'button-link' if card.is_selected else 'ghost-button' }}"
+                 href="{{ card.href }}" {% if card.is_selected %}aria-current="page"{% endif %}>{{ card.name }}</a>
+            {% endfor %}
+          </div>
+        </section>
+      {% endif %}
       {% if character %}
         {% set is_xianxia_sheet = character.xianxia_read %}
+        {% set show_vitals = not is_xianxia_sheet and session_character_editing_enabled and character_subpage != 'issues' %}
+        {% set collapse_vitals = show_vitals and character_subpage and character_subpage != 'overview' %}
+        {% set show_switcher = session_character_cards|length > 1 and (can_manage_session or not is_xianxia_sheet) %}
+        {% macro live_vitals() %}
+          {% with session_character_form_page = character_subpage,
+                  session_character_compact_controls = true,
+                  session_character_use_glance_vitals = true %}
+            {% include '_character_session_bar.html' %}
+          {% endwith %}
+        {% endmacro %}
         <article class="article card character-sheet session-character-sheet" {% if not is_xianxia_sheet %}data-session-character-workspace-root data-combat-workspace-root{% endif %}>
-          <header class="character-header">
-            <p class="eyebrow">Session character</p>
-            <h2>{{ character.name }}</h2>
-            <p class="lede">
-              {% if character.header_segments %}
-                {% for segment in character.header_segments %}
-                  {% if not loop.first %} | {% endif %}
-                  {% if segment.href %}
-                    <a href="{{ segment.href }}">{{ segment.text }}</a>
-                  {% else %}
-                    {{ segment.text }}
-                  {% endif %}
-                {% endfor %}
-              {% else %}
-                {{ character.class_level_text }}
-                {% if character.species %} | {{ character.species }}{% endif %}
-                {% if character.background %} | {{ character.background }}{% endif %}
+          <div class="session-character-head">
+            <header class="character-header">
+              <p class="eyebrow">Session character</p>
+              <h2>{{ character.name }}</h2>
+              {% if character_mechanics_paused | default(false) %}
+                {% include "_character_paused_notice.html" %}
               {% endif %}
-            </p>
-            {% if character.alignment or character.identity_details %}
-              <div class="character-meta-line">
-                {% if character.alignment %}
-                  <span class="character-meta-item"><span class="meta">Alignment:</span> {{ character.alignment }}</span>
+              <p class="lede">
+                {% if character.header_segments %}
+                  {% for segment in character.header_segments %}
+                    {% if not loop.first %} | {% endif %}
+                    {% if segment.href %}
+                      <a href="{{ segment.href }}">{{ segment.text }}</a>
+                    {% else %}
+                      {{ segment.text }}
+                    {% endif %}
+                  {% endfor %}
+                {% else %}
+                  {{ character.class_level_text }}
+                  {% if character.species %} | {{ character.species }}{% endif %}
+                  {% if character.background %} | {{ character.background }}{% endif %}
                 {% endif %}
-                {% for detail in character.identity_details if detail.value %}
-                  <span class="character-meta-item"><span class="meta">{{ detail.label }}:</span> {{ detail.value }}</span>
-                {% endfor %}
-              </div>
-            {% endif %}
-            {% if character.death_save_summary %}
-              <p class="meta">Death saves: {{ character.death_save_summary }}</p>
-            {% endif %}
-            {% if (can_view_full_character_sheet and full_character_sheet_url) or (session_character_can_close and session_character_close_href) %}
-              <div class="hero-actions">
+              </p>
+              {% if character.alignment or character.identity_details %}
+                <div class="character-meta-line">
+                  {% if character.alignment %}
+                    <span class="character-meta-item"><span class="meta">Alignment:</span> {{ character.alignment }}</span>
+                  {% endif %}
+                  {% for detail in character.identity_details if detail.value %}
+                    <span class="character-meta-item"><span class="meta">{{ detail.label }}:</span> {{ detail.value }}</span>
+                  {% endfor %}
+                </div>
+              {% endif %}
+              {% if character.death_save_summary %}
+                <p class="meta">Death saves: {{ character.death_save_summary }}</p>
+              {% endif %}
+            </header>
+
+            {% if (can_view_full_character_sheet and full_character_sheet_url) or (session_character_can_close and session_character_close_href) or show_switcher or collapse_vitals %}
+              <div class="session-character-actions">
                 {% if can_view_full_character_sheet and full_character_sheet_url %}
-                  <a class="ghost-button" href="{{ full_character_sheet_url }}">Open full character page</a>
-                  <a class="ghost-button" href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='character', character=character.slug) }}">Open in Play</a>
+                  <a class="ghost-button" href="{{ full_character_sheet_url }}">Open full sheet</a>
                 {% endif %}
                 {% if session_character_can_close and session_character_close_href %}
                   <a class="ghost-button" href="{{ session_character_close_href }}">Close character</a>
                 {% endif %}
+                {% if show_switcher %}
+                  <details class="session-character-switcher" id="session-character-switcher">
+                    <summary>Switch character</summary>
+                    <div class="action-group">
+                      {% for card in session_character_cards %}
+                        <a href="{{ card.href }}" {% if card.is_selected %}aria-current="page"{% endif %}>{{ card.name }}</a>
+                      {% endfor %}
+                    </div>
+                  </details>
+                {% endif %}
+                {% if collapse_vitals %}
+                  <details class="session-character-vitals" id="session-character-vitals">
+                    <summary>Vitals and rest</summary>
+                    {{ live_vitals() }}
+                  </details>
+                {% endif %}
               </div>
             {% endif %}
-          </header>
+          </div>
+
+          {% if show_vitals %}
+            {% if rest_preview %}
+              {% with session_character_controls_scope = 'overview',
+                      session_character_form_page = character_subpage,
+                      session_character_hide_currency_controls = true %}
+                {% include '_character_session_panels.html' %}
+              {% endwith %}
+            {% endif %}
+            {% if not collapse_vitals %}{{ live_vitals() }}{% endif %}
+          {% endif %}
 
           {% if is_xianxia_sheet %}
           <section class="card combat-workspace-card">
             <div class="section-heading">
-              <div>
-                <h2>Character subpages</h2>
-                <p class="meta">
-                  Use the same Xianxia sheet subpages here as the full character page, with in-play controls kept to the currently supported lanes.
-                </p>
-              </div>
+              <h2>Character subpages</h2>
             </div>
             <nav
               class="character-subpage-nav"
@@ -286,15 +335,11 @@
           {% endif %}
           {% endif %}
         </article>
-      {% elif session_character_cards %}
-        <article class="card">
-          <h2>Choose a character</h2>
-          <p>Select one of your assigned characters from the sidebar to open its sheet here.</p>
-        </article>
-      {% else %}
+      {% elif not session_character_cards %}
         <article class="card">
           <h2>{{ session_character_empty_state_title }}</h2>
           <p>{{ session_character_empty_state_message }}</p>
+          {% if can_manage_session %}<p class="meta">Add or unhide a character to open it here.</p>{% endif %}
         </article>
       {% endif %}
     </section>
@@ -306,22 +351,9 @@
       </article>
       {% endif %}
 
-      {% set show_character_chooser = can_manage_session or session_character_cards|length > 1 %}
-      {% if show_character_chooser %}
-      <article class="card session-sidebar-card">
-        <div class="section-heading">
-          <div>
-            <h2>Character chooser</h2>
-            <p class="meta">
-              {% if can_manage_session %}
-                Open any session-enabled character sheet from the current campaign.
-              {% else %}
-                Open your assigned character sheet.
-              {% endif %}
-            </p>
-          </div>
-        </div>
-        {% if session_character_cards %}
+      {% if character and can_manage_session and session_character_cards %}
+        <article class="card session-sidebar-card">
+          <h2>Character previews</h2>
           <div class="session-sidebar">
             {% for card in session_character_cards %}
               <article class="detail-card">
@@ -341,39 +373,22 @@
                 {% if card.details_pending %}
                   <p class="meta" data-character-details-pending="{{ card.slug }}">Sheet details are awaiting preparation.</p>
                 {% else %}
-                <p class="meta">HP {{ card.current_hp }} / {{ card.max_hp }}{% if card.temp_hp %} | Temp {{ card.temp_hp }}{% endif %}</p>
-                {% if card.resource_preview %}
-                  <ul class="plain-list resource-preview-list">
-                    {% for resource in card.resource_preview %}
-                      <li>
-                        <span>{{ resource.label }}</span>
-                        <strong>{{ resource.value }}</strong>
-                      </li>
-                    {% endfor %}
-                  </ul>
-                {% endif %}
-                {% endif %}
-                <div class="hero-actions">
-                  <a class="{% if card.is_selected %}button-link{% else %}ghost-button{% endif %}" href="{{ card.href }}">
-                    Open character
-                  </a>
-                  {% if card.is_selected and session_character_can_close and session_character_close_href %}
-                    <a class="ghost-button" href="{{ session_character_close_href }}">Close</a>
+                  <p class="meta">HP {{ card.current_hp }} / {{ card.max_hp }}{% if card.temp_hp %} | Temp {{ card.temp_hp }}{% endif %}</p>
+                  {% if card.resource_preview %}
+                    <ul class="plain-list resource-preview-list">
+                      {% for resource in card.resource_preview %}
+                        <li>
+                          <span>{{ resource.label }}</span>
+                          <strong>{{ resource.value }}</strong>
+                        </li>
+                      {% endfor %}
+                    </ul>
                   {% endif %}
-                </div>
+                {% endif %}
               </article>
             {% endfor %}
           </div>
-        {% else %}
-          <p class="meta">
-            {% if can_manage_session %}
-              Add or unhide a character first, then reopen this page.
-            {% else %}
-              Ask the DM or an admin to assign a character to this account if you should have one here.
-            {% endif %}
-          </p>
-        {% endif %}
-      </article>
+        </article>
       {% endif %}
     </aside>
   </div>

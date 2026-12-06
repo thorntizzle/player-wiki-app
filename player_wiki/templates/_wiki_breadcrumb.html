@@ -1,0 +1,7 @@
+<nav class="wiki-breadcrumb" aria-label="Wiki breadcrumb">
+  <a href="{{ url_for('campaign_view', campaign_slug=campaign.slug) }}">Campaign Home</a>
+  {% if wiki_parent_section %}
+    <span class="meta" aria-hidden="true">/</span>
+    <a href="{{ url_for('section_view', campaign_slug=campaign.slug, section_slug=slugify(wiki_parent_section)) }}">{{ wiki_parent_section }}</a>
+  {% endif %}
+</nav>

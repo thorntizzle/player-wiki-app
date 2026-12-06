@@ -1,0 +1,14 @@
+<article class="play-npc-statblock" aria-labelledby="play-npc-detail-title" data-play-npc-statblock{% if play_npc_controls %} tabindex="0"{% endif %}>
+  <h3 id="play-npc-detail-title" tabindex="-1">{{ play_npc_detail.title }}</h3>
+  {% if play_npc_controls %}<a class="play-npc-controls-jump" href="#play-npc-controls">Jump to controls</a>{% endif %}
+  {% if play_npc_detail.subtitle %}<p class="meta">{{ play_npc_detail.subtitle }}</p>{% endif %}
+  {% if play_npc_detail.source_stats %}
+    <div class="badge-list" role="group" aria-label="Saved statblock stats">
+      {% for label, value in play_npc_detail.source_stats %}
+        <span class="meta-badge">{{ label }} {{ value }}</span>
+      {% endfor %}
+    </div>
+  {% endif %}
+  <nav class="play-npc-outline" aria-label="Statblock sections" data-play-npc-outline hidden></nav>
+  <div class="article-body" data-play-npc-body>{{ play_npc_detail.body_html | safe_rich_html }}</div>
+</article>

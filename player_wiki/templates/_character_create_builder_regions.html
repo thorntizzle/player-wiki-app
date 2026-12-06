@@ -32,8 +32,8 @@
 {% endif %}
 
 {% if "preview-summary" in requested_regions %}
-  <section class="card sidebar-card" data-live-builder-region="preview-summary">
-    <h2>Preview</h2>
+  <section aria-labelledby="character-create-preview-heading" data-live-builder-region="preview-summary">
+    <h2 id="character-create-preview-heading">Preview</h2>
     <div class="builder-preview-list">
       <div>
         <span class="meta">Class</span>
@@ -59,7 +59,7 @@
         <span class="meta">Push / Drag / Lift</span>
         <strong>{{ builder.preview.push_drag_lift or "Not set" }}</strong>
       </div>
-      <div>
+      <div class="create-preview-saving-throws">
         <span class="meta">Saving Throws</span>
         <strong>
           {% if builder.preview.saving_throws %}

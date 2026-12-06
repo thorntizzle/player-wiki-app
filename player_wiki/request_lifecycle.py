@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 from flask import Flask, Response, current_app, g, make_response, render_template, request
-from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.exceptions import NotFound, RequestEntityTooLarge
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from .api_errors import API_V1_PREFIX, json_error
@@ -522,11 +522,21 @@ def source_read_internal_failure(error):
     return error
 
 
-def not_found(_: Exception):
+class WikiPageUnavailable(NotFound):
+    def __init__(self, recovery_url: str) -> None:
+        super().__init__()
+        self.recovery_url = recovery_url
+
+
+def not_found(error: Exception):
     if request.path == API_V1_PREFIX or request.path.startswith(f"{API_V1_PREFIX}/"):
         response, status_code = json_error("The requested resource is unavailable.", 404, code="not_found")
         response.vary.add("Cookie")
         return response, status_code
+    if isinstance(error, WikiPageUnavailable):
+        return render_template("not_found.html", wiki_recovery_url=error.recovery_url), 404, {
+            "Cache-Control": "private, no-store",
+        }
     return render_template("not_found.html"), 404
 
 

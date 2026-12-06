@@ -11,7 +11,9 @@
   async_transport="",
   trigger_focus_key="",
   post_submit_focus_key="",
-  fallback_cancel_url=none
+  fallback_cancel_url=none,
+  fallback_cancel_with_post=false,
+  compact=false
 ) -%}
   <div
     class="destructive-confirmation"
@@ -32,26 +34,31 @@
       id="{{ confirmation_id }}"
       class="spell-detail-dialog destructive-confirmation-dialog"
       aria-labelledby="{{ confirmation_id }}-title"
+      {% if compact %}aria-describedby="{{ confirmation_id }}-scope"{% endif %}
       data-presentation-dialog
       data-destructive-confirmation-dialog
     >
       <div class="spell-detail-dialog__panel destructive-confirmation-dialog__panel">
         <div class="spell-detail-dialog__header">
           <div>
-            <p class="eyebrow">
-              {% if risk == "higher" %}Higher-risk confirmation{% else %}Confirmation required{% endif %}
-            </p>
+            {% if not compact %}
+              <p class="eyebrow">
+                {% if risk == "higher" %}Higher-risk confirmation{% else %}Confirmation required{% endif %}
+              </p>
+            {% endif %}
             <h2 id="{{ confirmation_id }}-title">{{ heading }}</h2>
           </div>
-          <button
-            type="button"
-            class="ghost-button"
-            data-presentation-dialog-close
-            data-presentation-dialog-initial-focus
-          >Cancel</button>
+          {% if not compact %}
+            <button
+              type="button"
+              class="ghost-button"
+              data-presentation-dialog-close
+              data-presentation-dialog-initial-focus
+            >Cancel</button>
+          {% endif %}
         </div>
 
-        <p data-destructive-confirmation-scope>{{ scope_summary }}</p>
+        <p data-destructive-confirmation-scope{% if compact %} id="{{ confirmation_id }}-scope"{% endif %}>{{ scope_summary }}</p>
         <p
           class="flash flash-warning feedback feedback--persistent destructive-confirmation__recovery"
           data-destructive-confirmation-recovery
@@ -76,7 +83,12 @@
             </label>
           {% endif %}
           <div class="action-group">
-            <button type="button" class="ghost-button" data-presentation-dialog-close>Cancel</button>
+            <button
+              type="button"
+              class="ghost-button"
+              data-presentation-dialog-close
+              {% if compact %}data-presentation-dialog-initial-focus{% endif %}
+            >Cancel</button>
             <button type="submit" class="destructive-confirmation__submit">{{ submit_label }}</button>
           </div>
         </form>
@@ -87,9 +99,11 @@
       <details class="destructive-confirmation__fallback" data-destructive-confirmation-fallback>
         <summary class="ghost-button">{{ trigger_label }}</summary>
         <div class="destructive-confirmation__fallback-body">
-          <p class="eyebrow">
-            {% if risk == "higher" %}Higher-risk confirmation{% else %}Confirmation required{% endif %}
-          </p>
+          {% if not compact %}
+            <p class="eyebrow">
+              {% if risk == "higher" %}Higher-risk confirmation{% else %}Confirmation required{% endif %}
+            </p>
+          {% endif %}
           <h3>{{ heading }}</h3>
           <p>{{ scope_summary }}</p>
           <form method="post" action="{{ action_url }}" class="stack-form">
@@ -100,9 +114,13 @@
                 <span>{{ acknowledgement_label }}</span>
               </label>
             {% endif %}
-            {% if fallback_cancel_url %}
+            {% if fallback_cancel_url or fallback_cancel_with_post %}
               <div class="action-group">
-                <a class="ghost-button" href="{{ fallback_cancel_url }}">Cancel</a>
+                {% if fallback_cancel_with_post %}
+                  <button type="submit" class="ghost-button" name="cancel_confirmation" value="1" formnovalidate>Cancel</button>
+                {% else %}
+                  <a class="ghost-button" href="{{ fallback_cancel_url }}">Cancel</a>
+                {% endif %}
                 <button type="submit" class="destructive-confirmation__submit">{{ submit_label }}</button>
               </div>
             {% else %}

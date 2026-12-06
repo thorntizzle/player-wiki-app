@@ -1,20 +1,19 @@
 {% extends "base.html" %}
+{% from "_feedback.html" import feedback %}
 
 {% block title %}Sign In | Campaign Player Wiki{% endblock %}
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Private campaign access</p>
-    <h1>Sign in to your campaign workspace.</h1>
-    <p class="lede">
-      This local-first build keeps player-facing content private while you iterate on campaigns,
-      character sheets, and publishing workflows.
-    </p>
+    <h1>{{ "Sign in to continue" if next_url else "Sign in" }}</h1>
   </section>
 
   <section class="card auth-card">
     <form method="post" class="stack-form">
       <input type="hidden" name="next" value="{{ next_url or '' }}">
+      {% if sign_in_error %}
+        {{ feedback(sign_in_error, tone="error", feedback_id="sign-in-error") }}
+      {% endif %}
 
       <label class="field">
         <span>Email</span>
@@ -23,6 +22,7 @@
           name="email"
           value="{{ email or '' }}"
           autocomplete="username"
+          {% if sign_in_error %}aria-describedby="sign-in-error" autofocus data-form-error-focus{% endif %}
           required
         >
       </label>
@@ -39,5 +39,15 @@
 
       <button type="submit">Sign in</button>
     </form>
+    <div class="meta">
+      <p><strong>Forgot your password?</strong> Ask an app admin for a reset link.</p>
+      <p><strong>New here?</strong> Ask an app admin for an invitation.</p>
+    </div>
   </section>
+{% endblock %}
+
+{% block scripts %}
+  {% if sign_in_error %}
+    {% include "_form_error_focus.html" %}
+  {% endif %}
 {% endblock %}

@@ -4,9 +4,18 @@
 {% set session_character_show_rest_actions = session_character_show_rest_actions | default(true) %}
 {% set session_character_compact_controls = session_character_compact_controls | default(false) %}
 {% set session_character_use_glance_vitals = session_character_use_glance_vitals | default(false, true) %}
+{% macro rest_link(rest_type, label) %}
+  {% if session_return_view == 'session-character' %}
+    <a class="ghost-button" id="session-rest-{{ rest_type }}" href="{{ url_for('campaign_play_view', view='character', campaign_slug=campaign.slug, character=character.slug, page=session_character_bar_page, confirm_rest=rest_type, _anchor='session-rest-review') }}">{{ label }}</a>
+  {% else %}
+    <a class="ghost-button" href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', confirm_rest=rest_type, page=session_character_bar_page) }}">{{ label }}</a>
+  {% endif %}
+{% endmacro %}
 <section class="session-bar{% if session_character_compact_controls %} session-bar--compact{% endif %}" id="session-vitals">
   {% if session_character_use_glance_vitals %}
+  {% include "_character_autosave_hint.html" %}
   <div class="session-vitals-glance-grid">
+    {% if character.hp_edit_allowed | default(true) %}
     <article class="glance-card glance-card--vitals">
       <form
         class="session-vitals-form session-vitals-form--inline session-vitals-form--inline-current"
@@ -39,6 +48,12 @@
         </label>
       </form>
     </article>
+    {% else %}
+      <article class="glance-card">
+        <span class="meta">Current HP · Saved value</span>
+        <strong>{{ character.current_hp }}{% if character.max_hp_raw is not none %} / {{ character.max_hp_raw }}{% endif %}</strong>
+      </article>
+    {% endif %}
 
     <article class="glance-card glance-card--vitals">
       <form
@@ -90,6 +105,7 @@
             <span>Hit Dice</span>
             <div class="hit-dice-pool-list" aria-label="Hit Dice">
               {% for pool in character.hit_dice.pools %}
+                {% if pool.can_edit | default(true) %}
                 <label class="hit-dice-pool">
                   <span>{{ pool.label }}</span>
                   <input
@@ -102,6 +118,9 @@
                   >
                   <span>/ {{ pool.max }}</span>
                 </label>
+                {% else %}
+                  <span class="hit-dice-pool">{{ pool.label }} · Saved {{ pool.current }}/{{ pool.raw_max }}</span>
+                {% endif %}
               {% endfor %}
             </div>
           </div>
@@ -112,12 +131,8 @@
 
   {% if session_character_show_rest_actions %}
     <div class="session-bar__actions session-bar__actions--glance" id="session-rest">
-      <a class="ghost-button" href="{% if session_return_view == 'session-character' %}{{ url_for("campaign_play_view", view="character", campaign_slug=campaign.slug, character=character.slug, page=session_character_bar_page, confirm_rest='short') }}{% else %}{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', confirm_rest='short', page=session_character_bar_page) }}{% endif %}">
-        Short rest
-      </a>
-      <a class="ghost-button" href="{% if session_return_view == 'session-character' %}{{ url_for("campaign_play_view", view="character", campaign_slug=campaign.slug, character=character.slug, page=session_character_bar_page, confirm_rest='long') }}{% else %}{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', confirm_rest='long', page=session_character_bar_page) }}{% endif %}">
-        Long rest
-      </a>
+      {{ rest_link('short', 'Short rest') }}
+      {{ rest_link('long', 'Long rest') }}
     </div>
   {% endif %}
   {% else %}
@@ -183,12 +198,8 @@
 
   {% if session_character_show_rest_actions %}
     <div class="session-bar__actions" id="session-rest">
-      <a class="ghost-button" href="{% if session_return_view == 'session-character' %}{{ url_for("campaign_play_view", view="character", campaign_slug=campaign.slug, character=character.slug, page=session_character_bar_page, confirm_rest='short') }}{% else %}{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', confirm_rest='short', page=session_character_bar_page) }}{% endif %}">
-        Short rest
-      </a>
-      <a class="ghost-button" href="{% if session_return_view == 'session-character' %}{{ url_for("campaign_play_view", view="character", campaign_slug=campaign.slug, character=character.slug, page=session_character_bar_page, confirm_rest='long') }}{% else %}{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, mode='session', confirm_rest='long', page=session_character_bar_page) }}{% endif %}">
-        Long rest
-      </a>
+      {{ rest_link('short', 'Short rest') }}
+      {{ rest_link('long', 'Long rest') }}
     </div>
   {% endif %}
   {% endif %}

@@ -1,0 +1,30 @@
+{% from '_destructive_confirmation.html' import destructive_confirmation %}
+{% from '_play_combat_action_fields.html' import action_fields %}
+{% set npc_controls = true %}
+{% set row = play_npc_controls %}
+{% set row_key = 'combat-row-' ~ row.id %}
+{% set slug = campaign.slug %}
+{% set tracker_revision = play_npc_revision %}
+<section class="play-npc-controls stack-form" aria-labelledby="play-npc-controls">
+  <h3 id="play-npc-controls" tabindex="-1">Encounter controls{% if row.current %} <span class="play-combat-current-label">Current turn</span>{% endif %}</h3>
+  {% if play_npc_detail %}<a class="play-npc-controls-jump" href="#play-npc-detail-title">Back to statblock</a>{% endif %}
+  {% include '_play_combat_edit_fields.html' %}
+  <form id="play-npc-visibility" class="stack-form" tabindex="-1" method="post" action="{{ url_for('campaign_combat_update_player_detail_visibility', campaign_slug=slug, combatant_id=row.id) }}">
+    {{ action_fields(true, row.id) }}
+    <input type="hidden" name="expected_combatant_revision" value="{{ row.combatant_revision }}">
+    <input type="hidden" name="player_detail_visible" value="{{ '0' if row.player_detail_visible else '1' }}">
+    <h4>Player visibility</h4>
+    <p id="{{ row_key }}-hp-audience" class="meta">{{ 'Players can see this NPC’s vitals and action economy.' if row.player_detail_visible else 'Vitals and action economy are hidden from players.' }}</p>
+    <div><button type="submit">{{ 'Hide NPC detail from players' if row.player_detail_visible else 'Show NPC detail to players' }}</button></div>
+  </form>
+  {% call destructive_confirmation(
+    'play-npc-remove-' ~ row.id,
+    url_for('campaign_combat_delete_combatant', campaign_slug=slug, combatant_id=row.id),
+    'Remove from encounter', 'Remove ' ~ row.name ~ ' from the encounter?',
+    'This removes the combatant and their encounter conditions, resource counters, and notes.',
+    'Refresh the NPC list before repeating this action.', 'Remove from encounter', risk='lower',
+    fallback_cancel_url=url_for('campaign_play_view', campaign_slug=slug, view='npcs', combatant=row.id)
+  ) %}
+    {{ action_fields(true, row.id) }}
+  {% endcall %}
+</section>

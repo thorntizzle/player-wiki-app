@@ -107,7 +107,6 @@ class _PresetReviewError(ValueError):
 class CombatRouteDependencies:
     build_campaign_combat_page_context: Callable[..., dict[str, object]]
     player_combat_handoff_url: Callable[..., str | None]
-    redirect_to_campaign_combat_dm: Callable[..., Any]
     parse_requested_combatant_id: Callable[..., int | None]
     build_combat_live_metadata: Callable[..., dict[str, object]]
     build_campaign_combat_live_state: Callable[..., dict[str, object]]
@@ -695,14 +694,32 @@ def _load_selected_preset(campaign_slug: str, preset_id: int):
     return selected
 
 
+def _redirect_retired_encounter_status(campaign_slug: str, combatant_id: int | None, *, strict_target: bool = False):
+    dependencies = _dependencies()
+    combatant = (
+        dependencies.get_campaign_combat_service().get_combatant(campaign_slug, combatant_id)
+        if combatant_id is not None and 0 < combatant_id <= _SQLITE_MAX_INTEGER
+        else None
+    )
+    if strict_target and combatant_id is not None and combatant is None:
+        abort(404)
+    if dependencies.require_supported_combat_system(campaign_slug) is None:
+        return redirect(url_for("campaign_combat_dm_view", campaign_slug=campaign_slug, view="controls"))
+    if combatant is not None and combatant.is_npc:
+        return redirect(url_for("campaign_play_view", campaign_slug=campaign_slug, view="npcs",
+                                combatant=combatant.id, _anchor="play-npcs-heading"))
+    if combatant is not None and combatant.is_player_character and combatant.character_slug:
+        return redirect(url_for("campaign_play_view", campaign_slug=campaign_slug, view="character",
+                                combatant=combatant.id, character=combatant.character_slug, page="overview"))
+    return redirect(url_for("campaign_play_view", campaign_slug=campaign_slug, view="combat",
+                            _anchor=f"combatant-{combatant.id}" if combatant is not None else None))
+
+
 @campaign_scope_access_required("combat")
 def campaign_combat_view(campaign_slug: str):
     dependencies = _dependencies()
     if can_manage_campaign_combat(campaign_slug):
-        return dependencies.redirect_to_campaign_combat_dm(
-            campaign_slug,
-            combatant_id=dependencies.parse_requested_combatant_id(),
-        )
+        return _redirect_retired_encounter_status(campaign_slug, dependencies.parse_requested_combatant_id())
     destination = dependencies.player_combat_handoff_url(
         campaign_slug, combatant_id=dependencies.parse_requested_combatant_id())
     if destination is not None:
@@ -915,7 +932,7 @@ def campaign_combat_dm_view(campaign_slug: str):
                         mode="apply_blocked",
                         selected=selected,
                         errors=[
-                            "This saved encounter changed or was removed. Refresh and inspect it before a fresh apply review."
+                            "This saved encounter changed or was removed. Open the saved encounter and review the additions again."
                         ],
                         conflict=True,
                     )
@@ -947,11 +964,8 @@ def campaign_combat_dm_view(campaign_slug: str):
                     selected=selected,
                     draft=_draft_from_preset(selected) if selector_mode == "edit" else None,
                 )
-    else:
-        context = dependencies.build_campaign_combat_dm_status_context(
-            campaign_slug,
-        )
-    return render_template("combat_dm.html", **context)
+        return render_template("combat_dm.html", **context)
+    return _redirect_retired_encounter_status(campaign_slug, dependencies.parse_requested_combatant_id())
 
 
 def _preset_draft_response(campaign_slug: str, preset_id: int | None):
@@ -977,6 +991,7 @@ def _preset_draft_response(campaign_slug: str, preset_id: int | None):
     intent = request.form.get("intent", "").strip()
     if intent not in {
         "add_entry",
+        "back_to_edit",
         "remove_entry",
         "move_up",
         "move_down",
@@ -1017,6 +1032,14 @@ def _preset_draft_response(campaign_slug: str, preset_id: int | None):
                 errors=["This saved encounter changed elsewhere. Refresh it, then review again."],
                 conflict=True,
             )
+
+    if intent == "back_to_edit":
+        return _render_preset_controls_document(
+            campaign_slug,
+            mode="edit",
+            selected=loaded,
+            draft=draft,
+        )
 
     row_text = request.args.get("row", "")
     if intent in {"remove_entry", "move_up", "move_down"}:
@@ -1278,7 +1301,7 @@ def campaign_combat_preset_apply(campaign_slug: str, preset_id: int):
             mode="apply_blocked",
             selected=selected,
             errors=[
-                "The apply form is invalid. Refresh and inspect the saved encounter before a fresh apply review."
+                "The addition request is invalid. Open the saved encounter and review the additions again."
             ],
         )
     try:
@@ -1296,7 +1319,7 @@ def campaign_combat_preset_apply(campaign_slug: str, preset_id: int):
             mode="apply_unconfirmed",
             selected=selected,
             errors=[
-                "The apply result could not be confirmed. Do not submit it again. Refresh the tracker, inspect its combatants and resources, then begin a fresh review only if the encounter is still absent."
+                "The additions could not be confirmed. Check Combat for the combatants and their resources. Review the additions again only if they are missing."
             ],
         )
     except CampaignCombatPresetApplyConflictError:
@@ -1306,7 +1329,7 @@ def campaign_combat_preset_apply(campaign_slug: str, preset_id: int):
             mode="apply_blocked",
             selected=selected,
             errors=[
-                "The saved encounter, tracker, source, or Character state changed. Refresh and inspect the tracker before a fresh apply review."
+                "The saved encounter, Combat, a source, or a Character changed. Check Combat before reviewing the additions again."
             ],
             conflict=True,
         )
@@ -1317,14 +1340,12 @@ def campaign_combat_preset_apply(campaign_slug: str, preset_id: int):
             mode="apply_blocked",
             selected=selected,
             errors=[
-                "This saved encounter cannot be applied. Refresh and inspect the tracker before a fresh apply review."
+                "CPW could not add this saved encounter. Check Combat before reviewing the additions again."
             ],
         )
-    flash(
-        f"Applied {receipt.created_combatant_count} combatants from {receipt.preset_name}. "
-        f"Tracker revision {receipt.tracker_revision} confirmed.",
-        "success",
-    )
+    count = receipt.created_combatant_count
+    combatant_label = "combatant" if count == 1 else "combatants"
+    flash(f"Added {count} {combatant_label} from {receipt.preset_name}.", "success")
     combatant_id = _dependencies().get_requested_combatant_id_from_values()
     return redirect(
         _preset_url(
@@ -1422,17 +1443,8 @@ def campaign_combat_status_view(campaign_slug: str):
     if not can_manage_campaign_combat(campaign_slug):
         abort(403)
     dependencies = _dependencies()
-    selected_combatant_id = dependencies.parse_requested_combatant_id(strict=True)
-    if selected_combatant_id is not None:
-        combatant = dependencies.get_campaign_combat_service().get_combatant(
-            campaign_slug,
-            selected_combatant_id,
-        )
-        if combatant is None:
-            abort(404)
-    return dependencies.redirect_to_campaign_combat_dm(
-        campaign_slug,
-        combatant_id=selected_combatant_id,
+    return _redirect_retired_encounter_status(
+        campaign_slug, dependencies.parse_requested_combatant_id(strict=True), strict_target=True,
     )
 
 
@@ -1691,11 +1703,12 @@ def campaign_combat_set_current_turn(campaign_slug: str, combatant_id: int):
         abort(403)
 
     from .play_combat_read import is_play_combat_board_action
+    from .play_npcs import is_play_npc_action
     mutation_succeeded = False
     mutation_outcome = None
     try:
         arguments = {"updated_by_user_id": user.id}
-        if is_play_combat_board_action():
+        if is_play_combat_board_action() or is_play_npc_action():
             revisions = request.form.getlist("expected_tracker_revision")
             try:
                 arguments["expected_tracker_revision"] = _bounded_integer(
@@ -1902,6 +1915,7 @@ def campaign_combat_add_condition(campaign_slug: str, combatant_id: int):
         abort(403)
 
     from .play_combat_read import is_play_combat_board_action
+    from .play_npcs import is_play_npc_action
     mutation_succeeded = False
     mutation_outcome = None
     try:
@@ -1910,7 +1924,7 @@ def campaign_combat_add_condition(campaign_slug: str, combatant_id: int):
             "duration_text": request.form.get("duration_text", ""),
             "created_by_user_id": user.id,
         }
-        if is_play_combat_board_action():
+        if is_play_combat_board_action() or is_play_npc_action():
             try:
                 arguments["expected_tracker_revision"] = _bounded_integer(
                     request.form.get("expected_tracker_revision"), "tracker revision", minimum=0,
@@ -2234,7 +2248,6 @@ def register_combat_routes(
     *,
     build_campaign_combat_page_context: Callable[..., dict[str, object]],
     player_combat_handoff_url: Callable[..., str | None],
-    redirect_to_campaign_combat_dm: Callable[..., Any],
     parse_requested_combatant_id: Callable[..., int | None],
     build_combat_live_metadata: Callable[..., dict[str, object]],
     build_campaign_combat_live_state: Callable[..., dict[str, object]],
@@ -2255,7 +2268,6 @@ def register_combat_routes(
     app.extensions["combat_route_dependencies"] = CombatRouteDependencies(
         build_campaign_combat_page_context=build_campaign_combat_page_context,
         player_combat_handoff_url=player_combat_handoff_url,
-        redirect_to_campaign_combat_dm=redirect_to_campaign_combat_dm,
         parse_requested_combatant_id=parse_requested_combatant_id,
         build_combat_live_metadata=build_combat_live_metadata,
         build_campaign_combat_live_state=build_campaign_combat_live_state,
@@ -2659,7 +2671,6 @@ def register_combat_character_routes(
     app,
     *,
     parse_requested_combatant_id: Callable[..., Any],
-    redirect_to_campaign_combat_status: Callable[..., Any],
     build_campaign_combat_character_context: Callable[..., Any],
     require_explicit_combat_character_target_access: Callable[..., Any],
     build_combat_live_metadata: Callable[..., Any],
@@ -2682,10 +2693,7 @@ def register_combat_character_routes(
     def campaign_combat_character_view(campaign_slug: str):
         requested_combatant_id = parse_requested_combatant_id()
         if can_manage_campaign_combat(campaign_slug):
-            return redirect_to_campaign_combat_status(
-                campaign_slug,
-                combatant_id=requested_combatant_id,
-            )
+            return _redirect_retired_encounter_status(campaign_slug, requested_combatant_id, strict_target=True)
         context = build_campaign_combat_character_context(campaign_slug)
         return render_template("combat_character.html", **context)
 

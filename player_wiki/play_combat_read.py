@@ -43,7 +43,8 @@ _PLAY_BOARD_MUTATIONS = frozenset({
     "campaign_combat_advance_turn", "campaign_combat_set_current_turn",
     "campaign_combat_update_turn_value", "campaign_combat_update_vitals",
     "campaign_combat_update_resources", "campaign_combat_add_condition",
-    "campaign_combat_delete_condition",
+    "campaign_combat_update_condition", "campaign_combat_delete_condition",
+    "campaign_combat_delete_combatant",
 })
 
 _PLAY_POLL_METHODS = tuple(
@@ -209,6 +210,21 @@ def _player_poll_basis(connection, campaign_slug, board_inputs, owned):
 def is_play_combat_board_action():
     return (request.method == "POST" and request.endpoint in _PLAY_BOARD_MUTATIONS
             and request.form.get("return_view") == "play-combat-board")
+
+
+def play_combat_editor_fields(row, conditions, *, state_revision=None):
+    fields = dict(
+        is_npc=row.is_npc, combatant_revision=row.revision,
+        state_revision=state_revision, initiative_priority=row.initiative_priority,
+        movement_remaining=row.movement_remaining, movement_total=row.movement_total,
+        has_action=row.has_action, has_bonus_action=row.has_bonus_action,
+        has_reaction=row.has_reaction,
+        condition_rows=[{"id": condition.id, "name": condition.name,
+                         "duration": condition.duration_text} for condition in conditions],
+    )
+    if row.is_npc:
+        fields["player_detail_visible"] = row.player_detail_visible
+    return fields
 
 
 @contextmanager
@@ -505,8 +521,9 @@ def _read_play_combat(campaign_slug, *, poll_headers=None, check_route_access=Fa
                     view="character", character=row.character_slug, combatant=row.id, page="overview")
             npc_args = npc_details.get(row.id)
             npc_href = ""
-            if npc_args is not None:
-                npc_href = url_for("campaign_play_view", campaign_slug=campaign_slug, view="npcs", **npc_args)
+            if row.is_npc and manager:
+                npc_href = url_for("campaign_play_view", campaign_slug=campaign_slug, view="npcs",
+                                  combatant=row.id)
             row_conditions = conditions.get(row.id, ())
             display = {"id": row.id, "name": name, "turn_value": row.turn_value,
                 "character_href": href, "npc_href": npc_href,
@@ -515,18 +532,11 @@ def _read_play_combat(campaign_slug, *, poll_headers=None, check_route_access=Fa
                 "temp_hp": temporary if visible else None,
                 "historical": historical and visible,
                 "conditions": [condition.name for condition in row_conditions]}
-            if npc_args == {}:
-                display["npc_source_unavailable"] = True
+            if npc_args is not None:
+                display["npc_source_unavailable"] = not npc_args
+                display["npc_has_statblock"] = bool(npc_args)
             if manager:
-                display.update(
-                    is_npc=row.is_npc, combatant_revision=row.revision,
-                    state_revision=state_revision, initiative_priority=row.initiative_priority,
-                    movement_remaining=row.movement_remaining, movement_total=row.movement_total,
-                    has_action=row.has_action, has_bonus_action=row.has_bonus_action,
-                    has_reaction=row.has_reaction,
-                    condition_rows=[{"id": condition.id, "name": condition.name,
-                                     "duration": condition.duration_text} for condition in row_conditions],
-                )
+                display.update(play_combat_editor_fields(row, row_conditions, state_revision=state_revision))
             display_rows.append((row, display))
         if any(row.is_player_character for row, _ in display_rows):
             display_rows.sort(key=lambda pair: combat_turn_order_key(pair[0]))

@@ -3,46 +3,35 @@
 {% block title %}Characters | {{ campaign.title }}{% endblock %}
 
 {% block content %}
+  {% set mechanics_paused = character_mechanics_paused | default(false) %}
   <section class="hero compact">
-    <p class="eyebrow">Character roster</p>
     <h1>Characters</h1>
-    {% if character_mechanics_paused | default(false) %}
-      <p class="muted">Xianxia mechanics are paused. Existing sheets are available to read.</p>
+    {% if mechanics_paused %}
+      <p class="muted">Existing Xianxia sheets are available to read.</p>
     {% endif %}
-    <p class="lede">
-      {% if character_create_lane == "dnd5e" %}
-        Open a player sheet in read mode for play, or start a new in-app PHB level 1 character when you need native sheet data instead of an imported PDF.
-      {% elif character_create_lane == "xianxia" %}
-        Open a player sheet in read mode for play, or start a new native Xianxia character record for this campaign.
-      {% else %}
-        Open a player sheet for read mode, use inline state controls when authorized, and use Advanced Editor for larger sheet changes.
-      {% endif %}
-    </p>
   </section>
+
+  {% if unconfirmed_character_delete and can_manage_campaign_content(campaign.slug) %}
+    <p class="flash flash-warning feedback feedback--persistent" role="status">
+      The deletion result could not be confirmed. Check this roster before trying again.
+    </p>
+  {% endif %}
 
   <section class="card search-card">
     {% if can_create_characters %}
-      <div class="section-heading">
-        <div>
-          <h2>Roster tools</h2>
-          {% if character_create_lane == "xianxia" %}
-            <p class="meta">Use the Xianxia character creator to start new native character records directly in the app.</p>
-          {% else %}
-            <p class="meta">Use the current PHB level 1 builder to create new characters directly in the app.</p>
-          {% endif %}
-        </div>
+      <div class="action-group">
         <a class="button-link" href="{{ url_for('character_create_view', campaign_slug=campaign.slug) }}">Create character</a>
         {% if can_import_xianxia_characters %}
           <a class="button-link" href="{{ url_for('character_import_xianxia_manual_view', campaign_slug=campaign.slug) }}">Import existing character</a>
         {% endif %}
       </div>
-    {% elif not native_character_create_supported %}
-      <div class="section-heading">
-        <div>
-          <h2>Roster</h2>
-          <p class="meta">Native character creation and progression stay hidden here for campaigns outside the current DND-5E in-app toolset.</p>
-        </div>
-      </div>
+    {% endif %}
+    {% if character_create_lane == "dnd5e" and can_manage_campaign_content(campaign.slug) %}
+      <details class="character-import-handoff">
+        <summary class="ghost-button">Import an existing sheet</summary>
+        <p>Ask your app admin to arrange the import. Include the campaign name, character name, and source file.</p>
+        <p>Use a DND-5E Markdown source sheet or a filled PDF form export. For an image-only PDF, ask for the original filled form export.</p>
+      </details>
     {% endif %}
     <form method="get" class="search-form">
       <input
@@ -54,34 +43,39 @@
       >
       <button type="submit">Search</button>
     </form>
-    <p class="meta">{{ result_count }} character{% if result_count != 1 %}s{% endif %} visible</p>
+    {% if result_count %}
+      <p class="meta">{{ result_count }} character{% if result_count != 1 %}s{% endif %} visible</p>
+    {% endif %}
   </section>
 
   {% if character_cards %}
     <section class="grid">
       {% for character in character_cards %}
         <article class="card character-card">
-          <p class="card-kicker">{{ character.class_level_text }}</p>
+          {% if character.class_level_text %}
+            <p class="card-kicker">{{ character.class_level_text }}</p>
+          {% endif %}
           <h2>
             <a href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">
               {{ character.name }}
             </a>
           </h2>
-          <p class="character-card__meta">
-            {% if character.species %}{{ character.species }}{% endif %}
-            {% if character.background %}{% if character.species %} · {% endif %}{{ character.background }}{% endif %}
-          </p>
-          <a class="button-link" href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">
-            Open sheet
-          </a>
+          {% if character.species or character.background %}
+            <p class="character-card__meta">
+              {% if character.species %}{{ character.species }}{% endif %}
+              {% if character.background %}{% if character.species %} · {% endif %}{{ character.background }}{% endif %}
+            </p>
+          {% endif %}
         </article>
       {% endfor %}
     </section>
   {% else %}
     <section class="card">
       {% if query %}
-        <h2>No matching characters</h2>
-        <p>Try a broader search term or clear the current filter.</p>
+        <h2>No characters match this search</h2>
+        <div class="hero-actions">
+          <a class="button-link" href="{{ url_for('character_roster_view', campaign_slug=campaign.slug) }}">Clear search</a>
+        </div>
       {% else %}
         <h2>No visible characters yet</h2>
         <p>This campaign does not currently have any active player sheets available in the app.</p>

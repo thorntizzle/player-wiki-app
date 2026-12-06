@@ -2,17 +2,35 @@
 
 <article class="card session-sidebar-card" id="session-staged-articles">
   <div class="section-heading">
-    <h2>Staged articles</h2>
+    <h2>Staged handouts</h2>
     <p class="meta">{{ staged_articles|length }}</p>
   </div>
   {% if staged_articles %}
     <div class="session-article-stack">
       {% for article in staged_articles %}
-        <details class="feature-detail session-article-detail" data-session-article-id="{{ article.id }}" {% if article.draft_rejected %}open{% endif %}>
+        <details class="feature-detail session-article-detail" data-session-article-id="{{ article.id }}" data-session-staged-title="{{ article.title }}" {% if article.draft_rejected %}open{% endif %}>
           <summary>
             <span>{{ article.title }}</span>
             <span class="meta">Saved {{ article.created_at_label }}</span>
           </summary>
+          {% if not article.draft_unavailable %}
+            <div class="session-staged-reveal">
+              {% if chat_is_open %}
+                <form
+                  class="action-group"
+                  method="post"
+                  action="{{ url_for('campaign_session_reveal_article', campaign_slug=campaign.slug, article_id=article.id) }}"
+                  data-session-async
+                >
+                  {{ csrf_input() }}
+                  <button type="submit" aria-describedby="reveal-handout-{{ article.id }}">Reveal to players</button>
+                  <p class="meta" id="reveal-handout-{{ article.id }}">This handout will appear in the players’ Session chat.</p>
+                </form>
+              {% else %}
+                <p class="meta">Begin a session to reveal this handout.</p>
+              {% endif %}
+            </div>
+          {% endif %}
           {% if article.image_url %}
             <figure class="article-figure">
               <img class="article-image" src="{{ article.image_url }}" alt="{{ article.image_alt or article.title }}">
@@ -39,18 +57,6 @@
           {% set session_article_edit_file_id = 'session-article-edit-image-' ~ article.id %}
           {% include "_session_article_edit_form.html" %}
           {% if not article.draft_unavailable %}<div class="session-article-detail__actions">
-            {% if chat_is_open %}
-              <form
-                method="post"
-                action="{{ url_for('campaign_session_reveal_article', campaign_slug=campaign.slug, article_id=article.id) }}"
-                data-session-async
-              >
-                {{ csrf_input() }}
-                <button type="submit">Reveal in chat</button>
-              </form>
-            {% else %}
-              <p class="meta">Begin a session before revealing this article.</p>
-            {% endif %}
             {% if article.source_url %}
               <a class="ghost-button" href="{{ article.source_url }}">{{ article.source_action_label }}</a>
             {% elif article.source_kind %}
@@ -65,7 +71,7 @@
                 {% endif %}
               </p>
             {% else %}
-              <a class="ghost-button" href="{{ url_for('campaign_dm_content_new_player_wiki_page_from_session_article', campaign_slug=campaign.slug, article_id=article.id) }}">
+              <a class="ghost-button" href="{{ url_for('campaign_dm_content_new_player_wiki_page_from_session_article', campaign_slug=campaign.slug, article_id=article.id, _anchor='dm-content-player-wiki-editor') }}">
                 Open in Player Wiki editor
               </a>
               <a class="ghost-button" href="{{ url_for('campaign_session_convert_article_view', campaign_slug=campaign.slug, article_id=article.id) }}">
@@ -94,6 +100,6 @@
       {% endfor %}
     </div>
   {% else %}
-    <p class="meta">No unrevealed session articles are waiting right now.</p>
+    <p class="meta">No staged handouts.</p>
   {% endif %}
 </article>

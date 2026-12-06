@@ -1,9 +1,19 @@
 <section class="read-section">
   {% set is_session_character_spell_page = (session_return_view | default("")) == "session-character" %}
   {% set has_session_spell_workspace = is_session_character_spell_page and show_spell_list and character.spellcasting.slot_pools %}
+  {% macro character_spell_badges(spell, card=false) %}
+    {% set badges = spell.badges | reject('equalto', 'Cantrip') | list %}
+    {% if badges %}
+      <span class="badge-list{% if card %} spell-card__badges{% endif %}">
+        {% for badge in badges %}
+          <span class="meta-badge">{{ 'Class spell' if badge == 'Active class choice' else badge }}</span>
+        {% endfor %}
+      </span>
+    {% endif %}
+  {% endmacro %}
   {% macro character_spell_detail_content(spell) %}
     <div class="spell-detail-content">
-      <dl class="spell-detail-content__facts">
+      <dl class="spell-detail-content__facts character-spell-facts">
         <div>
           <dt>Level</dt>
           <dd>{{ spell.level_label }}{% if spell.school %} ({{ spell.school }}){% endif %}</dd>
@@ -39,6 +49,15 @@
           </div>
         {% endif %}
       </dl>
+      {% if spell.description_html %}
+        <div class="article-body article-body--compact">{{ spell.description_html | safe_rich_html }}</div>
+      {% else %}
+        <p class="meta">No linked spell detail text is available for this spell yet.</p>
+      {% endif %}
+      {{ character_spell_badges(spell) }}
+      {% if spell.native_grant_projection and spell.grant_class_choice_state == 'active' and not spell.grant_class_choice_counted %}
+        <p class="meta">Class capacity unknown</p>
+      {% endif %}
       {% set variant = spell.spell_metric_presentation %}
       {% if variant and variant.table_managed %}
         <p class="meta">Item casting: level {{ variant.casting_level }} (highest owned spell-slot capacity), no spell slot spent. Uses one item use.</p>
@@ -58,8 +77,12 @@
         <p class="meta">{{ note }}</p>
       {% endfor %}
       {% if spell.wizard_ritual_note %}<p class="meta">{{ spell.wizard_ritual_note }}</p>{% endif %}
-      {% if spell.management_note and not spell.casting_path_details and not spell.grant_unknown_observations %}
-        <p class="meta">{{ spell.management_note }}</p>
+      {# Omit the accounting sentences from both fresh and prepared spell views. #}
+      {% set management_note = (spell.management_note or '')
+        | replace('Active class choice; counts once against its qualified class pool.', '')
+        | replace('Active class choice retained; current class capacity is UNKNOWN.', '') | trim %}
+      {% if management_note and not spell.casting_path_details and not spell.grant_unknown_observations %}
+        <p class="meta">{{ management_note }}</p>
       {% elif spell.authority_note %}
         <p class="meta">{{ spell.authority_note }}</p>
       {% endif %}
@@ -93,17 +116,12 @@
           </dl>
         {% endif %}
       {% endif %}
-      {% if spell.description_html %}
-        <div class="article-body article-body--compact">{{ spell.description_html | safe_rich_html }}</div>
-      {% else %}
-        <p class="meta">No linked spell detail text is available for this spell yet.</p>
-      {% endif %}
     </div>
   {% endmacro %}
   {% macro character_spell_fallback_details(spell) %}
     {% if spell.description_html or spell.href or spell.authority_note or spell.grant_origins or spell.grant_unknown_observations %}
       <details class="item-description-detail spell-card__fallback" data-character-spell-fallback>
-        <summary>Spell details</summary>
+        <summary>{{ spell.name }}</summary>
         <div class="item-description-detail__body">
           {{ character_spell_detail_content(spell) }}
         </div>
@@ -114,7 +132,14 @@
     <h2>{{ spell_section_title | default("Spellcasting", true) }}</h2>
   </div>
   {% from "_character_flexible_casting.html" import totals with context %}
-  {{ totals(character.spellcasting.slot_totals) }}
+  {% set slot_rows = character.spellcasting.slot_pools | map(attribute='slots') | sum(start=[]) %}
+  {% set combined_totals = namespace(rows=[]) %}
+  {% for row in character.spellcasting.slot_totals %}
+    {% if not row.qualified or (slot_rows | selectattr('level', 'equalto', row.level) | list | length) > 1 %}
+      {% set combined_totals.rows = combined_totals.rows + [row] %}
+    {% endif %}
+  {% endfor %}
+  {{ totals(combined_totals.rows) }}
   {% if has_session_spell_workspace %}
     <div class="session-spellcasting-workspace">
       {% for slot_pool in character.spellcasting.slot_pools %}
@@ -376,13 +401,7 @@
                                 {{ prep_spell.level_label }}{% if prep_spell.school %} | {{ prep_spell.school }}{% endif %}
                               </span>
                               <span class="spell-card__name">{{ prep_spell.name }}</span>
-                              {% if prep_spell.badges %}
-                                <span class="badge-list spell-card__badges">
-                                  {% for badge in prep_spell.badges %}
-                                    <span class="meta-badge">{{ badge }}</span>
-                                  {% endfor %}
-                                </span>
-                              {% endif %}
+                              {{ character_spell_badges(prep_spell, card=true) }}
                               <span class="spell-card__meta">
                                 {% if prep_spell.casting_time and prep_spell.casting_time != '--' %}{{ prep_spell.casting_time }}{% endif %}
                                 {% if prep_spell.range and prep_spell.range != '--' %}{% if prep_spell.casting_time and prep_spell.casting_time != '--' %} | {% endif %}{{ prep_spell.range }}{% endif %}
@@ -399,10 +418,7 @@
                           >
                             <div class="spell-detail-dialog__panel">
                               <div class="spell-detail-dialog__header">
-                                <div>
-                                  <p class="meta">{{ prep_spell.level_label }}{% if prep_spell.school %} | {{ prep_spell.school }}{% endif %}</p>
-                                  <h3 id="{{ prep_spell_dialog_id }}-title">{{ prep_spell.name }}</h3>
-                                </div>
+                                <h3 id="{{ prep_spell_dialog_id }}-title">{{ prep_spell.name }}</h3>
                                 <button
                                   type="button"
                                   class="ghost-button"
@@ -411,13 +427,6 @@
                                   data-presentation-dialog-initial-focus
                                 >Close</button>
                               </div>
-                              {% if prep_spell.badges %}
-                                <div class="badge-list">
-                                  {% for badge in prep_spell.badges %}
-                                    <span class="meta-badge">{{ badge }}</span>
-                                  {% endfor %}
-                                </div>
-                              {% endif %}
                               {{ character_spell_detail_content(prep_spell) }}
                             </div>
                           </dialog>
@@ -793,13 +802,7 @@
                                   {{ spell.level_label }}{% if spell.school %} | {{ spell.school }}{% endif %}
                                 </span>
                                 <span class="spell-card__name">{{ spell.name }}</span>
-                                {% if spell.badges %}
-                                  <span class="badge-list spell-card__badges">
-                                    {% for badge in spell.badges %}
-                                      <span class="meta-badge">{{ badge }}</span>
-                                    {% endfor %}
-                                  </span>
-                                {% endif %}
+                                {{ character_spell_badges(spell, card=true) }}
                                 <span class="spell-card__meta">
                                   {% if spell.casting_time and spell.casting_time != '--' %}{{ spell.casting_time }}{% endif %}
                                   {% if spell.range and spell.range != '--' %}{% if spell.casting_time and spell.casting_time != '--' %} | {% endif %}{{ spell.range }}{% endif %}
@@ -816,10 +819,7 @@
                             >
                               <div class="spell-detail-dialog__panel">
                                 <div class="spell-detail-dialog__header">
-                                  <div>
-                                    <p class="meta">{{ spell.level_label }}{% if spell.school %} | {{ spell.school }}{% endif %}</p>
-                                    <h3 id="{{ spell_dialog_id }}-title">{{ spell.name }}</h3>
-                                  </div>
+                                  <h3 id="{{ spell_dialog_id }}-title">{{ spell.name }}</h3>
                                   <button
                                     type="button"
                                     class="ghost-button"
@@ -828,13 +828,6 @@
                                     data-presentation-dialog-initial-focus
                                   >Close</button>
                                 </div>
-                                {% if spell.badges %}
-                                  <div class="badge-list">
-                                    {% for badge in spell.badges %}
-                                      <span class="meta-badge">{{ badge }}</span>
-                                    {% endfor %}
-                                  </div>
-                                {% endif %}
                                 {{ character_spell_detail_content(spell) }}
                               </div>
                             </dialog>

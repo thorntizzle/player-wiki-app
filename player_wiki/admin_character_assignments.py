@@ -18,6 +18,24 @@ class AccountAssignmentValidationError(ValueError):
     pass
 
 
+class AccountAssignmentTransferConflict(AccountAssignmentValidationError):
+    pass
+
+
+class AccountAssignmentTransferRequired(Exception):
+    def __init__(
+        self, assignment: CharacterAssignment, owner_name: str, character_name: str, campaign_title: str,
+    ) -> None:
+        self.assignment = assignment
+        self.owner_name = owner_name
+        self.character_name = character_name
+        self.campaign_title = campaign_title
+
+
+def assignment_transfer_key(assignment: CharacterAssignment) -> tuple[int, int, str]:
+    return assignment.id, assignment.user_id, assignment.updated_at.isoformat()
+
+
 class AccountAssignmentDenied(Exception):
     pass
 
@@ -164,6 +182,8 @@ def change_account_character_assignment(
     *,
     remove: bool,
     load_campaign_title: Callable[[], str],
+    require_transfer_review: bool = False,
+    reviewed_assignment: tuple[int, int, str] | None = None,
 ) -> tuple[UserAccount, str, str]:
     """Save account-admin ownership and its audit under the same SQLite writer."""
     if not remove and not characters.has_visible_character_for_assignment(campaign_slug, character_slug):
@@ -196,6 +216,18 @@ def change_account_character_assignment(
                 raise AccountAssignmentValidationError(
                     "Character owners must have an active player membership in that campaign."
                 )
+            if require_transfer_review:
+                if reviewed_assignment is not None:
+                    if previous is None or assignment_transfer_key(previous) != reviewed_assignment:
+                        raise AccountAssignmentTransferConflict(
+                            "Character ownership changed. Review the current owner before confirming a transfer."
+                        )
+                elif previous is not None and previous.user_id != user.id:
+                    owner = store.get_user_by_id(previous.user_id)
+                    raise AccountAssignmentTransferRequired(
+                        previous, owner.display_name if owner else "Assigned account",
+                        character_label, campaign_title,
+                    )
             assignment = store.upsert_character_assignment(user.id, campaign_slug, character_slug, commit=False)
         _audit_assignment(
             store, actor, assignment, source="admin_screen", remove=remove, previous=previous,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -401,6 +402,31 @@ def _source_option(choice: Mapping[str, Any]) -> str:
     return canonical_digest({"family": choice["family"], "kind": choice["kind"], "value": choice["value"]})
 
 
+def _named_repair_options(rows, identity_key):
+    names = Counter((row["family"], row["label"].casefold()) for row in rows)
+    return tuple({**row, "option_label": (
+        f"{row['label']} ({row[identity_key]})"
+        if names[row["family"], row["label"].casefold()] > 1 else row["label"]
+    )} for row in rows)
+
+
+def _repair_source_display(choices, dependencies, campaign_slug, campaign):
+    if not choices:
+        return ()
+    systems = dependencies.get_systems_service().character_read_view()
+    systems.bind_campaign_for_request(campaign_slug, campaign)
+    books = {row.source.source_id: row.source.title for row in systems.list_campaign_source_states(campaign_slug)}
+    options = []
+    for choice in choices:
+        source = "Campaign Wiki"
+        if choice["kind"] == "systems_entry":
+            source_id = choice["record"].source_id
+            source = books.get(source_id) or source_id or "Systems"
+        options.append({"family": choice["family"], "value": _source_option(choice),
+                        "label": f"{choice['label']} — {source}", "identity": choice["value"]})
+    return _named_repair_options(options, "identity")
+
+
 def _character_source_service(dependencies, campaign_slug, campaign, *, source_read_phase=None):
     if source_read_phase is not None:
         return source_read_phase.systems_view()
@@ -536,6 +562,50 @@ def _repair_link_review(before: Mapping[str, Any], after: Mapping[str, Any],
     }
 
 
+def _item_relink_review(definition, candidate, state, proposed_state, target_id):
+    """Present values from the prepared frame without recalculating the item."""
+    stat_labels = {
+        "armor_class": "Armor Class",
+        "max_hp": "Maximum hit points",
+        "initiative_bonus": "Initiative bonus",
+        "passive_investigation": "Passive Investigation",
+        "passive_insight": "Passive Insight",
+        "passive_perception": "Passive Perception",
+        "carrying_capacity": "Carrying capacity",
+        "push_drag_lift": "Push, drag, or lift capacity",
+    }
+    old_stats, new_stats = (payload.get("stats") or {} for payload in (definition, candidate))
+    sheet_changes = [
+        {"label": label, "before": old_stats.get(key), "after": new_stats.get(key)}
+        for key, label in stat_labels.items() if old_stats.get(key) != new_stats.get(key)
+    ]
+
+    def inventory_row(play_state):
+        return next((row for row in play_state.get("inventory") or []
+                     if isinstance(row, Mapping)
+                     and str(row.get("catalog_ref") or row.get("id") or "").strip() == target_id), {})
+
+    old_item, new_item = map(inventory_row, (state, proposed_state))
+    item_fields = [
+        {"label": label, "before": old_item.get(key), "after": new_item.get(key)}
+        for key, label in (("is_equipped", "Equipped"), ("is_attuned", "Attuned"),
+                           ("charges_current", "Current charges"), ("charges_max", "Maximum charges"))
+    ] if old_item and new_item else []
+    old_resources = {row["id"]: row for row in state.get("resources") or []
+                     if isinstance(row, Mapping) and isinstance(row.get("id"), str)}
+    play_changes = [row for row in item_fields if row["before"] != row["after"]]
+    for row in proposed_state.get("resources") or []:
+        if not isinstance(row, Mapping) or not isinstance(row.get("id"), str) or row["id"] not in old_resources:
+            continue
+        prior = old_resources[row["id"]]
+        for key, label in (("current", "current uses"), ("max", "maximum uses")):
+            if prior.get(key) != row.get(key):
+                play_changes.append({"label": f"{row.get('label') or row['id']} · {label}",
+                                     "before": prior.get(key), "after": row.get(key)})
+    return {"sheet_changes": sheet_changes, "play_changes": play_changes, "item_fields": item_fields,
+            "changes_play_state": proposed_state != state}
+
+
 def _repair_rows_for_review(definition: Mapping[str, Any], family: str) -> list[dict[str, Any]]:
     if family == "item":
         rows = definition.get("equipment_catalog") or []
@@ -617,10 +687,12 @@ def _numeric_target_choices(definition: Mapping[str, Any], state: Mapping[str, A
     # A dictionary cannot represent duplicate owners. Reject those identities
     # before a manager can attest one arbitrary matching row.
     counts: dict[tuple[str, str, str], int] = {}
+    skill_labels = {}
     for row in list(definition.get("skills") or []):
         if isinstance(row, Mapping) and str(row.get("name") or "").strip():
             key = ("proficiency", f"skills.{str(row['name']).strip().casefold()}", "grant")
             counts[key] = counts.get(key, 0) + 1
+            skill_labels[key] = str(row["name"]).strip()
     for family, rows in dict(definition.get("proficiencies") or {}).items():
         for value in list(rows or []):
             if str(value or "").strip():
@@ -646,7 +718,7 @@ def _numeric_target_choices(definition: Mapping[str, Any], state: Mapping[str, A
         if len(target_id.encode("utf-8")) > 512:
             continue
         choices.append({"kind": kind, "id": target_id, "metric": metric,
-                        "label": f"{target_id} ({metric})"})
+                        "label": skill_labels.get(key, f"{target_id} ({metric})")})
     # Missing or unresolved ability inputs can be replaced by a separately
     # entered and explicitly confirmed base score.
     for key in ("str", "dex", "con", "int", "wis", "cha"):
@@ -829,6 +901,18 @@ def _numeric_status_delta(before: object, after: object) -> list[dict[str, str]]
                 "effective": str(getattr(right, "effective", None))[:240],
             })
     return changed
+
+
+def _skill_review(target_id, before_authority, after_authority):
+    before = before_authority.field_status(target_id).raw
+    after = after_authority.field_status(target_id).effective
+    result = {"name": after["name"], "before": before, "after": after}
+    passive = _SKILL_PASSIVES.get(target_id.removeprefix("skills."))
+    if passive:
+        prior = before_authority.field_status(f"stats.{passive}").raw
+        proposed = after_authority.field_status(f"stats.{passive}").effective
+        result["passive"] = {"label": passive.replace("_", " ").title(), "before": prior, "after": proposed}
+    return result
 
 
 def _audit_outcome(review_digest: str, claims: dict[str, Any], record: Any,
@@ -1121,12 +1205,13 @@ def register_character_source_repair_route(app: Any, *, dependencies: Any) -> No
             state = dict(record.state_record.state or {})
             choices = _sources(dependencies, campaign_slug, campaign)
             source_digest = _source_digest(choices)
+            display_choices = _repair_source_display(choices, dependencies, campaign_slug, campaign)
             witnesses = load_verified_manual_actions(campaign_slug, character_slug)
             numeric_witnesses = load_verified_numeric_actions(campaign_slug, character_slug)
             # Equality baselines are detached; authority retains the original typed witnesses.
             manual_comparison = action_witness_comparison(witnesses)
             numeric_comparison = action_witness_comparison(numeric_witnesses)
-            targets = eligible_repair_targets(definition)
+            targets = _named_repair_options(eligible_repair_targets(definition), "target_id")
             manual_targets = _manual_targets(definition)
             numeric_targets = _numeric_target_choices(definition, state)
             def source_owner(explicit=None):
@@ -1310,8 +1395,6 @@ def register_character_source_repair_route(app: Any, *, dependencies: Any) -> No
                         if applied:
                             if not current:
                                 raise SourceRepairError("This reviewed action was applied, but the Character changed again. Refresh before another action.")
-                            display_choices = tuple({"family": choice["family"], "value": _source_option(choice),
-                                                     "label": choice["label"], "identity": choice["value"]} for choice in choices)
                             response = make_response(render_template(
                                 "character_source_repair.html", campaign=campaign,
                                 character=record.definition, targets=targets,
@@ -1781,7 +1864,8 @@ def register_character_source_repair_route(app: Any, *, dependencies: Any) -> No
                             delta = {"manual": [f"{kind}:{target_id}:{metric}"]}
                             extra = {"authorization": authorization,
                                      "authorized_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-                            summary = f"Authorize {metric.replace('_', ' ')} manually for {target_id}"
+                            target = next(row for row in manual_targets if row["kind"] == kind and row["id"] == target_id)
+                            summary = f"Confirm {metric.replace('_', ' ')} for {target['label']}"
                         elif action == "native_requalify":
                             if _one("confirm_value") != "yes":
                                 raise SourceRepairError("Confirm review of the retained native inputs and current sources.")
@@ -1892,6 +1976,19 @@ def register_character_source_repair_route(app: Any, *, dependencies: Any) -> No
                                     actor_id=actor_id, audit_action=audit_action, audit_record=audit_record,
                                     authorization=authorization, authorization_batch=authorization_batch))
                         review = {"summary": summary, "effects": delta, "token": token}
+                        if action == "numeric_attest" and confirmed_skill_level is not None:
+                            review["skill"] = _skill_review(target_id, before_authority, after_authority)
+                        if action == "manual_authorize":
+                            review["manual_target_id"] = target_id
+                        if action == "relink":
+                            target = next(row for row in targets if row["family"] == family and row["target_id"] == target_id)
+                            source = next(row for row in display_choices if row["value"] == source_value)
+                            review["relink"] = {"target": target["option_label"], "target_id": target_id,
+                                                "source": source["option_label"], "source_id": choice["value"]}
+                            if family == "item":
+                                review["relink"]["item"] = _item_relink_review(
+                                    definition, candidate, state, reviewed_transition_state, target_id,
+                                )
                         if action == "native_requalify":
                             from .character_native_requalification import retained_requalification_inputs
                             from .character_source_authority import numeric_target_values
@@ -1991,8 +2088,6 @@ def register_character_source_repair_route(app: Any, *, dependencies: Any) -> No
                     outcome = "The manager action could not be confirmed. Inspect the Character before retrying."
                     status_code = 503
 
-            display_choices = tuple({"family": choice["family"], "value": _source_option(choice),
-                                     "label": choice["label"], "identity": choice["value"]} for choice in choices)
             preparation_options = ()
             atomic_item_options = ()
             if request.method == "GET":

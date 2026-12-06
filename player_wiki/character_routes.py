@@ -11,6 +11,7 @@ from flask import abort, current_app, make_response, redirect, render_template, 
 from .asset_delivery import send_legacy_campaign_asset
 from .auth import (
     can_access_campaign_scope,
+    can_manage_campaign_content,
     campaign_scope_access_required,
     get_auth_store,
     get_campaign_role,
@@ -18,6 +19,7 @@ from .auth import (
     get_repository,
 )
 from .campaign_content_service import validated_campaign_asset_media_type
+from .character_controls_delete_routes import character_delete_receipt_category
 from .character_read_admission import CharacterReadAdmission, resolve_character_read_capacity
 from .character_read_diagnostics import (
     mark_character_read_access_complete,
@@ -214,6 +216,12 @@ def character_roster_view(campaign_slug: str):
             if normalized_query in str(card.get("search_text") or "")
         ]
 
+    unconfirmed_delete = request.args.get("delete_result") == "unconfirmed"
+    actor = get_current_user()
+    delete_receipt_category = None
+    if actor is not None and not unconfirmed_delete and can_manage_campaign_content(campaign_slug):
+        delete_receipt_category = character_delete_receipt_category(campaign.slug, actor.id)
+
     response = make_response(render_template(
         "character_roster.html",
         campaign=campaign,
@@ -232,6 +240,8 @@ def character_roster_view(campaign_slug: str):
         native_character_create_supported=native_character_create_supported,
         character_create_lane=character_create_lane,
         character_mechanics_paused=character_mechanics_paused(campaign.system),
+        unconfirmed_character_delete=unconfirmed_delete,
+        visible_character_delete_receipt_category=delete_receipt_category,
         active_nav="characters",
     ))
     response.headers["Cache-Control"] = "private, no-store"

@@ -11,50 +11,38 @@
     </section>
   {% else %}
   <section class="hero compact">
-    <p class="eyebrow">Shared/core Systems editor</p>
+    <p class="eyebrow">Shared Systems entry</p>
     <h1>{{ entry.title }}</h1>
-    <p class="lede">
-      Edit the shared library row used by every campaign that enables this source.
-    </p>
   </section>
 
   <div class="page-layout">
     <section class="section-list">
-      {% if shared_systems_entry_mechanics_warning %}
-        <section class="card mechanics-impact-warning" id="mechanics-impact-warning">
-          <div class="section-heading">
-            <div>
-              <h2>Mechanics Impact Review</h2>
-              <p class="meta">{{ shared_systems_entry_mechanics_warning.summary }}</p>
-            </div>
-          </div>
-          <div class="badge-list">
-            {% for surface in shared_systems_entry_mechanics_warning.surfaces %}
-              <span class="meta-badge">{{ surface }}</span>
-            {% endfor %}
-          </div>
-          <ul class="plain-list mechanics-impact-warning__signals">
-            {% for signal in shared_systems_entry_mechanics_warning.signals %}
-              <li>
-                <strong>{{ signal.label }}</strong>
-                <span class="meta">{{ signal.detail }}</span>
-              </li>
-            {% endfor %}
-          </ul>
-          <p class="meta">Saving this row only updates the shared Systems entry. It does not start a character repair, combat repair, session repair, or source reimport.</p>
-          <label class="checkbox-label mechanics-impact-warning__ack">
-            <input
-              type="checkbox"
-              name="shared_entry_mechanics_impact_acknowledged"
-              value="1"
-              form="shared-entry-edit-form"
-              required
-            >
-            I reviewed this impact inventory and understand this save will not repair existing characters, combat trackers, session references, or source data.
-          </label>
+      {% if shared_entry_comparison is not none %}
+        <section class="card stack-form" id="shared-entry-conflict" aria-labelledby="shared-entry-conflict-heading">
+          <h2 id="shared-entry-conflict-heading">Review the newer entry</h2>
+          {% if shared_entry_comparison %}
+            <p>This entry changed while you were editing. Compare the saved values with your draft and copy the changes you want into the editor below.</p>
+          {% else %}
+            <p>Review the saved entry below before saving again.</p>
+          {% endif %}
+          {% for field in shared_entry_comparison %}
+            <article class="detail-card">
+              <h3>{{ field.label }}</h3>
+              <div class="builder-field-grid">
+                <label class="field">
+                  <span>Saved value</span>
+                  <textarea rows="3" readonly placeholder="Empty">{{ '\n' }}{{ field.saved }}</textarea>
+                </label>
+                <label class="field">
+                  <span>Your draft</span>
+                  <textarea rows="3" readonly placeholder="Empty">{{ '\n' }}{{ field.draft }}</textarea>
+                </label>
+              </div>
+            </article>
+          {% endfor %}
+          <a href="#shared-entry-edit-form">Go to the editor</a>
         </section>
       {% endif %}
-
       <section class="card">
         <div class="section-heading">
           <div>
@@ -83,44 +71,84 @@
             </label>
           </div>
 
-          <label class="field">
-            <span>Source path</span>
-            <input type="text" name="shared_entry_source_path" maxlength="1000" value="{{ shared_systems_entry_form.source_path }}">
-          </label>
+          <details class="feature-detail compact-form-disclosure"{% if shared_entry_advanced_open %} open{% endif %}>
+            <summary>Advanced entry fields</summary>
+            <div class="stack-form">
+              <label class="field">
+                <span>Source path</span>
+                <input type="text" name="shared_entry_source_path" maxlength="1000" value="{{ shared_systems_entry_form.source_path }}">
+              </label>
 
-          <div class="builder-field-grid">
-            <label class="checkbox-label">
-              <input type="checkbox" name="shared_entry_player_safe_default" value="1" {% if shared_systems_entry_form.player_safe_default %}checked{% endif %}>
-              Player-safe by default
-            </label>
-            <label class="checkbox-label">
-              <input type="checkbox" name="shared_entry_dm_heavy" value="1" {% if shared_systems_entry_form.dm_heavy %}checked{% endif %}>
-              DM-heavy
-            </label>
-          </div>
+              <div class="builder-field-grid">
+                <label class="checkbox-label">
+                  <input type="checkbox" name="shared_entry_player_safe_default" value="1" {% if shared_systems_entry_form.player_safe_default %}checked{% endif %}>
+                  Player-safe by default
+                </label>
+                <label class="checkbox-label">
+                  <input type="checkbox" name="shared_entry_dm_heavy" value="1" {% if shared_systems_entry_form.dm_heavy %}checked{% endif %}>
+                  DM-heavy
+                </label>
+              </div>
 
-          <label class="field">
-            <span>Search text</span>
-            <textarea name="shared_entry_search_text" rows="4">{{ shared_systems_entry_form.search_text }}</textarea>
-          </label>
+              <label class="field">
+                <span>Search text</span>
+                <textarea name="shared_entry_search_text" rows="4">{{ shared_systems_entry_form.search_text }}</textarea>
+              </label>
 
-          <label class="field">
-            <span>Metadata JSON</span>
-            <textarea name="shared_entry_metadata_json" rows="12" spellcheck="false">{{ shared_systems_entry_form.metadata_json }}</textarea>
-          </label>
+              <label class="field">
+                <span>Metadata JSON</span>
+                <textarea name="shared_entry_metadata_json" rows="12" spellcheck="false">{{ shared_systems_entry_form.metadata_json }}</textarea>
+              </label>
 
-          <label class="field">
-            <span>Body JSON</span>
-            <textarea name="shared_entry_body_json" rows="12" spellcheck="false">{{ shared_systems_entry_form.body_json }}</textarea>
-          </label>
+              <label class="field">
+                <span>Body JSON</span>
+                <textarea name="shared_entry_body_json" rows="12" spellcheck="false">{{ shared_systems_entry_form.body_json }}</textarea>
+              </label>
 
-          <label class="field">
-            <span>Rendered HTML</span>
-            <textarea name="shared_entry_rendered_html" rows="18" spellcheck="false">{{ shared_systems_entry_form.rendered_html }}</textarea>
-          </label>
+              <label class="field">
+                <span>Rendered HTML</span>
+                <textarea name="shared_entry_rendered_html" rows="18" spellcheck="false">{{ shared_systems_entry_form.rendered_html }}</textarea>
+              </label>
+            </div>
+          </details>
 
+          {% if shared_systems_entry_mechanics_warning %}
+            <section class="mechanics-impact-warning shared-entry-impact-review" id="mechanics-impact-warning">
+              <div class="section-heading">
+                <div>
+                  <h2>Mechanics Impact Review</h2>
+                  <p class="meta">{{ shared_systems_entry_mechanics_warning.summary }}</p>
+                </div>
+              </div>
+              <div class="badge-list">
+                {% for surface in shared_systems_entry_mechanics_warning.surfaces %}
+                  <span class="meta-badge">{{ surface }}</span>
+                {% endfor %}
+              </div>
+              <ul class="plain-list mechanics-impact-warning__signals">
+                {% for signal in shared_systems_entry_mechanics_warning.signals %}
+                  <li>
+                    <strong>{{ signal.label }}</strong>
+                    <span class="meta">{{ signal.detail }}</span>
+                  </li>
+                {% endfor %}
+              </ul>
+              <p class="meta">Saving this row only updates the shared Systems entry. It does not start a character repair, combat repair, session repair, or source reimport.</p>
+              <label class="checkbox-label mechanics-impact-warning__ack">
+                <input
+                  type="checkbox"
+                  name="shared_entry_mechanics_impact_acknowledged"
+                  value="1"
+                  required
+                >
+                I reviewed this impact inventory and understand this save will not repair existing characters, combat trackers, session references, or source data.
+              </label>
+            </section>
+          {% endif %}
+
+          <p class="meta" id="shared-entry-save-scope">Edits affect every campaign that uses this entry.</p>
           <div class="badge-list">
-            <button type="submit">Save shared/core entry</button>
+            <button type="submit" aria-describedby="shared-entry-save-scope">Save shared entry</button>
             <a
               class="ghost-button"
               href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=entry.slug, _anchor='systems-entry-management') }}"

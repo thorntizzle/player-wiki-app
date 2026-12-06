@@ -16,7 +16,12 @@
     <a class="ghost-button" href="{{ url_for('character_update_preview_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Other Character updates</a>
     <a class="ghost-button" href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Back to Character</a>
   </header>
-  {% if error %}<div class="callout callout--error" role="alert"><p>{{ error }}</p></div>{% endif %}
+  {% if error %}
+    <div class="callout callout--error" role="alert">
+      <p>{{ error }}</p>
+      {% if source_setup %}<a class="ghost-button" href="{{ source_setup.href }}">{{ source_setup.label }}</a>{% endif %}
+    </div>
+  {% endif %}
   {% if preview_only %}<div class="callout"><p>View As is read-only. Reconstruction cannot be submitted here.</p></div>{% endif %}
   {% if available and language_elective_fields %}
   <section class="card"><h2>Source-owned language electives</h2>

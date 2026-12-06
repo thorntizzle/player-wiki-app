@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from .play_navigation import is_play_character_request, combat_navigation_href
+from .play_navigation import can_open_play_workspace, is_play_character_request
 
 from .character_ability_inputs import require_resolved_ability_inputs
 from .character_session_admission import (
@@ -46,9 +46,11 @@ from .static_assets import StaticAssetVersions
 from .api import register_api
 from .committed_publication import CommittedMirrorRecovery, CommittedSourceConflict
 from .campaign_visibility_routes import (
+    campaign_control_visibility_row,
     CampaignVisibilityBrowserDependencies,
     register_campaign_visibility_browser_routes,
 )
+from .campaign_wiki_safety import wiki_publication_status_label
 from .auth import (
     can_access_campaign_scope,
     can_access_own_character,
@@ -69,7 +71,6 @@ from .auth import (
     clear_campaign_visibility_cache,
     get_accessible_campaign_entries,
     get_auth_store,
-    get_campaign_default_scope_visibility,
     get_campaign_role,
     get_authenticated_user,
     get_current_auth_source,
@@ -160,6 +161,7 @@ from .login_throttle import LoginThrottle
 from .runtime_security import sanitize_request_path, validate_production_secret
 from .runtime_health import liveness_payload, readiness_payload
 from .help_presenter import (
+    build_campaign_browser_help_context,
     build_campaign_help_context as build_shared_campaign_help_context,
 )
 from .input_limits import (
@@ -201,6 +203,7 @@ from .xianxia_import_presenter import (
     build_xianxia_manual_import_preview,
 )
 from .combat_presenter import DND_5E_CONDITION_OPTIONS, present_combat_tracker
+from .character_review_presenter import present_character_review
 from .character_presenter import (
     XIANXIA_READ_SUBPAGE_LABELS,
     build_character_entry_href,
@@ -298,7 +301,7 @@ from .character_retraining_routes import (
     CharacterRetrainingRouteDependencies,
     register_character_retraining_route,
 )
-from .character_controls_delete_routes import register_character_controls_delete_route
+from .character_controls_delete_routes import character_delete_review_category, register_character_controls_delete_route
 from .character_equipment_search_routes import (
     CharacterEquipmentSearchRouteDependencies,
     register_character_equipment_search_route,
@@ -422,10 +425,11 @@ from ._native_read_policy import _capture_function_recipe, _function_recipe_matc
 from . import prepared_character_writes as _prepared_character_writes
 from .character_store import CharacterStateConflictError, CharacterStateStore, CharacterStateUnavailableError
 from .campaign_visibility import (
-    CAMPAIGN_VISIBILITY_SCOPE_LABELS,
     CAMPAIGN_VISIBILITY_SCOPES,
     VISIBILITY_LABELS,
+    build_default_campaign_visibility_by_scope,
     list_visibility_choices,
+    most_private_visibility,
 )
 from .combat_routes import (
     register_combat_character_routes,
@@ -462,6 +466,7 @@ from .systems_routes import register_systems_routes
 from .player_choices import build_active_player_choices, build_session_message_recipient_player_choices
 from .session_article_publisher import (
     build_default_publish_options,
+    find_persisted_page_for_session_article,
     find_published_page_for_session_article,
     list_published_pages_for_session_articles,
     list_section_choices,
@@ -469,7 +474,7 @@ from .session_article_publisher import (
     publish_session_article,
 )
 from .repository import Repository, normalize_lookup, slugify
-from .rich_text import safe_rich_html
+from .rich_text import safe_rich_html, wiki_article_html, wiki_article_presentation
 from .repository_store import (
     RepositoryStore, play_linked_repository_active, public_wiki_pages, public_wiki_read,
     public_wiki_read_active, reuse_committed_campaign_facts,
@@ -799,6 +804,7 @@ from .session_presenter import (
     present_session_log_summaries,
     present_session_messages,
     present_session_record,
+    session_chat_entry_key,
 )
 from .session_source_presenter import (
     get_pullable_session_wiki_article_payload,
@@ -813,7 +819,8 @@ from .systems_labels import (
     systems_entry_type_sort_key,
     systems_source_browse_intro,
 )
-from .systems_presenter import present_source_detail, present_systems_index, read_systems_management_catalog
+from .systems_presenter import present_source_detail, present_systems_index, read_systems_entry_override_picker
+from .systems_custom_entry_writes import custom_entry_editor_basis, custom_entry_reviewed_visibility
 from .systems_access import (
     read_campaign_source_browse,
 )
@@ -866,7 +873,7 @@ from .system_policy import (
     character_mechanics_paused,
     supports_native_character_tools,
 )
-from .version import build_app_metadata, build_public_app_metadata
+from .version import build_public_app_metadata
 
 SESSION_ARTICLE_FORM_MODES = {"manual", "upload", "wiki"}
 CHARACTER_READ_SUBPAGE_LABELS = {
@@ -940,12 +947,6 @@ SESSION_CHARACTER_PERSONAL_EDIT_BLOCK_MESSAGE = "Personal details are edited out
 SESSION_CHARACTER_ADVANCED_PERSONAL_EDIT_BLOCK_MESSAGE = (
     "Physical description and background are edited in Advanced Editor."
 )
-COMBAT_SUBPAGE_LABELS = {
-    "combat": "Combat",
-    "character": "Character",
-    "status": "DM status",
-    "dm": "Encounter controls",
-}
 COMBAT_SOURCE_LABELS = {
     COMBAT_SOURCE_KIND_CHARACTER: "Character",
     COMBAT_SOURCE_KIND_MANUAL_NPC: "Manual NPC",
@@ -1129,8 +1130,8 @@ def build_dm_custom_systems_entry_form(
         return {
             "title": str(data.get("custom_entry_title") or ""),
             "slug_leaf": str(data.get("custom_entry_slug") or ""),
-            "entry_type": str(data.get("custom_entry_type") or "rule"),
-            "visibility": str(data.get("custom_entry_visibility") or "players"),
+            "entry_type": str(data.get("custom_entry_type") or ("" if entry is not None else "rule")),
+            "visibility": str(data.get("custom_entry_visibility") or ("" if entry is not None else "players")),
             "provenance": str(data.get("custom_entry_provenance") or ""),
             "search_metadata": str(data.get("custom_entry_search_metadata") or ""),
             "body_markdown": str(data.get("custom_entry_body_markdown") or ""),
@@ -1479,6 +1480,9 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         app.config["DB_PATH"] = database_path
     validate_production_secret(app.config["APP_ENV"], app.config.get("SECRET_KEY"))
     app.jinja_env.filters["safe_rich_html"] = safe_rich_html
+    app.jinja_env.filters["wiki_article_html"] = wiki_article_html
+    app.jinja_env.filters["wiki_article_presentation"] = wiki_article_presentation
+    app.jinja_env.filters["session_chat_entry_key"] = session_chat_entry_key
 
     campaign_page_store = CampaignPageStore(
         reload_enabled=app.config["RELOAD_CONTENT"],
@@ -2156,11 +2160,26 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             presented_report = validate_source_health_view(report, campaign.slug)
         except (TypeError, ValueError, KeyError):
             presented_report = unavailable_source_health_view()
+        saved_encounters_url = (
+            url_for(
+                "campaign_combat_dm_view",
+                campaign_slug=campaign.slug,
+                view="controls",
+                _anchor="saved-encounters",
+            )
+            if presented_report["findings"]
+            and supports_combat_tracker(campaign.system)
+            and can_manage_campaign_combat(campaign.slug)
+            else None
+        )
         response = make_response(
             render_template(
                 "source_health.html",
                 campaign=campaign,
                 report=presented_report,
+                saved_encounters_url=saved_encounters_url,
+                can_manage_source_policy=(bool(presented_report["findings"])
+                                          and can_manage_campaign_systems(campaign.slug)),
                 active_nav="manager_tools",
             ),
             status_code,
@@ -2281,6 +2300,27 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             ),
             "lookup_page_image_url": page_image_url,
             "lookup_body_html": body_html,
+        }
+
+    def campaign_global_search_copy(campaign_slug: str) -> dict[str, str]:
+        can_search_wiki = can_access_campaign_scope(campaign_slug, "wiki")
+        can_search_systems = can_access_campaign_scope(campaign_slug, "systems")
+        if can_search_wiki and can_search_systems:
+            target = "wiki or Systems"
+            empty_message = "No matches. Try a different title or keyword."
+        elif can_search_wiki:
+            target = "the Wiki" if get_current_user() else "the public wiki"
+            empty_message = f"No matches in {target}."
+        elif can_search_systems:
+            target = "Systems"
+            empty_message = "No matches in Systems."
+        else:
+            unavailable = "Search is unavailable with your current access."
+            return {"label": "", "short_message": unavailable, "empty_message": unavailable}
+        return {
+            "label": f"Search {target}",
+            "short_message": f"Enter at least 2 characters to search {target}.",
+            "empty_message": empty_message,
         }
 
     def build_campaign_global_search_results(
@@ -2412,7 +2452,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             return {
                 "campaign": campaign,
                 "result_kind": "wiki",
-                "result_kind_label": "Wiki article",
                 "result_title": page_record.page.title,
                 "result_meta": " / ".join(
                     part
@@ -2457,7 +2496,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             return {
                 "campaign": campaign,
                 "result_kind": "systems",
-                "result_kind_label": "Systems entry",
                 "result_title": entry.title,
                 "result_meta": f"{entry_type_label} / {entry.source_id}",
                 "result_summary": "",
@@ -2618,6 +2656,10 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             "can_view_assignment_details": can_view_assignment_details,
             "can_assign_owner": can_assign_owner,
             "can_delete_character": can_delete_character,
+            "delete_review_category": (
+                character_delete_review_category(campaign_slug, character_slug, user.id)
+                if can_delete_character and user is not None else None
+            ),
             "current_user_is_owner": bool(user and assignment and assignment.user_id == user.id),
             "player_choices": player_choices,
         }
@@ -3749,6 +3791,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
     def redirect_to_character_mode(
         campaign_slug: str, character_slug: str, *, anchor: str | None = None,
+        after_rest: bool = False,
         admission: CharacterSessionAdmission | None = None,
         loaded_context: LoadedCharacterSessionContext | None = None,
         response_admission: CharacterSessionAdmission | None = None,
@@ -3769,6 +3812,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 campaign_slug,
                 character_slug,
                 anchor=anchor,
+                after_rest=after_rest,
                 **admission_kwargs,
             )
         campaign, record = (
@@ -3866,6 +3910,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         *,
         anchor: str | None = None,
         confirm_rest: str | None = None,
+        after_rest: bool = False,
         admission: CharacterSessionAdmission | None = None,
         loaded_context: LoadedCharacterSessionContext | None = None,
         response_admission: CharacterSessionAdmission | None = None,
@@ -3907,6 +3952,8 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         normalized_confirm_rest = str(confirm_rest or "").strip().lower()
         if normalized_confirm_rest in {"short", "long"}:
             route_values["confirm_rest"] = normalized_confirm_rest
+        if after_rest and app.config.get("PREPARED_CHARACTER_READS"):
+            route_values["refresh_after_rest"] = "1"
         if is_async_request() and request.values.get("fragment") == "1":
             route_values["fragment"] = "1"
         return redirect(url_for("campaign_play_view", view="character", **route_values))
@@ -4525,67 +4572,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
         return None, None
 
-    def build_combat_subpages(
-        campaign_slug: str,
-        *,
-        current_subpage: str,
-        include_character_subpage: bool = True,
-        selected_combatant_id: int | None = None,
-        selected_character_combatant_id: int | None = None,
-        selected_character_slug: str | None = None,
-    ) -> list[dict[str, object]]:
-        focused_route_values = build_combat_route_values(
-            campaign_slug,
-            selected_combatant_id=selected_combatant_id,
-        )
-        character_route_values = build_combat_route_values(
-            campaign_slug,
-            selected_combatant_id=(
-                selected_character_combatant_id
-                if selected_character_combatant_id is not None
-                else selected_combatant_id
-            ),
-            selected_character_slug=selected_character_slug,
-        )
-
-        subpages = [
-            {
-                "slug": "combat",
-                "label": COMBAT_SUBPAGE_LABELS["combat"],
-                "href": url_for("campaign_combat_view", **focused_route_values),
-                "is_active": current_subpage == "combat",
-            },
-        ]
-        if include_character_subpage:
-            subpages.append(
-                {
-                    "slug": "character",
-                    "label": COMBAT_SUBPAGE_LABELS["character"],
-                    "href": url_for("campaign_combat_character_view", **character_route_values),
-                    "is_active": current_subpage == "character",
-                }
-            )
-        if can_manage_campaign_combat(campaign_slug):
-            dm_route_values = dict(focused_route_values)
-            dm_route_values["view"] = "controls"
-            subpages.append(
-                {
-                    "slug": "status",
-                    "label": COMBAT_SUBPAGE_LABELS["status"],
-                    "href": url_for("campaign_combat_dm_view", **focused_route_values),
-                    "is_active": current_subpage == "status",
-                }
-            )
-            subpages.append(
-                {
-                    "slug": "dm",
-                    "label": COMBAT_SUBPAGE_LABELS["dm"],
-                    "href": url_for("campaign_combat_dm_view", **dm_route_values),
-                    "is_active": current_subpage == "dm",
-                }
-            )
-        return subpages
-
     def require_supported_combat_system(campaign_slug: str):
         campaign = load_campaign_context(campaign_slug)
         if not supports_combat_tracker(campaign.system):
@@ -4768,9 +4754,8 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         physical_description_draft=None, background_draft=None,
         status_code: int, protected_conflict: bool, session_surface: bool,
     ):
-        # A refused Notes save needs the caller's draft and a refresh link,
-        # not reconstruction of the current character just to render an error.
-        # Reuse the established draft-only recovery surface and its protocol.
+        # Recheck access before choosing a current comparison or draft-only
+        # recovery for requests using the prepared Notes writer.
         from .prepared_character_runtime import participating_write_request, _access_observation
         from .prepared_character_writes import _native_notes_policies
         if (status_code not in {400, 409} or protected_conflict
@@ -4801,6 +4786,8 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             db.rollback()
         if not allowed:
             abort(403)
+        if getattr(g, "character_note_conflict", False):
+            return None
         message = (
             "This sheet changed before your note could be saved. Keep a copy of your draft, "
             "then refresh Notes and review the current sheet before trying again."
@@ -6171,7 +6158,9 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         # Derive the ordinary response exactly once. In particular, Inventory
         # acknowledgement must retain its late admission/Controls checks and flash.
         legacy_response = redirect_to_character_mode(
-            campaign_slug, character_slug, anchor=anchor, **admission_kwargs,
+            campaign_slug, character_slug, anchor=anchor,
+            after_rest=outcome.kind == "success" and request.endpoint == "character_session_rest",
+            **admission_kwargs,
         )
         inventory_commit = g.pop("character_inventory_committed_result", None)
         saved = outcome.saved_state
@@ -6805,6 +6794,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                     }
                 )
 
+        mechanics_paused = character_mechanics_paused(campaign.system)
         character = None
         character_subpage = "overview"
         character_subpages = []
@@ -6859,7 +6849,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                     return session_character_item_catalog
 
                 session_character_editing_enabled = bool(
-                    not character_mechanics_paused(campaign.system)
+                    not mechanics_paused
                     and active_session_record is not None
                     and (
                         can_manage_session
@@ -7345,12 +7335,14 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             "session_character_empty_state_title": session_character_empty_state_title,
             "session_character_empty_state_message": session_character_empty_state_message,
             "character": character,
+            "character_mechanics_paused": mechanics_paused,
             "character_subpage": character_subpage,
             "character_subpages": character_subpages,
             "equipment_state_manager": equipment_state_manager,
             "spell_manager": spell_manager,
             "inventory_manager": None,
             "character_controls": None,
+            "native_character_tools_supported": native_character_tools_supported,
             "can_use_session_mode": session_character_editing_enabled,
             "is_session_mode": session_character_editing_enabled,
             "rest_preview": rest_preview,
@@ -7403,6 +7395,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             physical_description_draft=physical_description_draft,
             background_draft=background_draft,
         )
+        if getattr(g, "character_note_conflict", False) and not context["session_character_editing_enabled"]:
+            return render_protected_character_conflict(
+                campaign_slug, character_slug, notes_draft=notes_draft,
+                session_surface=True, show_unprotected=True,
+                recovery_message="Your note was not saved. Keep your draft and open Notes again when editing is available.",
+            )
         # The native producer above already preserved drafts, status and current
         # selection. Decorate it; never issue a second Character read on failure.
         shell_context = build_campaign_session_shell_context(
@@ -7736,7 +7734,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         combat_tracker_display_combatants: list[dict[str, object]] = []
         combat_tracker_section_title = "Turn order"
         combat_tracker_section_meta = "Highest turn value acts first. The current-turn badge marks the active combatant."
-        dm_focus_combatant_choices: list[dict[str, object]] = []
 
         if combat_system_supported:
             combat_service = get_campaign_combat_service()
@@ -7872,23 +7869,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 ]
         if combat_subpage == "dm":
             requested_combatant_id = selected_combatant_id
-            dm_focus_combatant_choices = [
-                {
-                    "id": combatant.get("id"),
-                    "label": " - ".join(
-                        part
-                        for part in [
-                            str(combatant.get("name") or "").strip(),
-                            str(combatant.get("type_label") or "").strip(),
-                            f"Turn {combatant.get('turn_value')}",
-                            "Current turn" if combatant.get("is_current_turn") else "",
-                        ]
-                        if part
-                    ),
-                }
-                for combatant in list(tracker_view.get("combatants") or [])
-                if combatant.get("id") is not None
-            ]
             combat_tracker_display_combatants = [selected_combatant] if selected_combatant is not None else []
             combat_tracker_section_title = "Selected combatant"
             combat_tracker_section_meta = (
@@ -7912,19 +7892,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             ),
             None,
         )
-        combat_character_entry_row = selected_combat_character_row
-        if combat_character_entry_row is None and accessible_combat_character_rows:
-            combat_character_entry_row = accessible_combat_character_rows[0]
-        selected_character_combatant_id = (
-            combat_character_entry_row["combatant_record"].id
-            if combat_character_entry_row is not None
-            else None
-        )
-        selected_character_slug = (
-            combat_character_entry_row["record"].definition.character_slug
-            if combat_character_entry_row is not None
-            else ""
-        )
         selected_combatant_character_url = (
             url_for(
                 "campaign_combat_character_view",
@@ -7932,15 +7899,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 combatant=selected_combat_character_row["combatant_record"].id,
             )
             if selected_combat_character_row is not None
-            else ""
-        )
-        combat_character_entry_url = (
-            url_for(
-                "campaign_combat_character_view",
-                campaign_slug=campaign.slug,
-                combatant=selected_character_combatant_id,
-            )
-            if selected_character_combatant_id is not None
             else ""
         )
         selected_combatant_status_url = (
@@ -7972,14 +7930,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             "combat_poll_idle_threshold_ms": combat_poll_settings["idle_threshold_ms"],
             "combat_subpage": combat_subpage,
             "combat_dm_view": normalized_combat_dm_view if combat_subpage == "dm" else "status",
-            "combat_subpages": build_combat_subpages(
-                campaign_slug,
-                current_subpage=combat_subpage,
-                include_character_subpage=bool(accessible_combat_character_rows),
-                selected_combatant_id=selected_combatant_id,
-                selected_character_combatant_id=selected_character_combatant_id,
-                selected_character_slug=selected_character_slug or None,
-            ),
             "combat_return_view": "dm" if combat_subpage == "dm" else "combat",
             "show_clear_tracker_in_summary": combat_subpage != "dm",
             "selected_combatant": selected_combatant,
@@ -7988,13 +7938,11 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             "combat_tracker_display_combatants": combat_tracker_display_combatants,
             "combat_tracker_section_title": combat_tracker_section_title,
             "combat_tracker_section_meta": combat_tracker_section_meta,
-            "dm_focus_combatant_choices": dm_focus_combatant_choices,
             "selected_combatant_source_label": (
                 str(selected_combatant.get("source_label") or "").strip()
                 if isinstance(selected_combatant, dict)
                 else ""
             ),
-            "combat_character_entry_url": combat_character_entry_url,
             "selected_combatant_character_url": selected_combatant_character_url,
             "selected_combatant_status_url": selected_combatant_status_url,
             "show_player_combat_workspace": show_player_combat_workspace,
@@ -8012,16 +7960,11 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         context.update(player_workspace_detail_context)
         if combat_subpage == "dm":
             resolved_selected_combatant_id = context["selected_combatant_id"]
-            status_dm_route_values = build_combat_route_values(
+            controls_dm_route_values = build_combat_route_values(
                 campaign_slug,
                 selected_combatant_id=resolved_selected_combatant_id,
             )
-            controls_dm_route_values = dict(status_dm_route_values)
             controls_dm_route_values["view"] = "controls"
-            context["combat_dm_view_status_url"] = url_for(
-                "campaign_combat_dm_view",
-                **status_dm_route_values,
-            )
             context["combat_dm_view_controls_url"] = url_for(
                 "campaign_combat_dm_view",
                 **controls_dm_route_values,
@@ -8221,24 +8164,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
         context.update(
             {
-                "combat_subpages": build_combat_subpages(
-                    campaign_slug,
-                    current_subpage="status",
-                    include_character_subpage=False,
-                    selected_combatant_id=selected_combatant_id,
-                    selected_character_combatant_id=(
-                        selected_combatant_id
-                        if isinstance(selected_combatant, dict)
-                        and selected_combatant.get("can_open_character_page")
-                        else None
-                    ),
-                    selected_character_slug=(
-                        str(selected_combatant.get("character_slug") or "")
-                        if isinstance(selected_combatant, dict)
-                        and selected_combatant.get("can_open_character_page")
-                        else None
-                    ),
-                ),
                 "selected_combatant": selected_combatant,
                 "selected_combatant_id": selected_combatant_id,
                 "combat_status_state_token": build_selected_combatant_state_token(
@@ -8274,24 +8199,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         )
         resolved_selected_combatant_id = context["selected_combatant_id"]
         selected_combatant = context["selected_combatant"]
-        selected_character_combatant_id = (
-            resolved_selected_combatant_id
-            if isinstance(selected_combatant, dict)
-            and selected_combatant.get("can_open_character_page")
-            else None
-        )
-        selected_character_slug = (
-            str(selected_combatant.get("character_slug") or "")
-            if isinstance(selected_combatant, dict)
-            and selected_combatant.get("can_open_character_page")
-            else None
-        )
-        route_values = build_combat_route_values(
-            campaign_slug,
-            selected_combatant_id=resolved_selected_combatant_id,
-        )
-        controls_route_values = dict(route_values)
-        controls_route_values["view"] = "controls"
         dm_live_urls = build_combat_surface_urls(
             campaign_slug,
             combat_subpage="dm",
@@ -8305,28 +8212,11 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 "combat_dm_view": "status",
                 "combat_return_view": "dm",
                 "combat_summary_compact": True,
-                "combat_summary_show_focus_picker": False,
-                "combat_dm_view_status_url": url_for(
-                    "campaign_combat_dm_view",
-                    **route_values,
-                ),
-                "combat_dm_view_controls_url": url_for(
-                    "campaign_combat_dm_view",
-                    **controls_route_values,
-                ),
                 "combat_dm_live_url": dm_live_urls["live_url"],
                 "combat_poll_active_interval_ms": dm_poll_settings["active_interval_ms"],
                 "combat_poll_idle_interval_ms": dm_poll_settings["idle_interval_ms"],
                 "combat_poll_idle_threshold_ms": dm_poll_settings["idle_threshold_ms"],
             }
-        )
-        context["combat_subpages"] = build_combat_subpages(
-            campaign_slug,
-            current_subpage="dm",
-            include_character_subpage=selected_character_combatant_id is not None,
-            selected_combatant_id=resolved_selected_combatant_id,
-            selected_character_combatant_id=selected_character_combatant_id,
-            selected_character_slug=selected_character_slug,
         )
         context["show_clear_tracker_in_summary"] = False
         return context
@@ -8335,27 +8225,21 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         campaign = load_campaign_context(campaign_slug)
         user = get_current_user()
         include_private = bool(user and user.is_admin)
-        visibility_rows = []
-        for scope in CAMPAIGN_VISIBILITY_SCOPES:
-            configured_visibility = get_auth_store().get_campaign_visibility_setting(campaign_slug, scope)
-            current_visibility = configured_visibility.visibility if configured_visibility is not None else ""
-            effective_visibility = get_effective_campaign_visibility(campaign_slug, scope)
-            base_visibility = current_visibility or get_campaign_default_scope_visibility(campaign_slug, scope)
-            visibility_rows.append(
-                {
-                    "scope": scope,
-                    "label": CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope],
-                    "selected_visibility": base_visibility,
-                    "configured_visibility": current_visibility,
-                    "configured_visibility_label": VISIBILITY_LABELS.get(current_visibility, "") if current_visibility else "",
-                    "effective_visibility": effective_visibility,
-                    "effective_visibility_label": VISIBILITY_LABELS[effective_visibility],
-                    "choices": list_visibility_choices(include_private=include_private),
-                    "is_overridden_by_campaign": scope != "campaign"
-                    and effective_visibility != current_visibility
-                    and effective_visibility == get_effective_campaign_visibility(campaign_slug, "campaign"),
-                }
+        defaults = build_default_campaign_visibility_by_scope(campaign.system)
+        configured = {
+            setting.scope: setting.visibility
+            for setting in get_auth_store().list_campaign_visibility_settings(campaign_slug)
+        }
+        selected = {**defaults, **configured}
+        campaign_floor = selected["campaign"]
+        visibility_rows = [
+            campaign_control_visibility_row(
+                scope, configured.get(scope, ""), defaults[scope],
+                most_private_visibility(campaign_floor, selected[scope]), campaign_floor,
+                include_private=include_private,
             )
+            for scope in CAMPAIGN_VISIBILITY_SCOPES
+        ]
 
         return {
             "campaign": campaign,
@@ -8380,7 +8264,25 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         include_private = bool(user and user.is_admin)
         systems_service = get_systems_service()
         policy = systems_service.get_campaign_policy(campaign_slug)
-        catalog = read_systems_management_catalog(campaign_slug, systems_service)
+        override_fields = request.form if systems_entry_override_validation_active else request.args
+        catalog, entry_override_picker = read_systems_entry_override_picker(
+            campaign,
+            systems_service,
+            query=override_fields.get("entry_q", ""),
+            source_id=override_fields.get("entry_source", ""),
+            entry_key=override_fields.get("entry_key", "").strip(),
+        )
+        selected_override = entry_override_picker["selected"]
+        if systems_entry_override_validation_active and selected_override is not None:
+            visibility = request.form.get("visibility_override", "")
+            allowed_visibilities = {"", "public", "players", "dm"}
+            if include_private:
+                allowed_visibilities.add("private")
+            if visibility in allowed_visibilities:
+                selected_override["visibility"] = visibility
+            enablement = request.form.get("is_enabled_override", "")
+            if enablement in {"", "enabled", "disabled"}:
+                selected_override["enablement"] = enablement
         source_states = catalog.source_states
         source_policy_library = source_states[0].source.library_slug if source_states else ""
         if policy is not None and source_policy_library and policy.library_slug != source_policy_library:
@@ -8415,7 +8317,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 }
             )
 
-        entry_override_form_entry_key = request.args.get("entry_key", "").strip()
         library_slug = policy.library_slug if policy is not None else systems_service.get_campaign_library_slug(campaign_slug)
         entry_override_rows = []
         for override, entry, source_label in catalog.entry_overrides:
@@ -8528,25 +8429,23 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 }
             )
 
-        custom_entry_form_visibility = systems_service.get_custom_campaign_entry_default_visibility(
-            campaign_slug
-        )
+        custom_entry_basis = ""
         if custom_systems_edit_entry is not None:
             custom_systems_edit_entry = catalog.owned_entries.get(custom_systems_edit_entry.entry_key)
             if custom_systems_edit_entry is None:
                 abort(404)
-            edit_override = systems_service.store.get_campaign_entry_override(
-                campaign_slug,
-                custom_systems_edit_entry.entry_key,
+            edit_override = next((override for override, entry, _ in catalog.entry_overrides
+                if entry.entry_key == custom_systems_edit_entry.entry_key), None)
+            source_state = next((state for state, _, _ in catalog.custom_sources
+                if state.source.source_id == custom_systems_edit_entry.source_id), None)
+            custom_entry_form_visibility = custom_entry_reviewed_visibility(
+                systems_service, custom_systems_edit_entry, edit_override, source_state,
             )
-            custom_entry_form_visibility = (
-                edit_override.visibility_override
-                if edit_override is not None and edit_override.visibility_override
-                else systems_service.get_default_entry_visibility_for_campaign(
-                    campaign_slug,
-                    custom_systems_edit_entry,
-                )
+            custom_entry_basis = custom_entry_editor_basis(
+                campaign_slug, user, custom_systems_edit_entry, edit_override, source_state,
             )
+        else:
+            custom_entry_form_visibility = systems_service.get_custom_campaign_entry_default_visibility(campaign_slug)
 
         import_run_rows = []
         for import_run in catalog.import_runs:
@@ -8587,6 +8486,9 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             }
             for state in catalog.import_sources
         ]
+        saved_custom_entry_form = build_dm_custom_systems_entry_form(
+            entry=custom_systems_edit_entry, visibility=custom_entry_form_visibility,
+        )
 
         return {
             "campaign": campaign,
@@ -8606,22 +8508,26 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             "can_manage_shared_core_entry_edit_permission": bool(user and user.is_admin),
             "can_set_private_visibility": include_private,
             "systems_management_return_to": return_to,
-            "entry_override_form_entry_key": entry_override_form_entry_key,
+            "entry_override_picker": entry_override_picker,
             "entry_override_rows": entry_override_rows,
             "entry_override_count": len(entry_override_rows),
             "systems_entry_overrides_open": bool(
                 entry_override_rows
-                or entry_override_form_entry_key
+                or selected_override
+                or entry_override_picker["searched"]
+                or entry_override_picker["selection_missing"]
                 or systems_entry_override_validation_active
             ),
             "custom_entry_source_rows": custom_entry_source_rows,
             "custom_entry_count": custom_entry_count,
             "custom_systems_edit_entry": custom_systems_edit_entry,
+            "custom_systems_entry_basis": custom_entry_basis,
+            "custom_systems_entry_saved_form": saved_custom_entry_form,
             "custom_systems_entry_form": build_dm_custom_systems_entry_form(
                 entry=custom_systems_edit_entry,
                 form_data=custom_systems_entry_form_data,
                 visibility=custom_entry_form_visibility,
-            ),
+            ) if custom_systems_entry_form_data else saved_custom_entry_form,
             "custom_systems_entry_type_choices": build_dm_custom_systems_entry_type_choices(
                 library_slug=library_slug,
             ),
@@ -9225,7 +9131,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         if normalized_combat_dm_view == "status":
             summary_context = dict(context)
             summary_context["combat_summary_compact"] = True
-            summary_context["combat_summary_show_focus_picker"] = False
             payload.update(
                 {
                     "summary_html": render_template(
@@ -9381,8 +9286,29 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 if mutation_outcome:
                     response.status_code = 409
                 return with_mutation_outcome(response)
-            return redirect(url_for("campaign_play_view", campaign_slug=campaign_slug,
-                                    view="combat", _anchor=anchor), code=303)
+            return redirect(url_for("campaign_play_view", campaign_slug=campaign_slug, view="combat",
+                                    _anchor="combat-summary" if anchor == "combat-tracker" else anchor), code=303)
+
+        from .play_npcs import is_play_npc_action
+        if is_play_npc_action() and can_manage_campaign_combat(campaign_slug):
+            target_id = (request.view_args or {}).get("combatant_id") or fallback_combatant_id
+            if request.endpoint in {"campaign_combat_update_condition", "campaign_combat_delete_condition"}:
+                # Successful condition writes supply their actual owner, not the posted selection.
+                owner = re.fullmatch(r"combatant-(\d+)", anchor or "")
+                target_id = int(owner[1]) if owner else parse_requested_combatant_id(raw_value=request.form.get("combatant", ""))
+            if request.endpoint == "campaign_combat_delete_combatant" and mutation_succeeded:
+                target_id = None
+            section = {
+                "campaign_combat_update_player_detail_visibility": "play-npc-visibility",
+                "campaign_combat_update_npc_resource": "play-npc-resources",
+                "campaign_combat_add_condition": "play-npc-conditions",
+                "campaign_combat_update_condition": "play-npc-conditions",
+                "campaign_combat_delete_condition": "play-npc-conditions",
+            }.get(request.endpoint, "play-npc-controls")
+            return with_mutation_outcome(redirect(url_for(
+                "campaign_play_view", campaign_slug=campaign_slug, view="npcs", combatant=target_id,
+                _anchor=section if target_id is not None else None,
+            ), code=303))
 
         # Return intent is considered only AFTER the native mutation path has
         # performed its own authorization, validation and commit/refusal.
@@ -9512,6 +9438,32 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
         article_image = session_service.get_article_image(campaign_slug, article_id)
         existing_page = find_published_page_for_session_article(campaign, article_id)
+        existing_page_status = ""
+        existing_page_url = ""
+        existing_page_edit_url = ""
+        if existing_page is not None:
+            is_visible = campaign.is_page_visible(existing_page)
+            existing_page_status = wiki_publication_status_label(existing_page, is_visible=is_visible)
+            if is_visible and can_access_campaign_scope(campaign_slug, "wiki"):
+                existing_page_url = url_for(
+                    "page_view", campaign_slug=campaign_slug, page_slug=existing_page.route_slug
+                )
+            if (
+                not is_visible
+                and not existing_page.is_deprecated_wiki_overview
+                and can_access_campaign_scope(campaign_slug, "dm_content")
+                and can_manage_campaign_content(campaign_slug)
+            ):
+                record = find_persisted_page_for_session_article(
+                    campaign_slug, article_id, page_store=get_campaign_page_store()
+                )
+                if record is not None and record.page.route_slug == existing_page.route_slug:
+                    existing_page_edit_url = url_for(
+                        "campaign_dm_content_edit_player_wiki_page",
+                        campaign_slug=campaign_slug,
+                        page_ref=record.page_ref,
+                        _anchor="dm-content-player-wiki-editor",
+                    )
         default_options = build_default_publish_options(campaign, article_record)
         initial_form_data = {
             "title": default_options.title,
@@ -9547,11 +9499,9 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             "article": presented_article,
             "article_record": article_record,
             "existing_page": existing_page,
-            "existing_page_url": (
-                url_for("page_view", campaign_slug=campaign.slug, page_slug=existing_page.route_slug)
-                if existing_page is not None and campaign.is_page_visible(existing_page)
-                else ""
-            ),
+            "existing_page_status": existing_page_status,
+            "existing_page_url": existing_page_url,
+            "existing_page_edit_url": existing_page_edit_url,
             "publish_form": initial_form_data,
             "section_choices": list_section_choices(),
             "active_nav": "session",
@@ -9589,10 +9539,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
         return {
             "slugify": slugify,
-            "combat_navigation_href": combat_navigation_href,
-            "app_metadata": build_app_metadata(app.config),
+            "can_open_play_workspace": can_open_play_workspace,
+            "campaign_global_search_copy": campaign_global_search_copy,
+            "app_version": app.config["APP_VERSION"],
             "stylesheet_url": static_assets.stylesheet_url,
             "static_asset_url": static_assets.url,
+            "present_character_review": present_character_review,
             "build_app_loading_media_urls": _build_loading_media_urls,
         }
 
@@ -9647,6 +9599,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         grouped_pages: dict[str, list] = {}
         result_count = 0
         latest_session_summary = None
+        latest_session_label = ""
         if can_view_wiki:
             pages = public_wiki_pages(repository, campaign_slug, query)
             grouped_pages_map: dict[str, list] = defaultdict(list)
@@ -9656,6 +9609,14 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             result_count = len(pages)
             if not query:
                 latest_session_summary = repository.get_latest_session_summary_page(campaign_slug)
+                if latest_session_summary and latest_session_summary.reveal_after_session > 0:
+                    session_number = latest_session_summary.reveal_after_session
+                    if not re.search(
+                        rf"\bsession\s+(?:#\s*)?0*{session_number}\b",
+                        latest_session_summary.title,
+                        re.IGNORECASE,
+                    ):
+                        latest_session_label = f"Session {session_number}"
 
         own_character_links = []
         user = get_current_user()
@@ -9683,9 +9644,10 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             query=query,
             result_count=result_count,
             latest_session_summary=latest_session_summary,
+            latest_session_label=latest_session_label,
             can_view_wiki=can_view_wiki,
             own_character_links=own_character_links,
-            wiki_visibility_label=VISIBILITY_LABELS[get_effective_campaign_visibility(campaign_slug, "wiki")],
+            wiki_visibility=get_effective_campaign_visibility(campaign_slug, "wiki"),
             active_nav="wiki",
         )
 
@@ -9697,7 +9659,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             return jsonify(
                 {
                     "results": [],
-                    "message": "Type at least 2 letters to search wiki pages and Systems entries.",
+                    "message": campaign_global_search_copy(campaign_slug)["short_message"],
                 }
             )
 
@@ -9708,7 +9670,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             else (
                 f"Found {len(results)} matching reference{'s' if len(results) != 1 else ''}."
                 if results
-                else "No visible wiki pages or Systems entries matched that search."
+                else campaign_global_search_copy(campaign_slug)["empty_message"]
             )
         )
         return jsonify({"results": results, "message": message})
@@ -9746,7 +9708,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     @app.get("/campaigns/<campaign_slug>/help")
     @campaign_scope_access_required("campaign")
     def campaign_help_view(campaign_slug: str):
-        context = build_campaign_help_context(campaign_slug)
+        context = build_campaign_browser_help_context(campaign_slug, campaign=load_campaign_context(campaign_slug))
         return render_template("campaign_help.html", **context)
 
     combat_character_reads = CombatCharacterReads(
@@ -9757,7 +9719,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         get_campaign_session_service=get_campaign_session_service,
         can_access_session_character_surface=can_access_session_character_surface,
         build_campaign_combat_page_context=build_campaign_combat_page_context,
-        build_combat_subpages=build_combat_subpages,
         build_selected_combatant_state_token=build_selected_combatant_state_token,
         build_campaign_combat_status_context=build_campaign_combat_status_context,
         load_campaign_context=load_campaign_context,
@@ -9967,7 +9928,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         app,
         build_campaign_combat_page_context=build_campaign_combat_page_context,
         player_combat_handoff_url=player_combat_handoff_url,
-        redirect_to_campaign_combat_dm=redirect_to_campaign_combat_dm,
         parse_requested_combatant_id=parse_requested_combatant_id,
         build_combat_live_metadata=build_combat_live_metadata,
         build_campaign_combat_live_state=build_campaign_combat_live_state,
@@ -9989,7 +9949,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     register_combat_character_routes(
         app,
         parse_requested_combatant_id=parse_requested_combatant_id,
-        redirect_to_campaign_combat_status=redirect_to_campaign_combat_status,
         build_campaign_combat_character_context=combat_character_reads.build_campaign_combat_character_context,
         require_explicit_combat_character_target_access=combat_character_reads.require_explicit_combat_character_target_access,
         build_combat_live_metadata=build_combat_live_metadata,
@@ -10348,7 +10307,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             get_campaign_page_store=get_campaign_page_store,
             build_character_item_catalog=build_character_item_catalog,
             render_character_edit_page=render_character_edit_page,
-            parse_expected_revision=parse_expected_revision,
             finalize_character_definition_for_write=(
                 finalize_character_definition_for_write
             ),

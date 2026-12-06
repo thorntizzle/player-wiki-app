@@ -10,15 +10,16 @@
       <span aria-current="page">{{ source_state.source.title }}</span>
     </nav>
     <h1>{{ source_state.source.title }}</h1>
-    <p class="lede">
-      Explore the categories, chapters, and rules references available to you from this source.
-    </p>
-    <div class="hero-actions">
-      <a class="ghost-button" href="{{ url_for('campaign_systems_index', campaign_slug=campaign.slug) }}">Back to Systems</a>
-      {% if can_manage_systems %}
-        <a class="ghost-button" href="{{ url_for('campaign_systems_control_panel_view', campaign_slug=campaign.slug) }}">Systems settings</a>
-      {% endif %}
-    </div>
+    {% if has_rules_reference_search or can_manage_systems %}
+      <div class="hero-actions">
+        {% if has_rules_reference_search %}
+          <a class="ghost-button" href="#source-rules-search-heading">Find a rule or chapter</a>
+        {% endif %}
+        {% if can_manage_systems %}
+          <a class="ghost-button" href="{{ url_for('campaign_systems_control_panel_view', campaign_slug=campaign.slug) }}">Systems settings</a>
+        {% endif %}
+      </div>
+    {% endif %}
   </section>
 
   <div class="page-layout">
@@ -95,23 +96,26 @@
 
       {% if has_rules_reference_search %}
         <section class="card search-card" aria-labelledby="source-rules-search-heading">
-          <h2 id="source-rules-search-heading">Rules Reference Search</h2>
-          {% if rules_reference_scope_note %}
-            <p class="meta">{{ rules_reference_scope_note }}</p>
-          {% endif %}
+          <h2 id="source-rules-search-heading" tabindex="-1">Search this source</h2>
           <p id="source-rules-search-help" class="meta">{{ rules_reference_search_meta }}</p>
-          <form method="get" action="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id) }}" class="stack-form">
+          <form method="get" action="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, _anchor='source-rules-search-heading') }}" class="stack-form">
             <label class="field">
-              <span>Search this source's rules references</span>
-              <input type="search" name="reference_q" value="{{ reference_query }}" placeholder="chapter heading, rule alias, or facet" aria-describedby="source-rules-search-help">
+              <span>Rule or chapter keywords</span>
+              <input type="search" name="reference_q" value="{{ reference_query }}" aria-describedby="source-rules-search-help">
             </label>
-            <button type="submit">Search rules</button>
+            <div class="action-group">
+              <button type="submit">Search source</button>
+              {% if reference_query %}
+                <a href="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, _anchor='source-rules-search-heading') }}">Clear source search</a>
+              {% endif %}
+            </div>
           </form>
 
           {% if reference_query %}
             {% if rules_reference_results %}
               <section class="state-panel" aria-labelledby="source-rules-results-heading">
-                <h3 id="source-rules-results-heading">Rules reference results</h3>
+                <h3 id="source-rules-results-heading">Rule and chapter results</h3>
+                <p class="meta">Showing {{ rules_reference_results|length }} {{ "match" if rules_reference_results|length == 1 else "matches" }}</p>
                 <ul class="plain-list">
                   {% for result in rules_reference_results %}
                     <li>
@@ -123,15 +127,9 @@
               </section>
             {% else %}
               <section class="state-panel state-panel--empty" aria-labelledby="source-rules-empty-heading">
-                <h3 id="source-rules-empty-heading">No rules references found</h3>
-                <p class="meta">No available book chapter or rule matched that metadata search in this source.</p>
+                <h3 id="source-rules-empty-heading">No rules or chapters found in this source</h3>
               </section>
             {% endif %}
-          {% else %}
-            <section class="state-panel state-panel--empty" aria-labelledby="source-rules-start-heading">
-              <h3 id="source-rules-start-heading">Start with a rules reference search</h3>
-              <p class="meta">Enter one or more terms to find a chapter or rule from this source.</p>
-            </section>
           {% endif %}
         </section>
       {% endif %}

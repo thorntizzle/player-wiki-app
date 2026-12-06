@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% from "_session_draft_recovery.html" import return_to_play, session_draft_guidance %}
+
+{% block title %}Recover your unsent message | {{ campaign.title }}{% endblock %}
+
+{% block content %}
+  <section class="hero compact">
+    <h1>Recover your unsent message</h1>
+  </section>
+  <section class="card stack-form" id="session-chat-recovered-draft" aria-label="Unsent message">
+    <p role="alert">{{ session_draft_guidance(reason) }}</p>
+    <p>Intended audience <strong>{{ audience }}</strong></p>
+    <label class="field">
+      <span>Your message</span>
+      <textarea rows="5" readonly>{{ '\n' }}{{ body }}</textarea>
+    </label>
+    <div class="hero-actions">{{ return_to_play(campaign.slug) }}</div>
+  </section>
+{% endblock %}

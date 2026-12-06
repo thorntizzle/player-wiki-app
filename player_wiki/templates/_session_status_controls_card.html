@@ -7,7 +7,6 @@
   </div>
 
   <div class="session-status-controls__controls">
-    <h3>Session controls</h3>
     {% if can_manage_session %}
       {% if active_session %}
         <div class="destructive-confirmation" data-session-close-confirmation>
@@ -25,6 +24,7 @@
             id="session-close-confirmation"
             class="spell-detail-dialog destructive-confirmation-dialog"
             aria-labelledby="session-close-confirmation-title"
+            aria-describedby="session-close-confirmation-start session-close-confirmation-effect"
             data-presentation-dialog
             data-destructive-confirmation-dialog
             data-session-close-confirmation-dialog
@@ -32,12 +32,11 @@
             <div class="spell-detail-dialog__panel destructive-confirmation-dialog__panel">
               <div class="spell-detail-dialog__header">
                 <div>
-                  <p class="eyebrow">Confirmation required</p>
-                  <h2 id="session-close-confirmation-title">Close Session #{{ active_session.id }}?</h2>
+                  <h2 id="session-close-confirmation-title">Close this session?</h2>
+                  <p class="meta" id="session-close-confirmation-start">Started {{ active_session.started_at_label }}</p>
                 </div>
-                <button type="button" class="ghost-button" data-presentation-dialog-close data-presentation-dialog-initial-focus>Cancel</button>
               </div>
-              <p>Started {{ active_session.started_at_label }}. Closing this session ends player chat. Its chat history remains in the DM log.</p>
+              <p id="session-close-confirmation-effect">Closing this session ends player chat. You can review its chat history in the DM log.</p>
               <p class="flash flash-warning feedback feedback--persistent destructive-confirmation__recovery"
                  data-session-close-recovery tabindex="-1" hidden></p>
               <form method="post" action="{{ url_for('campaign_session_close', campaign_slug=campaign.slug) }}"
@@ -45,7 +44,7 @@
                 {{ csrf_input() }}
                 <input type="hidden" name="expected_session_id" value="{{ active_session.id }}">
                 <div class="action-group">
-                  <button type="button" class="ghost-button" data-presentation-dialog-close>Cancel</button>
+                  <button type="button" class="ghost-button" data-presentation-dialog-close data-presentation-dialog-initial-focus>Cancel</button>
                   <button type="submit" class="destructive-confirmation__submit">Close session</button>
                 </div>
               </form>
@@ -55,9 +54,9 @@
             <details class="destructive-confirmation__fallback">
               <summary class="ghost-button">Close session</summary>
               <div class="destructive-confirmation__fallback-body">
-                <p class="eyebrow">Confirmation required</p>
-                <h3>Close Session #{{ active_session.id }}?</h3>
-                <p>Started {{ active_session.started_at_label }}. Closing this session ends player chat. Its chat history remains in the DM log.</p>
+                <h3>Close this session?</h3>
+                <p class="meta">Started {{ active_session.started_at_label }}</p>
+                <p>Closing this session ends player chat. You can review its chat history in the DM log.</p>
                 <form method="post" action="{{ url_for('campaign_session_close', campaign_slug=campaign.slug) }}" class="stack-form">
                   {{ csrf_input() }}
                   <input type="hidden" name="expected_session_id" value="{{ active_session.id }}">
@@ -71,18 +70,14 @@
           </noscript>
         </div>
       {% else %}
-        {% if session_subpage == 'dm' %}
-          <p>Start a session here to open chat on the player Session page and reveal staged handouts.</p>
-        {% else %}
-          <p>Start a session to open the chat window and reveal staged handouts.</p>
-        {% endif %}
         <form
           method="post"
           action="{{ url_for('campaign_session_start', campaign_slug=campaign.slug) }}"
           data-session-async
         >
           {{ csrf_input() }}
-          <button type="submit">Begin session</button>
+          <button type="submit" aria-describedby="session-begin-effect">Begin session</button>
+          <p class="meta" id="session-begin-effect">Opens player chat. You can reveal handouts from Staged.</p>
         </form>
       {% endif %}
     {% else %}

@@ -1,71 +1,111 @@
 {% extends "base.html" %}
 
+{% macro activity_pager(label) %}
+  <nav class="pagination-bar" aria-label="{{ label }}">
+    <p class="meta">Page {{ pagination.current_page }} of {{ pagination.total_pages }}</p>
+    <div class="pagination-bar__actions">
+      {% if pagination.has_previous %}<a class="ghost-button" href="{{ pagination.previous_url }}">Previous</a>{% endif %}
+      {% if pagination.has_next %}<a class="ghost-button" href="{{ pagination.next_url }}">Next</a>{% endif %}
+    </div>
+  </nav>
+{% endmacro %}
+
+{% macro invite_field_state(field) -%}
+  {% if field in invite_errors %}
+    aria-invalid="true" aria-describedby="invite-{{ field }}-error"{% if invite_focus_field == field %} autofocus data-form-error-focus{% endif %}
+  {% endif %}
+{%- endmacro %}
+
+{% macro invite_field_error(field) -%}
+  {% if field in invite_errors %}
+    <span class="field-error" id="invite-{{ field }}-error">{{ invite_errors[field] }}</span>
+  {% endif %}
+{%- endmacro %}
+
 {% block title %}Admin | Campaign Player Wiki{% endblock %}
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Admin</p>
     <h1>Admin dashboard</h1>
-    <p class="lede">
-      Use this screen for lighter operational work. The CLI remains the full-control path for bootstrap and recovery.
-    </p>
+    <p class="lede">Manage accounts, campaign access, and activity.</p>
+    <nav class="hero-actions" aria-label="Admin dashboard sections">
+      <a class="ghost-button" href="#admin-invite">Invite user</a>
+      <a class="ghost-button" href="#admin-accounts">Find an account</a>
+      <a class="ghost-button" href="#admin-activity">Activity</a>
+    </nav>
   </section>
 
   <section class="page-layout admin-layout">
     <article class="card admin-panel">
-      <h2>Invite user</h2>
-      <form method="post" action="{{ url_for('admin_invite_user') }}" class="stack-form">
+      <h2 id="admin-invite" tabindex="-1">Invite user</h2>
+      <form method="post" action="{{ url_for('admin_invite_user') }}" class="stack-form" data-admin-invite-form>
         {{ csrf_input() }}
-        <label class="field">
-          <span>Email</span>
-          <input type="email" name="email" required>
-        </label>
-        <label class="field">
-          <span>Display name</span>
-          <input type="text" name="display_name" required>
-        </label>
-        <label class="field">
-          <span>User type</span>
-          <select name="user_type">
-            <option value="admin" {% if invite_form_defaults.user_type == "admin" %}selected{% endif %}>Admin</option>
-            <option value="dm" {% if invite_form_defaults.user_type == "dm" %}selected{% endif %}>DM</option>
-            <option value="player" {% if invite_form_defaults.user_type == "player" %}selected{% endif %}>Player</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Campaign for DM or Player</span>
-          <select name="campaign_slug">
-            {% if campaign_choices %}
-              {% for campaign in campaign_choices %}
-                <option value="{{ campaign.slug }}" {% if invite_form_defaults.campaign_slug == campaign.slug %}selected{% endif %}>
-                  {{ campaign.title }}
-                </option>
-              {% endfor %}
-            {% else %}
-              <option value="">No campaigns available</option>
+        {% if invite_errors.form %}
+          <p class="field-error" role="alert">{{ invite_errors.form }}</p>
+        {% endif %}
+        <div class="field">
+          <label for="invite-email"><span>Email</span></label>
+          <input id="invite-email" type="email" name="email" value="{{ invite_form.email }}" required {{ invite_field_state("email") }}>
+          {{ invite_field_error("email") }}
+        </div>
+        <div class="field">
+          <label for="invite-display-name"><span>Display name</span></label>
+          <input id="invite-display-name" type="text" name="display_name" value="{{ invite_form.display_name }}" required {{ invite_field_state("display_name") }}>
+          {{ invite_field_error("display_name") }}
+        </div>
+        <div class="field">
+          <label for="invite-user-type"><span>User type</span></label>
+          <select id="invite-user-type" name="user_type" required {{ invite_field_state("user_type") }}>
+            <option value="" disabled {% if invite_errors.user_type %}selected{% endif %}>Choose a user type</option>
+            <option value="admin" {% if invite_form.user_type == "admin" %}selected{% endif %}>App admin</option>
+            <option value="dm" {% if invite_form.user_type == "dm" %}selected{% endif %}>DM</option>
+            <option value="player" {% if invite_form.user_type == "player" %}selected{% endif %}>Player</option>
+            {% if invite_form.user_type == "standard" %}
+              <option value="standard" selected>Standard account</option>
             {% endif %}
           </select>
-        </label>
-        <p class="meta">Admin is app-wide. DM and Player invites also create an active membership in the selected campaign.</p>
+          {{ invite_field_error("user_type") }}
+        </div>
+        <div class="field" data-admin-invite-campaign>
+          <label for="invite-campaign"><span>Campaign</span></label>
+          <select id="invite-campaign" name="campaign_slug" {{ invite_field_state("campaign_slug") }}>
+            <option value="" disabled {% if invite_form.campaign_slug not in campaign_choices | map(attribute="slug") %}selected{% endif %}>{{ "Choose a campaign" if campaign_choices else "No campaigns available" }}</option>
+            {% for campaign in campaign_choices %}
+              <option value="{{ campaign.slug }}" {% if invite_form.campaign_slug == campaign.slug %}selected{% endif %}>{{ campaign.title }}</option>
+            {% endfor %}
+          </select>
+          {{ invite_field_error("campaign_slug") }}
+        </div>
+        <p class="meta" data-admin-invite-app-scope>Grants access across the app.</p>
         <button type="submit">Create invite</button>
       </form>
     </article>
 
-    <aside class="card admin-panel">
-      <h2>Campaigns</h2>
+    <aside class="card admin-panel" aria-labelledby="admin-campaigns">
+      <h2 id="admin-campaigns">Campaigns</h2>
       <ul class="plain-list">
         {% for campaign in campaign_choices %}
-          <li>{{ campaign.title }} <span class="meta">({{ campaign.slug }})</span></li>
+          <li><a href="{{ url_for('campaign_control_panel_view', campaign_slug=campaign.slug) }}">{{ campaign.title }}</a></li>
         {% endfor %}
       </ul>
     </aside>
   </section>
 
-  <section class="section-list">
+  <section class="section-list" aria-labelledby="admin-accounts">
     <div class="section-heading">
-      <h2>Users</h2>
-      <p class="meta">{{ user_cards|length }} total</p>
+      <h2 id="admin-accounts" tabindex="-1" data-focus-on-arrival>Accounts</h2>
+      <p class="meta">{% if account_query %}{{ user_cards|length }} of {{ account_count }} accounts{% else %}{{ account_count }} total{% endif %}</p>
     </div>
+    <form method="get" action="{{ url_for('admin_dashboard', _anchor='admin-accounts') }}" class="search-form" role="search" aria-label="Find an account">
+      {% for key, value in account_search_activity_params.items() %}
+        <input type="hidden" name="{{ key }}" value="{{ value }}">
+      {% endfor %}
+      <label class="visually-hidden" for="admin-account-search">Name or email</label>
+      <input id="admin-account-search" type="search" name="account_q" value="{{ account_query }}" maxlength="{{ account_search_limit }}" placeholder="Name or email">
+      <button type="submit">Find account</button>
+      {% if account_query %}<a class="ghost-button" href="{{ clear_account_url }}">Clear account search</a>{% endif %}
+    </form>
+    {% if account_query and not user_cards %}<p>No accounts match this search.</p>{% endif %}
     <div class="grid">
       {% for user in user_cards %}
         <article class="card admin-user-card">
@@ -74,7 +114,7 @@
             {% if user.is_admin %} | Admin{% endif %}
           </p>
           <h3>
-            <a href="{{ url_for('admin_user_detail', user_id=user.id) }}">{{ user.display_name }}</a>
+            <a href="{{ url_for('admin_user_detail', user_id=user.id, **dashboard_return_params) }}">{{ user.display_name }}</a>
           </h3>
           <p>{{ user.email }}</p>
           {% if user.membership_summary %}
@@ -88,13 +128,15 @@
     </div>
   </section>
 
-  <section class="section-list">
+  <section class="section-list" aria-labelledby="admin-activity">
     <div class="section-heading">
-      <h2>Recent activity</h2>
+      <h2 id="admin-activity" tabindex="-1" data-focus-on-arrival>Activity</h2>
       <p class="meta">{{ pagination.total_events }} matching events</p>
     </div>
+    {% if pagination.total_pages > 1 %}{{ activity_pager("Activity pages") }}{% endif %}
     <article class="card admin-panel">
-      <form method="get" action="{{ url_for('admin_dashboard') }}" class="audit-filter-form">
+      <form method="get" action="{{ url_for('admin_dashboard', _anchor='admin-activity') }}" class="audit-filter-form">
+        {% if account_query %}<input type="hidden" name="account_q" value="{{ account_query }}">{% endif %}
         <label class="field">
           <span>Search</span>
           <input type="text" name="audit_q" value="{{ activity_filters.query }}" placeholder="user, campaign, character, event">
@@ -123,8 +165,8 @@
         </label>
         <div class="audit-filter-form__actions">
           <button type="submit">Filter activity</button>
-          <a class="ghost-button" href="{{ url_for('admin_dashboard') }}">Clear</a>
-          <a class="ghost-button" href="{{ export_url }}">Export CSV</a>
+          <a class="ghost-button" href="{{ clear_activity_url }}">Clear activity filters</a>
+          <a class="ghost-button" href="{{ export_url }}" download>Export all matching activity</a>
         </div>
       </form>
 
@@ -173,20 +215,20 @@
             </li>
           {% endfor %}
         </ul>
-        <div class="pagination-bar">
-          <p class="meta">Page {{ pagination.current_page }} of {{ pagination.total_pages }}</p>
-          <div class="pagination-bar__actions">
-            {% if pagination.has_previous %}
-              <a class="ghost-button" href="{{ pagination.previous_url }}">Previous</a>
-            {% endif %}
-            {% if pagination.has_next %}
-              <a class="ghost-button" href="{{ pagination.next_url }}">Next</a>
-            {% endif %}
-          </div>
-        </div>
+        {% if pagination.total_pages > 1 %}{{ activity_pager("Activity pages after results") }}{% endif %}
       {% else %}
         <p class="meta">No audit activity matched the current filters.</p>
       {% endif %}
     </article>
   </section>
+
+  <details class="feature-detail" id="admin-operator-help">
+    <summary>Operator help</summary>
+    <p>For initial setup and account recovery, see <cite>Auth Bootstrap And Local User Management</cite> in the project README.</p>
+  </details>
+{% endblock %}
+
+{% block scripts %}
+  <script src="{{ static_asset_url('admin-invite.js') }}"></script>
+  {% if invite_focus_field %}{% include "_form_error_focus.html" %}{% endif %}
 {% endblock %}

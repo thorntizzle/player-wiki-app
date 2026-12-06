@@ -9,24 +9,44 @@ Last updated: 2026-10-02
 ## Current User-Facing Behavior
 
 - Live Session is distinct from published `Sessions` recap pages.
+- Campaign navigation uses Play as the entry point for Session, Combat,
+  Character, and NPCs. Players and managers open the same compact Combat
+  board. Play links managers to Session controls and Encounter setup when
+  available. Help describes the views the current viewer can open.
+- Play marks the visible view as the current link. The cue follows keyboard
+  navigation and browser history and is present on full-page links. A Combat-only
+  manager can return to the selected tracked PC from its Character tab. The NPC
+  pane exposes only the tabs the viewer can open.
 - The manager-only Session Readiness document is an advisory cross-workflow
-  view, not part of the live Session shell or polling surface. Its Active
-  Session row is `ready` when an active Session exists and otherwise
-  `not configured`. Its Session content row is `needs review` when revealed
-  content exists, `ready` when only staged content exists, and otherwise
-  `not configured`; staged and revealed counts are bounded to `0`, `1`,
-  `2-25`, or `25+`. The row links return to the existing DM Session tools and
-  staged-content views, which retain all lifecycle and mutation ownership.
+  view outside the live Session shell and polling surface. It shows whether
+  chat is open and links to the Session controls. Its handout card links
+  directly to Revealed when handouts need review and keeps a separate link
+  to Staged for prep. Staged and revealed counts are bounded to `0`, `1`,
+  `2-25`, or `25+`. The source check links to Source Health for details.
+  Readiness uses fewer columns at split-screen widths so its status text
+  and task links have room.
 - Manager Tools exposes a static `Session Closeouts` card without loading or
   counting closeout records on its landing page. Its browser-only hub lists at
-  most 26 aggregate summaries with status, resolved-item count, and updated
-  time; it does not expose notes, messages, article bodies, actors, or raw
-  revisions. The detail page presents the six ordered checklist items with
-  explicit per-item saves, owner-workflow reference links, and complete/reopen
-  controls. There is no closeout API, autosave, polling integration, or
+  most 26 aggregate summaries. Cards identify the Session by its saved start
+  time in UTC and append the Session ID when visible start times coincide.
+  Checklist status, resolved-item count, and last update appear separately
+  from the title. The hub is limited to summary metadata and detail links.
+  The detail overview links to each item with its saved status and lets
+  managers jump to the next unresolved item. Complete and Reopen appear
+  beside the progress count when available. Once all items are resolved, the
+  saved item has a link back to the completion action. On phones, item cards stack
+  with full-width fields and save buttons. Wider layouts group the cards
+  when the controls fit. The six item cards keep explicit per-item saves
+  and owner-workflow reference links. There is no
+  closeout API, autosave, polling integration, or
   automatic owning-workflow mutation.
-- Closed Session log detail is the adoption point: it offers `Start closeout`
-  when none exists and `Resume closeout` or `View closeout` after creation.
+- Closed Session log detail shows the Session dates and closeout action in
+  its heading area. The action is `Start closeout` before creation, then
+  `Resume closeout` or `View closeout`. `Back to Session logs` returns to the
+  manager's log list. The transcript uses the full content width. **Deletion
+  options** jumps from the entry count to the separate permanent deletion
+  panel after the transcript. A closeout deletion error focuses that panel's
+  message and leaves the transcript available.
   The Session Logs list no longer exposes row-level Delete shortcuts. A log
   without a closeout retains ordinary confirmed deletion on its detail page;
   a closeout-bearing log instead uses the distinct acknowledged confirmation
@@ -36,9 +56,13 @@ Last updated: 2026-10-02
   a persistent read-only notice and no mutation or deletion controls. Every
   mutation requires the real actor, Campaign Content plus Session-management
   authority, CSRF, and the applicable current revision. Successful mutations
-  use full-document `303` redirects. Validation preserves the affected draft
-  at 400, while a stale 409 shows the current saved value separately from the
-  draft and requires an explicit second submission.
+  use full-document `303` redirects. On item validation or conflict, the page
+  focuses the affected error and links to it from the overview. The draft
+  stays in the 400 response. A stale 409 shows the current saved value
+  separately from the draft and requires an explicit second submission when
+  the checklist is open. If another manager completed it, the response shows
+  the saved and draft values with a selectable draft note and a link to the
+  reopen controls.
 - Play Character is owned by `/play?view=character`, including `fragment=1`
   reads and ordinary Character section navigation. `/session/character` is a
   temporary GET/HEAD bookmark alias to that authorized route; it performs no
@@ -48,9 +72,22 @@ Last updated: 2026-10-02
   A full limit returns the generic Character busy response with HTTP 503,
   `Retry-After: 2`, and `Cache-Control: no-store`. Compact Combat polls and
   native state submissions use their existing request paths independently.
-- `/session` and `/session/dm` retain their Session/DM shell and polling. Their
-  Character link opens Play; the old embedded Character pane and dedicated
-  Session Character full-page templates have been removed. Play Session and
+- In the DND-5E Play Character overview, eligible managers and Character
+  owners with Session access see when Play controls open beside the read-only
+  vitals before a Session starts. During a Session, editable vitals appear
+  before the overview's section navigation. Other sections provide them in
+  Vitals and rest so the selected section's controls can come first. The
+  player sheet fills the Play workspace and offers a switcher next to the
+  current Character when multiple sheets are assigned. The DM can switch
+  sheets from the same location and use the detailed chooser for comparison.
+  A rest action focuses its review and Cancel returns to the invoking rest
+  action. Open full sheet takes an authorized viewer to the corresponding
+  standalone sheet section.
+- `/session` and `/session/dm` share the **Session** heading and shell. Managers
+  can switch between **Live chat** and **DM tools**, with the active view marked.
+  The **Character** link opens Play when the viewer can access sheets. The old
+  embedded Character pane and dedicated Session Character full-page templates
+  have been removed. Play Session and
   Combat remain peer subviews alongside the DM-only NPC reference. Existing standalone Combat detail consumers are
   still present pending their separate migration, so consolidation is partial.
   For verified committed storage, the linked Play Character document and fragment
@@ -63,17 +100,30 @@ Last updated: 2026-10-02
   visible active feed and image labels for those articles. Image requests
   deliver the bytes under the existing visibility rules. Manager staged
   article previews still read the image content for versioned edit proofs.
+- When a Play Session switch takes longer than 250 ms, the Play view links show
+  and announce “Opening Session…” while the current pane stays visible. The
+  status clears when loading finishes or the user chooses another pane. Failed
+  fragment loads from the Session link still open the full Play Session page.
 - Outer Session pane loading coalesces an identical in-flight safe GET for the
   same pane URL and lifecycle. Switching to a different pane aborts the obsolete
   GET, while identity checks still prevent stale HTML from being mounted. This
   does not cancel or replay mutations, alter their recovery flow, or establish
   that synchronous server work stopped when the browser aborted its request.
-- Player Session owns live chat, message composition, visible revealed article chat entries, and player-facing active/inactive state. Inactive sessions render a compact inactive-state card instead of the chat window and composer; chat appears only while a session is active.
+- Player Session owns live chat, message composition, and visible revealed
+  article entries. Play and standalone Session show one waiting card while no
+  session is active. When the DM starts a session, the status becomes
+  **Session live** and the chat window opens. A paused unsent draft can stay
+  visible for recovery after chat closes.
 - The browser and API build recipient labels from active player memberships and
   assignments in one read snapshot. The selector reads names from assigned
   Character sources and uses the saved slug when a name is unavailable.
   Unassigned players use their account display name, and duplicate labels
   include the account ID.
+- The composer identifies messages for everyone who can view Session, DMs and
+  app admins, or a specific player. Only the specific-player option shows a
+  recipient field and asks the sender to choose a player. DMs and app admins
+  can also read those messages. Viewers without posting access see Read-only
+  Session beside the chat heading.
 - When a referenced account is deleted, Session chat retains its message content,
   sender and recipient IDs, and original audience. Historical sender and
   recipient labels show “Deleted account” where the account was anonymized.
@@ -88,17 +138,21 @@ Last updated: 2026-10-02
 - The Session message composer is the representative asynchronous adopter of the shared feedback primitive. Successful enhanced posts use one global transient, polite success path, replace and clear the composer, and restore usable textarea focus. A controller-exposed validation response with `ok: false` instead uses one form-local persistent, assertive path with stable form description and form-level invalid state; it does not infer field errors. The mounted composer preserves draft, focus, selection, and visual viewport anchor, including across a Session identity change, and suppresses the final anchor scroll. Success and validation transitions do not leave both feedback roots populated.
 - The browser composer submits the Session identity it opened against. The
   writer checks it under the existing reservation before creating the message
-  or bumping the revision. Closed and replaced Sessions return 409. Enhanced
-  forms retain the local draft, and native forms return a private copy of the
-  submitted text and audience. Open the current composer and review the draft
-  before posting it again.
+  or bumping the revision. Closed and replaced Sessions return 409. The
+  enhanced composer preserves the original text and audience and pauses
+  posting when a conflict or live update makes its Session stale. Native
+  recovery shows the submitted text and audience together in a private
+  recovery page. Return to Play opens a fresh view in a new tab so the
+  original stays available while the sender copies the text and reviews its
+  audience before sending.
 - DM Session owns five task views under `/session/dm`: `tools`, `staged`,
   `revealed`, `article-store`, and `logs`. Manager access is checked before a
   bare or unknown `dm_view` receives a temporary `302` normalization to
-  `dm_view=tools`; generated links use only those five keys. Tools owns live
-  lifecycle controls and DND-5E passive-score cards, using a lightweight
-  mechanics projection rather than a complete Character presentation. Each
-  other view owns its named workflow.
+  `dm_view=tools`; generated links use only those five keys. Session controls
+  (`tools`) puts chat status and the Begin or Close action first. DND-5E
+  passive-score cards follow in a disclosure backed by a lightweight mechanics
+  projection. Each task uses the full Session workspace, with columns within
+  the task where its content fits.
 - One nested DM shell navigation controller owns switching among those five
   views inside exactly one enclosing `data-session-live-root`; a separate
   single Session DM polling controller owns live updates for that root.
@@ -128,12 +182,20 @@ Last updated: 2026-10-02
   review of the new controls. Successful close still redirects to the closed
   log, and validation returns to DM Tools. The JSON close API retains its
   existing caller contract.
+- Prepare handout saves to Staged and returns the handout title with a link to
+  the queue. With JavaScript, the Staged title filter keeps its query through
+  polling and task switches. Opening a handout shows Reveal to players near
+  its title, with the full preview below. Beginning the Session opens player
+  chat. The DM uses Reveal to players from Staged to put the handout in that chat.
+- In Manual preparation, Title and Body lead to Save to staged handouts.
+  Optional image expands to show the file picker, alt text, and caption.
+  Collapsing it keeps the selected image and metadata in the draft.
 - Revealing a staged article writes the article state, active Session chat entry,
   and Session revision together. If the Session selected by the action closes or
   changes before the write, the reveal is declined with a refresh instruction.
 - Retained DM workflows preserve their relevant local state across switches and
   refreshes: staged edits and selected files, revealed open details and dialog
-  focus, Article store mode/search/upload/manual drafts, Logs selection, focus,
+  focus, Prepare handout mode/search/upload/manual drafts, Logs selection, focus,
   and viewport anchors. The first viewport prioritizes the active workflow and
   current live state before secondary reference or administration material.
 - Session's `Clear all`
@@ -401,6 +463,9 @@ Last updated: 2026-10-02
   are limited to 500 Unicode characters and 2,000 UTF-8 bytes. No note text or
   digest enters audit metadata. External-archive notes containing HTTP(S) URL
   markers are rejected.
+- The checklist names the encounter task **End or save the encounter** and
+  labels editable notes as private and optional. A rejected over-limit note
+  shows both limits beside the affected item.
 - First open creates all six pending items at revision 1. Duplicate open is an
   idempotent read of the existing record, including a completed record; it
   does not write, reopen, audit, or change revision/timestamps.
@@ -429,6 +494,10 @@ Last updated: 2026-10-02
   history, with the existing single live-revision bump and one audit event.
   The acknowledged browser-only closeout deletion route is its sole caller;
   no API route invokes it.
+- **Close this session?** shows the start time and explains the effect on
+  player chat. The two log deletion confirmations explain which history is
+  removed and where to find the revealed handouts after deletion. Each of
+  these three confirmations has one Cancel in both browser modes.
 - Migration `0013_campaign_session_closeouts` creates the aggregate and item
   tables without backfill. Actor references use `ON DELETE SET NULL`; items
   cascade with their closeout, while the owning Session relationship restricts
@@ -448,6 +517,7 @@ Last updated: 2026-10-02
 - Staged articles are hidden from wiki/search until converted or saved through the Player Wiki editor.
 - DMs/admins can update unrevealed staged article title, body, image alt/caption, or replacement image from Session DM or DM Content -> `Staged Articles`. Each edit carries the original article conflict baseline; title, body, image and image metadata commit together. An unchanged save leaves the article unchanged. A stale, revealed, or deleted article refuses the edit. Native and enhanced forms retain entered drafts after refusal, and replacement files must be selected again. When a response leaves the outcome uncertain, refresh the committed article before another edit.
 - Revealed session articles render into the session chat feed and remain visible in stored DM chat logs.
+- Session article conversion shows publish settings beside the preview above 900 px and above the preview at narrower widths. Links move focus between settings and preview while retaining the form draft. The publication outcome appears immediately before Publish to wiki.
 - One-shot conversion prepares sanitized mirrored Markdown with stable provenance
   `source_ref: session-article:<campaign>:<article-id>`. A keyed in-process
   source lock plus finalized page provenance and active prepared-or-conflict
@@ -469,12 +539,13 @@ Last updated: 2026-10-02
   the revision has advanced exactly once. Normal success also advances the live
   revision exactly once.
 - Immediately visible conversions redirect to the player-readable wiki page.
-  Future-reveal conversions return to the same form with the exact success
-  message and `Already converted` state; players receive 404 until the campaign
-  reaches the threshold. The one-shot path emits no browser
+  Future-reveal conversions return to a receipt showing the scheduled session,
+  current session, and a link for managers with access to the Wiki editor.
+  Players receive 404 until the campaign reaches the reveal session.
+  The one-shot path emits no browser
   `campaign_wiki_page_created` audit, while promotion through the Player Wiki
   editor retains that audit. Existing manager authorization, CSRF, validation,
-  submitted-form preservation, route, flash, and redirect behavior is
+  submitted-form preservation, route, and redirect behavior is
   unchanged.
 
 ## Live Update Contract
@@ -502,12 +573,21 @@ Last updated: 2026-10-02
   size of the live window when older entries exist. The optional chat poll
   reconciles to this same view when history extends beyond the window or a
   rich reveal needs the ordinary renderer.
-- View chat history opens separately from the live composer. It pages through
-  all visible entries in the current Session, including revealed articles.
+- Play and standalone Session put the composer beside the scrollable chat feed
+  when both panels fit. Where they stack, the feed uses a shorter scrollable
+  region ahead of the composer. Posting users can
+  reach the composer from Write a message at the chat heading. Live updates
+  keep a visible message in place while it remains in the live window. At the
+  newest edge the feed follows incoming entries.
+- Chat history opens in a labeled new tab. The page offers pagination
+  above and below the entries and includes revealed articles from the current
+  Session.
   Each older-page anchor must belong to that Session and be visible to the
   effective viewer. History rechecks the current sign-in and reads campaign
-  data without running mirror recovery. Closing the Session ends player
-  history access, and DMs retain their stored Session logs.
+  data without running mirror recovery. An unavailable history request
+  returns a private 404. Once the viewer's current Session access is verified,
+  the 404 offers Return to Session. Closing the Session ends player history
+  access, and DMs retain their stored Session logs.
 - The shared root-scoped async-read policy in
   `player_wiki/templates/_live_ui_helper.html` owns one in-flight safe read per
   live root, a 30-second read timeout, hidden/offline/pane-hidden cancellation,
@@ -569,7 +649,7 @@ Last updated: 2026-10-02
   write-outcome presentation remain deferred without a phase assignment.
 - Player Session polling should preserve the viewport while a user is reading older chat messages.
 - The retained DM workflow panes preserve staged-article edit drafts and files,
-  open details, Article store mode/search/upload/manual drafts, focus, selected
+  open details, Prepare handout mode/search/upload/manual drafts, focus, selected
   log state, and viewport anchors across live polling, stale-on-activation
   refreshes, and Session-shell pane switches.
 - DM staged/revealed article details should preserve open state across live polling and async mutation rerenders.

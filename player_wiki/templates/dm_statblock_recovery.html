@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+
+{% macro recovery_statblock_fields(prefix, subsection, markdown) %}
+  {% if subsection is not none %}
+    <div class="field">
+      <label for="{{ prefix }}-group"><span>Group</span></label>
+      <input type="text" id="{{ prefix }}-group" value="{{ subsection }}" readonly>
+    </div>
+  {% else %}
+    <p>Group was omitted from this draft.</p>
+  {% endif %}
+  {% if markdown is not none %}
+    <div class="field">
+      <label for="{{ prefix }}-markdown"><span>Source Markdown</span></label>
+      <textarea id="{{ prefix }}-markdown" rows="14" readonly>{{ '\n' }}{{ markdown }}</textarea>
+    </div>
+  {% else %}
+    <p>Source Markdown was omitted from this draft.</p>
+  {% endif %}
+{% endmacro %}
+
+{% block title %}Recover your statblock draft | {{ campaign.title }}{% endblock %}
+
+{% block content %}
+  <section class="hero compact">
+    <h1>Recover your statblock draft</h1>
+    {% if current_statblock %}
+      <p>The saved version of <strong>{{ current_statblock.title }}</strong> changed. Compare the group and Markdown, then copy the changes you want into the latest editor.</p>
+      <a class="button-link" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='statblocks', edit_statblock=current_statblock.id, _anchor='dm-statblock-editor-' ~ current_statblock.id) }}" target="_blank" rel="noopener">Open the latest statblock in a new tab</a>
+    {% else %}
+      <p>This statblock is no longer available. Copy the changes you want to keep.</p>
+      <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='statblocks') }}">Back to the statblock library</a>
+    {% endif %}
+  </section>
+  <div class="grid">
+    <section class="card stack-form" aria-labelledby="statblock-recovery-draft">
+      <h2 id="statblock-recovery-draft">Your draft</h2>
+      {{ recovery_statblock_fields('draft-statblock', draft_subsection, draft_markdown) }}
+    </section>
+    {% if current_statblock %}
+      <section class="card stack-form" aria-labelledby="statblock-recovery-current">
+        <h2 id="statblock-recovery-current">Currently saved</h2>
+        {{ recovery_statblock_fields('saved-statblock', current_statblock.subsection, current_statblock.body_markdown) }}
+      </section>
+    {% endif %}
+  </div>
+{% endblock %}

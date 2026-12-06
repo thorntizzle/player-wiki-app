@@ -1,0 +1,95 @@
+{% from "_combat_tie_priority.html" import tie_priority_field %}
+{% from "_play_combat_action_fields.html" import action_fields %}
+{% if not row.historical %}
+  {% if row.is_npc and not npc_controls %}
+    <p class="meta">
+      <span id="{{ row_key }}-hp-audience">{{ 'HP visible to players' if row.player_detail_visible else 'HP hidden from players' }}</span>
+      {% if row.npc_href %} ·
+        <a href="{{ row.npc_href }}#play-npc-visibility"
+           data-live-focus-key="{{ row_key }}-hp-visibility">Change player visibility<span class="visually-hidden"> for {{ row.name }}</span></a>
+      {% endif %}
+    </p>
+  {% endif %}
+  <form class="play-combat-edit-fields play-combat-hp-form" method="post" action="{{ url_for('campaign_combat_update_vitals', campaign_slug=slug, combatant_id=row.id) }}" data-play-combat-action>
+    {{ action_fields(npc_controls, row.id) }}
+    <input type="hidden" name="expected_combatant_revision" value="{{ row.combatant_revision }}">
+    {% if row.state_revision is not none %}<input type="hidden" name="expected_revision" value="{{ row.state_revision }}">{% endif %}
+    <label class="field"><span>Current HP</span><input type="number" min="0" name="current_hp" value="{{ row.hp }}"{% if row.is_npc %} aria-describedby="{{ row_key }}-hp-audience"{% endif %} required></label>
+    {% if row.is_npc %}
+      <label class="field"><span>Max HP</span><input type="number" min="0" name="max_hp" value="{{ row.max_hp }}" required></label>
+      {% if npc_controls %}
+        <label class="field"><span>Speed (ft.)</span><input type="number" min="0" name="movement_total" value="{{ row.movement_total }}" required></label>
+      {% else %}
+        <input type="hidden" name="movement_total" value="{{ row.movement_total }}">
+      {% endif %}
+    {% endif %}
+    <label class="field"><span>Temp HP</span><input type="number" min="0" name="temp_hp" value="{{ row.temp_hp }}" required></label>
+    <button type="submit" data-live-focus-key="{{ row_key }}-save-hp">{{ 'Save vitals' if npc_controls else 'Save HP' }}</button>
+  </form>
+{% endif %}
+{% if npc_controls %}<h4 id="play-npc-conditions" tabindex="-1">Conditions</h4>{% endif %}
+<form class="play-combat-edit-fields" method="post" action="{{ url_for('campaign_combat_add_condition', campaign_slug=slug, combatant_id=row.id) }}" data-play-combat-action>
+  {{ action_fields(npc_controls, row.id) }}
+  <input type="hidden" name="expected_tracker_revision" value="{{ tracker_revision }}">
+  <label class="field"><span>Condition</span><input name="condition_name" required></label>
+  <label class="field"><span>Duration</span><input name="duration_text"></label>
+  <button type="submit" data-live-focus-key="{{ row_key }}-add-condition">Add condition</button>
+</form>
+{% for condition in row.condition_rows %}
+  <form class="action-group" method="post" action="{{ url_for('campaign_combat_delete_condition', campaign_slug=slug, condition_id=condition.id) }}" data-play-combat-action>
+    {{ action_fields(npc_controls, row.id) }}
+    <span>{{ condition.name }}{% if condition.duration %} · {{ condition.duration }}{% endif %}</span>
+    <button type="submit" data-live-focus-key="{{ row_key }}-remove-condition-{{ condition.id }}" aria-label="Remove {{ condition.name }}">Remove</button>
+  </form>
+  {% if npc_controls or not row.is_npc %}
+    <details class="combat-condition-editor" id="{{ row_key }}-condition-{{ condition.id }}">
+      <summary data-live-focus-key="{{ row_key }}-edit-condition-{{ condition.id }}">Edit {{ condition.name }}</summary>
+      <form method="post" action="{{ url_for('campaign_combat_update_condition', campaign_slug=slug, condition_id=condition.id) }}" class="play-combat-edit-fields"{% if not npc_controls %} data-play-combat-action{% endif %}>
+        {{ action_fields(npc_controls, row.id) }}
+        {% if not npc_controls %}<input type="hidden" name="combatant" value="{{ row.id }}">{% endif %}
+        <label class="field"><span>Condition</span><input name="condition_name" value="{{ condition.name }}" required></label>
+        <label class="field"><span>Duration</span><input name="duration_text" value="{{ condition.duration }}"></label>
+        <button type="submit" data-live-focus-key="{{ row_key }}-save-condition-{{ condition.id }}">Save condition</button>
+      </form>
+    </details>
+  {% endif %}
+{% endfor %}
+{% if npc_controls %}
+  {% include '_play_npc_resources.html' %}
+  <h4>Turn controls</h4>
+{% endif %}
+{% if not row.historical %}
+  <form class="stack-form play-combat-resource-form" method="post" action="{{ url_for('campaign_combat_update_resources', campaign_slug=slug, combatant_id=row.id) }}" data-play-combat-action>
+    {{ action_fields(npc_controls, row.id) }}
+    <input type="hidden" name="expected_combatant_revision" value="{{ row.combatant_revision }}">
+    <fieldset class="play-combat-turn-resources">
+      <legend>Available this turn</legend>
+      {% for name, label, available in [('has_action', 'Action', row.has_action), ('has_bonus_action', 'Bonus action', row.has_bonus_action), ('has_reaction', 'Reaction', row.has_reaction)] %}
+        <label><input type="checkbox" name="{{ name }}" value="1" data-live-focus-key="{{ row_key }}-{{ name }}"{% if available %} checked{% endif %}> {{ label }}</label>
+      {% endfor %}
+    </fieldset>
+    <div class="play-combat-edit-fields">
+      <div class="field">
+        <label for="{{ row_key }}-movement"><span>Movement left (ft.)</span></label>
+        <input id="{{ row_key }}-movement" type="number" min="0" max="{{ row.movement_total }}" name="movement_remaining"
+               value="{{ row.movement_remaining }}" aria-describedby="{{ row_key }}-movement-range" required>
+        <small class="meta" id="{{ row_key }}-movement-range">0–{{ row.movement_total }} ft.</small>
+      </div>
+      <button type="submit" data-live-focus-key="{{ row_key }}-save-movement">Save movement and actions</button>
+    </div>
+  </form>
+{% endif %}
+<form class="play-combat-edit-fields" method="post" action="{{ url_for('campaign_combat_update_turn_value', campaign_slug=slug, combatant_id=row.id) }}" data-play-combat-action>
+  {{ action_fields(npc_controls, row.id) }}
+  <input type="hidden" name="expected_combatant_revision" value="{{ row.combatant_revision }}">
+  <label class="field"><span>Initiative</span><input type="number" name="turn_value" value="{{ row.turn_value }}" required></label>
+  {{ tie_priority_field(row_key ~ '-priority', row.initiative_priority, required=true) }}
+  <button type="submit" data-live-focus-key="{{ row_key }}-save-initiative">Save initiative</button>
+</form>
+{% if not row.current %}
+  <form method="post" action="{{ url_for('campaign_combat_set_current_turn', campaign_slug=slug, combatant_id=row.id) }}" data-play-combat-action data-play-combat-turn-action>
+    {{ action_fields(npc_controls, row.id) }}
+    <input type="hidden" name="expected_tracker_revision" value="{{ tracker_revision }}">
+    <button type="submit" data-live-focus-key="{{ row_key }}-set-current">Set current turn</button>
+  </form>
+{% endif %}

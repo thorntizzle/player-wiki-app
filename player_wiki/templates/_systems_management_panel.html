@@ -1,19 +1,23 @@
 {% set systems_setup_needed = (source_rows | selectattr("is_enabled") | list | length) == 0 %}
+{% set sources_label = "Sources" %}
+{% set visibility_label = "Entry visibility" %}
+{% set entries_label = "Campaign entries" %}
+{% set shared_edits_label = "Shared library editing" %}
+{% set imports_label = "Shared source imports" %}
+{% set history_label = "Import history" %}
 <nav class="card systems-management-task-nav" aria-label="Systems management tasks">
-  <p class="meta">Management Lanes</p>
   <ul class="plain-list">
     {% if systems_setup_needed %}
-      <li><a href="#systems-source-enablement">Source Enablement</a></li>
-      <li><a href="#systems-entry-overrides">Entry Overrides</a></li>
-      <li><a href="#systems-custom-entries">Custom Entries</a></li>
-    {% else %}
-      <li><a href="#systems-entry-overrides">Entry Overrides</a></li>
-      <li><a href="#systems-custom-entries">Custom Entries</a></li>
-      <li><a href="#systems-source-enablement">Source Enablement</a></li>
+      <li><a href="#systems-source-enablement">{{ sources_label }}</a></li>
     {% endif %}
-    <li><a href="#systems-shared-core-permission">Shared/Core Editing</a></li>
-    <li><a href="#systems-shared-imports">Shared Source Imports</a></li>
-    <li><a href="#systems-import-history">Import-Run History</a></li>
+    <li><a href="#systems-entry-overrides">{{ visibility_label }}</a></li>
+    <li><a href="#systems-custom-entries">{{ entries_label }}</a></li>
+    {% if not systems_setup_needed %}
+      <li><a href="#systems-source-enablement">{{ sources_label }}</a></li>
+    {% endif %}
+    <li><a href="#systems-shared-core-permission">{{ shared_edits_label }}</a></li>
+    <li><a href="#systems-shared-imports">{{ imports_label }}</a></li>
+    <li><a href="#systems-import-history">{{ history_label }}</a></li>
   </ul>
 </nav>
 
@@ -21,27 +25,24 @@
   <div class="section-heading">
     <div>
       <h2 id="systems-mechanics-review-link-heading">Mechanics Review</h2>
-      <p class="meta">Read-only support and consumer inspection.</p>
+      <p class="meta">Review how entries are used by game mechanics.</p>
     </div>
   </div>
   <a class="ghost-button" href="{{ url_for('campaign_systems_mechanics_impact_queue', campaign_slug=campaign.slug) }}">Open mechanics review</a>
 </section>
 
 <details class="card systems-management-lane" id="systems-source-enablement"{% if systems_source_enablement_setup_needed or systems_source_enablement_validation_active %} open{% endif %}>
-  <summary>Show or hide Source Enablement</summary>
-  <div class="section-heading">
-    <div>
-      <h2>Source Enablement</h2>
-      <p class="meta">Systems Policy</p>
-      <p class="meta">Library: {{ systems_library or "Not configured" }}</p>
-      <p class="meta">Systems scope visibility: {{ systems_scope_visibility_label }}</p>
-    </div>
-  </div>
+  <summary><h2>{{ sources_label }}</h2></summary>
+  <p class="meta">Library: {{ systems_library or "Not configured" }}</p>
+  <p class="meta">Systems scope visibility: {{ systems_scope_visibility_label }}</p>
   {% if has_proprietary_sources %}
     <p class="meta">
       Proprietary-source acknowledgement:
       {% if proprietary_acknowledged %}recorded{% else %}not yet recorded in the systems policy{% endif %}
     </p>
+  {% endif %}
+  {% if source_rows %}
+    <p class="meta"><a href="#systems-source-save">Review and save sources</a></p>
   {% endif %}
 
   <form method="post" action="{{ url_for('campaign_systems_control_panel_update_sources', campaign_slug=campaign.slug) }}" class="stack-form">
@@ -50,59 +51,54 @@
     {% if systems_management_return_to %}
       <input type="hidden" name="return_to" value="{{ systems_management_return_to }}">
     {% endif %}
-    {% for row in source_rows %}
-      <div class="field">
-        <label class="checkbox-label">
-          <input type="checkbox" name="source_{{ row.source_id }}_enabled" value="1" {% if row.is_enabled %}checked{% endif %}>
-          {{ row.title }} ({{ row.source_id }})
-        </label>
-        <p class="meta">{{ row.license_class_label }}</p>
-        <p class="meta">{{ row.entry_count }} imported entries</p>
-        <label class="field">
-          <span>Default visibility</span>
-          <select name="source_{{ row.source_id }}_visibility">
-            {% for choice in row.choices %}
-              <option value="{{ choice.value }}" {% if row.selected_visibility == choice.value %}selected{% endif %} {% if choice.disabled %}disabled{% endif %}>
-                {{ choice.label }}{% if choice.disabled %} (not allowed for this source){% endif %}
-              </option>
-            {% endfor %}
-          </select>
-        </label>
-        {% if not row.public_visibility_allowed %}
-          <p class="meta">This source is restricted from public visibility by policy.</p>
-        {% endif %}
-      </div>
-    {% endfor %}
+    <div class="systems-source-list">
+      {% for row in source_rows %}
+        <div class="systems-source-row">
+          <div>
+            <label class="checkbox-label">
+              <input type="checkbox" name="source_{{ row.source_id }}_enabled" value="1" {% if row.is_enabled %}checked{% endif %}>
+              {{ row.title }} ({{ row.source_id }})
+            </label>
+            <p class="meta">{{ row.license_class_label }} · {{ row.entry_count }} imported entries</p>
+            {% if not row.public_visibility_allowed %}
+              <p class="meta" id="systems-source-row-{{ loop.index }}-restriction">Public visibility restricted by policy.</p>
+            {% endif %}
+          </div>
+          <label class="field">
+            <span>Default visibility<span class="visually-hidden"> for {{ row.title }} ({{ row.source_id }})</span></span>
+            <select name="source_{{ row.source_id }}_visibility"{% if not row.public_visibility_allowed %} aria-describedby="systems-source-row-{{ loop.index }}-restriction"{% endif %}>
+              {% for choice in row.choices %}
+                <option value="{{ choice.value }}" {% if row.selected_visibility == choice.value %}selected{% endif %} {% if choice.disabled %}disabled{% endif %}>
+                  {{ choice.label }}{% if choice.disabled %} (not allowed for this source){% endif %}
+                </option>
+              {% endfor %}
+            </select>
+          </label>
+        </div>
+      {% endfor %}
+    </div>
 
-    {% if has_proprietary_sources and not proprietary_acknowledged %}
-      <label class="field">
-        <span>Proprietary-source acknowledgement</span>
+    <div class="stack-form" id="systems-source-save" role="group" aria-label="Save source settings" tabindex="-1">
+      {% if has_proprietary_sources and not proprietary_acknowledged %}
         <label class="checkbox-label">
           <input type="checkbox" name="acknowledge_proprietary" value="yes">
           I understand proprietary systems sources are for private campaign use only and must not be made public or redistributed.
         </label>
-      </label>
-    {% endif %}
-
-    <button type="submit">Save systems sources</button>
+      {% endif %}
+      <div class="action-group">
+        <button type="submit">Save systems sources</button>
+        {% if source_rows %}<a href="#systems-source-enablement">Back to sources</a>{% endif %}
+      </div>
+    </div>
   </form>
 </details>
 
 <details class="card systems-management-lane" id="systems-shared-core-permission" open>
-  <summary>Show or hide Shared/Core Editing</summary>
-  <div class="section-heading">
-    <div>
-      <h2>Shared/Core Editing</h2>
-      <p class="meta">
-        Campaign DM editing is
-        {% if allow_dm_shared_core_entry_edits %}enabled{% else %}disabled{% endif %}
-        for shared-library Systems entries.
-      </p>
-    </div>
-  </div>
+  <summary><h2>{{ shared_edits_label }}</h2></summary>
   <p class="meta">
-    When enabled by an app admin, DMs for this campaign can use the same shared/core editor as app admins.
-    This changes the shared library row itself, not only this campaign's override.
+    Campaign DM editing is
+    {% if allow_dm_shared_core_entry_edits %}enabled{% else %}disabled{% endif %}
+    for shared-library Systems entries.
   </p>
   {% if can_manage_shared_core_entry_edit_permission %}
     <form method="post" action="{{ url_for('campaign_systems_control_panel_update_shared_core_permission', campaign_slug=campaign.slug) }}" class="stack-form">
@@ -111,55 +107,107 @@
         <input type="hidden" name="return_to" value="{{ systems_management_return_to }}">
       {% endif %}
       <label class="checkbox-label">
-        <input type="checkbox" name="allow_dm_shared_core_entry_edits" value="1" {% if allow_dm_shared_core_entry_edits %}checked{% endif %}>
-        Allow campaign DMs to edit shared/core Systems entries for this campaign.
+        <input type="checkbox" name="allow_dm_shared_core_entry_edits" value="1"
+               aria-describedby="shared-library-editing-scope" {% if allow_dm_shared_core_entry_edits %}checked{% endif %}>
+        Allow this campaign’s DMs to edit the shared library
       </label>
-      <button type="submit">Save shared/core editing permission</button>
+      <p class="meta" id="shared-library-editing-scope">Changes to a shared entry affect every campaign that uses it.</p>
+      <button type="submit">Save editing permission</button>
     </form>
   {% else %}
-    <p class="meta">Only app admins can change whether campaign DMs may edit shared/core Systems entries.</p>
+    <p class="meta">Only app admins can change this permission.</p>
   {% endif %}
 </details>
 
 <details class="card systems-management-lane" id="systems-entry-overrides"{% if systems_entry_overrides_open %} open{% endif %}>
-  <summary>Show or hide Entry Overrides</summary>
-  <div class="section-heading">
-    <div>
-      <h2>Entry Overrides</h2>
-      <p class="meta">{{ entry_override_count }} saved override{% if entry_override_count != 1 %}s{% endif %}</p>
+  <summary><h2>{{ visibility_label }}</h2></summary>
+  <p class="meta">{{ entry_override_count }} saved override{% if entry_override_count != 1 %}s{% endif %}</p>
+  {% set picker = entry_override_picker %}
+  {% set selected = picker.selected %}
+  {% set on_dm_content = systems_management_return_to == 'dm-content-systems' %}
+  {% set picker_endpoint = 'campaign_dm_content_subpage_view' if on_dm_content else 'campaign_systems_control_panel_view' %}
+  {% set picker_subpage = 'systems' if on_dm_content else none %}
+  {% if selected %}
+    <div class="section-heading">
+      <div>
+        <h3>{{ selected.title }}</h3>
+        <p class="meta">{{ selected.source_label }} · {{ selected.type_label }}</p>
+        <p>Visibility and enablement for <strong>{{ campaign.title }}</strong>.</p>
+      </div>
+      <a class="ghost-button" href="{{ url_for(picker_endpoint, campaign_slug=campaign.slug, dm_content_subpage=picker_subpage, entry_q=picker.query or none, entry_source=picker.source_id or none, _anchor='systems-entry-overrides') }}">Change entry</a>
     </div>
-  </div>
-  <form method="post" action="{{ url_for('campaign_systems_control_panel_update_override', campaign_slug=campaign.slug) }}" class="stack-form">
-    {{ csrf_input() }}
-    {% if systems_management_return_to %}
-      <input type="hidden" name="return_to" value="{{ systems_management_return_to }}">
+    <form method="post" action="{{ url_for('campaign_systems_control_panel_update_override', campaign_slug=campaign.slug) }}" class="stack-form">
+      {{ csrf_input() }}
+      {% if systems_management_return_to %}
+        <input type="hidden" name="return_to" value="{{ systems_management_return_to }}">
+      {% endif %}
+      <input type="hidden" name="entry_key" value="{{ selected.key }}">
+      <input type="hidden" name="entry_q" value="{{ picker.query }}">
+      <input type="hidden" name="entry_source" value="{{ picker.source_id }}">
+      <label class="field">
+        <span>Visibility override</span>
+        <select name="visibility_override">
+          <option value=""{% if selected.visibility == '' %} selected{% endif %}>Inherit source default</option>
+          <option value="public"{% if selected.visibility == 'public' %} selected{% endif %}>Public</option>
+          <option value="players"{% if selected.visibility == 'players' %} selected{% endif %}>Players</option>
+          <option value="dm"{% if selected.visibility == 'dm' %} selected{% endif %}>DM</option>
+          {% if can_set_private_visibility %}
+            <option value="private"{% if selected.visibility == 'private' %} selected{% endif %}>Private</option>
+          {% endif %}
+        </select>
+      </label>
+      <label class="field">
+        <span>Enablement override</span>
+        <select name="is_enabled_override">
+          <option value=""{% if selected.enablement == '' %} selected{% endif %}>Inherit source enablement</option>
+          <option value="enabled"{% if selected.enablement == 'enabled' %} selected{% endif %}>Enabled</option>
+          <option value="disabled"{% if selected.enablement == 'disabled' %} selected{% endif %}>Disabled</option>
+        </select>
+      </label>
+      <button type="submit">Save entry override</button>
+    </form>
+  {% else %}
+    {% if picker.selection_missing %}
+      <p class="meta">That entry is unavailable for a visibility override in this campaign.</p>
     {% endif %}
-    <label class="field">
-      <span>Entry key</span>
-      <input type="text" name="entry_key" value="{{ entry_override_form_entry_key }}" placeholder="spell::fireball::phb">
-    </label>
-    <label class="field">
-      <span>Visibility override</span>
-      <select name="visibility_override">
-        <option value="">Inherit source default</option>
-        <option value="public">Public</option>
-        <option value="players">Players</option>
-        <option value="dm">DM</option>
-        {% if can_set_private_visibility %}
-          <option value="private">Private</option>
+    <form method="get" action="{{ url_for(picker_endpoint, campaign_slug=campaign.slug, dm_content_subpage=picker_subpage, _anchor='systems-entry-overrides') }}" class="stack-form">
+      <label class="field">
+        <span>Entry name</span>
+        <input type="search" name="entry_q" maxlength="120" value="{{ picker.query }}">
+      </label>
+      <label class="field">
+        <span>Source</span>
+        <select name="entry_source">
+          <option value="">All sources</option>
+          {% for source_id, label in picker.sources.items() %}
+            <option value="{{ source_id }}"{% if picker.source_id == source_id %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button type="submit">Find entries</button>
+    </form>
+    {% if picker.searched %}
+      <section aria-labelledby="systems-entry-picker-results">
+        <h3 id="systems-entry-picker-results">Matching entries</h3>
+        {% if picker.results %}
+          <ul class="plain-list">
+            {% for entry in picker.results %}
+              <li>
+                <a href="{{ url_for(picker_endpoint, campaign_slug=campaign.slug, dm_content_subpage=picker_subpage, entry_key=entry.key, entry_q=picker.query or none, entry_source=picker.source_id or none, _anchor='systems-entry-overrides') }}">{{ entry.title }} · {{ entry.source_label }} · {{ entry.type_label }}</a>
+              </li>
+            {% endfor %}
+          </ul>
+          {% if picker.has_more %}
+            <p class="meta">Refine your search to see more specific matches.</p>
+          {% endif %}
+        {% elif picker.has_more %}
+          <p class="meta">Try a more specific entry name or source.</p>
+        {% else %}
+          <p class="meta">No eligible entries match this search.</p>
         {% endif %}
-      </select>
-    </label>
-    <label class="field">
-      <span>Enablement override</span>
-      <select name="is_enabled_override">
-        <option value="">Inherit source enablement</option>
-        <option value="enabled">Enabled</option>
-        <option value="disabled">Disabled</option>
-      </select>
-    </label>
-    <button type="submit">Save entry override</button>
-  </form>
+      </section>
+    {% endif %}
+  {% endif %}
 
   {% if entry_override_rows %}
     <div class="dm-content-list">
@@ -174,9 +222,11 @@
                   {{ override.entry_title }}
                 {% endif %}
               </h3>
-              <p class="meta">{{ override.entry_key }}</p>
               {% if override.source_label %}
                 <p class="meta">{{ override.source_label }}{% if override.entry_type_label %} | {{ override.entry_type_label }}{% endif %}</p>
+              {% endif %}
+              {% if override.entry_key in picker.editable_saved_keys %}
+                <a href="{{ url_for(picker_endpoint, campaign_slug=campaign.slug, dm_content_subpage=picker_subpage, entry_key=override.entry_key, _anchor='systems-entry-overrides') }}" aria-label="Edit override for {{ override.entry_title }} from {{ override.source_label }}">Edit override</a>
               {% endif %}
             </div>
             <div class="badge-list">
@@ -204,14 +254,31 @@
   )
 ) %}
 <details class="card systems-management-lane" id="systems-custom-entries"{% if systems_custom_entries_open %} open{% endif %}>
-  <summary>Show or hide Custom Entries</summary>
-  <div class="section-heading">
-    <div>
-      <h2>Custom Entries</h2>
-      <p class="meta">{{ custom_entry_count }} custom campaign entr{% if custom_entry_count == 1 %}y{% else %}ies{% endif %}</p>
-    </div>
-  </div>
-  <p class="meta">Campaign-owned custom Systems entries are tracked separately from imported shared-library entries.</p>
+  <summary><h2>{{ entries_label }}</h2></summary>
+  <p class="meta">{{ custom_entry_count }} custom campaign entr{% if custom_entry_count == 1 %}y{% else %}ies{% endif %}</p>
+
+  {% if custom_systems_entry_comparison is defined %}
+    <section class="stack-form" aria-labelledby="systems-custom-entry-conflict-heading">
+      <h3 id="systems-custom-entry-conflict-heading">Review the newer entry</h3>
+      <p>The form you submitted no longer matches the saved entry. Review the saved values and copy the changes you want to keep into the editor below.</p>
+      {% for field in custom_systems_entry_comparison %}
+        <article class="detail-card">
+          <h4>{{ field.label }}</h4>
+          <div class="builder-field-grid">
+            <label class="field">
+              <span>Saved value</span>
+              <textarea rows="3" readonly placeholder="Empty">{{ '\n' }}{{ field.saved }}</textarea>
+            </label>
+            <label class="field">
+              <span>Your draft</span>
+              <textarea rows="3" readonly placeholder="Empty">{{ '\n' }}{{ field.draft }}</textarea>
+            </label>
+          </div>
+        </article>
+      {% endfor %}
+      <p><a href="#systems-custom-entry-editor">Go to the editor</a></p>
+    </section>
+  {% endif %}
 
   <form
     method="post"
@@ -219,29 +286,29 @@
     class="stack-form"
     id="systems-custom-entry-editor"
   >
+    {% set private_custom_entry = custom_systems_edit_entry and custom_systems_entry_saved_form.visibility == 'private' and not can_set_private_visibility %}
+    {% if private_custom_entry %}
+      <p>Ask an app admin to edit this entry while keeping it Private.</p>
+    {% endif %}
     {{ csrf_input() }}
     {% if systems_management_return_to %}
       <input type="hidden" name="return_to" value="{{ systems_management_return_to }}">
     {% endif %}
+    {% if custom_systems_edit_entry %}
+      <input type="hidden" name="custom_entry_basis" value="{{ custom_systems_entry_basis }}">
+    {% endif %}
+    {% if private_custom_entry %}<fieldset class="stack-form" disabled>{% endif %}
     <div class="builder-field-grid">
       <label class="field">
         <span>Title</span>
         <input type="text" name="custom_entry_title" value="{{ custom_systems_entry_form.title }}" required>
       </label>
-      {% if custom_systems_edit_entry %}
-        <label class="field">
-          <span>URL slug</span>
-          <input type="text" value="{{ custom_systems_edit_entry.slug }}" disabled>
-        </label>
-      {% else %}
-        <label class="field">
-          <span>URL slug</span>
-          <input type="text" name="custom_entry_slug" value="{{ custom_systems_entry_form.slug_leaf }}">
-        </label>
-      {% endif %}
       <label class="field">
         <span>Entry type</span>
-        <select name="custom_entry_type">
+        <select name="custom_entry_type" required>
+          {% if custom_systems_entry_form.entry_type not in custom_systems_entry_type_choices | map(attribute='value') | list %}
+            <option value="" disabled selected>Choose an entry type</option>
+          {% endif %}
           {% for choice in custom_systems_entry_type_choices %}
             <option value="{{ choice.value }}" {% if custom_systems_entry_form.entry_type == choice.value %}selected{% endif %}>
               {{ choice.label }}
@@ -251,43 +318,61 @@
       </label>
       <label class="field">
         <span>Visibility</span>
-        <select name="custom_entry_visibility">
-          {% for choice in custom_systems_entry_visibility_choices %}
-            <option value="{{ choice.value }}" {% if custom_systems_entry_form.visibility == choice.value %}selected{% endif %}>
-              {{ choice.label }}
-            </option>
-          {% endfor %}
+        <select name="custom_entry_visibility" required>
+          {% if private_custom_entry %}
+            <option value="private" selected>Private</option>
+          {% elif custom_systems_entry_form.visibility not in custom_systems_entry_visibility_choices | map(attribute='value') | list %}
+            <option value="" disabled selected>Choose visibility</option>
+          {% endif %}
+          {% if not private_custom_entry %}
+            {% for choice in custom_systems_entry_visibility_choices %}
+              <option value="{{ choice.value }}" {% if custom_systems_entry_form.visibility == choice.value %}selected{% endif %}>
+                {{ choice.label }}
+              </option>
+            {% endfor %}
+          {% endif %}
         </select>
       </label>
     </div>
+    <p class="meta systems-custom-spell-type-help">Select Spell to review or clear the spell details in this form.</p>
     <label class="field">
-      <span>Source/provenance</span>
+      <span>Rules text (Markdown)</span>
+      <textarea name="custom_entry_body_markdown" rows="10" required>{{ '\n' }}{{ custom_systems_entry_form.body_markdown }}</textarea>
+    </label>
+    <label class="field">
+      <span>Entry URL name</span>
+      {% if custom_systems_edit_entry %}
+        <input type="text" value="{{ custom_systems_edit_entry.slug }}" disabled>
+      {% else %}
+        <input type="text" name="custom_entry_slug" value="{{ custom_systems_entry_form.slug_leaf }}">
+      {% endif %}
+    </label>
+    <label class="field">
+      <span>Source or attribution</span>
       <input type="text" name="custom_entry_provenance" value="{{ custom_systems_entry_form.provenance }}">
     </label>
     <label class="field">
-      <span>Searchable metadata</span>
-      <textarea name="custom_entry_search_metadata" rows="3">{{ custom_systems_entry_form.search_metadata }}</textarea>
+      <span>Other search terms</span>
+      <textarea name="custom_entry_search_metadata" rows="3">{{ '\n' }}{{ custom_systems_entry_form.search_metadata }}</textarea>
     </label>
-    <label class="field">
-      <span>Rendered body</span>
-      <textarea name="custom_entry_body_markdown" rows="10" required>{{ custom_systems_entry_form.body_markdown }}</textarea>
-    </label>
-    <details class="feature-detail" {% if custom_systems_entry_form.entry_type == 'spell' %}open{% endif %}>
-      <summary>Spell details</summary>
-      <p class="meta">For DND-5E spells, enter the source's level, school, casting time, range, components, duration and class lists. Leave details blank to preserve an existing profile. Rules that need a DM decision stay in the rules text.</p>
+    <div class="stack-form systems-custom-spell-fields" role="group" aria-labelledby="systems-custom-spell-heading">
+      <h3 id="systems-custom-spell-heading">Spell details</h3>
       <label class="field">
         <span>Spell profile (JSON)</span>
-        <textarea name="custom_entry_spell_profile" rows="10" maxlength="16000">{{ custom_systems_entry_form.spell_profile_json }}</textarea>
-        <small>Use level 0-9; school A, C, D, E, V, I, N or T; casting_time, range, components, duration and classes. Optional ritual, savingThrow and spellAttack describe only explicit source rules. Material cost is in copper pieces.</small>
+        <textarea name="custom_entry_spell_profile" rows="10" maxlength="16000" placeholder="Optional">{{ '\n' }}{{ custom_systems_entry_form.spell_profile_json }}</textarea>
+        <small>Use level 0–9 and school A, C, D, E, V, I, N or T with casting_time, range, components, duration, and classes. Include ritual, savingThrow, or spellAttack when the source specifies them. Enter material costs in copper pieces. Leave blank to keep the saved profile.</small>
       </label>
       <label class="field">
         <span>At Higher Levels</span>
-        <textarea name="custom_entry_spell_higher_level_markdown" rows="4" maxlength="30000">{{ custom_systems_entry_form.spell_higher_level_markdown }}</textarea>
-        <small>Keep higher-level rules here separately from the main body. Clear this field to remove previously authored higher-level text.</small>
+        <textarea name="custom_entry_spell_higher_level_markdown" rows="4" maxlength="30000" placeholder="Optional">{{ '\n' }}{{ custom_systems_entry_form.spell_higher_level_markdown }}</textarea>
+        <small>Put rules for casting at a higher level here. Clear this field to remove the saved higher-level text.</small>
       </label>
-    </details>
+    </div>
+    {% if private_custom_entry %}</fieldset>{% endif %}
     <div class="badge-list">
-      <button type="submit">{% if custom_systems_edit_entry %}Update custom entry{% else %}Create custom entry{% endif %}</button>
+      {% if not private_custom_entry %}
+        <button type="submit">{% if custom_systems_edit_entry %}Update custom entry{% else %}Create custom entry{% endif %}</button>
+      {% endif %}
       {% if custom_systems_edit_entry %}
         <a
           class="ghost-button"
@@ -324,10 +409,10 @@
                       {% endif %}
                       <p class="meta">{{ entry.entry_type_label }} | {{ entry.visibility_label }} | {{ entry.status_label }}</p>
                       {% if entry.provenance %}
-                        <p class="meta">Source/provenance: {{ entry.provenance }}</p>
+                        <p class="meta">Source or attribution: {{ entry.provenance }}</p>
                       {% endif %}
                       {% if entry.search_metadata %}
-                        <p class="meta">Search metadata: {{ entry.search_metadata }}</p>
+                        <p class="meta">Other search terms: {{ entry.search_metadata }}</p>
                       {% endif %}
                     </div>
                     <div class="badge-list">
@@ -366,13 +451,7 @@
 </details>
 
 <details class="card systems-management-lane" id="systems-shared-imports"{% if can_import_shared_systems and request.method == "POST" and request.endpoint == "campaign_systems_control_panel_import_dnd5e" %} open{% endif %}>
-  <summary>Show or hide Shared Source Imports</summary>
-  <div class="section-heading">
-    <div>
-      <h2>Shared Source Imports</h2>
-      <p class="meta">Admin-only DND-5E library refreshes from uploaded source ZIPs.</p>
-    </div>
-  </div>
+  <summary><h2>{{ imports_label }}</h2></summary>
   {% if can_import_shared_systems %}
     <form
       method="post"
@@ -425,14 +504,8 @@
 </details>
 
 <details class="card systems-management-lane" id="systems-import-history">
-  <summary>Show or hide Import-Run History</summary>
-  <div class="section-heading">
-    <div>
-      <h2>Import-Run History</h2>
-      <p class="meta">{{ import_run_count }} recent shared-library run{% if import_run_count != 1 %}s{% endif %}</p>
-    </div>
-  </div>
-  <p class="meta">Shared-source imports refresh the library; campaign-specific choices stay in source enablement and entry overrides.</p>
+  <summary><h2>{{ history_label }}</h2></summary>
+  <p class="meta">{{ import_run_count }} recent shared-library run{% if import_run_count != 1 %}s{% endif %}</p>
   {% if import_run_rows %}
     <div class="dm-content-list">
       {% for run in import_run_rows %}
@@ -484,3 +557,43 @@
     <p class="meta">No Systems import runs have been recorded yet.</p>
   {% endif %}
 </details>
+
+<script nonce="{{ csp_nonce() }}">
+  (() => {
+    const taskNav = document.querySelector(".systems-management-task-nav");
+    const root = document.documentElement;
+
+    function openTask({ keepFocus = false } = {}) {
+      const target = document.getElementById(window.location.hash.slice(1));
+      const panel = target?.id === "systems-source-save" ? target.closest("details") : target;
+      if (!panel?.matches("details.systems-management-lane")) return;
+
+      panel.open = true;
+      const focusTarget = target === panel ? panel.querySelector(":scope > summary") : target;
+      if (keepFocus && document.activeElement !== document.body && document.activeElement !== focusTarget) return;
+      focusTarget.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+    }
+
+    window.addEventListener("hashchange", () => openTask());
+    taskNav.addEventListener("click", (event) => {
+      const link = event.target.closest("a");
+      if (event.defaultPrevented || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (!link || link.hash !== window.location.hash) return;
+      event.preventDefault();
+      openTask();
+    });
+
+    if (window.location.hash) {
+      const observer = new MutationObserver(openInitialTask);
+      observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+      openInitialTask();
+
+      function openInitialTask() {
+        if (root.classList.contains("app-loading") || root.classList.contains("app-loading-closing")) return;
+        observer.disconnect();
+        openTask({ keepFocus: true });
+      }
+    }
+  })();
+</script>

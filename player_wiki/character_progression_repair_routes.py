@@ -17,6 +17,7 @@ from .character_progression_repair import (
     save_progression_repair,
 )
 from .character_service import CharacterStateValidationError
+from .character_review_presenter import present_level_up_sources
 from .character_store import CharacterStateConflictError
 from .character_reconciliation import CharacterPublicationConflict
 
@@ -80,7 +81,7 @@ def register_character_progression_repair_route(
             )
         readiness_status = str(readiness.get("status") or "").strip()
         if readiness_status == "ready":
-            flash("This character is already ready for native level-up.", "success")
+            flash("This character is ready for level-up.", "success")
             return redirect(
                 url_for(
                     "character_level_up_view",
@@ -104,10 +105,15 @@ def register_character_progression_repair_route(
                 )
             )
 
-        if request.method != "POST":
+        def render_setup(context, *, status_code=200):
             return dependencies.render_character_progression_repair_page(
-                campaign_slug, character_slug, repair_context
+                campaign_slug, character_slug,
+                {**context, "source_fields": present_level_up_sources(record.definition.profile, context)},
+                status_code=status_code,
             )
+
+        if request.method != "POST":
+            return render_setup(repair_context)
 
         form_values = dict(request.form)
         repair_context = prepare_progression_repair_context(
@@ -134,9 +140,7 @@ def register_character_progression_repair_route(
         def show_repair_error(message, status_code):
             def render():
                 flash(message, "error")
-                return dependencies.render_character_progression_repair_page(
-                    campaign_slug, character_slug, repair_context, status_code=status_code,
-                )
+                return render_setup(repair_context, status_code=status_code)
 
             return present(render)
 
@@ -169,11 +173,11 @@ def register_character_progression_repair_route(
         except CharacterStateConflictError:
             return show_repair_error("This sheet changed in another session. Refresh the page and try again.", 409)
         except (CharacterBuildError, CharacterStateValidationError, ValueError) as exc:
-            return show_repair_error(str(exc), 400)
+            return show_repair_error(str(exc).replace("saving progression repair", "saving level-up setup"), 400)
 
         def saved_response():
             if post_repair_readiness.get("status") == "ready":
-                flash(f"{definition.name} is ready for native level-up.", "success")
+                flash(f"{definition.name} is ready for level-up.", "success")
                 return redirect(
                     url_for(
                         "character_level_up_view",
@@ -183,7 +187,7 @@ def register_character_progression_repair_route(
                 )
             if post_repair_readiness.get("status") == "repairable":
                 flash(
-                    "Progression repair saved, but this character still needs a few more linked details before native level-up.",
+                    "Level-up setup saved. Review the remaining choices before leveling up.",
                     "error",
                 )
                 return redirect(

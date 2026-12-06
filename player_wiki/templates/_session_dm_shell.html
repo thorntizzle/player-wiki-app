@@ -19,12 +19,20 @@
     <div
       data-session-dm-pane="staged"
       data-session-dm-pane-url="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged') }}"
-      data-session-staged-root
       {% if session_dm_view == "staged" %}data-session-dm-pane-loaded="1"{% else %}hidden{% endif %}
     >
-      {% if session_dm_view == "staged" %}
-        {% include "_session_staged_articles_card.html" %}
-      {% endif %}
+      <div class="session-staged-filter" data-session-staged-filter hidden>
+        <label class="field">
+          <span>Find a staged handout</span>
+          <input type="search" aria-controls="session-staged-articles">
+        </label>
+        <p class="meta" data-session-staged-filter-status role="status" hidden></p>
+      </div>
+      <div data-session-staged-root>
+        {% if session_dm_view == "staged" %}
+          {% include "_session_staged_articles_card.html" %}
+        {% endif %}
+      </div>
     </div>
 
     <div

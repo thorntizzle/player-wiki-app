@@ -1,10 +1,11 @@
 {% from "_destructive_confirmation.html" import destructive_confirmation %}
 
-<article class="card" id="dm-content-staged-articles-queue">
+<article class="card" id="dm-content-staged-articles-queue" tabindex="-1" data-focus-on-arrival
+         aria-labelledby="dm-content-staged-articles-queue-heading">
   <div class="section-heading">
     <div>
-      <h2>Session reveal queue</h2>
-      <p class="meta">Articles created here go straight into the same staged queue used on Session DM.</p>
+      <h2 id="dm-content-staged-articles-queue-heading">Session reveal queue</h2>
+      <p class="meta">Reveal staged articles in <a href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged', _anchor='session-staged-articles') }}">Session DM</a>.</p>
     </div>
     <p class="meta">{{ staged_articles|length }}</p>
   </div>
@@ -44,7 +45,7 @@
           {% if not article.draft_unavailable %}<div class="session-article-detail__actions">
             <a class="ghost-button" href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged', _anchor='session-staged-articles') }}">Open Session DM</a>
             {% if not article.source_kind and not article.converted_page_title %}
-              <a class="ghost-button" href="{{ url_for('campaign_dm_content_new_player_wiki_page_from_session_article', campaign_slug=campaign.slug, article_id=article.id) }}">
+              <a class="ghost-button" href="{{ url_for('campaign_dm_content_new_player_wiki_page_from_session_article', campaign_slug=campaign.slug, article_id=article.id, _anchor='dm-content-player-wiki-editor') }}">
                 Open in Player Wiki editor
               </a>
             {% endif %}

@@ -1088,7 +1088,7 @@ class CampaignSessionCloseoutService:
                 )
             if "http://" in parsed_note.casefold() or "https://" in parsed_note.casefold():
                 raise CampaignSessionCloseoutValidationError(
-                    "External archive URLs are not stored in Session closeout notes."
+                    "Enter a short note without a link."
                 )
 
         connection = get_db()

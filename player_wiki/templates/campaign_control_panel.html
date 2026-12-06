@@ -2,69 +2,136 @@
 
 {% block title %}Control Panel | {{ campaign.title }}{% endblock %}
 
+{% macro saved_audience(row) %}
+  <p class="meta" id="visibility-{{ row.scope }}-current" data-visibility-current="{{ row.effective_visibility }}">Saved audience · {{ visibility_audiences[row.effective_visibility] }}{% if row.effective_visibility != row.selected_visibility %} (limited by Campaign){% endif %}</p>
+{% endmacro %}
+
 {% block content %}
+  {% set view_as_read_only = g.current_auth_source == 'view_as' %}
   <section class="hero compact">
     <p class="eyebrow">Control panel</p>
     <h1>Visibility</h1>
-    <p class="lede">
-      Control who can see the campaign, wiki, systems reference, session tools, combat tracker, DM content, and character section.
-    </p>
   </section>
 
-  <div class="page-layout">
-    <section class="article card">
-      <h2>Visibility settings</h2>
+  {% if view_as_read_only %}
+    {% include '_campaign_settings_view_as_notice.html' %}
+  {% endif %}
+
+  <section class="article card visibility-panel">
+    <h2>Visibility settings</h2>
+    <details class="visibility-guidance">
+      <summary>How campaign visibility works</summary>
+      <p class="meta">Campaign can limit access to every section. App admins retain access.</p>
+      <p class="meta">Systems sources and entries can have additional restrictions. Character assignments can grant access to an individual sheet.</p>
+      {% if not can_set_private_visibility and not (visibility_rows | selectattr('selected_visibility', 'equalto', 'private') | first) %}
+        <p class="meta">Only app admins can set or change Private visibility.</p>
+      {% endif %}
+    </details>
+    {% if view_as_read_only %}
+      <ul class="plain-list visibility-options">
+        {% for row in visibility_rows %}
+          <li class="visibility-setting" data-visibility-row="{{ row.scope }}">
+            <p><strong>{{ row.label }}</strong></p>
+            <p class="meta">Saved setting: {{ row.selected_visibility_label }}</p>
+            {{ saved_audience(row) }}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
       <form method="post" action="{{ url_for('campaign_control_panel_update_visibility', campaign_slug=campaign.slug) }}" class="stack-form">
         {{ csrf_input() }}
-        {% for row in visibility_rows %}
-          <label class="field">
-            <span>{{ row.label }}</span>
-            {% set private_locked = row.selected_visibility == 'private' and not can_set_private_visibility %}
-            <select name="{{ row.scope }}_visibility" {% if private_locked %}disabled{% endif %}>
-              {% if private_locked %}
-                <option value="private" selected>{{ row.selected_visibility_label }}</option>
-              {% else %}
-                {% for choice in row.choices %}
-                  <option value="{{ choice.value }}" {% if row.selected_visibility == choice.value %}selected{% endif %}>
-                    {{ choice.label }}
-                  </option>
-                {% endfor %}
-              {% endif %}
-            </select>
-          </label>
-          <p class="meta">
-            Effective visibility: {{ row.effective_visibility_label }}
-            {% if row.configured_visibility_label %}
-              | configured: {{ row.configured_visibility_label }}
-            {% else %}
-              | using default visibility
-            {% endif %}
-          </p>
-          {% if row.is_overridden_by_campaign %}
-            <p class="meta">The campaign-level visibility is currently more private than this section setting.</p>
-          {% endif %}
-        {% endfor %}
-        <button type="submit">Save visibility</button>
-      </form>
-    </section>
-
-    <aside class="sidebar">
-      <section class="card sidebar-card">
-        <h2>Visibility rules</h2>
-        <p class="meta">Public: anyone can see it.</p>
-        <p class="meta">Players: only the DM and players in the campaign can see it.</p>
-        <p class="meta">DM: only the campaign DM can see it.</p>
-        <p class="meta">Private: only an app admin can see it.</p>
-      </section>
-
-      <section class="card sidebar-card">
-        <h2>Notes</h2>
-        <p class="meta">Campaign-level visibility acts as a floor for every campaign section.</p>
-        <p class="meta">Systems also apply source-level and article-level access rules on top of the systems scope.</p>
-        {% if not can_set_private_visibility %}
-          <p class="meta">Only app admins can set or change Private visibility.</p>
+        <input type="hidden" name="visibility_baseline" value="{{ visibility_baseline }}">
+        {% if visibility_error %}
+          <p class="flash flash-error feedback feedback--persistent" role="alert">{{ visibility_error }}</p>
         {% endif %}
-      </section>
-    </aside>
-  </div>
+        <div class="visibility-options">
+          {% for row in visibility_rows %}
+            {% set draft = visibility_draft.get(row.scope, row.selected_visibility) %}
+            {% set private_locked = row.selected_visibility == 'private' and not can_set_private_visibility %}
+            <div class="visibility-setting" data-visibility-row="{{ row.scope }}">
+              <label class="field">
+                <span>{{ row.label }}</span>
+                <select name="{{ row.scope }}_visibility" data-visibility-saved="{{ row.selected_visibility }}"
+                        data-visibility-label="{{ row.label }}"
+                        aria-describedby="{% if private_locked %}visibility-{{ row.scope }}-lock {% endif %}visibility-{{ row.scope }}-current visibility-{{ row.scope }}-pending"
+                        {% if private_locked %}disabled{% endif %}>
+                  {% if private_locked %}
+                    <option value="private" selected>Private · {{ visibility_audiences.private }}</option>
+                  {% else %}
+                    {% for choice in row.choices %}
+                      <option value="{{ choice.value }}" {% if draft == choice.value %}selected{% endif %}>
+                        {{ choice.label }} · {{ visibility_audiences[choice.value] }}
+                      </option>
+                    {% endfor %}
+                  {% endif %}
+                </select>
+              </label>
+              {% if private_locked %}
+                <p class="meta" id="visibility-{{ row.scope }}-lock">Private. Only an app admin can change this setting.</p>
+              {% endif %}
+              <p class="meta" data-visibility-saved-setting {% if draft == row.selected_visibility %}hidden{% endif %}>Saved setting: {{ row.selected_visibility_label }}</p>
+              {{ saved_audience(row) }}
+              <p class="meta" id="visibility-{{ row.scope }}-pending" data-visibility-pending hidden></p>
+            </div>
+          {% endfor %}
+        </div>
+        <section class="visibility-review" aria-labelledby="visibility-review-heading" data-visibility-changes hidden>
+          <h3 id="visibility-review-heading">Review changes</h3>
+          <ul data-visibility-change-list></ul>
+        </section>
+        <p data-visibility-review-status class="visually-hidden" role="status"></p>
+        <div class="action-group"><button type="submit">Save visibility</button></div>
+      </form>
+    {% endif %}
+  </section>
+
+  {% if not view_as_read_only %}
+  <script nonce="{{ csp_nonce() }}">
+    (() => {
+      const summary = document.querySelector("[data-visibility-changes]");
+      const form = summary.closest("form");
+      const list = summary.querySelector("[data-visibility-change-list]");
+      const status = form.querySelector("[data-visibility-review-status]");
+      const audiences = {{ visibility_audiences | tojson }};
+      const labels = {{ visibility_labels | tojson }};
+      const results = {{ visibility_preview | tojson }};
+      const campaign = form.elements.namedItem("campaign_visibility");
+      const rows = Array.from(form.querySelectorAll("[data-visibility-row]"), row => ({
+        choice: row.querySelector("select"),
+        current: row.querySelector("[data-visibility-current]").dataset.visibilityCurrent,
+        savedSetting: row.querySelector("[data-visibility-saved-setting]"),
+        pending: row.querySelector("[data-visibility-pending]"),
+      }));
+      const summarize = () => {
+        const changes = [];
+        const campaignResults = Object.hasOwn(results, campaign.value) ? results[campaign.value] : {};
+        for (const { choice, current, savedSetting, pending } of rows) {
+          const selected = choice.value;
+          const changed = !choice.disabled && selected !== choice.dataset.visibilitySaved;
+          savedSetting.hidden = !changed;
+          const effective = Object.hasOwn(campaignResults, selected) ? campaignResults[selected] : "";
+          pending.hidden = !effective || (!changed && effective === current);
+          pending.textContent = pending.hidden ? ""
+            : `After saving · ${audiences[effective]}${effective !== selected ? " (limited by Campaign)" : ""}`;
+          if (pending.hidden) continue;
+          const setting = changed ? ` · Setting ${labels[choice.dataset.visibilitySaved]} → ${labels[selected]}` : "";
+          const audience = effective === current ? `Audience stays ${audiences[current]}`
+            : `Audience ${audiences[current]} → ${audiences[effective]}`;
+          const item = document.createElement("li");
+          const label = document.createElement("strong");
+          label.textContent = choice.dataset.visibilityLabel;
+          item.append(label, setting, ` · ${audience}${effective !== selected ? " (limited by Campaign)" : ""}`);
+          changes.push(item);
+        }
+        summary.hidden = changes.length === 0;
+        list.replaceChildren(...changes);
+        status.textContent = changes.length
+          ? `${changes.length} ${changes.length === 1 ? "section" : "sections"} with changes to review before saving.` : "";
+      };
+      form.addEventListener("change", summarize);
+      window.addEventListener("pageshow", summarize);
+      summarize();
+    })();
+  </script>
+  {% endif %}
 {% endblock %}

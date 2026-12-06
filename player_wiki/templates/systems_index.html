@@ -4,11 +4,12 @@
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Systems wiki</p>
     <h1>Systems</h1>
-    <p class="lede">
-      Browse the rules and reference entries available for this campaign.
-    </p>
+    <nav class="hero-actions" aria-label="Systems lookup">
+      <a class="ghost-button" href="#systems-search-heading">Find an entry</a>
+      <a class="ghost-button" href="#rules-reference-search-heading">Find a rule or chapter</a>
+      <a class="ghost-button" href="#available-sources-heading">Browse sources</a>
+    </nav>
     {% if can_manage_systems %}
       <div class="hero-actions">
         <a class="ghost-button" href="{{ url_for('campaign_systems_control_panel_view', campaign_slug=campaign.slug) }}">Systems settings</a>
@@ -16,134 +17,137 @@
     {% endif %}
   </section>
 
-  <div class="page-layout">
-    <div class="article page-stack">
-      <section class="card search-card" aria-labelledby="systems-search-heading">
-        <h2 id="systems-search-heading">Search Systems entries</h2>
-        <p id="systems-search-help" class="meta">
-          Find entries by title, type, or source abbreviation. Entry text is not searched.
+  <div class="systems-lookup-tools">
+    <section class="card search-card" aria-labelledby="systems-search-heading">
+      <h2 id="systems-search-heading" tabindex="-1">Find an entry</h2>
+      <p id="systems-search-help" class="meta">
+        Search entry names, types, or source codes.
+      </p>
+      <form method="get" action="{{ url_for('campaign_systems_search', campaign_slug=campaign.slug, _anchor='systems-search-heading') }}" class="stack-form">
+        {% if reference_query %}
+          <input type="hidden" name="reference_q" value="{{ reference_query }}">
+        {% endif %}
+        <label class="field">
+          <span>Entry keywords</span>
+          <input type="search" name="q" value="{{ query }}" aria-describedby="systems-search-help">
+        </label>
+        <div class="action-group">
+          <button type="submit">Search entries</button>
+          {% if query %}
+            <a href="{{ url_for('campaign_systems_index', campaign_slug=campaign.slug, reference_q=reference_query or none, _anchor='systems-search-heading') }}">Clear entry search</a>
+          {% endif %}
+        </div>
+      </form>
+      {% if query %}<a href="#systems-entry-results">View entry results</a>{% endif %}
+    </section>
+    <section class="card search-card" aria-labelledby="rules-reference-search-heading">
+      <h2 id="rules-reference-search-heading" tabindex="-1">Find a rule or chapter</h2>
+      {% if has_rules_reference_search %}
+        <p id="rules-reference-search-help" class="meta">
+          Search rule names, chapter headings, aliases, or formulas.
         </p>
-        <form method="get" action="{{ url_for('campaign_systems_search', campaign_slug=campaign.slug) }}" class="stack-form">
-          {% if reference_query %}
-            <input type="hidden" name="reference_q" value="{{ reference_query }}">
+        <form method="get" action="{{ url_for('campaign_systems_search', campaign_slug=campaign.slug, _anchor='rules-reference-search-heading') }}" class="stack-form">
+          {% if query %}
+            <input type="hidden" name="q" value="{{ query }}">
           {% endif %}
           <label class="field">
-            <span>Search Systems entries</span>
-            <input type="search" name="q" value="{{ query }}" placeholder="title, type, or source abbreviation" aria-describedby="systems-search-help">
+            <span>Rule or chapter keywords</span>
+            <input type="search" name="reference_q" value="{{ reference_query }}" aria-describedby="rules-reference-search-help">
           </label>
-          <button type="submit">Search Systems</button>
+          <div class="action-group">
+            <button type="submit">Search rules and chapters</button>
+            {% if reference_query %}
+              <a href="{{ url_for('campaign_systems_index', campaign_slug=campaign.slug, q=query or none, _anchor='rules-reference-search-heading') }}">Clear rule search</a>
+            {% endif %}
+          </div>
         </form>
+      {% else %}
+        <section class="state-panel state-panel--empty" aria-labelledby="rules-reference-unavailable-heading">
+          <h3 id="rules-reference-unavailable-heading">
+            {% if source_scoped_rules_reference_sources %}Search within a source{% else %}Rule and chapter search unavailable{% endif %}
+          </h3>
+        </section>
+      {% endif %}
 
-        {% if query %}
-          {% if search_results %}
-            <section class="state-panel" aria-labelledby="systems-search-results-heading">
-              <h3 id="systems-search-results-heading">Systems search results</h3>
-              <ul class="plain-list">
-                {% for result in search_results %}
-                  {% set result_source = source_cards | selectattr("source_id", "equalto", result.source_id) | first %}
-                  <li>
-                    <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=result.slug) }}">{{ result.title }}</a>
-                    <span class="meta">{{ result_source.title if result_source else "Available source" }} | {{ result.entry_type_label }}</span>
-                  </li>
-                {% endfor %}
-              </ul>
-            </section>
-          {% else %}
-            <section class="state-panel state-panel--empty" aria-labelledby="systems-search-empty-heading">
-              <h3 id="systems-search-empty-heading">No Systems entries found</h3>
-              <p class="meta">No available entry matched that title, type, or source-abbreviation search.</p>
-            </section>
-          {% endif %}
-        {% else %}
-          <section class="state-panel state-panel--empty" aria-labelledby="systems-search-start-heading">
-            <h3 id="systems-search-start-heading">Start with a Systems search</h3>
-            <p class="meta">Enter one or more terms to find an available entry.</p>
-          </section>
-        {% endif %}
-      </section>
-
-      <section class="card search-card" aria-labelledby="rules-reference-search-heading">
-        <h2 id="rules-reference-search-heading">Rules Reference Search</h2>
-        {% if has_rules_reference_search %}
-          <p id="rules-reference-search-help" class="meta">
-            Find book chapters and rules by curated headings, aliases, formulas, and rule details. Entry text is not searched.
-          </p>
-          <form method="get" action="{{ url_for('campaign_systems_search', campaign_slug=campaign.slug) }}" class="stack-form">
-            {% if query %}
-              <input type="hidden" name="q" value="{{ query }}">
-            {% endif %}
-            <label class="field">
-              <span>Search rules references</span>
-              <input type="search" name="reference_q" value="{{ reference_query }}" placeholder="chapter heading, rule alias, or detail" aria-describedby="rules-reference-search-help">
-            </label>
-            <button type="submit">Search rules</button>
-          </form>
-        {% else %}
-          <section class="state-panel state-panel--empty" aria-labelledby="rules-reference-unavailable-heading">
-            <h3 id="rules-reference-unavailable-heading">Rules Reference Search unavailable</h3>
-            <p class="meta">No rules-reference collection is currently available to you.</p>
-          </section>
-        {% endif %}
-
-        {% if source_scoped_rules_reference_sources %}
-          <p class="meta">
-            More references are available within these source pages:
-            {% for source in source_scoped_rules_reference_sources %}
-              <a href="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source.source_id) }}">{{ source.title }}</a>{% if not loop.last %}, {% endif %}
-            {% endfor %}.
-          </p>
-        {% endif %}
-
-        {% if has_rules_reference_search %}
-          {% if reference_query %}
-            {% if rules_reference_results %}
-              <section class="state-panel" aria-labelledby="rules-reference-results-heading">
-                <h3 id="rules-reference-results-heading">Rules reference results</h3>
-                <ul class="plain-list">
-                  {% for result in rules_reference_results %}
-                    {% set result_source = source_cards | selectattr("source_id", "equalto", result.source_id) | first %}
-                    <li>
-                      <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=result.slug) }}">{{ result.title }}</a>
-                      <span class="meta">{{ result_source.title if result_source else "Available source" }} | {{ result.entry_type_label }}{% if result.reference_scope %} | {{ result.reference_scope }}{% endif %}</span>
-                    </li>
-                  {% endfor %}
-                </ul>
-              </section>
-            {% else %}
-              <section class="state-panel state-panel--empty" aria-labelledby="rules-reference-empty-heading">
-                <h3 id="rules-reference-empty-heading">No rules references found</h3>
-                <p class="meta">No available book chapter or rule matched that metadata search.</p>
-              </section>
-            {% endif %}
-          {% else %}
-            <section class="state-panel state-panel--empty" aria-labelledby="rules-reference-start-heading">
-              <h3 id="rules-reference-start-heading">Start with a rules reference search</h3>
-              <p class="meta">Enter one or more terms to find a book chapter or rule.</p>
-            </section>
-          {% endif %}
-        {% endif %}
-      </section>
-    </div>
-
-    <aside class="sidebar">
-      <section class="card sidebar-card" aria-labelledby="available-sources-heading">
-        <h2 id="available-sources-heading">Available Sources</h2>
-        {% if source_cards %}
-          <ul class="plain-list">
-            {% for source in source_cards %}
-              <li>
-                <a href="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source.source_id) }}">{{ source.title }}</a>
-                <p class="meta">{{ source.entry_count }} accessible {% if source.entry_count == 1 %}entry{% else %}entries{% endif %}</p>
-              </li>
-            {% endfor %}
-          </ul>
-        {% else %}
-          <section class="state-panel state-panel--empty" aria-labelledby="available-sources-empty-heading">
-            <h3 id="available-sources-empty-heading">No sources available</h3>
-            <p class="meta">No Systems sources are currently available to you.</p>
-          </section>
-        {% endif %}
-      </section>
-    </aside>
+      {% if source_scoped_rules_reference_sources %}
+        <p class="meta">
+          Search
+          {% for source in source_scoped_rules_reference_sources %}
+            <a href="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source.source_id, reference_q=reference_query or none, _anchor='source-rules-search-heading') }}">{{ source.title }}</a>{% if not loop.last %}, {% endif %}
+          {% endfor %}
+          directly for rules and chapters.
+        </p>
+      {% endif %}
+      {% if has_rules_reference_search and reference_query %}<a href="#systems-rule-results">View rule results</a>{% endif %}
+    </section>
+    <section class="card sidebar-card systems-source-picker" aria-labelledby="available-sources-heading">
+      <h2 id="available-sources-heading" tabindex="-1">Browse sources</h2>
+      {% if source_cards %}
+        <ul class="plain-list systems-source-picker__list">
+          {% for source in source_cards %}
+            <li>
+              <a href="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source.source_id) }}">{{ source.title }}</a>
+              <p class="meta">{{ source.entry_count }} accessible {% if source.entry_count == 1 %}entry{% else %}entries{% endif %}</p>
+            </li>
+          {% endfor %}
+        </ul>
+      {% else %}
+        <section class="state-panel state-panel--empty" aria-labelledby="available-sources-empty-heading">
+          <h3 id="available-sources-empty-heading">No sources available</h3>
+          <p class="meta">No Systems sources are currently available to you.</p>
+        </section>
+      {% endif %}
+    </section>
   </div>
+
+  {% if query or (has_rules_reference_search and reference_query) %}
+    <div class="systems-lookup-results">
+      {% if query %}
+        {% if search_results %}
+          <section id="systems-entry-results" tabindex="-1" class="card systems-lookup-result" aria-labelledby="systems-search-results-heading">
+            <h2 id="systems-search-results-heading">Entry results</h2>
+            <p class="meta">Showing {{ search_results|length }} {{ "match" if search_results|length == 1 else "matches" }}</p>
+            <ul class="plain-list systems-lookup-result__list">
+              {% for result in search_results %}
+                {% set result_source = source_cards | selectattr("source_id", "equalto", result.source_id) | first %}
+                <li>
+                  <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=result.slug) }}">{{ result.title }}</a>
+                  <span class="meta">{{ result_source.title if result_source else "Available source" }} | {{ result.entry_type_label }}</span>
+                </li>
+              {% endfor %}
+            </ul>
+          </section>
+        {% else %}
+          <section id="systems-entry-results" tabindex="-1" class="card state-panel state-panel--empty" aria-labelledby="systems-search-empty-heading">
+            <h2 id="systems-search-empty-heading">No Systems entries found</h2>
+            <p class="meta">Search skips words found only in entry text.</p>
+          </section>
+        {% endif %}
+      {% endif %}
+      {% if has_rules_reference_search and reference_query %}
+        {% if rules_reference_results %}
+          <section id="systems-rule-results" tabindex="-1" class="card systems-lookup-result" aria-labelledby="rules-reference-results-heading">
+            <h2 id="rules-reference-results-heading">Rule and chapter results</h2>
+            <p class="meta">Showing {{ rules_reference_results|length }} {{ "match" if rules_reference_results|length == 1 else "matches" }}</p>
+            <ul class="plain-list systems-lookup-result__list">
+              {% for result in rules_reference_results %}
+                {% set result_source = source_cards | selectattr("source_id", "equalto", result.source_id) | first %}
+                <li>
+                  <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=result.slug) }}">{{ result.title }}</a>
+                  <span class="meta">{{ result_source.title if result_source else "Available source" }} | {{ result.entry_type_label }}{% if result.reference_scope %} | {{ result.reference_scope }}{% endif %}</span>
+                </li>
+              {% endfor %}
+            </ul>
+          </section>
+        {% else %}
+          <section id="systems-rule-results" tabindex="-1" class="card state-panel state-panel--empty" aria-labelledby="rules-reference-empty-heading">
+            <h2 id="rules-reference-empty-heading">No rules or chapters found</h2>
+            {% if not query or search_results %}
+              <p class="meta">Search skips words found only in entry text.</p>
+            {% endif %}
+          </section>
+        {% endif %}
+      {% endif %}
+    </div>
+  {% endif %}
 {% endblock %}

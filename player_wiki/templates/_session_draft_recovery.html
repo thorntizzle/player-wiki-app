@@ -1,0 +1,14 @@
+{% macro session_draft_guidance(reason) -%}
+  {%- if reason == 'ended' -%}
+    This Session ended. Copy your message and review its audience when the DM starts a new Session.
+  {%- elif reason == 'replaced' -%}
+    A new Session is open. Copy your message and review its audience in Play before sending.
+  {%- else -%}
+    This draft’s Session could not be verified. Copy your message and review its audience in Play before sending.
+  {%- endif -%}
+{%- endmacro %}
+
+{% macro return_to_play(campaign_slug) -%}
+  <a class="ghost-button" href="{{ url_for('campaign_play_view', campaign_slug=campaign_slug, view='session') }}"
+     target="_blank" rel="noopener" title="Opens in a new tab">Return to Play</a>
+{%- endmacro %}

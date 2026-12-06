@@ -311,18 +311,30 @@
           return age < minimumVisibleMs ? minimumVisibleMs - age : 0;
         }
 
+        function focusArrivalAnchor() {
+          if (!window.location.hash || document.activeElement !== document.body) {
+            return;
+          }
+          var target = document.getElementById(window.location.hash.slice(1));
+          if (target && target.hasAttribute("data-focus-on-arrival")) {
+            target.focus({ preventScroll: true });
+          }
+        }
+
         function removeLoadingState() {
           requestFrame(function () {
             var dismissMs = getDismissDurationMs();
             if (dismissMs <= 0) {
               root.classList.remove(loadingClass);
               root.classList.remove(closingClass);
+              focusArrivalAnchor();
               clearActiveLoadingMedia();
               advanceLoadingMediaIndex();
               scheduleLoadingMedia();
               return;
             }
             root.classList.add(closingClass);
+            focusArrivalAnchor();
             dismissTimer = clearTimer(dismissTimer);
             dismissTimer = window.setTimeout(function () {
               root.classList.remove(closingClass);
@@ -864,7 +876,11 @@
       <header class="site-header">
         <div class="site-header__main{% if campaign is defined %} site-header__main--campaign{% endif %}">
           <div class="site-header__primary">
-            <a class="brand" href="{{ url_for('campaign_picker') }}">Campaign Player Wiki</a>
+            {% if campaign is defined %}
+              <a class="header-link ghost-button" href="{{ url_for('campaign_picker') }}">Switch campaign</a>
+            {% else %}
+              <a class="brand" href="{{ url_for('campaign_picker') }}">Campaign Player Wiki</a>
+            {% endif %}
           </div>
           {% if campaign is defined %}
             <div class="site-header__campaign" aria-label="Current campaign">
@@ -887,6 +903,8 @@
                 {{ csrf_input() }}
                 <button class="ghost-button" type="submit">Sign out</button>
               </form>
+            {% elif request.endpoint in ('sign_in', 'sign_in_submit') %}
+              <span class="user-badge" aria-current="page">Sign in</span>
             {% else %}
               <a class="ghost-button" href="{{ url_for('sign_in') }}">Sign in</a>
             {% endif %}
@@ -898,19 +916,8 @@
               <a class="{% if active_nav == 'wiki' %}is-active{% endif %}" href="{{ url_for('campaign_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'wiki' %} aria-current="page"{% endif %}>
                 Campaign Home
               </a>
-              {% if can_access_campaign_scope(campaign.slug, 'session') or can_access_campaign_scope(campaign.slug, 'combat') %}
+              {% if (play_allowed if play_allowed is defined else can_open_play_workspace(campaign)) %}
                 <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'play' %} class="is-active" aria-current="page"{% endif %}>Play</a>
-              {% endif %}
-              {% if can_access_campaign_scope(campaign.slug, 'session') %}
-
-                <a class="{% if active_nav == 'session' %}is-active{% endif %}" href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'session' %} aria-current="page"{% endif %}>
-                  Session
-                </a>
-              {% endif %}
-              {% if can_access_campaign_scope(campaign.slug, 'combat') %}
-                <a class="{% if active_nav == 'combat' %}is-active{% endif %}" href="{{ combat_navigation_href(campaign) }}"{% if active_nav == 'combat' %} aria-current="page"{% endif %}>
-                  Combat
-                </a>
               {% endif %}
               {% if can_access_campaign_scope(campaign.slug, 'characters') %}
                 <a class="{% if active_nav == 'characters' %}is-active{% endif %}" href="{{ url_for('character_roster_view', campaign_slug=campaign.slug) }}"{% if active_nav == 'characters' %} aria-current="page"{% endif %}>
@@ -952,11 +959,7 @@
         {% block content %}{% endblock %}
       </main>
       <footer class="site-footer">
-        <span>v{{ app_metadata.version }}</span>
-        <span class="meta">Build {{ app_metadata.build_id }}</span>
-        <span class="meta">{{ app_metadata.runtime }}</span>
-        <span class="meta">{{ app_metadata.environment }}</span>
-        <span class="meta">{{ app_metadata.instance_name }}</span>
+        <span>v{{ app_version }}</span>
       </footer>
     </div>
     {% if campaign is defined %}

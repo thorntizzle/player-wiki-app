@@ -230,6 +230,7 @@ class CampaignSessionCloseoutRecord:
 class CampaignSessionCloseoutSummary:
     closeout_id: int
     session_id: int
+    session_started_at: datetime | None
     status: str
     revision: int
     updated_at: datetime

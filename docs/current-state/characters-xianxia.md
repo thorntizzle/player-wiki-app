@@ -22,7 +22,9 @@ The data and mechanics sections below describe the retained Xianxia model.
   selects the dedicated DND-5E workspace for DND-5E sheets.
 - Play Character uses the archived Xianxia read sections and labels. The
   Portrait tab displays that Character's image or a no-portrait state. The
-  standalone Character page retains its own Controls subpage.
+  same read-only notice appears beside the sheet name in Play and Character.
+  The roster points readers to existing sheets. The standalone Controls subpage
+  labels its available action **Account assignment** for authorized app admins.
 - The Character roster and sheet display the saved Xianxia Realm for blank
   labels and exact stock labels such as `Mortal Xianxia Character`. Custom
   labels keep their saved text. The same display rule applies in Play and

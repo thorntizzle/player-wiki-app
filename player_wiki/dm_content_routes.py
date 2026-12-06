@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import re
 from typing import Any, Callable
 
-from flask import Blueprint, abort, current_app, flash, make_response, render_template, request, url_for
+from flask import Blueprint, abort, current_app, flash, make_response, redirect, render_template, request, url_for
 
 from .auth import (
     can_manage_campaign_content,
@@ -19,6 +19,7 @@ from .auth import (
 from .campaign_dm_content_service import (
     CampaignDMContentValidationError,
     ConditionEditConflictError,
+    StatblockEditConflictError,
     build_statblock_parser_feedback,
 )
 from .campaign_session_service import CampaignSessionValidationError, SessionArticleEditConflictError
@@ -30,7 +31,7 @@ from .publishing_mutations import build_dm_player_wiki_form
 from .session_article_publisher import list_section_choices
 from .session_presenter import retain_session_article_draft
 from .session_source_presenter import LEGACY_WIKI_IMAGE_OMISSION_NOTICE
-from .input_limits import MAX_MARKDOWN_BYTES, read_bounded_upload
+from .input_limits import IngressLimitError, MAX_MARKDOWN_BYTES, read_bounded_upload
 from .system_policy import DND_5E_SYSTEM_CODE, supports_dnd5e_statblock_upload
 
 
@@ -84,14 +85,6 @@ def campaign_dm_content_upload_statblock(campaign_slug: str):
             if markdown_file is not None
             else b""
         )
-    except ValueError as exc:
-        flash(str(exc), "error")
-        return dependencies.redirect_to_dm_content(
-            campaign_slug,
-            subpage="statblocks",
-            anchor="dm-content-statblocks",
-        )
-    try:
         statblock = dependencies.get_service().create_statblock(
             campaign_slug,
             filename=filename,
@@ -99,12 +92,18 @@ def campaign_dm_content_upload_statblock(campaign_slug: str):
             subsection=subsection,
             created_by_user_id=user.id,
         )
-    except CampaignDMContentValidationError as exc:
-        flash(str(exc), "error")
-    else:
-        parser_feedback = build_statblock_parser_feedback(statblock)
-        flash(f"Statblock saved to DM Content. {parser_feedback['summary']}", "success")
+    except (IngressLimitError, CampaignDMContentValidationError) as exc:
+        context = dependencies.build_page_context(campaign_slug, dm_content_subpage="statblocks")
+        return render_template(
+            "dm_content.html",
+            **context,
+            statblock_upload_error=str(exc),
+            statblock_upload_group=subsection,
+            statblock_upload_reselect=bool(filename),
+        ), 400
 
+    parser_feedback = build_statblock_parser_feedback(statblock)
+    flash(f"Statblock saved to DM Content. {parser_feedback['summary']}", "success")
     return dependencies.redirect_to_dm_content(
         campaign_slug,
         subpage="statblocks",
@@ -125,10 +124,11 @@ def campaign_dm_content_update_statblock(campaign_slug: str, statblock_id: int):
     body_markdown = request.form.get("body_markdown")
     subsection = request.form.get("subsection")
     edit_token = request.form.get("expected_edit_token", "")
+    service = dependencies.get_service()
     try:
         if body_markdown is None and subsection is None:
             raise CampaignDMContentValidationError("Supply a statblock field to update.")
-        statblock = dependencies.get_service().update_statblock(
+        statblock = service.update_statblock(
             campaign_slug,
             statblock_id,
             body_markdown=body_markdown,
@@ -137,6 +137,25 @@ def campaign_dm_content_update_statblock(campaign_slug: str, statblock_id: int):
             updated_by_user_id=user.id,
         )
     except CampaignDMContentValidationError as exc:
+        current = service.get_statblock(campaign_slug, statblock_id)
+        if (
+            isinstance(exc, StatblockEditConflictError)
+            or current is None
+            or (edit_token and edit_token != current.edit_token)
+        ):
+            response = make_response(
+                render_template(
+                    "dm_statblock_recovery.html",
+                    campaign=dependencies.load_campaign(campaign_slug),
+                    active_nav="dm_content",
+                    current_statblock=current,
+                    draft_subsection=subsection,
+                    draft_markdown=body_markdown,
+                ),
+                409,
+            )
+            response.headers["Cache-Control"] = "private, no-store"
+            return response
         flash(str(exc), "error")
         context = dependencies.build_page_context(
             campaign_slug,
@@ -183,6 +202,13 @@ def campaign_dm_content_delete_statblock(campaign_slug: str, statblock_id: int):
         abort(403)
 
     dependencies = _dependencies()
+    cancelled = request.form.get("cancel_confirmation") == "1"
+    if cancelled or request.form.getlist("confirm_delete") != ["1"]:
+        if not cancelled:
+            flash("Open Delete statblock and confirm before continuing.", "error")
+        return dependencies.redirect_to_dm_content(
+            campaign_slug, subpage="statblocks", anchor=f"dm-statblock-{statblock_id}",
+        )
     try:
         deleted_statblock = dependencies.get_service().delete_statblock(campaign_slug, statblock_id)
     except CampaignDMContentValidationError as exc:
@@ -218,6 +244,13 @@ def campaign_dm_content_add_condition_definition(campaign_slug: str):
         )
     except CampaignDMContentValidationError as exc:
         flash(str(exc), "error")
+        return redirect(url_for(
+            "campaign_dm_content_subpage_view",
+            campaign_slug=campaign_slug,
+            dm_content_subpage="conditions",
+            new_condition="1",
+            _anchor="dm-condition-create",
+        ))
     else:
         flash("Custom condition saved to DM Content.", "success")
 
@@ -300,6 +333,13 @@ def campaign_dm_content_delete_condition_definition(campaign_slug: str, conditio
         abort(403)
 
     dependencies = _dependencies()
+    cancelled = request.form.get("cancel_confirmation") == "1"
+    if cancelled or request.form.getlist("confirm_delete") != ["1"]:
+        if not cancelled:
+            flash("Open Delete condition and confirm before continuing.", "error")
+        return dependencies.redirect_to_dm_content(
+            campaign_slug, subpage="conditions", anchor=f"dm-condition-{condition_definition_id}",
+        )
     try:
         deleted_definition = dependencies.get_service().delete_condition_definition(
             campaign_slug,
@@ -552,30 +592,7 @@ def build_dm_content_page_context(
         player_wiki_editor_open = (
             player_wiki_edit_record is not None or player_wiki_form_data is not None
         )
-        advanced_field_values = (
-            str(player_wiki_form.get("subsection") or ""),
-            str(player_wiki_form.get("summary") or ""),
-            str(player_wiki_form.get("aliases") or ""),
-            (
-                str(player_wiki_form.get("reveal_after_session") or "")
-                if str(player_wiki_form.get("reveal_after_session") or "")
-                != str(campaign.current_session)
-                else ""
-            ),
-            (
-                str(player_wiki_form.get("display_order") or "")
-                if str(player_wiki_form.get("display_order") or "") != "10000"
-                else ""
-            ),
-            str(player_wiki_form.get("source_ref") or ""),
-            str(player_wiki_form.get("image") or ""),
-            str(player_wiki_form.get("image_alt") or ""),
-            str(player_wiki_form.get("image_caption") or ""),
-        )
-        player_wiki_advanced_open = player_wiki_form_data is not None or (
-            player_wiki_edit_record is not None
-            and any(advanced_field_values)
-        )
+        player_wiki_advanced_open = player_wiki_form_data is not None
         image_file = request.files.get("image_file")
         player_wiki_image_reselection_required = bool(
             player_wiki_form_data is not None
@@ -704,6 +721,13 @@ def register_dm_content_page_routes(
             campaign_slug,
             dm_content_subpage=normalized_subpage,
         )
+        if normalized_subpage == "statblocks" and "edit_statblock" in request.args:
+            if not context["can_manage_dm_content"]:
+                abort(403)
+            statblock_id = request.args.get("edit_statblock", type=int)
+            if not any(statblock.id == statblock_id for statblock in context["dm_statblocks"]):
+                abort(404)
+            context["dm_statblock_edit_id"] = statblock_id
         return render_template("dm_content.html", **context)
 
     @app.post("/campaigns/<campaign_slug>/dm-content/staged-articles")

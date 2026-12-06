@@ -3,12 +3,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import abort, current_app, flash, redirect, request, url_for
+from flask import abort, current_app, flash, make_response, redirect, request, url_for
 
 from .auth import campaign_scope_access_required
 from .character_editor import (
     CharacterEditValidationError,
     load_native_edit_catalogs,
+    native_character_edit_comparison,
     native_character_edit_recovery_fields,
 )
 from .character_service import CharacterStateValidationError
@@ -36,7 +37,6 @@ class CharacterEditRouteDependencies:
     get_campaign_page_store: Callable[..., object]
     build_character_item_catalog: Callable[..., dict[str, object]]
     render_character_edit_page: Callable[..., object]
-    parse_expected_revision: Callable[..., int]
     finalize_character_definition_for_write: Callable[..., object]
     has_session_mode_access: Callable[..., bool]
     native_level_up_readiness: Callable[..., dict[str, object]]
@@ -66,42 +66,44 @@ def register_character_edit_route(
                 campaign_slug,
                 character_slug=character_slug,
             )
-        level_up_readiness = dependencies.native_level_up_readiness(
-            dependencies.get_systems_service(),
-            campaign_slug,
-            record.definition,
-            campaign_page_records=dependencies.list_builder_campaign_page_records(
-                campaign_slug, campaign
-            ),
-        )
-        linked_feature_authoring = (
-            dependencies.build_linked_feature_authoring_support(
-                record.definition,
-                readiness=level_up_readiness,
+        def editor_inputs(campaign, record):
+            readiness = dependencies.native_level_up_readiness(
+                dependencies.get_systems_service(), campaign_slug, record.definition,
+                campaign_page_records=dependencies.list_builder_campaign_page_records(campaign_slug, campaign),
             )
-        )
-        campaign_page_records, optionalfeature_catalog, spell_catalog, item_catalog = load_native_edit_catalogs(
-            campaign_slug, campaign, page_store=dependencies.get_campaign_page_store(),
-            get_systems_service=lambda: current_app.extensions["systems_service"],
-            list_enabled_entries=dependencies._list_campaign_enabled_entries,
-            build_spell_catalog=dependencies._build_spell_catalog,
-            build_item_catalog=dependencies.build_character_item_catalog,
-        )
-        form_values = dict(
-            request.form if request.method == "POST" else request.args
-        )
-        edit_context = prepare_native_edit_context(
-            record, build_context=dependencies.build_native_character_edit_context,
-            campaign_page_records=campaign_page_records,
-            form_values=form_values if request.method == "POST" else None,
-            optionalfeature_catalog=optionalfeature_catalog, spell_catalog=spell_catalog,
-            item_catalog=item_catalog, systems_service=current_app.extensions["systems_service"],
-            linked_feature_authoring=linked_feature_authoring,
-        )
-        edit_context["external_proficiency_allowed"] = (active()
-            and record.definition.source.get("source_type") == "native_character_builder"
-            and manager_allowed(campaign_slug))
-        edit_context["definition_generation"] = record.committed_revision
+            pages, features, spells, items = load_native_edit_catalogs(
+                campaign_slug, campaign, page_store=dependencies.get_campaign_page_store(),
+                get_systems_service=lambda: current_app.extensions["systems_service"],
+                list_enabled_entries=dependencies._list_campaign_enabled_entries,
+                build_spell_catalog=dependencies._build_spell_catalog,
+                build_item_catalog=dependencies.build_character_item_catalog,
+            )
+            return {
+                "campaign_page_records": pages,
+                "optionalfeature_catalog": features,
+                "spell_catalog": spells,
+                "item_catalog": items,
+                "linked_feature_authoring": dependencies.build_linked_feature_authoring_support(
+                    record.definition, readiness=readiness,
+                ),
+                "systems_service": dependencies.get_systems_service(),
+            }
+
+        def editor_context(record, inputs, form_values=None):
+            context = prepare_native_edit_context(
+                record, build_context=dependencies.build_native_character_edit_context,
+                form_values=form_values, **inputs,
+            )
+            context["external_proficiency_allowed"] = (active()
+                and record.definition.source.get("source_type") == "native_character_builder"
+                and manager_allowed(campaign_slug))
+            context["definition_generation"] = record.committed_revision
+            return context
+
+        inputs = editor_inputs(campaign, record)
+        campaign_page_records = inputs["campaign_page_records"]
+        form_values = dict(request.form)
+        edit_context = editor_context(record, inputs, form_values if request.method == "POST" else None)
         if external_proficiencies.ACTION in request.form:
             edit_context["external_proficiency_values"] = dict(request.form)
 
@@ -131,7 +133,7 @@ def register_character_edit_route(
         if external_proficiencies.ACTION in request.form:
             try:
                 edit = external_proficiencies.prepare(record, request.form,
-                    systems_service=dependencies.get_systems_service(), item_catalog=item_catalog,
+                    systems_service=inputs["systems_service"], item_catalog=inputs["item_catalog"],
                     campaign_page_records=campaign_page_records)
                 if request.form[external_proficiencies.ACTION] == external_proficiencies.PREVIEW:
                     edit_context["external_proficiency_preview"] = edit.preview
@@ -169,24 +171,22 @@ def register_character_edit_route(
             )
 
         try:
-            expected_revision = dependencies.parse_expected_revision()
+            if active() and request.form.getlist("expected_generation") != [str(record.committed_revision)]:
+                raise CharacterStateConflictError("Character definition changed before the edit.")
+            if request.form.getlist("expected_revision") != [str(record.state_record.revision)]:
+                raise CharacterStateConflictError("Character state changed before the edit.")
             save_structured_character_edit(
                 campaign_slug, record, form_values,
                 publisher=dependencies.character_publication_coordinator,
-                expected_revision=expected_revision, actor_id=user.id,
+                expected_revision=record.state_record.revision, actor_id=user.id,
                 notes_intent=lambda: {
                     "physical_description_markdown": str(form_values.get("physical_description_markdown") or ""),
                     "background_markdown": str(form_values.get("background_markdown") or ""),
                 },
-                campaign_page_records=campaign_page_records,
-                optionalfeature_catalog=optionalfeature_catalog,
-                spell_catalog=spell_catalog,
-                item_catalog=item_catalog,
-                linked_feature_authoring=linked_feature_authoring,
-                systems_service=current_app.extensions["systems_service"],
                 finalize_definition=lambda candidate: dependencies.finalize_character_definition_for_write(
                     campaign_slug, candidate, campaign=campaign,
                 ),
+                **inputs,
             )
         except CharacterPublicationConflict:
             return present(lambda: protected_recovery(
@@ -204,17 +204,23 @@ def register_character_edit_route(
                 )
                 if protected_response is not None:
                     return protected_response
-                flash(
-                    "This sheet changed in another session. Refresh the page and try again.",
-                    "error",
+                current_campaign, current_record = dependencies.load_character_context(campaign_slug, character_slug)
+                current_inputs = editor_inputs(current_campaign, current_record)
+                current_context = editor_context(current_record, current_inputs)
+                comparisons, incomplete = native_character_edit_comparison(current_context, edit_context, form_values)
+                current_context["conflict_comparisons"] = comparisons
+                current_context["conflict_draft_incomplete"] = incomplete or any(
+                    len(request.form.getlist(name)) > 1 for name in form_values
                 )
-                return dependencies.render_character_edit_page(
+                response = make_response(dependencies.render_character_edit_page(
                     campaign_slug,
                     character_slug,
-                    edit_context,
-                    campaign_page_records=campaign_page_records,
+                    current_context,
+                    campaign_page_records=current_inputs["campaign_page_records"],
                     status_code=409,
-                )
+                ))
+                response.headers["Cache-Control"] = "private, no-store"
+                return response
 
             return present(recover)
         except (

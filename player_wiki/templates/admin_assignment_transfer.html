@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+
+{% block title %}Review Character transfer | Admin{% endblock %}
+
+{% block content %}
+  <section class="card admin-panel" aria-labelledby="character-transfer-title">
+    {% if transfer_review %}
+      <h1 id="character-transfer-title">Transfer {{ transfer_review.character_name }}?</h1>
+      <dl>
+        <dt>Campaign</dt>
+        <dd>{{ transfer_review.campaign_title }}</dd>
+        <dt>Current owner</dt>
+        <dd>{{ transfer_review.owner_name }}</dd>
+        <dt>New owner</dt>
+        <dd>{{ managed_user.display_name }} ({{ managed_user.email }})</dd>
+      </dl>
+      <p>Confirming changes who owns the saved Character sheet.</p>
+      <form method="post" action="{{ url_for('admin_assign_character', user_id=managed_user.id) }}" class="action-group">
+        {{ csrf_input() }}
+        <input type="hidden" name="character_ref" value="{{ character_ref }}">
+        <input type="hidden" name="transfer_review" value="{{ transfer_token }}">
+        <a class="ghost-button" href="{{ assignment_url }}">Cancel</a>
+        <button type="submit">Confirm transfer</button>
+      </form>
+    {% else %}
+      <h1 id="character-transfer-title">Review Character ownership</h1>
+      <p role="alert">{{ transfer_error }}</p>
+      <a class="button-link" href="{{ assignment_url }}">Review Character assignment</a>
+    {% endif %}
+  </section>
+{% endblock %}

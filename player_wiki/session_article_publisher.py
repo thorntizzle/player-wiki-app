@@ -8,7 +8,7 @@ from threading import Lock
 from typing import Iterator
 
 from .campaign_content_service import prepare_campaign_page_write
-from .campaign_page_store import CampaignPageStore
+from .campaign_page_store import CampaignPageRecord, CampaignPageStore
 from .db import get_db
 from .image_publish import prepare_published_article_image
 from .managed_wiki_images import allocate_managed_wiki_image_path
@@ -124,12 +124,12 @@ def session_article_conversion_lock(
         yield
 
 
-def _find_persisted_page_for_session_article(
+def find_persisted_page_for_session_article(
     campaign_slug: str,
     article_id: int,
     *,
     page_store: CampaignPageStore,
-):
+) -> CampaignPageRecord | None:
     source_ref = build_session_article_source_ref(campaign_slug, article_id)
     for record in page_store.list_page_records(campaign_slug, include_body=False):
         if record.page.source_ref == source_ref:
@@ -178,7 +178,7 @@ def ensure_session_article_conversion_available(
     page_store: CampaignPageStore,
 ) -> None:
     source_ref = build_session_article_source_ref(campaign_slug, article_id)
-    if _find_persisted_page_for_session_article(
+    if find_persisted_page_for_session_article(
         campaign_slug,
         article_id,
         page_store=page_store,

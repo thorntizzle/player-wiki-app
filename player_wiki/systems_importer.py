@@ -2450,34 +2450,76 @@ class Dnd5eSystemsImporter:
             "legendary_actions": self._clean_data(raw_entry.get("legendary")),
             "mythic_actions": self._clean_data(raw_entry.get("mythic")),
         }
-        metadata_pairs = [
-            ("Size", self._format_size_list(raw_entry.get("size"))),
-            ("Creature Type", self._format_creature_type(raw_entry.get("type"))),
-            ("Alignment", self._format_alignment(raw_entry.get("alignment"))),
-            ("Armor Class", self._format_monster_ac(raw_entry.get("ac"))),
-            ("Hit Points", self._format_monster_hp(raw_entry.get("hp"))),
-            ("Speed", self._format_monster_speed(raw_entry.get("speed"))),
-            ("Saving Throws", self._format_dict_bonus_list(raw_entry.get("save"))),
-            ("Skills", self._format_dict_bonus_list(raw_entry.get("skill"))),
-            ("Senses", self._format_monster_senses(raw_entry.get("senses"), raw_entry.get("passive"))),
-            ("Languages", self._format_compact_value(raw_entry.get("languages"))),
-            ("Challenge", self._format_monster_cr(raw_entry.get("cr"))),
-        ]
-        sections: list[tuple[str, Any]] = [("Ability Scores", metadata["abilities"])]
-        if body["traits"]:
-            sections.append(("Traits", body["traits"]))
-        if body["actions"]:
-            sections.append(("Actions", body["actions"]))
-        if body["bonus_actions"]:
-            sections.append(("Bonus Actions", body["bonus_actions"]))
-        if body["reactions"]:
-            sections.append(("Reactions", body["reactions"]))
-        if body["legendary_actions"]:
-            sections.append(("Legendary Actions", body["legendary_actions"]))
-        if body["mythic_actions"]:
-            sections.append(("Mythic Actions", body["mythic_actions"]))
+        import_facts = {**raw_entry, "saving_throws": raw_entry.get("save"), "skills": raw_entry.get("skill")}
+        metadata_pairs = self._monster_reference_facts(import_facts)
+        sections = self._monster_reference_sections(metadata, body)
         rendered_html = self._render_entry_html(metadata_pairs=metadata_pairs, sections=sections)
         return metadata, body, rendered_html
+
+    def _monster_reference_facts(self, metadata: dict[str, Any], *, complete: bool = False) -> list[tuple[str, str]]:
+        facts = [
+            ("Size", self._format_size_list(metadata.get("size"))),
+            ("Creature Type", self._format_creature_type(metadata.get("type"))),
+            ("Alignment", self._format_alignment(metadata.get("alignment"))),
+            ("Armor Class", self._format_monster_ac(metadata.get("ac"), complete=complete)),
+            ("Hit Points", self._format_monster_hp(metadata.get("hp"), complete=complete)),
+            ("Speed", self._format_monster_speed(metadata.get("speed"), complete=complete)),
+            ("Saving Throws", self._format_dict_bonus_list(metadata.get("saving_throws"))),
+            ("Skills", self._format_dict_bonus_list(metadata.get("skills"))),
+            ("Senses", self._format_monster_senses(metadata.get("senses"), metadata.get("passive"))),
+            ("Languages", self._format_compact_value(metadata.get("languages"))),
+            ("Challenge", self._format_monster_cr(metadata.get("cr"))),
+        ]
+        if complete:
+            facts.extend((label, self._format_compact_value(metadata.get(key))) for key, label in (
+                ("group", "Group"), ("initiative", "Initiative"),
+            ))
+            for key, label in (("vulnerable", "Damage Vulnerabilities"), ("resist", "Damage Resistances"),
+                               ("immune", "Damage Immunities"), ("condition_immune", "Condition Immunities")):
+                facts.append((label, self._format_monster_defense(metadata.get(key), key)))
+        return facts
+
+    def _monster_reference_sections(self, metadata, body, *, complete=False):
+        sections = [("Ability Scores", metadata.get("abilities"))]
+        sections.extend((label, body.get(key)) for key, label in (
+            ("traits", "Traits"), ("actions", "Actions"), ("bonus_actions", "Bonus Actions"),
+            ("reactions", "Reactions"), ("legendary_actions", "Legendary Actions"), ("mythic_actions", "Mythic Actions"),
+        ))
+        if complete:
+            sections.extend((label, body.get(key) or metadata.get(key)) for key, label in (
+                ("lair_actions", "Lair Actions"), ("regional_effects", "Regional Effects"),
+            ))
+        return sections
+
+    def render_stored_monster_reference(self, entry) -> str:
+        """Render the saved D&D monster fields and preserve any distinct source text."""
+        from .rich_text import sanitize_rich_html
+
+        metadata, body = entry.metadata, entry.body
+        normalized = self._render_entry_html(
+            metadata_pairs=self._monster_reference_facts(metadata, complete=True),
+            sections=self._monster_reference_sections(metadata, body, complete=True),
+        )
+        stored = entry.rendered_html
+        if not stored or not normalized:
+            return normalized or stored
+        generated = self._render_entry_html(metadata_pairs=self._monster_reference_facts(metadata),
+                                            sections=self._monster_reference_sections(metadata, body))
+        # JSON storage sorts object keys, while the importer preserves the input
+        # order of saving throws and skills. Compare their displayed values as
+        # sets of entries without obscuring any other authored changes.
+        unordered_facts = r"(<p><strong>(?:Saving Throws|Skills):</strong> <span>)([^<]*)(</span></p>)"
+
+        def compare_html(html: str) -> str:
+            def order_fact_values(match: re.Match[str]) -> str:
+                return match[1] + ", ".join(sorted(match[2].split(", "))) + match[3]
+
+            return re.sub(unordered_facts, order_fact_values, html)
+
+        canonical = compare_html(stored)
+        if any(canonical == compare_html(sanitize_rich_html(html)) for html in (generated, normalized)):
+            return normalized
+        return normalized + '\n<section><h2>Saved source text</h2>' + stored + '</section>'
 
     def _build_generic_content(
         self,
@@ -3521,7 +3563,7 @@ class Dnd5eSystemsImporter:
             return " ".join(label for label in labels if label).strip()
         return self._format_compact_value(value)
 
-    def _format_monster_ac(self, value: Any) -> str:
+    def _format_monster_ac(self, value: Any, *, complete: bool = False) -> str:
         if not isinstance(value, list):
             return self._format_compact_value(value)
         parts: list[str] = []
@@ -3537,20 +3579,29 @@ class Dnd5eSystemsImporter:
                 parts.append(f"{ac_value} ({from_text})")
             elif ac_value is not None:
                 parts.append(str(ac_value))
+            elif complete:
+                special = self._format_compact_value(item.get("special"))
+                if special:
+                    parts.append(special)
+            if complete and ac_value is not None:
+                qualifiers = [self._format_compact_value(item.get(key)) for key in ("condition", "note")]
+                parts[-1] = " ".join((parts[-1], *(text for text in qualifiers if text)))
         return ", ".join(parts)
 
-    def _format_monster_hp(self, value: Any) -> str:
+    def _format_monster_hp(self, value: Any, *, complete: bool = False) -> str:
         if not isinstance(value, dict):
             return self._format_compact_value(value)
         average = value.get("average")
         formula = str(value.get("formula", "") or "").strip()
+        if complete and value.get("special"):
+            return self._format_compact_value(value["special"])
         if average is not None and formula:
             return f"{average} ({formula})"
         if average is not None:
             return str(average)
         return formula
 
-    def _format_monster_speed(self, value: Any) -> str:
+    def _format_monster_speed(self, value: Any, *, complete: bool = False) -> str:
         if isinstance(value, (int, float)):
             return f"{value} ft."
         if not isinstance(value, dict):
@@ -3560,13 +3611,39 @@ class Dnd5eSystemsImporter:
             if movement_type not in value:
                 continue
             amount = value[movement_type]
+            if complete and isinstance(amount, dict) and "number" in amount:
+                condition = self._format_compact_value(amount.get("condition"))
+                parts.append(f"{movement_type.title()} {amount['number']} ft. {condition}".strip())
+                continue
             amount_text = self._format_compact_value(amount)
             if amount_text == "True":
                 amount_text = "equal to walking speed"
             elif amount_text and amount_text != "equal to walking speed":
                 amount_text = f"{amount_text} ft."
             parts.append(f"{movement_type.title()} {amount_text}".strip())
+        if complete:
+            if value.get("canHover"):
+                parts.append("Can hover")
+            if value.get("alternate"):
+                parts.append(self._format_compact_value(value["alternate"]))
+            if value.get("choose"):
+                parts.append(self._format_compact_value(value["choose"]))
         return ", ".join(parts)
+
+    def _format_monster_defense(self, value: Any, key: str) -> str:
+        if isinstance(value, list):
+            separator = "; " if any(isinstance(item, dict) for item in value) else ", "
+            return separator.join(part for item in value if (part := self._format_monster_defense(item, key)))
+        if isinstance(value, dict):
+            nested_key = "conditionImmune" if key == "condition_immune" and "conditionImmune" in value else key
+            if nested_key in value:
+                effects = self._format_monster_defense(value[nested_key], key)
+                parts = [self._format_compact_value(value.get("preNote")), effects,
+                         self._format_compact_value(value.get("note"))]
+                return " ".join(part for part in parts if part)
+            if value.get("special"):
+                return self._format_compact_value(value["special"])
+        return self._format_compact_value(value)
 
     def _format_monster_senses(self, senses: Any, passive: Any) -> str:
         parts = []

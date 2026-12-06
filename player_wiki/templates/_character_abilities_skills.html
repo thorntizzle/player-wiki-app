@@ -7,9 +7,8 @@
     {% for ability in ability_skill_abilities %}
       <article class="ability-card ability-card--skills">
         <div>
-          <p class="card-kicker">{{ ability.abbr }}</p>
-          <h3>{{ ability.score_label if ability.score_label is defined else ability.score }}</h3>
-          <p>{{ ability.name }}</p>
+          <h3>{{ ability.name }}</h3>
+          <p class="ability-card__score"><span class="visually-hidden">Score </span>{{ ability.score_label if ability.score_label is defined else ability.score }}</p>
           <p class="meta">Modifier {{ ability.modifier }} | Save {{ ability.save_bonus }}</p>
         </div>
         {% if ability.skills %}

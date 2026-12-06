@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hmac
 from collections.abc import Mapping
 from typing import Any
+
+from flask import current_app
 
 from .character_builder import CharacterBuildError
 from .character_mechanics_projection import build_character_mechanics_projection
@@ -25,6 +28,16 @@ from .system_policy import is_dnd_5e_system
 
 def format_session_timestamp(value) -> str:
     return value.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def session_chat_entry_key(message_id: int) -> str:
+    """Give an already visible live message a stable, opaque scroll key."""
+    secret = current_app.secret_key
+    if not secret:
+        return ""
+    key = secret.encode("utf-8") if isinstance(secret, str) else secret
+    payload = f"cpw/session-chat-entry/v1:{message_id}".encode("ascii")
+    return hmac.digest(key, payload, "sha256")[:16].hex()
 
 
 def retain_session_article_draft(context, article_id: int, submitted, message: str) -> None:

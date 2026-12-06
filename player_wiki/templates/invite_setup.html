@@ -1,6 +1,25 @@
 {% extends "base.html" %}
 
-{% block title %}{{ page_title }} | Campaign Player Wiki{% endblock %}
+{% set field_errors = field_errors|default({}) %}
+{% set first_error = field_errors|first if field_errors else none %}
+{% set link_type = "invitation" if mode == "invite" else "password reset" %}
+
+{% macro credential_field_state(field, help_id=none) -%}
+  {% if field in field_errors %}
+    aria-invalid="true" aria-describedby="credential-{{ field }}-error"
+    {% if field == first_error %}autofocus data-form-error-focus{% endif %}
+  {% elif help_id %}
+    aria-describedby="{{ help_id }}"
+  {% endif %}
+{%- endmacro %}
+
+{% macro credential_field_error(field) -%}
+  {% if field in field_errors %}
+    <p class="field-error" id="credential-{{ field }}-error">{{ field_errors[field] }}</p>
+  {% endif %}
+{%- endmacro %}
+
+{% block title %}{{ page_title if token_valid else link_type|capitalize ~ " link unavailable" }} | Campaign Player Wiki{% endblock %}
 
 {% block content %}
   {% if token_valid %}
@@ -25,37 +44,50 @@
     <section class="card auth-card">
       <form method="post" class="stack-form">
         {% if mode == "invite" %}
-          <label class="field">
-            <span>Display name</span>
+          <div class="field">
+            <label for="credential-display-name"><span>Display name</span></label>
             <input
+              id="credential-display-name"
               type="text"
               name="display_name"
               value="{{ display_name or '' }}"
               autocomplete="name"
+              {{ credential_field_state("display_name") }}
               required
             >
-          </label>
+            {{ credential_field_error("display_name") }}
+          </div>
         {% endif %}
 
-        <label class="field">
-          <span>New password</span>
+        <div class="field">
+          <label for="credential-password"><span>New password</span></label>
           <input
+            id="credential-password"
             type="password"
             name="password"
             autocomplete="new-password"
+            {{ credential_field_state("password", "credential-password-help") }}
             required
           >
-        </label>
+          {% if field_errors.password %}
+            {{ credential_field_error("password") }}
+          {% else %}
+            <p class="meta credential-help" id="credential-password-help">Use at least {{ minimum_password_length }} characters.</p>
+          {% endif %}
+        </div>
 
-        <label class="field">
-          <span>Confirm password</span>
+        <div class="field">
+          <label for="credential-password-confirmation"><span>Confirm password</span></label>
           <input
+            id="credential-password-confirmation"
             type="password"
             name="password_confirmation"
             autocomplete="new-password"
+            {{ credential_field_state("password_confirmation") }}
             required
           >
-        </label>
+          {{ credential_field_error("password_confirmation") }}
+        </div>
 
         <button type="submit">
           {% if mode == "invite" %}
@@ -68,16 +100,18 @@
     </section>
   {% else %}
     <section class="hero compact">
-      <p class="eyebrow">Link unavailable</p>
-      <h1>This link is no longer valid.</h1>
-      <p class="lede">
-        The link may have expired, already been used, or the account may no longer be eligible for this action.
-      </p>
+      <h1>This {{ link_type }} link no longer works.</h1>
     </section>
 
     <section class="card auth-card">
-      <p>Ask an admin to issue a fresh invite or password reset link.</p>
+      <p>Ask an app admin for a new {{ "invitation" if mode == "invite" else "reset link" }}.</p>
       <a class="button-link" href="{{ url_for('sign_in') }}">Back to sign in</a>
     </section>
+  {% endif %}
+{% endblock %}
+
+{% block scripts %}
+  {% if token_valid and field_errors %}
+    {% include "_form_error_focus.html" %}
   {% endif %}
 {% endblock %}

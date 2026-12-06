@@ -185,7 +185,7 @@
       }
       loadingStatus.hidden = false;
     };
-    const retryBusyPostSaveRefresh = async (initialResponse, fallbackHref, actionHref) => {
+    const retryBusyPostSaveRefresh = async (initialResponse, fallbackHref, actionHref, showLocalWait) => {
       let normalizedActionHref = "";
       try {
         normalizedActionHref = new URL(actionHref, window.location.origin).href;
@@ -220,6 +220,7 @@
       }
 
       let response = initialResponse;
+      showLocalWait();
       for (let attempt = 0; attempt < POST_SAVE_BUSY_RETRY_LIMIT; attempt += 1) {
         showPostSaveRefreshPending();
         await new Promise((resolve) => {
@@ -545,6 +546,11 @@
         const isActive = normalizeSubpage(link.dataset.characterReadTargetSubpage || "") === normalized;
         link.classList.toggle("button-link", isActive);
         link.classList.toggle("ghost-button", !isActive);
+        if (isActive) {
+          link.setAttribute("aria-current", "page");
+        } else {
+          link.removeAttribute("aria-current");
+        }
       }
     };
 
@@ -880,6 +886,7 @@
         return;
       }
       initAutosubmitForms(scope);
+      liveUiTools.showCharacterAutosaveHints?.(scope);
 
       const spellcastingViewSwitches = Array.from(scope.querySelectorAll("[data-character-spellcasting-view-switch]"));
       for (const viewSwitch of spellcastingViewSwitches) {
@@ -1239,6 +1246,7 @@
     let pausedMutation = null;
     let committedSaveRefresh = null;
     let queuePaused = false;
+    let controlsDeletePending = false;
     let publicationConflictPending = false;
     let accessBlocked = false;
     let navigationIntent = 0;
@@ -1273,6 +1281,13 @@
     ]);
     const matchingForm = (root, key) => Array.from(root.querySelectorAll("form"))
       .find((form) => formKey(form) === key);
+    const setAutosaveFeedback = (intent, message) => {
+      const section = getSectionContent();
+      if (section && !intent.inventoryId && !accessBlocked) {
+        const form = section.contains(intent.form) ? intent.form : matchingForm(section, intent.key);
+        liveUiTools.showCharacterAutosaveStatus?.(form, message);
+      }
+    };
     const fieldValue = (field) => {
       if (field.type === "file") {
         return Array.from(field.files || []);
@@ -1456,7 +1471,8 @@
         const form = matchingForm(section, draft.key);
         if (!form) continue; // Never restore an editor removed by an access change.
         const renderedRevision = formRevision(form);
-        if (renderedRevision !== null && draft.revision !== null && draft.revision !== renderedRevision
+        if (!form.querySelector("[data-character-note-conflict]")
+          && renderedRevision !== null && draft.revision !== null && draft.revision !== renderedRevision
           && draft.revision !== revisionBeforeOwnSave(acknowledged, renderedRevision)) {
           // The form represents new server values. Retained fields are local
           // content whose write must still be checked against its own revision.
@@ -1737,6 +1753,7 @@
         if (accessBlocked || publicationConflictPending) return;
         committedSaveRefresh = { intent, revision: intent.committedRevision };
         setInventoryFeedback(intent, "pending");
+        setAutosaveFeedback(intent, "Submitted change saved. Sheet refresh pending.");
         try {
           showRecovery("");
         } catch (_error) {
@@ -1754,6 +1771,7 @@
       sectionMountedStateCache.clear();
       showRecovery("The save result could not be confirmed. Inspect the current sheet before repeating the action. Queued changes are paused.");
       if (reconcile) await reconcileCurrentSection();
+      setAutosaveFeedback(intent, "Save unconfirmed. Check the sheet before trying again.");
       if (!accessBlocked) showRecovery("The save result could not be confirmed. Inspect the current sheet before repeating the action. Queued changes are paused.");
     };
     const fingerprintPayload = (payload) => JSON.stringify(Array.from(payload.entries())
@@ -1958,6 +1976,7 @@
       });
       value.textContent = receipt.current + " / " + receipt.maximum;
       pausedMutation = null;
+      setAutosaveFeedback(intent, "Submitted change saved.");
       showRecovery("Resource saved.");
     };
     const finishCommittedSaveRefresh = (receipt, revision) => {
@@ -1968,6 +1987,7 @@
       advanceQueuedRevision(receipt.intent, receipt.revision);
       knownRevision = revision;
       setInventoryFeedback(receipt.intent, "saved");
+      setAutosaveFeedback(receipt.intent, "Submitted change saved.");
       const hasNewerDrafts = captureDrafts(getSectionContent()).length > 0;
       const status = document.createElement("p");
       status.textContent = hasNewerDrafts
@@ -1979,17 +1999,69 @@
       queuePaused = false;
       if (!activeMutation) void drainMutations();
     };
+    const samePathSegments = (left, right) => {
+      const parts = left.split("/");
+      const otherParts = right.split("/");
+      try {
+        return parts.length === otherParts.length
+          && parts.every((part, index) => decodeURIComponent(part) === decodeURIComponent(otherParts[index]));
+      } catch (_error) {
+        return false;
+      }
+    };
+    const finishControlsDelete = async (intent, roster, canonicalCharacterPath) => {
+      controlsDeletePending = true;
+      queuePaused = true;
+      deferredNavigation = null;
+      cancelActiveSubpageRequest();
+      let response = null;
+      try {
+        response = await fetch(intent.action, {
+          method: "POST", headers: { "X-Character-Delete-Response": "roster-v1" },
+          body: intent.payload, cache: "no-store", credentials: "same-origin", redirect: "error",
+        });
+      } catch (_error) { /* Inspect the roster when transport cannot confirm deletion. */ }
+      deferredNavigation = null;
+      const outcome = response?.headers.get("X-Character-Delete-Outcome");
+      if (response?.status === 401 || response?.status === 403) {
+        controlsDeletePending = false;
+        stopForAccess();
+        return;
+      }
+      if (response?.status === 409 && outcome === "review") {
+        window.location.replace(buildCharacterReadHref({ mode: "read", page: "controls", path: canonicalCharacterPath }));
+        return;
+      }
+      if (response?.status !== 204 || outcome !== "roster") {
+        roster.searchParams.set("delete_result", "unconfirmed");
+      }
+      window.location.replace(roster.href);
+    };
     const drainMutations = async () => {
       if (activeMutation || queuePaused || accessBlocked || !pendingMutations.length) return;
       const intent = pendingMutations.shift();
       activeMutation = intent;
       const form = intent.form;
+      const savingNote = form.dataset.characterSheetEditForm === "notes";
+      let confirmedNoteSave = false;
       form.dataset.characterReadSubmitting = "1";
       form.setAttribute("aria-busy", "true");
       setInventoryFeedback(intent, "saving");
+      setAutosaveFeedback(intent, "Saving change…");
       mutationEpoch += 1;
       try {
-        const actionPath = new URL(intent.action).pathname;
+        const action = new URL(intent.action);
+        const actionPath = action.pathname;
+        const deleteSuffix = "/controls/delete";
+        if (action.origin === window.location.origin && samePathSegments(actionPath, `${characterPath}${deleteSuffix}`)
+          && form.dataset.characterDeleteRoster) {
+          const roster = new URL(form.dataset.characterDeleteRoster, window.location.origin);
+          if (roster.origin === action.origin
+            && samePathSegments(roster.pathname, characterPath.slice(0, characterPath.lastIndexOf("/")))) {
+            await finishControlsDelete(intent, roster, actionPath.slice(0, -deleteSuffix.length));
+            return;
+          }
+        }
         const readMode = intent.payload.get("mode") === "read";
         let resourceAction = "";
         let inventoryAction = "";
@@ -2039,6 +2111,7 @@
           return;
         }
         if (receipt) {
+          confirmedNoteSave = savingNote;
           intent.committedSaveLabel = protocol.savedLabel;
           intent.committedSubmittedLabel = protocol.submittedLabel;
           intent.committedRevision = receipt.revision;
@@ -2049,9 +2122,10 @@
           knownRevision = "";
           committedSaveRefresh = { intent, revision: receipt.revision,
             quickFragment: protocol.header === "vitals-v1" };
-          // The Inventory write is complete; its separate read remains busy.
-          if (intent.inventoryId) form.removeAttribute("aria-busy");
+          // The write is complete; its separate read remains busy.
+          form.removeAttribute("aria-busy");
           setInventoryFeedback(intent, "pending");
+          setAutosaveFeedback(intent, "Submitted change saved. Sheet refresh pending.");
           if (accessBlocked) {
             committedSaveRefresh = null;
             showRecovery(`${protocol.savedLabel}, but access to the refreshed sheet could not be confirmed. Reload to check access before editing.`);
@@ -2071,7 +2145,8 @@
         // Preserve legacy HTML feedback. A later read cannot prove which
         // writer advanced a revision and cannot rebase another queued write.
         setInventoryFeedback(intent, "unknown");
-        const refresh = await retryBusyPostSaveRefresh(response, intent.href, intent.action);
+        const refresh = await retryBusyPostSaveRefresh(response, intent.href, intent.action,
+          () => setAutosaveFeedback(intent, "Waiting for the refreshed sheet…"));
         response = refresh.response;
         if (refresh.attempted && !window._characterReadShellAbortController) clearSubpageBusy();
         if (refresh.exhausted) {
@@ -2080,6 +2155,7 @@
           return;
         }
         const parsed = getResponseStateFromHtml(await response.text());
+        if (savingNote && restoringHistory) await restoringHistory.done;
         if (isProtectedConflict(parsed, response, intent.action)) {
           mutationEpoch += 1;
           pauseProtectedConflict(parsed, intent, { mount: intent.navigationIntent === navigationIntent
@@ -2117,17 +2193,39 @@
         }
         if (feedback) {
           setInventoryFeedback(intent, "review");
-          queuePaused = true;
-          pausedMutation = intent;
-          if (!stillCurrent) replaceFlashStack(parsed.flashStackHtml);
-          showRecovery("Review the validation or conflict feedback and current sheet before repeating the action. Queued changes are paused.");
+          setAutosaveFeedback(intent, "Review this edit before saving.");
+          const noteComparison = stillCurrent && response.status === 409
+            && form.dataset.characterSheetEditForm === "notes"
+            && getSectionContent().querySelector("[data-character-note-conflict]");
+          if (noteComparison) {
+            // The mounted draft includes any more recent local edits. Only a
+            // new submit from the comparison may retry this note.
+            for (let index = pendingMutations.length - 1; index >= 0; index -= 1) {
+              if (pendingMutations[index].key === intent.key) pendingMutations.splice(index, 1);
+            }
+            pausedMutation = null;
+            queuePaused = pendingMutations.length > 0;
+            if (queuePaused) showRecovery("Other sheet edits are waiting for review.");
+            else recovery.hidden = true;
+          } else {
+            queuePaused = true;
+            pausedMutation = intent;
+            if (!stillCurrent) replaceFlashStack(parsed.flashStackHtml);
+            showRecovery("Review the validation or conflict feedback and current sheet before repeating the action. Queued changes are paused.");
+          }
         } else if (!stillCurrent && !window._characterReadShellAbortController) {
           // Read the chosen section, never paint the old POST's section or chrome.
           await reconcileCurrentSection();
         }
+        if (confirmed) {
+          confirmedNoteSave = savingNote;
+          setInventoryFeedback(intent, "saved");
+          setAutosaveFeedback(intent, "Submitted change saved.");
+        }
       } catch (_error) {
         await pauseUnknownMutation(intent);
       } finally {
+        if (savingNote && !confirmedNoteSave) deferredNavigation = null;
         delete form.dataset.characterReadSubmitting;
         form.removeAttribute("aria-busy");
         activeMutation = null;
@@ -2144,7 +2242,14 @@
     };
 
     const updateHistoryFromSubpage = async (destination) => {
+      if (controlsDeletePending) return;
       const { href, replaceHistory = false, fromHistory = false, forceRefresh = false } = destination;
+      const settlingNote = activeMutation?.form.dataset.characterSheetEditForm === "notes";
+      if (settlingNote && !forceRefresh) {
+        if (fromHistory) await restoreMountedHistory(navigationIntent);
+        else deferredNavigation = destination;
+        return;
+      }
       const restoration = restoringHistory;
       if (restoration && !fromHistory) {
         // A newer pane may publish from cache. Let the browser finish moving
@@ -2156,11 +2261,11 @@
         } catch (_error) {
           // The new selection can still run if History refused recovery.
         }
-        if (restoration.queued !== queued || restoration.intent !== navigationIntent
+        if (controlsDeletePending || restoration.queued !== queued || restoration.intent !== navigationIntent
           || restoration.newerTraversal !== queued.observedTraversal) return;
       }
       flushAutosubmits(getSectionContent());
-      deferredNavigation = null;
+      if (!settlingNote) deferredNavigation = null;
       const intent = ++navigationIntent;
       const readEpoch = mutationEpoch;
       const targetState = parseModeAndPageFromUrl(href);
@@ -2323,7 +2428,7 @@
         refreshInventoryFeedback();
       } catch (error) {
         rollbackMountedSectionTransition(controller);
-        if (error instanceof DOMException && error.name === "AbortError") {
+        if (controlsDeletePending || controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError")) {
           return;
         }
         if (admittedMount || committedSaveRefresh) {
@@ -2391,6 +2496,7 @@
         return;
       }
       event.preventDefault();
+      if (controlsDeletePending) return;
       const submitter = event.submitter instanceof HTMLElement ? event.submitter : null;
       enqueueMutation(form, submitter);
     };
@@ -2428,11 +2534,12 @@
     shellRoot.addEventListener("input", refreshInventoryFeedback);
     shellRoot.addEventListener("change", refreshInventoryFeedback);
     window.addEventListener("pageshow", (event) => {
-      if (event.persisted && parseModeAndPageFromUrl(window.location.href).confirmRest) {
+      if (event.persisted && (controlsDeletePending || parseModeAndPageFromUrl(window.location.href).confirmRest)) {
         window.location.reload();
       }
     });
     window.addEventListener("popstate", () => {
+      if (controlsDeletePending) return;
       const restoration = restoringHistory;
       restoringHistory = null;
       const entryKey = historyEntryKey();

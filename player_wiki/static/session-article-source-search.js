@@ -3,6 +3,7 @@
   const prompt = "Type at least 2 letters to search published wiki pages and Systems entries.";
   const searching = "Searching published wiki pages and Systems entries...";
   const errorMessage = "Could not search article sources right now.";
+  const matchTitle = (value) => String(value || "").trim().replace(/\s+/g, " ").toLowerCase();
 
   const initialize = (root) => {
     const forms = root instanceof HTMLFormElement ? [root] : root.querySelectorAll("[data-session-article-form]");
@@ -13,15 +14,25 @@
       const query = form.querySelector("[data-session-article-source-query]");
       const select = form.querySelector("[data-session-article-source-results]");
       const status = form.querySelector("[data-session-article-source-status]");
+      const selection = form.querySelector("[data-session-article-source-selection]");
+      const lookupMode = form.querySelector('input[name="article_mode"][value="wiki"]');
       const searchUrl = form.dataset.sessionArticleSourceSearchUrl;
       if (!(query instanceof HTMLInputElement) || !(select instanceof HTMLSelectElement)
-          || !(status instanceof HTMLElement) || !searchUrl) {
+          || !(status instanceof HTMLElement) || !(selection instanceof HTMLElement)
+          || !(lookupMode instanceof HTMLInputElement) || !searchUrl) {
         continue;
       }
 
       let controller = null;
       let timer = 0;
       let generation = 0;
+
+      const syncSelection = () => {
+        const selected = lookupMode.checked && select.value ? select.selectedOptions[0] : null;
+        select.required = lookupMode.checked;
+        selection.textContent = selected ? `Stage ${selected.textContent}` : "";
+        selection.hidden = !selected;
+      };
 
       const resetResults = (message) => {
         const option = document.createElement("option");
@@ -30,6 +41,7 @@
         select.replaceChildren(option);
         select.disabled = true;
         status.textContent = message;
+        syncSelection();
       };
 
       const invalidate = () => {
@@ -73,16 +85,29 @@
             resetResults(label || "No published wiki or Systems articles matched that search.");
             return;
           }
-          const options = results.map((result) => {
+          const exact = [];
+          const other = [];
+          const queryTitle = matchTitle(term);
+          for (const result of results) {
             const option = document.createElement("option");
             option.value = String(result.source_ref || "");
             option.textContent = String(result.select_label || result.title || "");
-            return option;
-          });
+            (matchTitle(result.title) === queryTitle ? exact : other).push(option);
+          }
+          const options = [...exact, ...other];
+          const multiple = options.length > 1;
+          if (multiple) {
+            const placeholder = document.createElement("option");
+            placeholder.value = "";
+            placeholder.textContent = "Choose a source";
+            options.unshift(placeholder);
+          }
           select.replaceChildren(...options);
           select.selectedIndex = 0;
           select.disabled = false;
-          status.textContent = label || "Found " + results.length + " matching articles.";
+          const count = label || `Found ${results.length} matching articles.`;
+          status.textContent = multiple ? `${count} Choose a source to stage.` : count;
+          syncSelection();
         } catch (error) {
           if (ownsSelection() && error.name !== "AbortError") {
             resetResults(errorMessage);
@@ -93,6 +118,15 @@
           }
         }
       };
+
+      form.addEventListener("change", syncSelection);
+      form.addEventListener("submit", (event) => {
+        if (!lookupMode.checked || select.value) return;
+        // The Session shell delegates submit events from this form.
+        event.preventDefault();
+        event.stopPropagation();
+        (select.disabled ? query : select).focus();
+      });
 
       query.addEventListener("keydown", (event) => {
         if (event.key === "Enter") {

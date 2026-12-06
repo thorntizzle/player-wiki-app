@@ -12,19 +12,16 @@
           <p class="lede">Review the verified outcome and use the safe Character links below.</p>
         {% else %}
           <h1>Preview an update for {{ character.name }}</h1>
-          <p class="lede">
-            Compose bounded source-backed operations, review their semantic effect, then apply
-            the exact accepted review while it remains current.
-          </p>
+          <p class="lede">Choose changes and review them before saving.</p>
         {% endif %}
       </div>
       <a
         class="ghost-button"
         href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}"
       >Back to character</a>
-      {% if not preview_only %}
+      {% if not preview_only and (not review or apply_result) %}
         <a class="ghost-button" href="{{ url_for('character_update_preview_view', campaign_slug=campaign.slug, character_slug=character.character_slug, mode='reconstruction') }}">Reconstruct this Character's native build</a>
-        <a class="ghost-button" href="{{ url_for('character_source_repair_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Repair a source or attest a Character value</a>
+        <a class="ghost-button" href="{{ url_for('character_source_repair_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Repair the character sheet</a>
       {% endif %}
     </header>
 
@@ -129,40 +126,18 @@
     {% elif review is none %}
       <form method="post" class="card character-update-preview__form">
         {{ csrf_input() }}
-        <section aria-labelledby="compose-heading">
-          <h2 id="compose-heading">Compose update</h2>
-          <p id="operation-count-help" class="meta">
-            Choose up to 128 independent operations. Change the row count, then use
-            <strong>Refresh operation rows</strong> before filling newly added rows.
-          </p>
-          <div class="field character-update-preview__count-field">
-            <label for="operation-count">Operation rows</label>
-            <input
-              id="operation-count"
-              name="operation_count"
-              type="number"
-              min="1"
-              max="128"
-              step="1"
-              value="{{ operation_count }}"
-              aria-describedby="operation-count-help{% if errors.get('operation-count') %} operation-count-error{% endif %}"
-              {% if errors.get('operation-count') %}aria-invalid="true"{% endif %}
-              {% if first_error == 'operation-count' %}autofocus data-character-update-first-error-focus{% endif %}
-              {% if preview_only %}disabled{% endif %}
-            >
-            {% if errors.get('operation-count') %}
-              <p class="field-error" id="operation-count-error">{{ errors['operation-count'] }}</p>
-            {% endif %}
-          </div>
+        <input type="hidden" name="operation_count" value="{{ operation_rows|length }}">
+        <section aria-labelledby="operation-count">
+          <h2 id="operation-count" tabindex="-1"{% if errors.get('operation-count') %} aria-describedby="operation-count-error"{% endif %}{% if first_error == 'operation-count' %} data-character-update-focus{% endif %}>Build the update</h2>
+          {% if errors.get('operation-count') %}
+            <p class="field-error" id="operation-count-error">{{ errors['operation-count'] }}</p>
+          {% endif %}
         </section>
 
         {% if choice_count == 0 %}
           <section class="callout">
-            <h2>No eligible operations</h2>
-            <p>
-              This character currently has no exact, visible, approved, dependency-free
-              source choices for this preview.
-            </p>
+            <h2>No updates available</h2>
+            <p>This character has no eligible sources for a Guided Update.</p>
           </section>
         {% else %}
           <div class="character-update-preview__rows">
@@ -170,21 +145,20 @@
               {% set choice_id = 'operation-' ~ row.index ~ '-choice' %}
               {% set quantity_id = 'operation-' ~ row.index ~ '-quantity' %}
               <fieldset class="character-update-preview__row" {% if preview_only %}disabled{% endif %}>
-                <legend>Operation {{ loop.index }}</legend>
+                <legend>Change {{ loop.index }}</legend>
                 <div class="field">
-                  <label for="{{ choice_id }}">Source-backed operation</label>
+                  <label for="{{ choice_id }}">Choose a change</label>
                   <select
                     id="{{ choice_id }}"
                     name="operation_{{ row.index }}_choice"
-                    aria-describedby="operation-choice-help{% if errors.get(choice_id) %} {{ choice_id }}-error{% endif %}"
-                    {% if errors.get(choice_id) %}aria-invalid="true"{% endif %}
-                    {% if first_error == choice_id %}autofocus data-character-update-first-error-focus{% endif %}
+                    {% if errors.get(choice_id) %}aria-describedby="{{ choice_id }}-error" aria-invalid="true"{% endif %}
+                    {% if first_error == choice_id or (focus_added_change and loop.last) %}autofocus data-character-update-focus{% endif %}
                   >
-                    <option value="">Choose an operation</option>
+                    <option value="">Select a change</option>
                     {% for group in choice_groups if group.choices %}
                       <optgroup label="{{ group.label }}">
                         {% for choice in group.choices %}
-<option value="{{ choice.value }}"{% if row.choice == choice.value %} selected{% endif %}>{{ choice.label }}</option>
+                          <option value="{{ choice.value }}"{% if row.choice == choice.value %} selected{% endif %}>{{ choice.label }}</option>
                         {% endfor %}
                       </optgroup>
                     {% endfor %}
@@ -204,7 +178,7 @@
                     value="{{ row.quantity }}"
                     aria-describedby="operation-quantity-help{% if errors.get(quantity_id) %} {{ quantity_id }}-error{% endif %}"
                     {% if errors.get(quantity_id) %}aria-invalid="true"{% endif %}
-                    {% if first_error == quantity_id %}autofocus data-character-update-first-error-focus{% endif %}
+                    {% if first_error == quantity_id %}autofocus data-character-update-focus{% endif %}
                   >
                   {% if errors.get(quantity_id) %}
                     <p class="field-error" id="{{ quantity_id }}-error">{{ errors[quantity_id] }}</p>
@@ -213,24 +187,20 @@
               </fieldset>
             {% endfor %}
           </div>
-          <p id="operation-choice-help" class="meta">
-            Choices use exact campaign-page or Systems identities. Safe relinks preserve the
-            existing equipment identity and every mutable inventory value.
-          </p>
-          <p id="operation-quantity-help" class="meta">
-            Quantity applies to equipment and item additions. Features and relinks preserve
-            their server-owned quantity behavior.
-          </p>
+          <p id="operation-quantity-help" class="meta">Quantity applies to equipment additions.</p>
         {% endif %}
 
         {% if not preview_only %}
           <div class="character-update-preview__actions">
-            <button type="submit" name="intent" value="back" class="ghost-button">
-              Refresh operation rows
-            </button>
             <button type="submit" name="intent" value="review" {% if choice_count == 0 %}disabled{% endif %}>
               Review update
             </button>
+            {% if choice_count and operation_rows|length < operation_limit %}
+              <button type="submit" name="intent" value="add-change" class="ghost-button">Add change</button>
+            {% endif %}
+            {% if choice_count and operation_rows|length > 1 %}
+              <button type="submit" name="intent" value="remove-last-change" class="ghost-button">Remove last change</button>
+            {% endif %}
             <button type="submit" name="intent" value="cancel" class="ghost-button">
               Cancel
             </button>
@@ -238,80 +208,88 @@
         {% endif %}
       </form>
     {% else %}
+      {% set changed_categories = review.categories | selectattr('has_changes') | list %}
       <section class="card character-update-preview__review" aria-labelledby="review-heading">
-        <div class="character-update-preview__review-heading">
-          <div>
-            <p class="eyebrow">{% if review.apply_available %}Confirmation{% else %}Semantic review{% endif %}</p>
-            <h2 id="review-heading">{% if review.apply_available %}Confirm this update{% else %}{{ review.status_label }}{% endif %}</h2>
-          </div>
-          <span class="status-pill status-pill--{{ review.status }}">{{ review.status | replace('_', ' ') | title }}</span>
-        </div>
+        <h2 id="review-heading">{% if review.apply_available %}Review changes{% else %}{{ review.status_label }}{% endif %}</h2>
         {% if review.apply_available %}
-          <p>
-            This review has not changed {{ character.name }}. Confirm the
-            {{ review.operations | length }} reviewed operation{% if review.operations | length != 1 %}s{% endif %}
-            below only if the listed semantic and state effects are correct.
-          </p>
-        {% else %}
-          <p>
-            This review has not changed the Character. A ready review receives a bounded
-            confirmation token for this exact manager, Character, source foundation, and plan.
-          </p>
+          <p>Confirm to save the changes below to {{ character.name }}.</p>
         {% endif %}
 
-        <section aria-labelledby="operation-status-heading">
-          <h3 id="operation-status-heading">Operation status</h3>
-          {% if review.operations %}
-            <ol class="character-update-preview__operation-list">
-              {% for operation in review.operations %}
-                <li>
-                  <strong>{{ operation.label }}</strong>
-                  <span class="meta">{{ operation.status }}</span>
-                </li>
-              {% endfor %}
-            </ol>
-          {% else %}
-            <p class="meta">No operation could be prepared for review.</p>
-          {% endif %}
-        </section>
-
-        <section aria-labelledby="state-impact-heading">
-          <h3 id="state-impact-heading">State impact</h3>
-          <p>{{ review.state_impact_label }}</p>
-          {% if review.resource_addition_count or review.inventory_addition_count %}
-            <ul class="plain-list">
-              <li>New resource records: {{ review.resource_addition_count }}</li>
-              <li>New inventory records: {{ review.inventory_addition_count }}</li>
-            </ul>
-          {% endif %}
-        </section>
-
-        <section aria-labelledby="diagnostic-heading">
-          <h3 id="diagnostic-heading">Diagnostics</h3>
-          {% if review.diagnostics %}
+        {% if review.diagnostics %}
+          <section aria-labelledby="diagnostic-heading">
+            <h3 id="diagnostic-heading">Issues to resolve</h3>
             <ul>
               {% for diagnostic in review.diagnostics %}
                 <li>{{ diagnostic.message }}</li>
               {% endfor %}
             </ul>
-            <p class="meta">
-              Refresh the character and inspect the selected source before preparing another
-              preview. This page will not retry or apply a blocked plan.
-            </p>
-          {% else %}
-            <p class="meta">No blocking diagnostics.</p>
+            <p class="meta">Refresh the character and check the selected sources before reviewing again.</p>
+          </section>
+        {% endif %}
+
+        {% if changed_categories %}
+          <ul class="character-update-preview__diff-list">
+            {% for category in changed_categories %}
+              {% for group in category.groups if group.rows %}
+                {% for row in group.rows %}
+                  <li>
+                    <span class="meta">{{ category.label }} · {{ group.label }}</span>
+                    <span><strong>{{ row.label }}</strong>{% if row.quantity is not none %} · Quantity {{ row.quantity }}{% endif %}</span>
+                  </li>
+                {% endfor %}
+              {% endfor %}
+            {% endfor %}
+          </ul>
+        {% endif %}
+        <p>{{ review.state_impact_label }}</p>
+        <div class="character-update-preview__actions">
+          {% if review.apply_available %}
+            <form method="post" data-character-update-apply-form>
+              {{ csrf_input() }}
+              <input type="hidden" name="review_token" value="{{ review.review_token }}">
+              <button type="submit" name="intent" value="apply">Confirm and apply update once</button>
+            </form>
           {% endif %}
-        </section>
+          <form method="post" class="action-group">
+            {{ csrf_input() }}
+            <input type="hidden" name="operation_count" value="{{ operation_count }}">
+            {% for row in operation_rows %}
+              <input type="hidden" name="operation_{{ row.index }}_choice" value="{{ row.choice }}">
+              <input type="hidden" name="operation_{{ row.index }}_quantity" value="{{ row.quantity }}">
+            {% endfor %}
+            <button type="submit" name="intent" value="back" class="ghost-button">Back to edit</button>
+            <button type="submit" name="intent" value="cancel" class="ghost-button">Cancel and return</button>
+          </form>
+        </div>
       </section>
 
-      <section class="character-update-preview__semantic" aria-labelledby="semantic-heading">
-        <h2 id="semantic-heading">Semantic changes</h2>
-        <div class="character-update-preview__category-grid">
-          {% for category in review.categories %}
-            {% set category_index = loop.index0 %}
-            <article class="card character-update-preview__category">
-              <h3>{{ category.label }}</h3>
-              {% if category.has_changes %}
+      {% if review.operations or changed_categories %}
+        <details class="feature-detail character-update-preview__semantic">
+          <summary>Source and state details</summary>
+          {% if review.operations %}
+            <section aria-labelledby="operation-status-heading">
+              <h3 id="operation-status-heading">Selected changes</h3>
+              <ol class="character-update-preview__operation-list">
+                {% for operation in review.operations %}
+                  <li>
+                    <strong>{{ operation.label }}</strong>
+                    <span class="meta">{{ operation.status }}</span>
+                  </li>
+                {% endfor %}
+              </ol>
+            </section>
+          {% endif %}
+          {% if review.resource_addition_count or review.inventory_addition_count %}
+            <ul class="plain-list">
+              {% if review.resource_addition_count %}<li>New resource records: {{ review.resource_addition_count }}</li>{% endif %}
+              {% if review.inventory_addition_count %}<li>New inventory records: {{ review.inventory_addition_count }}</li>{% endif %}
+            </ul>
+          {% endif %}
+          <div class="character-update-preview__category-grid">
+            {% for category in changed_categories %}
+              {% set category_index = loop.index0 %}
+              <article class="card character-update-preview__category">
+                <h3>{{ category.label }}</h3>
                 {% for group in category.groups if group.rows %}
                   <section aria-labelledby="semantic-{{ category_index }}-{{ group.key }}">
                     <h4 id="semantic-{{ category_index }}-{{ group.key }}">{{ group.label }}</h4>
@@ -332,47 +310,37 @@
                     </ul>
                   </section>
                 {% endfor %}
-              {% else %}
-                <p class="meta">No changes in this category.</p>
-              {% endif %}
-            </article>
-          {% endfor %}
-        </div>
-      </section>
-
-      {% if review.apply_available %}
-        <form method="post" class="card character-update-preview__actions character-update-preview__review-actions" data-character-update-apply-form>
-          {{ csrf_input() }}
-          <input type="hidden" name="review_token" value="{{ review.review_token }}">
-          <button type="submit" name="intent" value="apply">Confirm and apply update once</button>
-        </form>
+              </article>
+            {% endfor %}
+          </div>
+        </details>
       {% endif %}
-      <form method="post" class="card character-update-preview__actions character-update-preview__review-actions">
-        {{ csrf_input() }}
-        <input type="hidden" name="operation_count" value="{{ operation_count }}">
-        {% for row in operation_rows %}
-          <input type="hidden" name="operation_{{ row.index }}_choice" value="{{ row.choice }}">
-          <input type="hidden" name="operation_{{ row.index }}_quantity" value="{{ row.quantity }}">
-        {% endfor %}
-        <button type="submit" name="intent" value="back" class="ghost-button">Back to edit</button>
-        <button type="submit" name="intent" value="cancel" class="ghost-button">Cancel and return</button>
-      </form>
+
+      {% if not preview_only %}
+        <details class="feature-detail">
+          <summary>Character maintenance</summary>
+          <div class="action-group">
+            <a class="ghost-button" href="{{ url_for('character_update_preview_view', campaign_slug=campaign.slug, character_slug=character.character_slug, mode='reconstruction') }}">Reconstruct this Character's native build</a>
+            <a class="ghost-button" href="{{ url_for('character_source_repair_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Repair the character sheet</a>
+          </div>
+        </details>
+      {% endif %}
     {% endif %}
   </div>
-{% if errors %}
-    <script nonce="{{ csp_nonce() }}" data-character-update-error-focus>
+{% if errors or focus_added_change %}
+    <script nonce="{{ csp_nonce() }}" data-character-update-autofocus>
       (() => {
-        const invalidField = document.querySelector(
-          "[data-character-update-first-error-focus]",
+        const focusTarget = document.querySelector(
+          "[data-character-update-focus]",
         );
-        if (!(invalidField instanceof HTMLElement)) {
+        if (!(focusTarget instanceof HTMLElement)) {
           return;
         }
 
         let loadingObserver = null;
         let focusScheduled = false;
         let focusFinished = false;
-        const focusInvalidField = () => {
+        const focusField = () => {
           if (focusScheduled || focusFinished) {
             return;
           }
@@ -380,20 +348,20 @@
           window.requestAnimationFrame(() => {
             window.requestAnimationFrame(() => {
               focusScheduled = false;
-              if (focusFinished || !invalidField.isConnected) {
+              if (focusFinished || !focusTarget.isConnected) {
                 return;
               }
-              invalidField.focus();
+              focusTarget.focus();
               focusFinished = true;
             });
           });
         };
-        const restoreInvalidFieldFocus = () => {
-          if (focusFinished || !invalidField.isConnected) {
+        const restoreFieldFocus = () => {
+          if (focusFinished || !focusTarget.isConnected) {
             return;
           }
           if (!document.documentElement.classList.contains("app-loading")) {
-            focusInvalidField();
+            focusField();
             return;
           }
           if (loadingObserver) {
@@ -405,7 +373,7 @@
             }
             loadingObserver.disconnect();
             loadingObserver = null;
-            focusInvalidField();
+            focusField();
           });
           loadingObserver.observe(document.documentElement, {
             attributes: true,
@@ -414,11 +382,11 @@
         };
 
         if (document.readyState === "complete") {
-          restoreInvalidFieldFocus();
+          restoreFieldFocus();
           return;
         }
-        window.addEventListener("load", restoreInvalidFieldFocus, { once: true });
-        window.addEventListener("pageshow", restoreInvalidFieldFocus, { once: true });
+        window.addEventListener("load", restoreFieldFocus, { once: true });
+        window.addEventListener("pageshow", restoreFieldFocus, { once: true });
       })();
     </script>
 {% endif %}{% endblock %}

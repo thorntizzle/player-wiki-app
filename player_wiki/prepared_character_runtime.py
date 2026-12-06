@@ -27,6 +27,7 @@ def participating_native_roster_request(campaign, character=None):
             or request.method not in {"GET", "HEAD"}
             or request.args.get("page", "").strip().lower() != "inventory"
             or request.args.get("manage") == "1"
+            or request.args.get("refresh_after_rest") == "1"
             or request.values.get("confirm_rest", "").strip()
             or campaign not in current_app.config.get("PREPARED_CHARACTER_CAMPAIGNS", ())):
         return False
@@ -37,7 +38,11 @@ def participating_native_roster_request(campaign, character=None):
 
 
 def participating_request(campaign, character=None):
-    if (is_play_character_request() and "combatant" in request.args):
+    if is_play_character_request() and (
+        "combatant" in request.args or request.args.get("refresh_after_rest") == "1"
+    ):
+        # Show the committed rest through the normal fresh read while its
+        # prepared projection is being rebuilt. Play still checks access.
         return False
     if not has_request_context() or not current_app.config.get("PREPARED_CHARACTER_READS"):
         return False

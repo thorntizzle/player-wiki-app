@@ -4,20 +4,11 @@
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Section</p>
+    {% include "_wiki_breadcrumb.html" %}
     <h1>{{ section_name }}</h1>
-    <p class="lede">Published player-facing pages in this section.</p>
   </section>
 
   {% if show_subsections %}
-    <div class="section-list__controls" hidden data-subsection-controls>
-      <button class="ghost-button section-list__control" type="button" data-collapse-all>
-        Collapse all
-      </button>
-      <button class="ghost-button section-list__control" type="button" data-expand-all>
-        Expand all
-      </button>
-    </div>
     {% set top_level_pinned_pages = top_level_pages | selectattr("is_pinned") | list %}
     {% set top_level_regular_pages = top_level_pages | rejectattr("is_pinned") | list %}
     {% if top_level_pinned_pages %}
@@ -37,6 +28,21 @@
         {% endfor %}
       </section>
     {% endif %}
+    <nav class="card wiki-group-nav" aria-labelledby="wiki-group-nav-heading"
+         data-wiki-section-url="{{ url_for('section_view', campaign_slug=campaign.slug, section_slug=slugify(section_name)) }}">
+      <div class="section-heading">
+        <h2 id="wiki-group-nav-heading">Browse groups</h2>
+        <div class="section-list__controls" hidden data-subsection-controls>
+          <button class="ghost-button section-list__control" type="button" data-collapse-all>Collapse groups</button>
+          <button class="ghost-button section-list__control" type="button" data-expand-all>Expand groups</button>
+        </div>
+      </div>
+      <ul class="plain-list wiki-group-nav__links">
+        {% for subsection_name, _ in subsection_groups %}
+          <li><a href="#wiki-group-{{ subsection_group_keys[subsection_name] }}">{{ subsection_name }}</a></li>
+        {% endfor %}
+      </ul>
+    </nav>
     {% if top_level_regular_pages %}
       <section class="grid">
         {% for page in top_level_regular_pages %}
@@ -58,8 +64,9 @@
       {% for subsection_name, subsection_pages in subsection_groups %}
         {% set pinned_pages = subsection_pages | selectattr("is_pinned") | list %}
         {% set regular_pages = subsection_pages | rejectattr("is_pinned") | list %}
-        <details class="section-block section-block--collapsible" data-collapsible-section open>
-          <summary class="section-toggle-summary">
+        <details class="section-block section-block--collapsible"
+                 data-collapsible-section="{{ subsection_group_keys[subsection_name] }}" open>
+          <summary class="section-toggle-summary" id="wiki-group-{{ subsection_group_keys[subsection_name] }}">
             <span class="section-toggle-summary__content">
               <span class="section-title">{{ subsection_name }}</span>
               <span class="meta">
@@ -151,12 +158,68 @@
   {% if show_subsections %}
     <script nonce="{{ csp_nonce() }}">
       (() => {
-        const controls = document.querySelector("[data-subsection-controls]");
+        const index = document.querySelector(".wiki-group-nav");
+        const controls = index?.querySelector("[data-subsection-controls]");
         const collapsibleSections = Array.from(document.querySelectorAll("[data-collapsible-section]"));
         if (!controls || collapsibleSections.length === 0) {
           return;
         }
 
+        const storageKey = `cpw.wiki.groups:${index.dataset.wikiSectionUrl}`;
+        const collapsedGroupKeys = () => collapsibleSections
+          .filter((section) => !section.open)
+          .map((section) => section.dataset.collapsibleSection);
+        let lastState;
+
+        function restoreGroups() {
+          try {
+            const saved = JSON.parse(window.sessionStorage.getItem(storageKey));
+            if (Array.isArray(saved)) {
+              const collapsed = new Set(saved);
+              collapsibleSections.forEach((section) => {
+                section.open = !collapsed.has(section.dataset.collapsibleSection);
+              });
+            }
+          } catch {
+            // Leave the current disclosures usable if storage fails.
+          }
+          lastState = JSON.stringify(collapsedGroupKeys());
+        }
+
+        function rememberGroups() {
+          const state = JSON.stringify(collapsedGroupKeys());
+          if (state === lastState) {
+            return;
+          }
+
+          lastState = state;
+          try {
+            window.sessionStorage.setItem(storageKey, state);
+          } catch {
+            // The group controls still work without storage.
+          }
+        }
+
+        const openLinkedGroup = (hash) => {
+          const section = document.getElementById(hash.slice(1))?.closest("[data-collapsible-section]");
+          if (section) section.open = true;
+        };
+
+        restoreGroups();
+        openLinkedGroup(window.location.hash);
+        index.querySelector(".wiki-group-nav__links").addEventListener("click", (event) => {
+          if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          const link = event.target.closest("a[href]");
+          if (link) openLinkedGroup(link.hash);
+        });
+        window.addEventListener("hashchange", () => openLinkedGroup(window.location.hash));
+        collapsibleSections.forEach((section) => section.addEventListener("toggle", rememberGroups));
+        window.addEventListener("pagehide", rememberGroups);
+        window.addEventListener("pageshow", (event) => {
+          if (event.persisted) {
+            restoreGroups();
+          }
+        });
         controls.hidden = false;
 
         const collapseAllButton = controls.querySelector("[data-collapse-all]");

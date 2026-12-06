@@ -2,14 +2,15 @@
   {% set feed_messages = session_messages|reverse if session_feed_reverse|default(false) else session_messages %}
   <ul class="plain-list session-feed">
     {% for message in feed_messages %}
-      <li class="session-feed__entry session-feed__entry--{{ message.message_type }}">
+      {% set chat_entry_key = message.id | session_chat_entry_key if live_chat_feed | default(false) else '' %}
+      <li class="session-feed__entry session-feed__entry--{{ message.message_type }}"{% if chat_entry_key %} data-session-chat-entry="{{ chat_entry_key }}"{% endif %}>
         <div class="session-feed__meta">
           <div>
             <p class="card-kicker">{{ message.kind_label }}</p>
             <strong>{{ message.author_label }}</strong>
           </div>
           {% if message.recipient_scope == "dm_only" %}
-            <p class="meta">DM-only</p>
+            <p class="meta">DMs and app admins</p>
           {% elif message.recipient_scope == "player" %}
             <p class="meta">To: {{ message.recipient_label }}</p>
           {% endif %}

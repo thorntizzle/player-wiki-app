@@ -8,10 +8,39 @@ Last updated: 2026-10-02
 
 ## Current User-Facing Behavior
 
-- Signed-in users have an `Account` link in the global header. `/account` exposes account settings.
+- An empty campaign picker directs signed-in users to their app admin for
+  campaign access. Signed-out users can sign in from the empty state and
+  return to the picker.
+- Signed-in campaign members see joined campaigns before public campaigns
+  they can browse. Each eligible campaign has one link.
+- Direct entry uses **Sign in**. A return destination uses **Sign in to
+  continue**. The credentials follow the heading, with app-admin guidance
+  for password reset links and invitations below the form.
+- On the sign-in screen the header marks Sign in as the current page.
+  The form keeps the requested destination through validation and sign-in.
+- After ordinary sign-in, the destination header shows the signed-in account.
+  Account setup, password reset, and sign-out show their own confirmations.
+- Failed sign-in and temporary throttling show feedback at the top of the
+  form and keep the submitted email. Invitation setup and password reset
+  show the minimum password length before submission, associate validation
+  feedback with each affected field, and focus the first field to fix.
+  Failed submissions render empty password fields.
+- An unavailable invitation or reset link names the replacement to request
+  from an app admin and links back to Sign in. Each link type uses one generic
+  message for every reason the link is unavailable.
+- Signed-in users have an `Account` link in the global header. **Account settings** shows the account identity once in its content and opens with links to **Color theme** and **Chat order**.
+- A rejected Account preference form links to a fresh Account page. If the
+  user is signed out, signing in returns them to Account to choose and save
+  their preference again.
 - User-level color themes are stored in SQLite and drive shared shell/card/form styling through CSS variables.
-- User-level live-session chat order is stored in SQLite and controls the signed-in viewer's live Session chat order.
+- User-level live-session chat order is stored in SQLite and controls the signed-in viewer's live Session chat order. Saved logs stay chronological.
+- Theme and chat-order controls mark the currently applied choice **Saved**
+  and mark a changed selection **Unsaved**. Saving either setting keeps an
+  unsaved choice in the other group checked until the user saves it separately
+  or opens Account again from its ordinary link.
 - Current theme presets are `Parchment`, `Moonlit Ledger`, `Verdant Archive`, and `Ember Court`.
+- Theme swatches wrap within their choice when the panel runs out of room
+  beside the label.
 - App admins can access Admin dashboard/user-detail surfaces and campaign-wide controls.
 - Admin browser and API account disable use the same SQLite writer as the
   operator's `manage.py disable-user` command. Status, auth version, browser
@@ -22,10 +51,16 @@ Last updated: 2026-10-02
   a disabled account leaves the revoked credentials unusable. Credential
   issuance checks active status and the account version observed by the
   originating sign-in, setup, reset, or token request at the account write.
-- Checked account deletion removes credentials, memberships, assignments, and
-  preferences in the same transaction as its audit. When historical records
-  reference the account, deletion replaces its name and address, clears its
-  password and admin privileges, and retires the numeric identity permanently.
+  The browser explains immediate sign-out and blocked sign-in in a named
+  confirmation with a no-JavaScript fallback. Its save checks the reviewed
+  account version in the same write reservation.
+- The account deletion form explains lost sign-in and campaign access, removed
+  Character assignments, and possible **Deleted account** attribution before
+  the case-sensitive confirmation. Checked deletion removes credentials,
+  memberships, assignments, and preferences in the same transaction as its
+  audit. When historical records reference the account, deletion replaces its
+  name and address, clears its password and admin privileges, and retires the
+  numeric identity permanently.
   Historical records still point to that anonymous ID. Admin audit attribution
   shows the generic label and ID without a link to account management. The retired row is
   excluded from user lookup and management. Accounts with only access or
@@ -55,13 +90,20 @@ Last updated: 2026-10-02
 - App roles include app-wide `admin` plus campaign-scoped `dm`, `player`, and `observer`.
 - Visibility states are `public`, `players`, `dm`, and `private`.
 - Effective visibility for a campaign scope is the more private of campaign-level visibility and that scope's own visibility.
+- The Control Panel shows each saved audience and identifies a Campaign limit
+  when it narrows that section's setting. In the enhanced form, changing a
+  choice previews the resulting audiences beside the saved ones.
+- In View As, Visibility shows the saved settings and effective audiences as
+  text. Visibility and Rules Settings identify the read-only preview beside
+  the page heading.
 - Browser and API scope decorators share the policy for the assigned Character
   exception. Each transport checks campaign presence and returns its own response.
   The Content and Visibility entry points share their manager rule. Systems,
   Combat, Session, and DM Content each evaluate their own scope.
 - Only app admins can set `private` or change a scope already set to
   `private`. DMs see Private section settings as locked in campaigns where
-  they can manage visibility. A Private campaign itself restricts access to
+  they can manage visibility. Each locked setting explains who can change
+  it beside the disabled choice. A Private campaign itself restricts access to
   the Control Panel to app admins. Omission or resubmission of the saved
   value leaves the scope unchanged.
 - Current Linden Pass defaults are campaign/wiki `public`, systems/session/combat `players`, and DM Content/characters `dm`.
@@ -69,10 +111,18 @@ Last updated: 2026-10-02
 - The browser and JSON Control Panel saves read current actor, membership and
   visibility under one SQLite write reservation. All submitted supported
   scopes are validated before changes, and changed settings plus their audit events commit
-  together. Successful saves preserve settings for omitted scopes and clear
-  the request visibility cache. The JSON save returns campaign metadata
-  and visibility rows from its write reservation. The browser redirects to
-  the Control Panel, and the JSON GET reads the current view.
+  together. The browser form identifies edits against the saved settings it
+  displayed. An unrelated change may still save from an older form. A change
+  to the same setting or its campaign-wide visibility context requires review
+  against the newer settings before another submission. The form preserves
+  editable draft values and shows the saved values beside them. The enhanced
+  form also summarizes setting changes and before-and-after audiences beside
+  Save visibility, including sections affected by the Campaign setting.
+  Successful saves
+  clear the request visibility cache. The browser redirects to the Control Panel
+  and names any resulting wider audiences. JSON partial updates continue to
+  preserve omitted scopes and return the campaign and visibility rows from
+  the write reservation.
 - GET/HEAD campaign source checks repeat the ordinary config, complete page
   proof and redirect interpretation in their existing snapshot and error order.
   Equal database observations do not substitute for these producers. Actor
@@ -86,7 +136,19 @@ Last updated: 2026-10-02
 
 ## Admin Contract
 
-- Admin dashboard and user detail share context helpers for campaign titles, campaign select choices, character assignment choices, invite defaults, membership edit defaults, assignment edit defaults, audit user references, and dashboard user-card summaries.
+- Admin dashboard and user detail share context helpers for campaign titles, campaign select choices, character assignment choices, assignment edit defaults, audit user references, and dashboard user-card summaries.
+- Account detail shows current memberships and Character assignments before the access editors. The account header links to Account actions, where reset and lifecycle forms size independently of the activity list.
+- Account Activity returns to its heading after filtering, clearing, and
+  paging. An account opened from the dashboard list carries the original
+  Accounts and Activity filters through those actions, and Back to admin
+  dashboard returns to Accounts with both filters restored.
+- The browser's Add campaign membership form requires a campaign choice and
+  lists campaigns where the account has no membership record. A Current
+  memberships row opens an editor fixed to that campaign and prefills its
+  saved role and status. The save receipt names the campaign, role, and status.
+  Inside the membership transaction, Add requires an absent membership and
+  Edit requires an existing one. The Admin API and CLI keep their existing
+  membership save contracts.
 - Account-admin Character owner assignment and clear share one SQLite writer
   with their audit event. Set validates the visible Character without writing
   before loading display context. Save rechecks the visible Character and the
@@ -95,6 +157,23 @@ Last updated: 2026-10-02
   Any needed legacy Character state initialization joins the same transaction.
   A save or audit failure rolls back the transaction. The browser and API
   report success after commit.
+- The app-admin account-detail Character picker starts with an explicit
+  choice and shows saved owners from the account's active Player campaigns.
+  The page links to campaign membership edits when the account needs a role or
+  status change. Saved assignments stay listed and can be cleared regardless of
+  membership eligibility. Reassigning a Character owned by a different
+  account opens a confirmation with both accounts. The browser submits the
+  assignment it reviewed, and the writer checks it again before transferring
+  ownership. The saved assignment update time advances under the writer even
+  when multiple assignments share the same clock tick. A changed assignment
+  requires a fresh review. Existing direct API and Character Controls contracts
+  continue to apply, including the API's timestamp representation.
+- Removing a campaign membership ends the access granted by that membership.
+  Character assignments stay saved. Restoring an active Player membership can
+  restore access through those assignments when the campaign permits it. The
+  account detail explains the effect beside the membership controls, labels
+  assignments that lack an active Player membership, and offers a separate
+  Clear assignment action.
 - Admin and Character Controls ownership writes use the shared Admin account
   and request credential proof inside the writer.
 - Browser and API membership changes, invitation creation and link replacement, reset-link
@@ -103,11 +182,23 @@ Last updated: 2026-10-02
   and reset-link commands use the same write operations. Setup and reset links are delivered
   after commit, and the existing account transition and browser sign-in recovery remain
   separate. The account settings API commits submitted theme and chat-order changes together.
+- Browser invitation creation, replacement, and password reset open a private
+  receipt showing the recipient, the saved expiry in UTC, and a copyable link.
+  Refresh clears the receipt without generating another link. Generating another
+  link for that account and purpose invalidates the prior link. The link field
+  remains selectable when the browser cannot copy it automatically.
+- Browser invitation validation keeps the entered email, display name, user
+  type, and applicable campaign in the form. Duplicate accounts are flagged at
+  Email. DM and Player invites require an explicit campaign choice, while App
+  admin invites show the app-wide scope.
 - Audit/activity presentation is shared between Flask Admin and the Admin API.
+- The browser Admin dashboard links directly to Invite user, Accounts, and Activity. An invite validation error keeps the draft and focuses the field that needs attention after loading. Campaign names link to each campaign's Visibility controls. The Operator help disclosure points to the project's [admin setup and recovery instructions](../../README.md#auth-bootstrap-and-local-user-management). Account lookup matches a display name or email address. Each search keeps the other section's filters. Activity provides paging near the match count and after the results. Applying, clearing, or paging returns to the Activity heading, and **Export all matching activity** uses the filters across all matching pages.
 - The browser and JSON Admin dashboards each read memberships and Character
   assignments in two queries scoped to the listed accounts. They resolve names
-  only for those assignments. User detail reads names for the assignment
-  picker across configured campaigns. Both use the verified active Character
+  only for those assignments. Browser user detail reads full name catalogs for
+  active Player campaigns and resolves saved assignment names separately in
+  other campaigns. JSON user detail reads names across configured campaigns.
+  Both use the verified active Character
   identity projection without loading sheet state or portraits. Committed
   identities still require their saved state row. Held, inactive, and deleted
   Characters are omitted from the picker. Existing assignments without a
@@ -127,7 +218,10 @@ Last updated: 2026-10-02
 
 - The final Phase 3B Auth/Admin ownership inventory is integrated on pushed `main` and deployed as Fly release `223`, built from exact commit `e5bd742676b958fa5af932c2489b8972d3bbca1a`. This deployment performed no explicit database or content sync and no private-data write; the later documentation closeout is not part of the deployed image.
 - Twelve Auth registrar modules own all 13 Auth rules and 15 method/path contracts with singular ownership and dedicated transport coverage. `auth.py` retains request hooks, shared auth/access helpers, dependency wiring, and one direct route decorator.
-- Admin owns 30 rules and 30 method/path contracts: 14 browser rules remain in `admin.py`, 12 API rules are registered by `admin_api_routes.py`, and four campaign-visibility rules are registered by `campaign_visibility_routes.py`. The extraction preserves supported endpoints, methods, authorization, payloads, redirects, audit ordering, persistence behavior, and wrapper order.
+- Admin owns 31 rules and 31 method/path contracts. `admin.py` owns 15 browser
+  rules, including the private access-link receipt. `admin_api_routes.py`
+  registers 12 API rules, and `campaign_visibility_routes.py` registers four
+  campaign-visibility rules.
 
 ## Security And Runtime Contract
 
@@ -182,7 +276,8 @@ tokens, and View As use the same policy. Credential-bearing JSON and CSV
 errors refused before identity admission receive the same headers. Dynamic
 JSON and CSV vary by authorization and cookie.
 
-The Admin API endpoints that create an invitation, issue another invitation,
-or issue a password reset receive both privacy headers on success and error
-responses regardless of identity admission. HTML, versioned static assets,
-and restricted assets use their existing response policies.
+The browser and Admin API endpoints that create an invitation, issue another
+invitation, or issue a password reset receive both privacy headers on success
+and error responses regardless of identity admission. The browser link receipt
+uses the same headers. Other HTML, versioned static assets, and restricted
+assets use their existing response policies.

@@ -826,6 +826,36 @@
       }
     };
 
+    const characterAutosaveKinds = new Set(["vitals", "resource", "spell-slot", "inventory", "currency"]);
+    const isCharacterAutosaveForm = (form) => form instanceof HTMLFormElement
+      && characterAutosaveKinds.has(form.dataset.characterSheetEditForm)
+      && (form.hasAttribute("data-character-autosubmit") || form.querySelector("[data-session-currency-autosubmit='1']"));
+    const showCharacterAutosaveHints = (root) => {
+      const hints = root.querySelectorAll("[data-character-autosave-hint]");
+      if (hints.length && Array.from(root.querySelectorAll("form")).some(isCharacterAutosaveForm)) {
+        for (const hint of hints) hint.hidden = false;
+      }
+    };
+    const showCharacterAutosaveStatus = (form, message) => {
+      if (!isCharacterAutosaveForm(form)) return;
+      let status = form.querySelector("[data-character-autosave-status]");
+      if (!status) {
+        status = document.createElement("p");
+        status.className = "meta character-autosave-status";
+        status.dataset.characterAutosaveStatus = "";
+        status.setAttribute("role", "status");
+        form.append(status);
+        form.addEventListener("input", () => {
+          if (status.textContent === "Submitted change saved.") {
+            status.textContent = "";
+            status.hidden = true;
+          }
+        });
+      }
+      status.hidden = false;
+      if (status.textContent !== message) status.textContent = message;
+    };
+
     window.__playerWikiLiveUiTools = {
       createFragmentGuard,
       captureFocus,
@@ -835,6 +865,8 @@
       restoreViewportAnchor,
       createAsyncPolicy,
       appendCharacterRecoveryDrafts,
+      showCharacterAutosaveHints,
+      showCharacterAutosaveStatus,
     };
   })();
 

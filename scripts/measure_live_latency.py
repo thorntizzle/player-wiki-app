@@ -78,6 +78,7 @@ SURFACE_SPECS = (
         metric_view="combat",
         kind="live",
         actor="manager",
+        required=False,
     ),
     SurfaceSpec(
         name="combat_dm_controls",
@@ -513,13 +514,16 @@ def assert_combat_status_compatibility_redirect(context, base_url: str, campaign
     compatibility_path = f"/campaigns/{campaign_slug}/combat/status"
     response = context.request.get(urljoin(base_url, compatibility_path), max_redirects=0)
     location = response.headers.get("location", "")
-    expected_path = f"/campaigns/{campaign_slug}/combat/dm"
+    expected_paths = (
+        f"/campaigns/{campaign_slug}/play?view=combat",
+        f"/campaigns/{campaign_slug}/combat/dm",  # Deployments that still serve the legacy page.
+    )
     if response.status != 302:
         raise RuntimeError(f"Expected {compatibility_path} to return 302; received {response.status}.")
     redirected = urljoin(base_url, location)
-    if not redirected.startswith(urljoin(base_url, expected_path)) or "view=status" in redirected:
+    if redirected not in {urljoin(base_url, path) for path in expected_paths}:
         raise RuntimeError(
-            f"Expected {compatibility_path} to redirect to canonical {expected_path} without view=status; got {location!r}."
+            f"Expected {compatibility_path} to redirect to one of {expected_paths!r}; got {location!r}."
         )
     return {
         "path": compatibility_path,

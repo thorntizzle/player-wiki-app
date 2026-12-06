@@ -9,6 +9,8 @@ Last updated: 2026-09-27
 ## Current Contract
 
 - Flask is the only committed browser frontend. Normal entry points, campaign navigation, account/admin pages, wiki pages, Session, Combat, DM Content, Systems, and Characters all use `/campaigns/...`, `/account`, and `/admin` Flask routes.
+- The shared browser footer shows the app version. Full build and runtime
+  diagnostics remain available in the authenticated `/api/v1/me` response.
 - `/app-next` routes are not registered. Requests to `/app-next`, `/app-next/`, assets under `/app-next`, or old campaign preview paths return 404.
 - The retired preview source tree and build output are removed from the app repo. The Docker image is Python-only and does not build or copy a separate browser bundle.
 - Account settings no longer expose a preferred-frontend selector. The compatibility `frontend_mode` preference field remains in SQLite/API payloads, normalizes to `flask`, and rejects writes.
@@ -71,22 +73,27 @@ Last updated: 2026-09-27
 - Shared CSS and large page scripts are served from `player_wiki/static/` with content-digest `?v=` URLs. In production, immutable caching requires a matching digest and a successful asset response, a partial response, or a 304 revalidation. Responses to absent, stale, or repeated digests retain Flask's cache policy. Errors on the static route use `no-store`, including temporary capture refusals.
 - The shared shell puts a `.skip-link` first in focus order and targets the named, programmatically focusable `#main-content` landmark. Shared presentation CSS supplies low-specificity native `:focus-visible`, the single `.visually-hidden` helper definition, `.state-panel` with `--empty` and `--error` modifiers, and `.action-group`.
 - The state panel is adopted on two representative surfaces: the Campaign Picker empty state and the global not-found recovery error. Both panels are statically labeled by headings and are not live regions; the not-found action group retains real links and navigation semantics.
-- The campaign shell remains one adaptive, role-aware shell. Its compact desktop secondary row places authorized campaign navigation beside global search; at `max-width: 820px` the row stacks and the navigation changes to an auto-fit grid (`821px` remains above the boundary and `820px` is at it). The mobile search form remains one row, and empty search status and results regions consume no initial height.
+- The campaign shell uses one adaptive, role-aware layout. Its desktop secondary row gives navigation most of the width and places global search alongside it. At 820 px and below, search gets its own row and navigation buttons wrap according to their labels. The mobile search form remains one row, and empty search status and results regions consume no initial height.
+- Global search opens a bounded results panel below its controls. The current page keeps its layout as results arrive, and long lists scroll inside the panel. Escape and Dismiss results return focus to the search field and keep its query. Moving focus or clicking outside closes the list.
+- The main campaign header keeps room for the campaign title at split-screen widths and wraps account controls as needed. The title and account controls stack at 820 px and below.
+- Campaign pages show the current campaign name and a **Switch campaign** link to the existing picker. The populated **Campaigns** picker links each eligible campaign by name and shows the viewer's role, campaign summary and ruleset when provided. It preserves the distinct empty-state guidance for signed-in and signed-out readers.
+- The campaign search field, minimum-query prompt, and no-match message describe the Wiki and Systems scopes available to the effective viewer. The header shows a short availability message when neither scope is accessible. Entry restrictions and preview access continue to apply within each searchable scope.
 - Campaign search and the full Character sheet's spell and Systems item
   pickers clear prior choices as soon as the query changes. Late replies
   can update only the search that still owns the current input. Closing
   a campaign reference preview cancels its pending content request and
   returns focus to the current result when it is still present.
 - The campaign navigation has a programmatic label and exactly one active real-href link carries both `.is-active` and `aria-current="page"`. Existing server-owned role filtering remains authoritative, and the shell does not expose View As controls. At the accepted `1280x900` and `390x800` matrix, campaign identity, authorized route navigation, global search, auth actions, the route `h1`, and the applicable primary action remain in the first viewport without horizontal overflow under the exercised signed-out, player, DM, and app-admin states across parchment and moonlit themes.
+- Browser Help starts with Play tasks relevant to the viewer, with direct links to eligible player and DM destinations. It puts reveal and publishing guidance next to those tasks and summarizes audiences in **Who can see each area**. The sidebar keeps its two cards together. At 1100 px and below, the opening Help view includes shortcuts to **Who can see each area** and **Account settings**. The JSON Help route retains its existing projection and fields.
 - Campaign DMs and effective app admins have a `Manager Tools` navigation link
   after `DM Content` and before `Control`, replacing the former top-level
   `Source Health` slot. Its private, server-rendered GET at
   `/campaigns/<campaign-slug>/manager-tools` authorizes the effective actor
-  before evaluating four independently owner-gated capabilities: Character
-  Updates, Session Readiness, Encounter Presets, and Source Health. Character
-  Updates, Session Readiness, and Source Health report availability without
-  scanning Characters, aggregating readiness, or building a Source Health
-  report. Encounter Presets performs at most one
+  before evaluating eligible tasks. Each task name links to its destination,
+  followed by a short description. Rules Settings shows the current rules
+  status, and Encounter Presets shows the saved-encounter count or its
+  availability. Detail reads are deferred to the owning pages. Encounter
+  Presets performs at most one
   authorization-first bounded count and presents `0`, `1`, `2` through `25`,
   or `25+` saved encounters without loading preset records into the page.
   View As player or observer exposes neither the hub nor its cards; an eligible
@@ -152,10 +159,20 @@ Last updated: 2026-09-27
   marks `Manager Tools` as the single active campaign-navigation link while
   retaining native Campaign Home, Manager Tools, action, Refresh report,
   Previous, Next, and First-page links without page-specific JavaScript.
-  A successful generation shows an exact total of collected reference-check
-  occurrences, including Healthy, its UTC generation time, and 50 checks per
-  page (or a smaller final/empty page). Signed direct links replay the same
-  short-lived immutable report; Refresh report starts a new generation.
+  The Disabled source action links managers who can open Systems Settings to
+  its Sources panel. If Systems is Private, the report directs the DM to an
+  app admin for source policy.
+  A stale encounter check explains that a source changed after the encounter
+  was saved. Managers with Combat access in a supported campaign can open the
+  campaign’s Saved encounters list from the check. The technical reference is
+  available in a disclosure, and the link carries no preset or source selector.
+  A successful generation shows the total, passed, and to-review counts across
+  the complete report, its UTC generation time, and 50 checks per page (or a
+  smaller final/empty page). Checks needing review come before passed checks
+  across the report. Paging and Refresh are available beside the summary and
+  after the findings. Signed
+  direct links replay the same short-lived immutable report. Refresh report
+  starts a new generation.
   The report describes checks assembled during generation, not an atomic or
   continuously live campaign total. Later content changes require Refresh;
   current authorization/visibility changes or a Systems revision invalidate
@@ -173,7 +190,7 @@ Last updated: 2026-09-27
   Both forms use the same path normalization and exact `campaign_slug` plus
   `page_ref` lookup. Absent targets remain `missing`/blocked, and unpublished
   targets remain `disabled`/blocked.
-- The preset owner inventories one bounded page of durable source-backed entry rows and projects only an opaque affected-consumer identity and the `Encounter preset` surface. It exposes no preset/source title, raw row ID, or fingerprint and continues to provide no Source Health destination; the later manager-only preset browser does not change Source Health action projection. Current Character, DM Content, and Systems seed fingerprints are resolved in bounded read-only batches after ordinary eligibility/access resolution. Each original composed kernel call remains capped at 50 findings, 4,096 unique target references, 18 database queries, and a 3,840-byte continuation. Each committed browser authorization proves the selected campaign and reuses its positive source facts within its own SQL read snapshot. Each bounded collection call proves activation once in a read-only snapshot. The final authorization reads again after collection. Snapshot generation collects only complete successful bounded continuations, with at most 24 calls, 1,000 checks, 512 query statements, 1 MiB retained JSON, and a cooperative 10-second deadline; a slow I/O call cannot be preempted but cannot publish after that deadline. These limits derive at most 1,200 definition reads, 192 MiB aggregate definition bytes, and 98,304 target-reference submissions, including replays. Browser handles are at most 512 bytes, request targets remain at most 4,096 bytes, and the 65,536-byte JSON / 131,072-byte success HTML / 65,536-byte error HTML ceilings remain. A target-reference overflow fails before resolution; malformed durable or current fingerprints produce the existing sanitized all-or-nothing error.
+- The preset owner inventories one bounded page of durable source-backed entry rows and projects only an opaque affected-consumer identity and the `Encounter preset` surface. The owner projection carries no preset or source title, raw preset or entry row ID, fingerprint, or per-preset destination. Current Character, DM Content, and Systems seed fingerprints are resolved in bounded read-only batches after ordinary eligibility/access resolution. Each original composed kernel call remains capped at 50 findings, 4,096 unique target references, 18 database queries, and a 3,840-byte continuation. Each committed browser authorization proves the selected campaign and reuses its positive source facts within its own SQL read snapshot. Each bounded collection call proves activation once in a read-only snapshot. The final authorization reads again after collection. Snapshot generation collects only complete successful bounded continuations, with at most 24 calls, 1,000 checks, 512 query statements, 1 MiB retained JSON, and a cooperative 10-second deadline; a slow I/O call cannot be preempted but cannot publish after that deadline. These limits derive at most 1,200 definition reads, 192 MiB aggregate definition bytes, and 98,304 target-reference submissions, including replays. Browser handles are at most 512 bytes, request targets remain at most 4,096 bytes, and the 65,536-byte JSON / 131,072-byte success HTML / 65,536-byte error HTML ceilings remain. A target-reference overflow fails before resolution; malformed durable or current fingerprints produce the existing sanitized all-or-nothing error.
 - Encounter Controls now hosts a manager-only `Saved encounters` browser on the existing private GET document. Stable query links select list pages, new drafts, saved detail, and edit mode while preserving a valid selected combatant. Three CSRF-protected POST patterns own draft/review/create, draft/review/update, and revision-guarded delete. Review and save re-derive bounded source-backed rows and compare a canonical digest; draft operations do not persist, successful mutations use `303` redirects, and malformed/foreign selectors fail only after campaign and manager authorization.
 - The preset section stays outside `[data-combat-live-root]`, so ordinary changed Combat polls do not replace its mounted node or draft. The accepted desktop/mobile browser matrix preserves typed values, source selection, disclosure/dialog state, focus, combatant URL, viewport, theme, and tracker/source state. JavaScript-disabled clients retain native CRUD, row ordering, edit/review Name autofocus, and deletion. In edit/review mode, JavaScript-enabled validation responses use one error-only CSP-nonced loading-aware script to focus the marked Name control; delete conflicts instead retain server guidance without that script. Preset deletion retains the shared accessible confirmation content but deliberately uses native document POST rather than Combat's JSON mutation transport.
 - In the accepted QOL Preset 3B candidate, saved-encounter detail adds an
@@ -198,7 +215,10 @@ Last updated: 2026-09-27
   atomically on subsequent live reads. This is an accepted local candidate
   boundary, not a deployment or live-verification claim.
 - Phase 5 added one same-origin, content-versioned external presentation controller for generic dialog mechanics. It accepts either the document or an inserted element as its initialization scope, initializes each opted-in dialog once, requires a non-empty `aria-label` or valid `aria-labelledby`, uses native modal open/close behavior (including Escape and focus containment), closes from an opted-in Close control or backdrop, moves focus to an explicitly marked initial control, and returns focus only to a still-connected invoker. Repeated initialization, an already-open dialog, and a detached invoker remain safe; browsers without the native methods receive only a bounded `open`/`close` fallback.
-- Global search is the first adopter from Slice 5.4. Its inline domain controller still owns browser search and preview fetches, cancellation/debounce, status/results/error rendering, preview insertion, and live and busy updates; the shared controller owns only the dialog lifecycle. Flask routes retain authorization and access filtering, while the server/template pipeline retains `safe_rich_html` preview sanitization and the real dedicated-page link. Query, viewport, theme, and loading behavior are preserved. The shared controller can initialize a later inserted element, but Slice 5.4 does not claim that global search itself is fragment-replaced. The native search form can submit without JavaScript, but there is no supported no-JavaScript search-results fallback and this slice does not invent one; existing real links and domain no-JavaScript fallbacks elsewhere remain unchanged.
+- Global search is the first adopter from Slice 5.4. Its domain controller owns search and preview requests, cancellation, debounce, results, and live status. The shared controller owns the preview dialog lifecycle. Flask filters entries by access and sanitizes preview HTML through the Wiki article pipeline. Wide tables scroll within their own regions and can receive keyboard focus when they overflow. The dialog keeps its Close button and dedicated-page link in place during horizontal table scrolling. Search results require JavaScript.
+- The campaign search dialog is named **Reference preview**. Its opaque
+  theme surface keeps the result title next to Close. **Open wiki page** or
+  **Open Systems entry** links to the result's dedicated page.
 - The external controller loads synchronously immediately before the existing nonce-bearing global-search adopter script. The checked template inventory now contains 13 inline scripts across 12 templates, seven external scripts, one inline style, and no inline event handlers; every inline element carries the required nonce. Native `details` remains preferred when sufficient, and each additional adopter requires a separate independently verified rollback unit.
 - Phase 5 added one shared Jinja destructive-confirmation presentation primitive on top of that accepted external dialog lifecycle. The first bounded adopters are DM Combat's lower-risk `Remove combatant` action and higher-risk `Clear tracker` action. Both confirmations name the action and affected encounter scope, distinguish encounter-owned cleanup from unchanged character sheets and source records, and retain real CSRF-protected POST forms. Remove requires the trigger plus one final confirmation; Clear additionally requires an explicit acknowledgement before its final submit. Cancel, Escape, and backdrop dismissal return focus to the still-connected trigger.
 - JavaScript-enabled Combat owns form submission, busy state, known server feedback, response rendering, and idempotent reinitialization after its authority or controls fragments are replaced; the shared presentation controller still owns only generic dialog mechanics. A non-2xx response, network failure, or malformed response exposes persistent local guidance that the result could not be confirmed and focuses it without claiming success, failure, rollback, or journal state. A controller-known success or failure retains the existing global transient feedback path. The no-JavaScript path exposes the same scope and consequence in native `details`, then submits the real POST form.
@@ -314,12 +334,13 @@ Last updated: 2026-09-27
   on activation while retaining workflow-specific drafts, files, details,
   focus, selection, and viewport state. Real links, History navigation,
   canonical full GETs, and no-JavaScript fallbacks remain available.
-- Combat Status canonicalizes to `/combat/dm`: the
-  `campaign_combat_status_view` GET/HEAD compatibility endpoint performs an
-  authorization-first temporary `302`, preserves a valid `combatant`, and
-  omits `view=status`; Controls retains `view=controls`.
-  `/combat/status/live-state` remains response-compatible, including its legacy
-  `live_url`, while generated Status page and board URLs are canonical.
+- Encounter Status GET/HEAD URLs perform an authorization-first temporary
+  `302` to Play, opening the selected PC in Character or NPC in NPCs. Bare links
+  open Combat. A stale selection on `/combat/dm` also opens Combat, including
+  after a legacy removal. Encounter Setup continues at `/combat/dm?view=controls`.
+  Legacy Status polls retain their response fields, fragments, and URL fields.
+  Setup updates its controls through its own browser controller. The retired
+  Status carousel and its selected-target listeners have no active page.
 - Integrated source slice `QOL-NPC-6B-C1`, product commit
   `3d374f9209e73f0fac93efc6913a6cedaf68bc7b` and documentation integration
   commit `025c433949a79c61c5fd4433cee5000817752f7e`, adds compact DM/admin-only

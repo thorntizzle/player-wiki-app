@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from .auth import campaign_scope_access_required
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError, CharacterStateUnavailableError
+from .system_policy import is_dnd_5e_system
 
 
 @dataclass(frozen=True)
@@ -72,13 +73,23 @@ def register_character_session_notes_route(
 
         notes_markdown = request.form.get("player_notes_markdown", "")
         return_to_session_mode = request.form.get("mode", "").strip().lower() == "session"
+        dnd_note_review = (
+            is_dnd_5e_system(campaign.system)
+            and is_dnd_5e_system(record.definition.system)
+            and request.values.get("page", "").strip().lower() == "notes"
+        )
         inactive_session_redirect = dependencies.ensure_active_session_for_session_character_mutation(
             campaign_slug,
             character_slug,
             anchor="session-notes",
         )
         if inactive_session_redirect is not None:
-            return inactive_session_redirect
+            if not dnd_note_review:
+                return inactive_session_redirect
+            return dependencies.render_session_character_page(
+                campaign_slug, character_slug, notes_draft=notes_markdown,
+                status_code=409, protected_conflict=True,
+            )
         try:
             expected_revision = dependencies.parse_expected_revision()
             g.pop("character_notes_committed_result", None)
@@ -91,7 +102,10 @@ def register_character_session_notes_route(
                 )
         except CharacterStateConflictError as exc:
             recovery = {"protected_conflict": True} if isinstance(exc, CharacterStateUnavailableError) else {}
-            flash("This sheet changed in another session. Refresh the page and try again.", "error")
+            if not recovery and dnd_note_review:
+                g.character_note_conflict = True
+            else:
+                flash("This sheet changed in another session. Refresh the page and try again.", "error")
             if dependencies.is_session_character_return_requested(campaign_slug, character_slug):
                 return dependencies.render_session_character_page(
                     campaign_slug,

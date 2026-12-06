@@ -18,14 +18,19 @@ Last updated: 2026-11-03
   stored v1 projection and digest retain their original bytes. Preparation and
   enablement verify the effective library in the current database, and an
   unavailable catalog can still use the ordinary native read path. Manager Tools
-  offers Rules Settings for DND-5E campaigns and shows the effective selection.
-  Prepare verifies the committed Config projection, reuses an exact
+  offers Rules Settings for DND-5E campaigns and shows the current selection,
+  configured source defaults, and the captured values in saved settings.
+  The matching copy's status and action appear before its saved-values
+  disclosure. The current configuration has a separate values disclosure.
+  Managers can review these values. App admins acting as themselves can save
+  a copy, select a compatible copy, or return to current campaign settings.
+  Saving verifies the committed Config projection, reuses an exact
   compatible saved preparation, and records each accepted action.
   It keeps the existing immutable rows and the selection's
   serial. Rules Settings shows at most one compatible choice and retains the
-  existing selection on the page. An unavailable catalog hides Prepare and
-  Activate while an existing selection remains available for explicit
-  deactivation. The direct Xianxia settings page
+  existing selection on the page. If the catalog is unavailable, an app admin
+  can return to current settings. Return to current settings before changing the
+  values captured in an active copy. The direct Xianxia settings page
   explains the DND-5E boundary. Settings action results appear in the manager
   shell.
 
@@ -48,14 +53,35 @@ Last updated: 2026-11-03
 - DND-5E source data is imported once into the shared app library and filtered per campaign by source policy.
 - DND-5E item import and item-metadata repair share a bounded source-clause extractor for paired spell attack/save-DC bonuses. It requires an explicit literal bonus, canonical class scope, and wearing/holding activation; native bonus fields must agree when present. The complete source must fit the finite supported flat form: one bonus paragraph, optionally preceded within that paragraph by the complete supported blood-attunement procedure, and optionally one whole separate Hit Dice recovery/dawn reference paragraph for the same object. Recovery remains reference-only. Every other sentence, paragraph, nested block, expression, or structure withholds extraction, irrespective of its words. Item names, rarity, and attunement eligibility do not establish spell values or scope. Existing stored typed metadata, including explicit empty or conflicting values, is preserved rather than replaced or appended. Raw source `spellcasting_modifiers` extensions are retained only as inert `native_spellcasting_modifiers` evidence and prevent automatic inference; they do not become active engine metadata.
 - Native item attunement text is preserved and can supply an explicit `requires_attunement` flag. Attunement-prefixed bonus extraction additionally requires a supported native true boolean or non-false attunement string; absent, false, or unreadable native attunement metadata withholds extraction rather than inventing a requirement from prose. Extracted modifiers use the existing class selector and effective-item pipeline; class ambiguity and source/owner policy still withhold automation, and manual spell totals retain their final-value contract. Importing code does not refresh existing SQLite item rows or adopt a character's formula provenance; those remain separate authorized operations. Weapon and armor metadata backfill uses the bundled PHB profile only for a canonical imported PHB identity or an exact qualified PHB base reference. Existing mechanics stay intact. A conflict with the reference skips its related fields, and unreadable stored metadata stays untouched. Dry run shows proposed values against an existing current database opened read-only. Apply analyzes and updates the selected rows in one transaction, changing only metadata and its update timestamp.
-- Systems landing and source pages expose a metadata-focused Rules Reference Search for `book` and `rule` entries.
-- Source pages and category sidebars count entries from a shared visibility-aware identity projection. Category pages hydrate the selected type once, and plain source indexes hydrate only displayed book chapters. Source-page Rules search uses eligible book and rule metadata from that same view. The browser and API resolve the current actor, campaign visibility, effective ruleset, source enablement, entry overrides, and license inside that snapshot. API browse responses keep the enabled inventory count in `source.entry_count` and report viewer-visible counts in the outer response. Selection and hydration share a SQLite read snapshot.
+- The Systems landing page groups **Find an entry**, **Find a rule or
+  chapter**, and **Browse sources** above independent result lists. Long
+  result lists scroll within their own cards. Each search keeps its query
+  and has its own Clear link and results shortcut. Rules and chapter searches
+  use indexed `book` and `rule` metadata. Links to source-only search carry
+  the rule or chapter query into that source's search form.
+- Source and category pages count entries from a shared visibility-aware identity projection. Category pages hydrate the selected type once, and plain source indexes hydrate only displayed book chapters. Source-page Rules search uses eligible book and rule metadata from that same view. The browser and API resolve the current actor, campaign visibility, effective ruleset, source enablement, entry overrides, and license inside that snapshot. API browse responses keep the enabled inventory count in `source.entry_count` and report viewer-visible counts in the outer response. Selection and hydration share a SQLite read snapshot.
 - Browser categories show up to 200 entries per page. Filtering and ordering
   apply to all viewer-accessible matches before pages are selected. The
-  selected page alone loads full entry records. Book pages use chapter order.
-  The category overview shows the full visible count, and page links retain
-  the current search term. An optional API `page` parameter uses the same
-  selection. API requests without `page` keep the full category response.
+  selected page alone loads full entry records. Title lists use columns
+  when the desktop width supports them. Book chapters stay in chapter order
+  in one column. The list shows the full visible count. Pagination appears
+  above and below the results and retains the current search. An entry
+  opened from a category links back to that search and page in its category
+  breadcrumb. Direct entry links open the ordinary category. An optional
+  API `page` parameter uses the same selection. API requests without
+  `page` keep the full category response.
+- Systems entry breadcrumbs show the source and category. The reference
+  follows the entry title, with any chapter outline, source context, and
+  notices provided by the entry.
+- Book chapters with a section outline show an **On this page** disclosure
+  before the chapter text at widths up to 820 px. Wider layouts show the
+  same outline in a sticky, height-bounded Chapter Navigation sidebar.
+  Both use the existing
+  section anchors and include the available page references and related
+  entry links.
+- Wide book tables show a horizontal scroll hint and can receive keyboard
+  focus. A caption names the scroll region when available. Tables that fit
+  use the ordinary table layout.
 - Browser and API Rules search use one result formatter. The built-in landing
   and source searches match and order eligible entry metadata in the same
   snapshot as source visibility and counts. The 100-result cap applies after
@@ -89,8 +115,27 @@ Last updated: 2026-11-03
 ## Management Contract
 
 - DM Content -> `Systems` is the current browser management lane.
+- The Sources form pairs enablement and default visibility on each desktop
+  row and stacks those controls at narrow widths. Review and save sources
+  opens the save controls and any required licensing acknowledgement.
+- The shared-entry editor starts with common fields. Advanced entry fields
+  contains source details, visibility flags, search text, and technical
+  content. Validation errors reopen that disclosure with the submitted
+  draft. Mechanics Impact Review and its acknowledgement sit beside Save.
 - `player_wiki/systems_routes.py` owns browser transport for the five Systems index/search/source/category/entry reads; the private mechanics-impact queue and selected-detail reads; the source-policy and entry-override mutations; the five custom-entry create, edit, update, archive, and restore controllers; the app-admin shared/core permission mutation; the shared-entry edit GET and update POST; and the browser DND-5E import POST. Eighteen explicit app-level registrations preserve their bare Flask endpoint identifiers and one-rule-per-method/path compatibility. The intended four-GET subset is the custom-entry edit GET, shared-entry edit GET, mechanics-impact queue GET, and mechanics-impact selected-detail GET. Both mechanics-impact registrations are explicit GET-only registrations with Flask-supplied `HEAD` and `OPTIONS`; the two editor GETs retain the same supplied methods. The extracted POST registrations retain implicit `OPTIONS` without `HEAD`.
-- The shared Systems management panel begins with a six-anchor navigator for Source Enablement, Entry Overrides, Custom Entries, Shared/Core Editing, Shared Source Imports, and Import-Run History. One separate static, count-free Mechanics Review card links to the review queue without loading it; both DM Content -> Systems and the Systems control panel reuse that presentation.
+- Systems Settings and DM Content → Systems share six task links. Campaign
+  entries, Entry visibility, Sources, Shared library editing, Shared source
+  imports, and Import history each link to their disclosure. The browser opens
+  the selected disclosure and focuses its summary when following a task link or
+  a direct fragment link with JavaScript. Each disclosure can also be opened
+  manually. The separate Mechanics Review card links to the queue without
+  loading it. Mechanics Review describes how entries are used by game
+  mechanics and scopes the results to the current page, including an empty
+  page with a continuation.
+- The campaign entry form starts with title, entry type, visibility, and
+  Markdown rules text. URL name, source or attribution, and other search terms
+  follow. Selecting Spell reveals the spell profile and higher-level rules in
+  both enhanced and native browser forms.
 - `player_wiki/systems_api_routes.py` owns JSON transport for 16 Systems handlers through 17 explicit registrations on the existing API Blueprint: eight read handlers across nine GET rules plus the eight source-policy, entry-override, custom-entry create/update/archive/restore, campaign item-mechanics import, and app-admin DND-5E ingest mutation handlers. Landing and search share `api.systems_index`; all other handlers retain their existing bare `api.*` identifiers, including `api.systems_import_run_list`, `api.systems_import_run_detail`, `api.systems_item_mechanics_import`, and `api.systems_import_dnd5e`. The import-run list and detail transports remain app-admin-only, read-only GETs with implicit `HEAD` and `OPTIONS`; they expose stored import history through the existing serializer, including raw `source_path` and full summaries. The DND-5E ingest transport remains one app-admin-only POST rule with implicit `OPTIONS` and no `HEAD`. In deployed Fly release `223`, built from exact commit `e5bd742676b958fa5af932c2489b8972d3bbca1a`, `api.py` retains the Blueprint, 35 direct route decorators, shared decorators, request and error helpers, serializers, full DM Content Systems-payload builder, repository/service and importer/store composition, dependency wiring, and all other nonmoved Systems API routes; the final count includes later Session, Character, Auth, and Admin extraction rather than a change to the 33-rule/33-contract Systems boundary. The later documentation closeout is not part of that deployed image. The source-list GET and source-policy PUT remain one rule per method on the same path, whose OPTIONS response advertises GET, HEAD, OPTIONS, and PUT; each custom-entry, item-mechanics, and DND-5E ingest POST mutation remains one rule with implicit `OPTIONS` and no `HEAD`.
 - Browser and API landing and search share the visibility-aware source facts and search scope. The built-in landing reads policy and source entry identities in one snapshot. It leaves full entry content unloaded until a result needs it. Browser cards show resolved source IDs and visible counts. API cards keep configured IDs, display fields, order, and enabled inventory counts. Configured catalog providers retain their source, count, and Rules eligibility callbacks. Source pages share category counts, reference search results, and policy notes.
 - The API source-list read returns shared sources and the selected campaign's unambiguous custom source to a Systems manager. A non-manager receives only enabled source states that the effective actor can access. The top-level and per-source permission fields describe that projection.
@@ -99,8 +144,14 @@ Last updated: 2026-11-03
 - Custom campaign Systems entries are campaign-owned DM authoring rows stored only through the Systems SQLite service/store path. Create assigns the custom-source-prefixed slug; update keeps the existing slug and entry key rather than accepting a replacement slug. Create and update validation rerender the originating control-panel or DM Content surface with status 400, and successful lifecycle submissions redirect to that surface with the custom-entry anchor. Archive and restore validation redirect to the originating surface's custom-entry section.
 - Archive preserves the custom entry and its visibility override while setting its enablement override to disabled. Restore preserves the entry and visibility override while clearing the enablement override back to inheritance.
 - Systems Control and DM Content use the same campaign ownership proof across browser panels, JSON management reads, and refreshed archive, restore and item import payloads. Custom source controls and counts require the campaign's unambiguous generated source. Retained entries with consistent explicit ownership remain available under a generic heading if their source label cannot be attributed to the campaign. Unqualified rows do not contribute to entry overrides, item page associations, or custom counts. Campaign import history lists known shared sources. Custom editors, archive and restore, and entry-override saves apply the same ownership check to the selected entry. Each route keeps its existing role and visibility requirements.
+- In Entry visibility, managers can search by entry name and filter by source.
+  The browser shows the selected entry, its source, and the campaign before
+  saving. The entry detail link also selects the entry. Eligible saved overrides
+  remain editable when an entry is disabled, and the save rechecks the entry
+  and the manager’s permitted visibility settings.
 - Management uses the same whitespace normalization for retained ownership markers, entry keys, and counts. The shared/core editor and writer admit only positively shared entries. An entry with a reserved custom namespace or a stored campaign owner needs the custom ownership proof. Shared/core saves reject campaign owner markers. Browser and JSON entry details offer per-entry management links only for an applicable shared or campaign-owned entry. The JSON response keeps its campaign-level manager permission.
-- Ordinary custom-entry create and edit share one write reservation for the entry, its visibility and enablement override, and any campaign-policy stamp. The writer rechecks the campaign library, source custody, key, slug, and existing entry identity inside that reservation. Omitted edit visibility preserves the current flags and override, including absence of an override. Archive enablement survives a body edit. Ordinary HTTP create and edit recheck current manager access and write their audit in that reservation. Create also joins its campaign custom source and enablement writes. Invalid input or required audit failure rolls back those campaign changes. Registered-feature create keeps its own atomic audit. Ordinary body edits retain last-writer-wins behavior for the same entry identity.
+- Ordinary custom-entry create and edit share one write reservation for the entry, its visibility and enablement override, and any campaign-policy stamp. The writer rechecks the campaign library, source custody, key, slug, and existing entry identity inside that reservation. Omitted edit visibility preserves the current flags and override, including absence of an override. Archive enablement survives a body edit. Ordinary HTTP create and edit recheck current manager access and write their audit in that reservation. Create also joins its campaign custom source and enablement writes. Invalid input or required audit failure rolls back those campaign changes. Registered-feature create keeps its own atomic audit.
+- Browser custom-entry updates validate the selected type and visibility and compare the reviewed entry, its override and its source settings inside that reservation. A stale form returns a private 409 and shows saved and submitted values separately. The editor starts from the saved entry. Systems Control handles edits and recovery when the actor cannot access the requested DM Content surface. The browser editor displays Private entries read-only for DMs, and its writer checks that restriction against current saved visibility. JSON updates keep their existing entry-identity write contract.
 - Ordinary custom-entry JSON create and update prepare their HTTP 200 response in the same transaction as the entry and audit. The receipt includes `ok`, the serialized `entry`, and `systems_url` for the Systems Control GET at `/api/v1/campaigns/<campaign_slug>/systems/control`. The GET uses the same Systems-manager permission as the save and includes custom entries owned by the selected campaign. A retained row without an explicit owner needs an unambiguous campaign custom source. Conflicting keys, malformed owner metadata and reserved custom aliases without a qualified source are withheld. DM Content retains its separate scope requirement. The browser redirects to the saved entry in the management panel. Create and update return `400 invalid_json` for malformed bodies, non-object bodies, or Markdown-limit violations. Systems policy refusals return `400 validation_error`. The selected registered-feature create has the bounded response described below. Archive and restore keep their existing management payload, body-independent invalid-entry response and refetch-or-original fallback. Their audit and response are still prepared after the durable mutation.
 - Campaign Item Mechanics import/refresh is currently available through the
   JSON API and operator CLI. The Flask DM Content -> `Systems` management panel
@@ -136,10 +187,16 @@ Last updated: 2026-11-03
 - Entry-override validation failures likewise rerender current context with status 400 and do not retain invalid submitted fields. Selected browser and API override saves remain last-writer-wins, but commit the policy, override, and required auth audit together. Repeated saves remain accepted and audited; audit failure rolls back the selected operation.
 - The shared/core permission POST is app-admin-only and deliberately independent of effective Systems-scope admission. It can be submitted from DM Content -> Systems or the Systems control panel and returns to the originating surface at `#systems-shared-core-permission`. A validation error rerenders that surface with status 400 from persisted context rather than retaining the submitted checkbox state.
 - App admins bypass Systems scope and the campaign opt-in when opening or saving the separate shared/core editor. A campaign DM needs effective Systems-scope access plus the app-admin-managed `allow_dm_shared_core_entry_edits` opt-in. Shared editor validation keeps submitted fields on its status-400 form, successful updates redirect to the entry detail management anchor, and shared-library/source/key/type/slug identity remains fixed.
+- The app-admin checkbox and the shared editor’s Save action explain that a
+  shared entry edit affects every campaign that uses the entry. Manage
+  campaign override changes visibility or enablement for the current campaign.
 - The shared editor signs the exact entry row and effective source context for
   that campaign and actor. Browser saves recheck that basis, current management
   authority and the DM opt-in under the write reservation. A missing or stale
-  basis returns 409 with a link to reopen the editor. Mechanics acknowledgement
+  basis returns a private 409. When the current editor is available to the
+  actor, it shows the saved and submitted values that differ alongside the
+  current editor. Copy selected draft values into that editor to submit again.
+  A lost edit grant returns 403. Mechanics acknowledgement
   applies to the reviewed metadata, body and rendered HTML on the same basis.
   A changed mechanics draft receives a fresh warning and acknowledgement step.
   The warning covers both the effects present before the edit and the proposed

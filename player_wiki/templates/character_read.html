@@ -95,20 +95,20 @@
             <p class="eyebrow">Character sheet</p>
             <h1>{{ character.name }}</h1>
             {% if character_mechanics_paused | default(false) %}
-              <p class="muted">Xianxia mechanics are paused. This sheet is read-only.</p>
+              {% include "_character_paused_notice.html" %}
             {% endif %}
           </div>
           {% if can_use_session_mode or can_preview_character_update or (native_character_tools_supported and (can_level_up or can_prepare_level_up)) or can_use_xianxia_cultivation %}
             <div class="character-header__actions">
               {% if can_preview_character_update %}
                 <a class="ghost-button" href="{{ url_for('character_update_preview_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">
-                  Preview update
+                  Review source-backed changes
                 </a>
               {% endif %}
               {% if can_use_session_mode %}
                 {% if native_character_tools_supported %}
                   <a class="ghost-button" href="{{ url_for('character_edit_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">
-                    Advanced Editor
+                    Edit sheet details
                   </a>
                   {% if can_retrain %}
                     <a class="ghost-button" href="{{ url_for('character_retraining_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">
@@ -176,7 +176,7 @@
           <p class="meta">Death saves: {{ character.death_save_summary }}</p>
         {% endif %}
         {% if native_character_tools_supported and level_up_readiness and level_up_readiness.status != 'ready' and level_up_readiness.message %}
-          <p class="meta">{{ level_up_readiness.message }}</p>
+          <p class="meta">{{ 'Confirm the imported sheet’s sources before leveling up.' if level_up_readiness.status == 'repairable' else level_up_readiness.message }}</p>
         {% endif %}
         {% if native_character_tools_supported and level_up_readiness and level_up_readiness.reasons %}
           <ul class="plain-list builder-feature-list">
@@ -198,6 +198,7 @@
               href="{{ subpage.href }}"
               data-character-read-subpage-link
               data-character-read-target-subpage="{{ subpage.slug }}"
+              {% if subpage.is_active %}aria-current="page"{% endif %}
               {% if subpage.slug == 'features' %}data-live-focus-key="divine-avatar-forms-features-nav"{% endif %}
             >
               {{ subpage.label }}
@@ -207,48 +208,8 @@
       </div>
 
       <div data-character-read-section-content>
-      {% set projection_warnings = character.projection_warnings %}
-      {% set historical_numeric_rows = character.historical_numeric_rows %}
-      {% include "_character_projection_warnings.html" %}
-      {% include "_prepared_character_issues.html" %}
-      {% set repair_warning_codes = [
-        'activation_migration_required', 'conflicting_id_and_catalog_ref',
-        'missing_state_id', 'duplicate_state_id', 'orphan_or_duplicate_definition_id',
-        'malformed_inventory_row',
-        'partial_activation_row', 'missing_or_duplicate_definition_id',
-        'missing_state_row', 'new_definition_row'
-      ] %}
-      {% if can_repair_equipment_activation and projection_warnings | selectattr('code', 'in', repair_warning_codes) | list %}
-        <p><a href="{{ url_for('character_equipment_activation_repair_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Review equipment activation repair</a></p>
-      {% endif %}
-      {% if character.divine_avatar_forms_state and character.divine_avatar_forms_state.available %}
-        {% with
-          divine_avatar_forms_state = character.divine_avatar_forms_state,
-          divine_avatar_forms_can_edit = can_use_session_mode,
-          divine_avatar_forms_expected_revision = character.state_revision,
-          divine_avatar_forms_mode = 'session' if is_session_mode else 'read',
-          divine_avatar_forms_page = character_subpage,
-          divine_avatar_forms_return_view = '',
-          divine_avatar_forms_combat_view = '',
-          divine_avatar_forms_combatant_id = none,
-          divine_avatar_forms_async = false,
-          divine_avatar_forms_anchor = 'character-divine-avatar-pending-resolution',
-          divine_avatar_forms_render_mode = 'pending'
-        %}
-          {% include "_divine_avatar_forms_state_card.html" %}
-        {% endwith %}
-      {% endif %}
-
       {% set is_xianxia_sheet = character.xianxia_read %}
       {% set show_quick_sections = character_subpage == 'quick' %}
-      {% set show_spellcasting_sections = character_subpage == 'spellcasting' %}
-      {% set show_feature_sections = character_subpage == 'features' %}
-      {% set show_equipment_sections = character_subpage == 'equipment' %}
-      {% set show_inventory_sections = character_subpage == 'inventory' %}
-      {% set show_personal_sections = character_subpage == 'personal' %}
-      {% set show_portrait_sections = character_subpage == 'portrait' %}
-      {% set show_note_sections = character_subpage == 'notes' %}
-      {% set show_control_sections = character_subpage == 'controls' %}
       {% set character_inline_state_controls_enabled = can_use_session_mode and native_character_tools_supported and not is_session_mode and not is_xianxia_sheet %}
 
       {% if rest_preview %}
@@ -276,6 +237,39 @@
           {% endwith %}
         </section>
       {% endif %}
+
+      {% set character_review = present_character_review(character, character_subpage) %}
+      {% set character_review_can_manage = can_preview_character_update %}
+      {% if character_review and character_review.show_before_content %}
+        {% include "_character_sheet_review.html" %}
+      {% endif %}
+      {% include "_prepared_character_issues.html" %}
+      {% if character.divine_avatar_forms_state and character.divine_avatar_forms_state.available %}
+        {% with
+          divine_avatar_forms_state = character.divine_avatar_forms_state,
+          divine_avatar_forms_can_edit = can_use_session_mode,
+          divine_avatar_forms_expected_revision = character.state_revision,
+          divine_avatar_forms_mode = 'session' if is_session_mode else 'read',
+          divine_avatar_forms_page = character_subpage,
+          divine_avatar_forms_return_view = '',
+          divine_avatar_forms_combat_view = '',
+          divine_avatar_forms_combatant_id = none,
+          divine_avatar_forms_async = false,
+          divine_avatar_forms_anchor = 'character-divine-avatar-pending-resolution',
+          divine_avatar_forms_render_mode = 'pending'
+        %}
+          {% include "_divine_avatar_forms_state_card.html" %}
+        {% endwith %}
+      {% endif %}
+
+      {% set show_spellcasting_sections = character_subpage == 'spellcasting' %}
+      {% set show_feature_sections = character_subpage == 'features' %}
+      {% set show_equipment_sections = character_subpage == 'equipment' %}
+      {% set show_inventory_sections = character_subpage == 'inventory' %}
+      {% set show_personal_sections = character_subpage == 'personal' %}
+      {% set show_portrait_sections = character_subpage == 'portrait' %}
+      {% set show_note_sections = character_subpage == 'notes' %}
+      {% set show_control_sections = character_subpage == 'controls' %}
 
       {% if show_quick_sections and is_xianxia_sheet %}
         {% include "_character_xianxia_quick_reference.html" %}
@@ -607,6 +601,9 @@
           <div class="section-heading">
             <div>
               <h2>Inventory and currency</h2>
+              {% if character_inline_state_controls_enabled %}
+                {% include "_character_autosave_hint.html" %}
+              {% endif %}
               {% if can_use_session_mode and inventory_manager and inventory_manager.removable_item_refs %}
                 <p class="meta">
                   Tracked inventory rows can be removed directly here.
@@ -866,10 +863,10 @@
               <div class="section-heading">
                 <h3>Supplemental equipment</h3>
               </div>
-              <p class="meta">Built-in builder or import equipment stays read-only here. Use the advanced editor only for broader sheet adjustments.</p>
+              <p class="meta">Built-in builder or import equipment stays read-only here. Use the Advanced Editor for broader sheet adjustments.</p>
               {% if native_character_tools_supported %}
                 <p class="meta">
-                  <a href="{{ url_for('character_edit_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Open the advanced character editor</a>
+                  <a href="{{ url_for('character_edit_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Edit sheet details</a>
                 </p>
               {% endif %}
               {% if inventory_manager.supplemental_items %}
@@ -1061,12 +1058,13 @@
       {% endif %}
 
       {% if show_note_sections and (character.player_notes_html or character.reference_sections or not is_session_mode) %}
+        {% set show_note_comparison = g.character_note_conflict and can_use_session_mode and not is_session_mode %}
         <section class="read-section" id="session-notes">
           <div class="section-heading">
             <h2>Notes</h2>
           </div>
           <div class="reference-stack">
-            {% if character.player_notes_html %}
+            {% if character.player_notes_html and not show_note_comparison %}
               <article class="detail-card">
                 <h3>Note</h3>
                 <div class="article-body article-body--compact">{{ character.player_notes_html | safe_rich_html }}</div>
@@ -1078,7 +1076,7 @@
                 <div class="article-body article-body--compact">{{ section.html | safe_rich_html }}</div>
               </article>
             {% endfor %}
-            {% if not character.player_notes_html and not character.reference_sections and not is_session_mode %}
+            {% if not character.player_notes_html and not character.reference_sections and not is_session_mode and not show_note_comparison %}
               <article class="detail-card">
                 <p class="meta">No notes yet.</p>
               </article>
@@ -1096,11 +1094,7 @@
                 <input type="hidden" name="expected_revision" value="{{ character.state_revision }}">
                 <input type="hidden" name="mode" value="read">
                 <input type="hidden" name="page" value="{{ character_subpage }}">
-                <label class="field">
-                  <span>Markdown note</span>
-                  <textarea name="player_notes_markdown">{{ character.player_notes_markdown }}</textarea>
-                </label>
-                <button type="submit">Save note</button>
+                {% include "_character_note_field.html" %}
               </form>
             </article>
           {% endif %}
@@ -1109,6 +1103,9 @@
 
       {% if show_control_sections and character_controls %}
         {% include "_character_controls_panel.html" %}
+      {% endif %}
+      {% if character_review and not character_review.show_before_content %}
+        {% include "_character_sheet_review.html" %}
       {% endif %}
       </div>
       </div>

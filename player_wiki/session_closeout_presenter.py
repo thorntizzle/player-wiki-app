@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -24,9 +25,14 @@ from .session_presenter import format_session_timestamp
 
 SESSION_CLOSEOUT_STATUS_LABELS = {
     SESSION_CLOSEOUT_ITEM_STATUS_PENDING: "Pending",
-    SESSION_CLOSEOUT_ITEM_STATUS_COMPLETE: "Completed in the owning workflow",
+    SESSION_CLOSEOUT_ITEM_STATUS_COMPLETE: "Completed in linked tool",
     SESSION_CLOSEOUT_ITEM_STATUS_NOT_APPLICABLE: "Not applicable",
-    SESSION_CLOSEOUT_ITEM_STATUS_TABLE_MANAGED: "Handled at the table or outside the app",
+    SESSION_CLOSEOUT_ITEM_STATUS_TABLE_MANAGED: "Handled outside app",
+}
+
+_OVERVIEW_STATUS_LABELS = {
+    **SESSION_CLOSEOUT_STATUS_LABELS,
+    SESSION_CLOSEOUT_ITEM_STATUS_COMPLETE: "Complete",
 }
 
 _STANDARD_STATUS_OPTIONS = (
@@ -57,8 +63,8 @@ _ITEM_PRESENTATION = (
     },
     {
         "key": SESSION_CLOSEOUT_ITEM_ENCOUNTER_DISPOSITION,
-        "title": "Encounter disposition",
-        "description": "Finish encounter state in Combat, then record the closeout result here.",
+        "title": "End or save the encounter",
+        "description": "Record the result after using Combat.",
         "owner_kind": "combat",
     },
     {
@@ -85,9 +91,17 @@ def present_closeout_summaries(
     *,
     detail_url_builder: Callable[[int], str],
 ) -> tuple[dict[str, object], ...]:
+    started_labels = [
+        format_session_timestamp(summary.session_started_at) if summary.session_started_at else ""
+        for summary in summaries
+    ]
+    label_counts = Counter(started_labels)
     return tuple(
         {
             "session_id": summary.session_id,
+            "started_at_label": started_label,
+            "started_at_iso": summary.session_started_at.isoformat() if summary.session_started_at else "",
+            "show_session_id": label_counts[started_label] > 1,
             "status_label": (
                 "Completed"
                 if summary.status == SESSION_CLOSEOUT_STATUS_COMPLETED
@@ -96,6 +110,7 @@ def present_closeout_summaries(
             "resolved_count": summary.resolved_count,
             "item_count": summary.item_count,
             "updated_at_label": format_session_timestamp(summary.updated_at),
+            "updated_at_iso": summary.updated_at.isoformat(),
             "action_label": (
                 "View closeout"
                 if summary.status == SESSION_CLOSEOUT_STATUS_COMPLETED
@@ -103,7 +118,7 @@ def present_closeout_summaries(
             ),
             "href": detail_url_builder(summary.session_id),
         }
-        for summary in summaries
+        for summary, started_label in zip(summaries, started_labels, strict=True)
     )
 
 
@@ -135,6 +150,7 @@ def present_closeout(
     items_by_key = {item.item_key: item for item in closeout.items}
     presented_items: list[dict[str, object]] = []
     editable = closeout.status != SESSION_CLOSEOUT_STATUS_COMPLETED and not read_only
+    next_unresolved_item = None
 
     for index, definition in enumerate(_ITEM_PRESENTATION, start=1):
         item_key = str(definition["key"])
@@ -142,13 +158,28 @@ def present_closeout(
         affected = item_key == affected_item_key
         form_status = draft_status if affected and draft_status else record.status
         form_note = draft_note if affected else record.note
+        external_archive = item_key == SESSION_CLOSEOUT_ITEM_EXTERNAL_ARCHIVE
+        status_labels = SESSION_CLOSEOUT_STATUS_LABELS
+        if external_archive:
+            status_labels = {
+                **status_labels,
+                SESSION_CLOSEOUT_ITEM_STATUS_TABLE_MANAGED: "Acknowledged outside app",
+            }
         status_values = (
             (
                 SESSION_CLOSEOUT_ITEM_STATUS_PENDING,
                 SESSION_CLOSEOUT_ITEM_STATUS_TABLE_MANAGED,
             )
-            if item_key == SESSION_CLOSEOUT_ITEM_EXTERNAL_ARCHIVE
+            if external_archive
             else _STANDARD_STATUS_OPTIONS
+        )
+        status_options = tuple(
+            {
+                "value": value,
+                "label": status_labels[value],
+                "selected": value == form_status,
+            }
+            for value in status_values
         )
         link = dict(owner_links.get(str(definition["owner_kind"]), {}))
         presented_items.append(
@@ -157,23 +188,20 @@ def present_closeout(
                 "key": item_key,
                 "title": definition["title"],
                 "description": definition["description"],
-                "status_label": SESSION_CLOSEOUT_STATUS_LABELS[record.status],
-                "saved_status_label": SESSION_CLOSEOUT_STATUS_LABELS[record.status],
+                "status_label": status_labels[record.status],
+                "overview_status_label": (
+                    "Acknowledged"
+                    if external_archive and record.status == SESSION_CLOSEOUT_ITEM_STATUS_TABLE_MANAGED
+                    else _OVERVIEW_STATUS_LABELS[record.status]
+                ),
+                "saved_status_label": status_labels[record.status],
                 "saved_note": record.note,
                 "form_status": form_status,
                 "form_note": form_note,
-                "status_options": tuple(
-                    {
-                        "value": value,
-                        "label": (
-                            "Acknowledged outside the app"
-                            if item_key == SESSION_CLOSEOUT_ITEM_EXTERNAL_ARCHIVE
-                            and value == SESSION_CLOSEOUT_ITEM_STATUS_TABLE_MANAGED
-                            else SESSION_CLOSEOUT_STATUS_LABELS[value]
-                        ),
-                        "selected": value == form_status,
-                    }
-                    for value in status_values
+                "status_options": status_options,
+                "draft_status_label": next(
+                    (option["label"] for option in status_options if option["selected"]),
+                    "Unrecognized result",
                 ),
                 "editable": editable,
                 "owner_href": str(link.get("href") or ""),
@@ -181,10 +209,11 @@ def present_closeout(
                 "owner_unavailable": str(link.get("unavailable") or ""),
                 "error": item_error if affected else "",
                 "stale_conflict": bool(stale_conflict and affected),
-                "autofocus": bool(affected and item_error),
-                "external_archive": item_key == SESSION_CLOSEOUT_ITEM_EXTERNAL_ARCHIVE,
+                "external_archive": external_archive,
             }
         )
+        if editable and next_unresolved_item is None and record.status == SESSION_CLOSEOUT_ITEM_STATUS_PENDING:
+            next_unresolved_item = presented_items[-1]
 
     return {
         "status_label": (
@@ -198,6 +227,8 @@ def present_closeout(
         "item_count": len(closeout.items),
         "updated_at_label": format_session_timestamp(closeout.updated_at),
         "items": tuple(presented_items),
+        "item_with_error": next((item for item in presented_items if item["error"]), None),
+        "next_unresolved_item": next_unresolved_item,
         "read_only": read_only,
         "can_complete": editable and closeout.resolved_count == len(closeout.items),
         "can_reopen": closeout.status == SESSION_CLOSEOUT_STATUS_COMPLETED and not read_only,

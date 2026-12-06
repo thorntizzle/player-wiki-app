@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 import re
 
 from .campaign_visibility import VISIBILITY_PRIVATE, most_private_visibility
 from .db import get_db
 from .systems_models import CampaignEntryOverrideRecord, SystemsEntryRecord
-from .systems_mutations import systems_transaction
+from .systems_mutations import _editor_signature, _matches_editor_signature, systems_transaction
 
 
 _IDENTITY_FIELDS = ("id", "library_slug", "source_id", "entry_key", "entry_type", "slug")
@@ -72,6 +72,26 @@ def unambiguous_campaign_custom_source_id(connection, campaign_slug, repository_
 
 class SystemsCustomEntryDenied(Exception):
     pass
+
+
+class SystemsCustomEntryConflict(Exception):
+    pass
+
+
+def custom_entry_editor_basis(campaign_slug, actor, entry, override, source_state):
+    return _editor_signature(
+        "campaign-custom-entry-editor", campaign_slug, actor.id, actor.is_admin, asdict(entry),
+        asdict(override) if override is not None else None,
+        asdict(source_state) if source_state is not None else None,
+    )
+
+
+def custom_entry_reviewed_visibility(service, entry, override, source_state):
+    if override is not None and override.visibility_override:
+        return override.visibility_override
+    if source_state is not None and source_state.is_enabled:
+        return service.default_source_entry_visibility(source_state, entry.entry_type)
+    return VISIBILITY_PRIVATE
 
 
 @dataclass(frozen=True)
@@ -264,6 +284,16 @@ def _reread_previous(service, library, expected, entry_key, slug, *, spell_edit,
     return by_slug
 
 
+def _custom_entry_source_state(service, campaign_slug, source):
+    if source is None:
+        return None
+    enabled = service.store.get_campaign_enabled_source(campaign_slug, source.source_id)
+    if enabled is not None and enabled.library_slug != source.library_slug:
+        enabled = None
+    seed = service._campaign_source_seed_map(campaign_slug).get(source.source_id, {})
+    return service._resolve_campaign_source_state(source, enabled, seed)
+
+
 def _read_custom_entry_receipt(
     write: _CustomEntryWrite, entry: SystemsEntryRecord, is_admin: bool, floor: str,
 ) -> CustomEntryReceipt:
@@ -277,20 +307,9 @@ def _read_custom_entry_receipt(
     source = write.source if source_id == write.source.source_id else service.store.get_source(
         write.library.library_slug, source_id,
     )
-    state = None
-    if source_id and source is not None:
-        enabled_source = service.store.get_campaign_enabled_source(write.campaign_slug, source_id)
-        if enabled_source is not None and enabled_source.library_slug != write.library.library_slug:
-            enabled_source = None
-        state = service._resolve_campaign_source_state(
-            source, enabled_source, service._campaign_source_seed_map(write.campaign_slug).get(source_id, {}),
-        )
+    state = _custom_entry_source_state(service, write.campaign_slug, source) if source_id else None
 
-    visibility = VISIBILITY_PRIVATE
-    if override is not None and override.visibility_override:
-        visibility = override.visibility_override
-    elif state is not None and state.is_enabled:
-        visibility = service.default_source_entry_visibility(state, entry.entry_type)
+    visibility = custom_entry_reviewed_visibility(service, entry, override, state)
     browse_key = entry.entry_key.strip()
     browse_override = override if browse_key == entry.entry_key else service.store.get_campaign_entry_override(
         write.campaign_slug, browse_key,
@@ -308,7 +327,7 @@ def _read_custom_entry_receipt(
 def save_custom_campaign_entry(
     service, campaign_slug, *, expected_library, source_id, entry_key, slug,
     expected_entry=None, prepared_item_page=None, item_refresh=None,
-    ensure_custom_source=False, audit_source=None, prepare_receipt=None, **values,
+    ensure_custom_source=False, audit_source=None, prepare_receipt=None, expected_editor_basis=None, **values,
 ):
     """Reserve campaign writes, required audit and receipt after linked-page preparation."""
     from .auth import get_auth_store, load_campaign_management_state
@@ -325,7 +344,7 @@ def save_custom_campaign_entry(
     )
     with systems_transaction():
         actor_id = values["actor_user_id"]
-        if audit_source is not None or prepare_receipt is not None:
+        if audit_source is not None or prepare_receipt is not None or expected_editor_basis is not None:
             authority = load_campaign_management_state(campaign_slug, actor_id, scope="systems")
             if authority is None:
                 raise SystemsCustomEntryDenied("You do not have permission to manage Systems entries.")
@@ -376,6 +395,16 @@ def save_custom_campaign_entry(
                 if spell_edit:
                     _fail("That spell override belongs to another library.")
                 _fail("That custom entry override belongs to another Systems library.")
+
+        if expected_editor_basis is not None:
+            if previous is None:
+                raise SystemsCustomEntryConflict()
+            state = _custom_entry_source_state(service, campaign_slug, source)
+            current_basis = custom_entry_editor_basis(campaign_slug, actor, previous, override, state)
+            if not _matches_editor_signature(current_basis, expected_editor_basis):
+                raise SystemsCustomEntryConflict()
+            if not actor.is_admin and custom_entry_reviewed_visibility(service, previous, override, state) == VISIBILITY_PRIVATE:
+                raise SystemsCustomEntryDenied("Ask an app admin to edit this entry while keeping it Private.")
 
         retain = previous is not None and not str(values.get("visibility") or "").strip()
         if retain:

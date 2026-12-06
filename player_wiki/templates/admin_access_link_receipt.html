@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+
+{% set link_label = "Invite link" if kind == "invite" else "Reset link" %}
+{% set receipt_title = ("Invitation link" if kind == "invite" else "Password reset link") if link_url else "Link receipt unavailable" %}
+{% block title %}{{ receipt_title }} | Admin{% endblock %}
+
+{% block content %}
+  <section class="card admin-panel" aria-labelledby="access-link-title">
+    <h1 id="access-link-title">{{ receipt_title }}</h1>
+    {% if link_url %}
+      <dl>
+        <dt>Recipient</dt>
+        <dd>{{ managed_user.display_name }} ({{ managed_user.email }})</dd>
+        <dt>Expires</dt>
+        <dd><time datetime="{{ expires_at.isoformat() }}">{{ expires_at.strftime("%Y-%m-%d %H:%M:%S UTC") }}</time></dd>
+      </dl>
+      <p>Reloading clears this receipt. Generating another link invalidates the previous one.</p>
+      <div class="stack-form" data-admin-access-link>
+        <label for="admin-access-link">{{ link_label }}</label>
+        <input id="admin-access-link" type="text" value="{{ link_url }}" readonly spellcheck="false">
+        <div class="action-group">
+          <span data-copy-access-link hidden><button type="button">Copy {{ link_label | lower }}</button></span>
+          <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, _anchor='account-actions') }}">Back to account</a>
+        </div>
+        <span role="status" aria-live="polite"></span>
+      </div>
+    {% else %}
+      <p>Link receipts are shown after generation. Return to the account to generate another link.</p>
+      <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, _anchor='account-actions') }}">Back to account</a>
+    {% endif %}
+  </section>
+{% endblock %}
+
+{% block scripts %}
+  {% if link_url %}
+    <script src="{{ static_asset_url('admin-access-link.js') }}"></script>
+  {% endif %}
+{% endblock %}

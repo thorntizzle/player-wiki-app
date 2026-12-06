@@ -186,6 +186,37 @@
   {% endfor %}
 {%- endmacro %}
 
+{% macro render_chapter_outline() %}
+  <ul class="plain-list systems-book-outline">
+    {% for section in book_section_outline %}
+      <li class="systems-book-outline__item systems-book-outline__item--depth-{{ section.depth }}">
+        <a href="#{{ section.anchor }}">{{ section.title }}</a>
+        {% if section.page %}
+          <span class="meta systems-book-outline__page">p. {{ section.page }}</span>
+        {% endif %}
+        {% if section.related_rule_entries %}
+          <p class="meta systems-book-outline__related-rules">
+            Rules:
+            {% for related_entry in section.related_rule_entries %}
+              <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=related_entry.slug) }}">{{ related_entry.title }}</a>{% if not loop.last %}, {% endif %}
+            {% endfor %}
+          </p>
+        {% endif %}
+        {% if section.related_entity_groups %}
+          {% for group in section.related_entity_groups %}
+            <p class="meta systems-book-outline__related-rules">
+              {{ group.label }}:
+              {% for related_entry in group.entries %}
+                <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=related_entry.slug) }}">{{ related_entry.title }}</a>{% if not loop.last %}, {% endif %}
+              {% endfor %}
+            </p>
+          {% endfor %}
+        {% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+{% endmacro %}
+
 {% block title %}{{ entry.title }} | {{ campaign.title }}{% endblock %}
 
 {% block content %}
@@ -200,7 +231,7 @@
       {% endif %}
       <span aria-hidden="true"> / </span>
       {% if entry_category_link_available %}
-        <a href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry.entry_type) }}">{{ entry_type_label }}</a>
+        <a href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry.entry_type, q=browse_query, page=browse_page) }}">{{ entry_type_label }}</a>
       {% else %}
         <span>{{ entry_type_label }}</span>
       {% endif %}
@@ -208,13 +239,16 @@
       <span aria-current="page">{{ entry.title }}</span>
     </nav>
     <h1>{{ entry.title }}</h1>
-    <p class="lede">
-      A reference from {{ source_state.source.title }}, filed under {{ entry_type_label }}.
-    </p>
   </section>
 
   <div class="page-layout">
-    <section class="article card">
+    {% if book_section_outline %}
+      <details class="card systems-chapter-outline--mobile">
+        <summary>On this page</summary>
+        {{ render_chapter_outline() }}
+      </details>
+    {% endif %}
+    <section class="article card{% if entry.entry_type == 'book' %} systems-book-reference{% endif %}">
       {% if entry.entry_type == "class" and entry.body.rendered %}
         {{ entry.body.rendered.summary_html | safe_rich_html }}
         {% if class_starting_proficiency_rows %}
@@ -338,7 +372,13 @@
       {{ render_active_campaign_overlays(active_campaign_overlays) }}
     </section>
 
-    <aside class="sidebar">
+    <aside class="sidebar{% if book_section_outline %} systems-chapter-sidebar{% endif %}"{% if book_section_outline %} aria-label="Chapter references" tabindex="0"{% endif %}>
+      {% if book_section_outline %}
+        <nav class="card sidebar-card systems-chapter-outline--sidebar" aria-labelledby="systems-chapter-navigation">
+          <h2 id="systems-chapter-navigation">Chapter Navigation</h2>
+          {{ render_chapter_outline() }}
+        </nav>
+      {% endif %}
       {% if related_rule_entries %}
         <section class="card sidebar-card">
           <h2>Related Rules References</h2>
@@ -437,39 +477,6 @@
                 <a href="#{{ section.anchor }}">{{ section.title }}</a>
                 {% if section.page %}
                   <span class="meta">p. {{ section.page }}</span>
-                {% endif %}
-              </li>
-            {% endfor %}
-          </ul>
-        </section>
-      {% endif %}
-      {% if book_section_outline %}
-        <section class="card sidebar-card">
-          <h2>Chapter Navigation</h2>
-          <ul class="plain-list systems-book-outline">
-            {% for section in book_section_outline %}
-              <li class="systems-book-outline__item systems-book-outline__item--depth-{{ section.depth }}">
-                <a href="#{{ section.anchor }}">{{ section.title }}</a>
-                {% if section.page %}
-                  <span class="meta systems-book-outline__page">p. {{ section.page }}</span>
-                {% endif %}
-                {% if section.related_rule_entries %}
-                  <p class="meta systems-book-outline__related-rules">
-                    Rules:
-                    {% for related_entry in section.related_rule_entries %}
-                      <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=related_entry.slug) }}">{{ related_entry.title }}</a>{% if not loop.last %}, {% endif %}
-                    {% endfor %}
-                  </p>
-                {% endif %}
-                {% if section.related_entity_groups %}
-                  {% for group in section.related_entity_groups %}
-                    <p class="meta systems-book-outline__related-rules">
-                      {{ group.label }}:
-                      {% for related_entry in group.entries %}
-                        <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=related_entry.slug) }}">{{ related_entry.title }}</a>{% if not loop.last %}, {% endif %}
-                      {% endfor %}
-                    </p>
-                  {% endfor %}
                 {% endif %}
               </li>
             {% endfor %}

@@ -1,5 +1,17 @@
 {% extends "base.html" %}
 
+{% macro category_pager() %}
+  <nav class="action-group" aria-label="Category pages">
+    {% if pagination.page > 1 %}
+      <a class="ghost-button" rel="prev" href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type, q=query or none, page=pagination.page - 1) }}">Previous</a>
+    {% endif %}
+    <span class="meta">Page {{ pagination.page }} of {{ pagination.page_count }}</span>
+    {% if pagination.page < pagination.page_count %}
+      <a class="ghost-button" rel="next" href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type, q=query or none, page=pagination.page + 1) }}">Next</a>
+    {% endif %}
+  </nav>
+{% endmacro %}
+
 {% block title %}{{ entry_type_label }} | {{ source_state.source.title }} | {{ campaign.title }}{% endblock %}
 
 {% block content %}
@@ -12,87 +24,71 @@
       <span aria-current="page">{{ entry_type_label }}</span>
     </nav>
     <h1>{{ source_state.source.title }}: {{ entry_type_label }}</h1>
-    <p class="lede">
-      Browse one category at a time and open an entry for its complete reference.
-    </p>
-    <div class="hero-actions">
-      <a class="ghost-button" href="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id) }}">Back to {{ source_state.source.title }}</a>
-      {% if can_manage_systems %}
+    {% if can_manage_systems %}
+      <div class="hero-actions">
         <a class="ghost-button" href="{{ url_for('campaign_systems_control_panel_view', campaign_slug=campaign.slug) }}">Systems settings</a>
-      {% endif %}
-    </div>
+      </div>
+    {% endif %}
   </section>
 
-  <div class="page-layout">
-    <div class="article page-stack">
-      <section class="card search-card" aria-labelledby="category-browse-heading">
-        <h2 id="category-browse-heading">Browse {{ entry_type_label }}</h2>
-        <p id="category-search-help" class="meta">Search matches titles and this category name. Entry text and source abbreviations are not searched.</p>
-        <form method="get" action="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type) }}" class="stack-form">
-          <label class="field">
-            <span>Search {{ entry_type_label }}</span>
-            <input type="search" name="q" value="{{ query }}" placeholder="Search by title or category" aria-describedby="category-search-help">
-          </label>
-          <button type="submit">Search {{ entry_type_label }}</button>
-        </form>
+  <div class="article page-stack">
+    <section class="card search-card" aria-labelledby="category-browse-heading">
+      <h2 id="category-browse-heading">Browse {{ entry_type_label }}</h2>
+      <p id="category-search-help" class="meta">Matches titles and the category name.</p>
+      <form method="get" action="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type) }}" class="systems-category-search">
+        <label class="field">
+          <span>Search {{ entry_type_label }}</span>
+          <input type="search" name="q" value="{{ query }}" aria-describedby="category-search-help">
+        </label>
+        <button type="submit">Search {{ entry_type_label }}</button>
+      </form>
 
-        {% if entries %}
-          <section class="state-panel" aria-labelledby="category-results-heading">
-            <h3 id="category-results-heading">Available {{ entry_type_label }}</h3>
-            <p class="meta">
-              {% if pagination.page_count > 1 %}
-                {% set first_entry = (pagination.page - 1) * pagination.page_size + 1 %}
-                Showing {{ first_entry }}–{{ first_entry + entries|length - 1 }} of {{ filtered_entry_count }} {% if query %}matching {% endif %}entries.
-              {% elif query %}
-                {% if entry_type == "book" %}
-                  Showing {{ filtered_entry_count }} matching entries out of {{ entry_count }} {{ entry_type_label|lower }} available to you in this source.
-                {% else %}
-                  Showing {{ filtered_entry_count }} matching entries out of {{ entry_count }} {{ entry_type_label|lower }} in this source.
-                {% endif %}
-              {% else %}
-                {% if entry_type == "book" %}
-                  Showing all {{ entry_count }} {{ entry_type_label|lower }} available to you in this source.
-                {% else %}
-                  Showing all {{ entry_count }} {{ entry_type_label|lower }} in this source.
-                {% endif %}
-              {% endif %}
-            </p>
-            <ul class="plain-list">
-              {% for entry in entries %}
-                <li>
-                  <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=entry.slug) }}">{{ entry.title }}</a>
-                </li>
-              {% endfor %}
-            </ul>
+      {% if entries %}
+        <section class="state-panel" aria-labelledby="category-results-heading">
+          <h3 id="category-results-heading">Available {{ entry_type_label }}</h3>
+          {% if pagination.page_count > 1 %}
+            {{ category_pager() }}
+          {% endif %}
+          <p class="meta">
             {% if pagination.page_count > 1 %}
-              <nav class="hero-actions" aria-label="Category pages">
-                {% if pagination.page > 1 %}
-                  <a class="ghost-button" rel="prev" href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type, q=query or none, page=pagination.page - 1) }}">Previous</a>
-                {% endif %}
-                <span class="meta">Page {{ pagination.page }} of {{ pagination.page_count }}</span>
-                {% if pagination.page < pagination.page_count %}
-                  <a class="ghost-button" rel="next" href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type, q=query or none, page=pagination.page + 1) }}">Next</a>
-                {% endif %}
-              </nav>
+              {% set first_entry = (pagination.page - 1) * pagination.page_size + 1 %}
+              Showing {{ first_entry }}–{{ first_entry + entries|length - 1 }} of {{ filtered_entry_count }} {% if query %}matching {% endif %}entries.
+              {% if query %}{{ entry_count }} available in this category.{% endif %}
+            {% elif query %}
+              {% if entry_type == "book" %}
+                Showing {{ filtered_entry_count }} matching entries out of {{ entry_count }} {{ entry_type_label|lower }} available to you in this source.
+              {% else %}
+                Showing {{ filtered_entry_count }} matching entries out of {{ entry_count }} {{ entry_type_label|lower }} in this source.
+              {% endif %}
+            {% else %}
+              {% if entry_type == "book" %}
+                Showing all {{ entry_count }} {{ entry_type_label|lower }} available to you in this source.
+              {% else %}
+                Showing all {{ entry_count }} {{ entry_type_label|lower }} in this source.
+              {% endif %}
             {% endif %}
-          </section>
-        {% else %}
-          <section class="state-panel state-panel--empty" aria-labelledby="category-empty-heading">
-            <h3 id="category-empty-heading">No matching {{ entry_type_label }}</h3>
-            <p class="meta">No {{ entry_type_label|lower }} matched that title/type search.</p>
-            <a href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type) }}">Clear this search</a>
-          </section>
-        {% endif %}
-      </section>
-    </div>
-
-    <aside class="sidebar">
-      <section class="card sidebar-card" aria-labelledby="category-overview-heading">
-        <h2 id="category-overview-heading">Category overview</h2>
-        <p class="meta">Category: {{ entry_type_label }}</p>
-        <p class="meta">Available entries: {{ entry_count }}</p>
-        <a href="{{ url_for('campaign_systems_source_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id) }}">Browse all categories from {{ source_state.source.title }}</a>
-      </section>
-    </aside>
+          </p>
+          {% set browse_query = query or none %}
+          {% set browse_page = pagination.page if pagination.page > 1 else none %}
+          <ul class="plain-list{% if entry_type != 'book' %} systems-category-results{% endif %}">
+            {% for entry in entries %}
+              <li>
+                <a href="{{ url_for('campaign_systems_entry_detail', campaign_slug=campaign.slug, entry_slug=entry.slug, browse_q=browse_query, browse_page=browse_page) }}">{{ entry.title }}</a>
+              </li>
+            {% endfor %}
+          </ul>
+          {% if pagination.page_count > 1 %}
+            {{ category_pager() }}
+          {% endif %}
+        </section>
+      {% else %}
+        <section class="state-panel state-panel--empty" aria-labelledby="category-empty-heading">
+          <h3 id="category-empty-heading">No matching {{ entry_type_label }}</h3>
+          <p class="meta">No {{ entry_type_label|lower }} matched that title/type search.</p>
+          {% if entry_count %}<p class="meta">{{ entry_count }} available in this category.</p>{% endif %}
+          <a href="{{ url_for('campaign_systems_source_type_detail', campaign_slug=campaign.slug, source_id=source_state.source.source_id, entry_type=entry_type) }}">Clear this search</a>
+        </section>
+      {% endif %}
+    </section>
   </div>
 {% endblock %}

@@ -3,10 +3,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from functools import wraps
+from functools import partial, wraps
 from urllib.parse import urljoin, urlsplit
 
-from flask import Flask, abort, current_app, flash, g, jsonify, make_response, redirect, render_template, request, session, url_for
+from flask import Flask, abort, current_app, g, jsonify, make_response, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 from .incident_diagnostics import access_decision
 
@@ -73,6 +73,7 @@ VIEW_AS_SESSION_KEY = "view_as_user_id"
 VIEW_AS_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 SIGN_IN_FAILURE_MESSAGE = "Sign-in failed. Check your email and password."
 SIGN_IN_THROTTLED_MESSAGE = "Sign-in is temporarily unavailable. Please try again later."
+MIN_PASSWORD_LENGTH = 8
 _DUMMY_PASSWORD = "campaign-player-wiki-login-dummy"
 _DUMMY_PASSWORD_HASH = generate_password_hash(_DUMMY_PASSWORD)
 
@@ -265,16 +266,43 @@ def load_request_identity() -> None:
 
 def register_auth(app: Flask) -> None:
     def render_account_settings_page(*, status_code: int = 200):
+        if request.method == "POST":
+            pending_theme = request.form.get("theme_key", "")
+            pending_chat_order = request.form.get("session_chat_order", "")
+        else:
+            pending_theme = request.args.get("pending_theme", "")
+            pending_chat_order = request.args.get("pending_chat_order", "")
+        saved_theme = get_current_theme().key
+        saved_chat_order = get_current_user_preferences().session_chat_order
         rendered = render_template(
             "account_settings.html",
             theme_presets=list_theme_presets(),
-            selected_theme_key=get_current_theme().key,
+            selected_theme_key=saved_theme,
+            selected_theme_form_value=(
+                normalize_theme_key(pending_theme) if is_valid_theme_key(pending_theme) else saved_theme
+            ),
             session_chat_order_choices=SESSION_CHAT_ORDER_CHOICES,
-            selected_session_chat_order=get_current_user_preferences().session_chat_order,
+            selected_session_chat_order=saved_chat_order,
+            selected_session_chat_order_form_value=(
+                normalize_session_chat_order(pending_chat_order)
+                if is_valid_session_chat_order(pending_chat_order) else saved_chat_order
+            ),
         )
         if status_code == 200:
             return rendered
         return rendered, status_code
+
+    def redirect_account_settings_page(*, pending_theme: str = "", pending_chat_order: str = ""):
+        drafts = {}
+        if is_valid_theme_key(pending_theme):
+            normalized_theme = normalize_theme_key(pending_theme)
+            if normalized_theme != get_current_theme().key:
+                drafts["pending_theme"] = normalized_theme
+        if is_valid_session_chat_order(pending_chat_order):
+            normalized_order = normalize_session_chat_order(pending_chat_order)
+            if normalized_order != get_current_user_preferences().session_chat_order:
+                drafts["pending_chat_order"] = normalized_order
+        return redirect(url_for("account_settings_view", **drafts))
 
     @app.context_processor
     def inject_auth_context() -> dict[str, object]:
@@ -282,6 +310,7 @@ def register_auth(app: Flask) -> None:
             "current_user": get_current_user(),
             "current_user_preferences": get_current_user_preferences(),
             "current_theme": get_current_theme(),
+            "minimum_password_length": MIN_PASSWORD_LENGTH,
             "has_campaign_access": can_access_campaign,
             "campaign_role_for_current_user": get_campaign_role,
             "can_manage_campaign_session": can_manage_campaign_session,
@@ -331,13 +360,17 @@ def register_auth(app: Flask) -> None:
         ),
     )
 
+    require_account_preference_login = partial(
+        login_required, sign_in_next_endpoint="account_settings_view"
+    )
     register_auth_account_theme_route(
         app,
         dependencies=AuthAccountThemeRouteDependencies(
-            login_required=login_required,
+            login_required=require_account_preference_login,
             get_current_user=lambda: get_current_user(),
             is_valid_theme_key=lambda value: is_valid_theme_key(value),
             render_account_settings_page=render_account_settings_page,
+            redirect_account_settings_page=redirect_account_settings_page,
             get_theme_preset=lambda value: get_theme_preset(value),
             normalize_theme_key=lambda value: normalize_theme_key(value),
             get_auth_store=lambda: get_auth_store(),
@@ -347,10 +380,11 @@ def register_auth(app: Flask) -> None:
     register_auth_account_session_chat_order_route(
         app,
         dependencies=AuthAccountSessionChatOrderRouteDependencies(
-            login_required=login_required,
+            login_required=require_account_preference_login,
             get_current_user=lambda: get_current_user(),
             is_valid_session_chat_order=lambda value: is_valid_session_chat_order(value),
             render_account_settings_page=render_account_settings_page,
+            redirect_account_settings_page=redirect_account_settings_page,
             normalize_session_chat_order=lambda value: normalize_session_chat_order(value),
             get_auth_store=lambda: get_auth_store(),
             session_chat_order_labels=lambda: SESSION_CHAT_ORDER_LABELS,
@@ -361,7 +395,7 @@ def register_auth(app: Flask) -> None:
         app,
         dependencies=AuthInviteSetupRouteDependencies(
             get_auth_store=lambda: get_auth_store(),
-            validate_password_inputs=lambda password, confirmation: validate_password_inputs(
+            password_field_errors=lambda password, confirmation: password_field_errors(
                 password, confirmation
             ),
             generate_password_hash=lambda password: generate_password_hash(password),
@@ -374,7 +408,7 @@ def register_auth(app: Flask) -> None:
         app,
         dependencies=AuthPasswordResetRouteDependencies(
             get_auth_store=lambda: get_auth_store(),
-            validate_password_inputs=lambda password, confirmation: validate_password_inputs(
+            password_field_errors=lambda password, confirmation: password_field_errors(
                 password, confirmation
             ),
             generate_password_hash=lambda password: generate_password_hash(password),
@@ -423,9 +457,13 @@ def _render_throttled_sign_in(
     next_url: str,
     retry_after: int | None,
 ):
-    flash(SIGN_IN_THROTTLED_MESSAGE, "error")
     response = current_app.make_response(
-        (render_template("sign_in.html", email=email, next_url=next_url), 429)
+        (render_template(
+            "sign_in.html",
+            email=email,
+            next_url=next_url,
+            sign_in_error=SIGN_IN_THROTTLED_MESSAGE,
+        ), 429)
     )
     response.headers["Retry-After"] = str(max(1, int(retry_after or 1)))
     return response
@@ -972,13 +1010,16 @@ def can_post_campaign_session_messages(campaign_slug: str) -> bool:
     return get_campaign_role(campaign_slug) in {"dm", "player"}
 
 
-def login_required(view):
+def login_required(view, *, sign_in_next_endpoint: str | None = None):
     @wraps(view)
     def wrapped(*args, **kwargs):
         user = get_current_user()
         if user is None:
             access_decision("redirect", "authentication_required")
-            return redirect(url_for("sign_in", next=request.full_path if request.query_string else request.path))
+            next_url = request.full_path if request.query_string else request.path
+            if sign_in_next_endpoint is not None:
+                next_url = url_for(sign_in_next_endpoint)
+            return redirect(url_for("sign_in", next=next_url))
         access_decision("allow", role="admin" if user.is_admin else "member")
         return view(*args, **kwargs)
 
@@ -1228,13 +1269,17 @@ def begin_browser_session(raw_token: str) -> None:
     g.browser_session_started = True
 
 
-def validate_password_inputs(password: str, password_confirmation: str) -> list[str]:
-    errors: list[str] = []
-    if len(password) < 8:
-        errors.append("Password must be at least 8 characters.")
+def password_field_errors(password: str, password_confirmation: str) -> dict[str, str]:
+    errors: dict[str, str] = {}
+    if len(password) < MIN_PASSWORD_LENGTH:
+        errors["password"] = f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
     if password != password_confirmation:
-        errors.append("Password confirmation does not match.")
+        errors["password_confirmation"] = "Password confirmation does not match."
     return errors
+
+
+def validate_password_inputs(password: str, password_confirmation: str) -> list[str]:
+    return list(password_field_errors(password, password_confirmation).values())
 
 
 def is_safe_next_url(target: str) -> bool:

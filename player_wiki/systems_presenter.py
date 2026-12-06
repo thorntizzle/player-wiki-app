@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .campaign_visibility import is_valid_visibility, normalize_visibility_choice
 from .committed_publication import read_snapshot
 from .systems_access import (
     CampaignIndexSource, CampaignSourceBrowse, filter_accessible_systems_entries, read_campaign_index_sources,
@@ -88,6 +89,105 @@ def read_systems_management_catalog(campaign_slug: str, systems_service: Systems
         selectable, custom_sources, source_counts, owned_entries, overrides,
         index_custom_items_by_page(owned_entries.values()), import_sources, import_runs,
     )
+
+
+@read_snapshot
+def read_systems_entry_override_picker(
+    campaign, systems_service: SystemsService, *, query: str, source_id: str, entry_key: str,
+) -> tuple[SystemsManagementCatalog, dict[str, object]]:
+    from .auth import campaign_systems_browse_access, prepare_campaign_systems_entry_access
+
+    campaign_slug = campaign.slug
+    catalog = read_systems_management_catalog(campaign_slug, systems_service)
+    source_labels = {
+        state.source.source_id: f"{state.source.title} ({state.source.source_id})"
+        for state in catalog.source_states
+    }
+    query = query.strip()[:120]
+    source_id = source_id.strip()
+    picker = {
+        "query": query,
+        "source_id": source_id if source_id in source_labels else "",
+        "sources": source_labels,
+        "searched": bool(query or source_id),
+        "results": [],
+        "has_more": False,
+        "selected": None,
+        "selection_missing": bool(entry_key),
+        "editable_saved_keys": set(),
+    }
+    if not (query or source_id or entry_key or catalog.entry_overrides):
+        return catalog, picker
+
+    visible_to, can_manage = campaign_systems_browse_access(campaign_slug)
+    if not can_manage:
+        return catalog, picker
+    can_read_entry = prepare_campaign_systems_entry_access(campaign_slug, campaign)
+
+    def choice(entry, label, *, visibility="", enabled=None):
+        return {
+            "key": entry.entry_key,
+            "title": entry.title,
+            "source_id": entry.source_id,
+            "source_label": label,
+            "type_label": systems_entry_type_label(entry.entry_type),
+            "visibility": visibility,
+            "enablement": "" if enabled is None else "enabled" if enabled else "disabled",
+        }
+
+    states = {state.source.source_id: state for state in catalog.source_states}
+    states.update((state.source.source_id, state) for state, _, _ in catalog.custom_sources)
+    saved = {}
+    for override, entry, label in catalog.entry_overrides:
+        state = states.get(entry.source_id)
+        if state is None:
+            continue
+        visibility = override.visibility_override or systems_service.default_source_entry_visibility(
+            state, entry.entry_type,
+        )
+        effective_visibility = systems_service.clamp_visibility_for_source(state.source, visibility)
+        if effective_visibility in visible_to:
+            stored_visibility = normalize_visibility_choice(override.visibility_override or "")
+            if override.visibility_override and not is_valid_visibility(stored_visibility):
+                stored_visibility = effective_visibility
+            saved[entry.entry_key] = choice(
+                entry, label, visibility=stored_visibility, enabled=override.is_enabled_override,
+            )
+    picker["editable_saved_keys"] = set(saved)
+
+    if entry_key:
+        selected = saved.get(entry_key)
+        if selected is None:
+            management = systems_service.get_management_entry_for_campaign(campaign_slug, entry_key)
+            if management is not None:
+                entry, state, _ = management
+                if can_read_entry(entry.slug):
+                    label = source_labels.get(entry.source_id, state.source.title)
+                    selected = choice(entry, label)
+        if selected is not None:
+            picker.update(selected=selected, selection_missing=False)
+            return catalog, picker
+
+    if not picker["searched"] or source_id and source_id not in source_labels:
+        return catalog, picker
+    search_limit = 40
+    entries = systems_service.search_entries_for_campaign(
+        campaign_slug, query=query, include_source_ids=[source_id] if source_id else list(source_labels),
+        limit=search_limit, visible_to=visible_to,
+    )
+    matches = {
+        entry.entry_key: choice(entry, source_labels[entry.source_id])
+        for entry in entries
+        if can_read_entry(entry.slug) and systems_service.classify_management_entry(campaign_slug, entry) is not None
+    }
+    terms = query.casefold().split()
+    for key, row in saved.items():
+        if (not source_id or row["source_id"] == source_id) and all(term in row["title"].casefold() for term in terms):
+            matches[key] = row
+    choices = sorted(matches.values(), key=lambda row: (row["title"].casefold(), row["source_label"], row["key"]))
+    display_limit = 25
+    picker.update(results=choices[:display_limit], has_more=len(choices) > display_limit or len(entries) == search_limit)
+    return catalog, picker
 
 
 @read_snapshot

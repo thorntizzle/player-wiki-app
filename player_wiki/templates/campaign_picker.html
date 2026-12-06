@@ -2,48 +2,51 @@
 
 {% block title %}Campaigns | Campaign Player Wiki{% endblock %}
 
+{% macro campaign_cards(entries, heading_level) %}
+  <div class="grid">
+    {% for entry in entries %}
+      <article class="card campaign-card">
+        <p class="card-kicker">{{ entry.role | replace("_", " ") | title }}</p>
+        <h{{ heading_level }}><a href="{{ url_for('campaign_view', campaign_slug=entry.campaign.slug) }}">{{ entry.campaign.title }}</a></h{{ heading_level }}>
+        <p>{{ entry.campaign.summary }}</p>
+        {% if entry.campaign.system %}
+          <p class="meta">System: {{ entry.campaign.system }}</p>
+        {% endif %}
+      </article>
+    {% endfor %}
+  </div>
+{% endmacro %}
+
 {% block content %}
   <section class="hero compact">
-    {% if current_user %}
-      <p class="eyebrow">Campaign access</p>
-      <h1>Select a campaign.</h1>
-      <p class="lede">
-        Your account can see the campaigns listed here based on app-wide admin access, campaign membership, or public visibility.
-      </p>
+    {% if not campaign_entries %}
+      {% if current_user %}
+        <h1>No campaigns yet</h1>
+        <p class="lede">Ask your app admin to add you to a campaign.</p>
+      {% else %}
+        <h1>No public campaigns</h1>
+        <p class="lede">Sign in to see campaigns you’ve joined.</p>
+        <div class="hero-actions">
+          <a class="button-link" href="{{ url_for('sign_in', next=url_for('campaign_picker')) }}">Sign in</a>
+        </div>
+      {% endif %}
     {% else %}
-      <p class="eyebrow">Campaign wiki</p>
-      <h1>Browse available campaigns.</h1>
-      <p class="lede">
-        Public campaign wiki pages are available without signing in. Use an account only when you need admin or character access.
-      </p>
+      <h1>Campaigns</h1>
     {% endif %}
   </section>
 
-  {% if campaign_entries %}
-    <section class="grid">
-      {% for entry in campaign_entries %}
-        <article class="card campaign-card">
-          <p class="card-kicker">{{ entry.role | replace("_", " ") | title }}</p>
-          <h2>{{ entry.campaign.title }}</h2>
-          <p>{{ entry.campaign.summary }}</p>
-          {% if entry.campaign.system %}
-            <p class="meta">System: {{ entry.campaign.system }}</p>
-          {% endif %}
-          <p class="meta">Visible through session {{ entry.campaign.current_session }}</p>
-          {% set campaign_href = url_for("campaign_view", campaign_slug=entry.campaign.slug) %}
-          <a class="button-link" href="{{ campaign_href }}">Open campaign</a>
-        </article>
+  {% if campaign_entries and current_user and not current_user.is_admin %}
+    {% set joined = campaign_entries | rejectattr("role", "equalto", "public") | list %}
+    {% set public = campaign_entries | selectattr("role", "equalto", "public") | list %}
+    <div class="section-list">
+      {% for group_id, label, entries in [('joined', 'Joined campaigns', joined), ('public', 'Public campaigns', public)] if entries %}
+        <section class="section-block" aria-labelledby="campaign-picker-{{ group_id }}">
+          <h2 id="campaign-picker-{{ group_id }}">{{ label }}</h2>
+          {{ campaign_cards(entries, 3) }}
+        </section>
       {% endfor %}
-    </section>
-  {% else %}
-    <section class="card auth-card state-panel state-panel--empty" aria-labelledby="campaign-picker-empty-title">
-      {% if current_user %}
-        <h2 id="campaign-picker-empty-title">No campaign access assigned</h2>
-        <p>Your account is active, but it is not currently assigned to any campaigns.</p>
-      {% else %}
-        <h2 id="campaign-picker-empty-title">No public campaigns available</h2>
-        <p>There are currently no public campaign wiki pages to browse.</p>
-      {% endif %}
-    </section>
+    </div>
+  {% elif campaign_entries %}
+    {{ campaign_cards(campaign_entries, 2) }}
   {% endif %}
 {% endblock %}

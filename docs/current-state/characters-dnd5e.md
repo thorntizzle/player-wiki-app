@@ -16,6 +16,34 @@ Live Create and Level Up carry pending preview regions until a response
 renders them. A failed live response shows the manual refresh action, which
 reloads current form inputs using the ordinary preview page.
 
+Create shows the character name and the selected class, species, and
+background first. The live summary sits immediately above Create character,
+with the fuller preview available underneath. The Sheet URL name is optional. When a sheet already
+uses the resulting URL name, Create keeps the draft and focuses that field
+so the manager can enter another name for the URL.
+
+**Edit sheet details** opens the Advanced Editor. Section links jump
+within the form, and its Save action stays in reach while editing.
+**Review source-backed changes** opens the separate review and confirmation
+workflow for applying source-backed operations.
+
+**Repair the character sheet** opens the manager’s Source Repair tasks. The page
+links directly to reconnecting a source, correcting a skill, reviewing progression,
+and the other repair workflows. Relink choices show the sheet entry name and
+the source title, with an exact identifier when a label is ambiguous. Item relink
+review shows changes to saved Armor Class and affected equipment and resource
+values alongside source grants. Skill review shows the saved and proposed
+proficiency and bonus, plus the affected passive score when applicable.
+The exact review and saved-sheet details are
+available in disclosures. Recovery details stay visible when a repair is held.
+
+Browser Level Up shows the resulting class levels and maximum HP beside Save.
+Refresh preview shows the result without JavaScript. Save checks that the
+reviewed result and sheet revision still match. An entered whole gain above
+the class Hit Die maximum plus permanent Constitution modifier asks for explicit
+confirmation. Reconstructed physical Hit Die and completed-advancement inputs
+use their own existing rules. The JSON API retains its existing save contract.
+
 Selected Systems backgrounds project their unique current narrative features
 into the shared Sheet, Session, Combat and markdown presentation. A missing
 stored companion does not require adding a feature to the character: the
@@ -97,6 +125,8 @@ lifecycle contract.
 - Inventory is the durable home for carried item rows, supplemental item adds, supported removals, quantity controls, and DND currency.
 - Resources shows tracked current/max resource cards. In activated committed-source mode, authorized editors can change a verified tracker through the existing resource state path with both blur autosave and a visible per-card `Save` action; an unverified owner/reset is read-only and labeled `NEEDS REPAIR`. Never-activated state writes retain saved-number and revision/CAS behavior, although the existing Character and Session forms can still suppress UNKNOWN-owner controls.
 - Spell detail popups include resolved upcasting text (e.g., `At Higher Levels`) when source-backed spell payload includes it; non-upcastable spells do not show an empty upcast section.
+- Spell detail uses the theme's opaque dialog surface. Opening the dialog
+  focuses Close, and Escape returns focus to the spell that opened it.
 - Personal displays physical description/background reference text. Physical description/background authoring belongs in Advanced Editor.
 - Notes displays player notes and imported/reference note sections. Editable users can save or confirmed-delete the mutable player note through the shared revision-checked notes path.
 - Portrait displays a large unframed current portrait and supports one portrait slot with upload/remove for authorized users. PNG/JPG uploads are stored as WebP; GIF/WebP uploads pass through validation.
@@ -211,6 +241,11 @@ lifecycle contract.
   inputs needed by the requested regions. A stale observation asks the user to
   refresh. Full forms still render all regions, and submissions run the full
   eligibility and reserved publication checks.
+- Level Up shows populated preview categories beside Review advancement.
+  When those categories are empty it shows one summary with the modeled
+  scope. Review advancement and any HP acknowledgement remain beside Save.
+- Builder field rows align labels and controls at the top. Field help and
+  validation appear below the associated control.
 - Native advancement projects the selected ability increase, proficiency bonus, attacks, HP and managed resources together for preview and save. Legal validated ability-base and level-derived proficiency transitions renew their existing current-source ownership through the normal pending proof and confirmed audit; copied numeric markers remain insufficient.
 - Systems feat bonuses to HP per level, initiative, speed, and passive checks
   come from the current qualified feat's `feat_stat_effects` metadata. Built-in
@@ -235,6 +270,11 @@ lifecycle contract.
 - Reconstruction uses that same typed background-instrument contract to explicitly bind an already retained tool proficiency. It preserves an existing typed choice, requires complete current source selections, and grants no inventory. Current instrument references and source content participate in reconstructed tool authority; missing, disabled, changed or mismatched choices refuse qualification. The catalog must already contain the background's structured instrument grant; reconstruction does not repair missing Systems data.
 - Committed-source updates retain the exact existing advancement-history prefix as inert history, including references predating progression repair. New history class/subclass references must match their unique current class row; a new subclass reference also proves its actual Systems parent class/source, including an otherwise unchanged parent link. Creation has no retained-history exception. Historical references do not grant current mechanics, and source/currentness/CAS checks still apply under publication lock.
 - Progression repair resolves ambiguous imported class/subclass/species/background links and converts legacy imported spell marks to durable spell flags.
+  The browser calls this step **Level-up setup** and shows the saved names and
+  available source matches beside the relevant fields. When reconstruction
+  identifies a missing or unavailable source that setup can address, it links
+  to the corresponding prerequisite.
+  Level-up setup uses one form column with a readable desktop width limit.
   Browser and API displays reuse one readiness result for the repair form
   and its links. The form loads the sources needed for its selectors and
   retained spell marks.
@@ -255,6 +295,11 @@ lifecycle contract.
   The committed writer rechecks the current credential and Character edit
   permission before publishing the definition and state together. The
   response checks access before returning protected recovery or saved details.
+  The browser checks the displayed definition and play-state revisions before
+  building a candidate. A stale form opens a private comparison of saved and
+  submitted values. The editor starts from the latest saved sheet so the user
+  can copy in the changes they want to keep. Linked feature selections appear
+  as draft values alongside directions to review the current options.
   Browser recovery copies submitted visible Advanced Editor values, including
   penalty targets and feature and equipment selections. The recovery page
   flags shortened, duplicate, or omitted form values. Request tokens,
@@ -326,8 +371,8 @@ lifecycle contract.
 - Existing supported single-class DND-5E characters have a manager reconstruction mode on this same surface after committed-source admission and activation. An unactivated installation refuses with explanatory guidance before character changes. The mode records an existing-target origin; it does not create a replacement character or replay earlier level-ups.
 - App admins and campaign DMs can open the manager-only `/campaigns/<campaign-slug>/characters/<character-slug>/update-preview` route for DND-5E characters. They can compose exact source-backed campaign feature or equipment grants, approved items from enabled Systems sources, and safe relinks from one unlinked equipment row to one exact source.
 - Assigned-player access to the Advanced Editor does not grant this manager workflow, and observers cannot use it. An app admin using View As can inspect a visibly read-only GET surface, while the global authorization boundary blocks POST.
-- The compose, review, and apply flow is server-rendered and works without JavaScript. It accepts only bounded operation choices and quantities; caller-supplied replacement definition, state, YAML, JSON, digest, or other unknown fields are rejected. Apply accepts only the reviewed token plus its intent and CSRF fields.
-- Review is a pure, zero-write preview. Ordinary grant operations expose sanitized operation status, state-impact and diagnostic summaries plus features, equipment/inventory, spells, attacks, Armor Class and resources. Reconstruction additionally exposes build and play-state consequences: original-input evidence, permanent/source owners, exact HP contribution policy, explicit mappings, unresolved choices and retained manual clauses. Blocked work receives no Apply token. Responses carrying manager diagnostics or review tokens use private/no-store and no-referrer headers.
+- The compose, review, and apply flow is server-rendered and works without JavaScript. Guided Update starts with one change selector. Add change appends a blank row, and Remove last change drops the final draft row while keeping the earlier selections. These controls edit the draft only. The route accepts only bounded operation choices and quantities; caller-supplied replacement definition, state, YAML, JSON, digest, or other unknown fields are rejected. Apply accepts only the reviewed token plus its intent and CSRF fields.
+- Review is a pure, zero-write preview. Guided Update keeps the reviewed changes, quantities, Confirm and Back to edit in one panel. Source and state details retain the selected operations, reconciliation counts, and exact added, removed, or before-and-after values. Blocking diagnostics remain visible in the review. Reconstruction additionally exposes build and play-state consequences: original-input evidence, permanent/source owners, exact HP contribution policy, explicit mappings, unresolved choices and retained manual clauses. Blocked work receives no Apply token. Responses carrying manager diagnostics or review tokens use private/no-store and no-referrer headers.
 - Each Character Update catalog enumeration reuses its loaded campaign and captured effective actor/campaign visibility while retaining the base Systems entry, enablement, override, source and approval checks. With committed source authority, item access does not reload the repository per item. Reconstruction uses the campaign freshly loaded for its proof and rechecks committed source/admission identities, Systems revision, visibility and actor privileges after exact Character evidence and before signing Review. Drift or an old read transaction refuses the token; unrelated session inserts do not invalidate the source basis. Apply retains fresh recomputation and publication checks. This establishes source behavior, not a measured runtime guarantee.
 - Reconstruction resolves artisan and instrument choices from the eligible
   item type for each source declaration. Proficiency checks fetch the artisan
@@ -706,6 +751,9 @@ unchanged.
 
 ## Source Locking And Reimport
 
+- Campaign managers can open **Import an existing sheet** on the
+  DND-5E roster. It explains how to request an operator import and which
+  Markdown source sheets and filled PDF forms to provide.
 - Same-source resolution is required for durable non-PHB refs; do not silently downcast stale TCE/SCAG/XGE/EGW/DMG refs to same-title PHB rows.
 - Preserve page-backed species/background/feat selections, campaign `character_option`, and `character_progression` overlays through native edit, level-up, and reimport.
 - Reimports preserve stable ids, curated `page_ref` and `systems_ref` links, class-row order, custom display names, spell links, tracker identity, spent tracker state, safe native-managed overlays, and native-progression-managed source rows.

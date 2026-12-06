@@ -81,12 +81,13 @@ def legacy_obsidian_projection_targets(markdown_text: str) -> list[str]:
 class _ObsidianLinkProcessor(InlineProcessor):
     ANCESTOR_EXCLUDES = ("a", "code", "pre")
 
-    def __init__(self, campaign_slug, alias_index, raw_targets, resolved_links):
+    def __init__(self, campaign_slug, alias_index, raw_targets, resolved_links, *, highlight_unavailable_links):
         super().__init__(OBSIDIAN_LINK_PATTERN.pattern)
         self.campaign_slug = campaign_slug
         self.alias_index = alias_index
         self.raw_targets = raw_targets
         self.resolved_links = resolved_links
+        self.highlight_unavailable_links = highlight_unavailable_links
 
     def handleMatch(self, match, data):
         inline_stash = self.md.treeprocessors["inline"].stashed_nodes
@@ -129,7 +130,9 @@ class _ObsidianLinkProcessor(InlineProcessor):
             if self.resolved_links is not None:
                 self.resolved_links.append(slug)
         else:
-            node = Element("span", {"class": "broken-link"})
+            node = Element("span")
+            if self.highlight_unavailable_links:
+                node.set("class", "broken-link")
         node.text = escape(alias.strip() or heading.strip() or target_core.strip(), quote=False)
         return node, match.start(), match.end()
 
@@ -156,9 +159,12 @@ class _WikiRawHtmlProcessor(HtmlInlineProcessor):
 
 
 class _ObsidianLinks(Extension):
-    def __init__(self, campaign_slug, alias_index, raw_targets, resolved_links):
+    def __init__(self, campaign_slug, alias_index, raw_targets, resolved_links, *, highlight_unavailable_links):
         super().__init__()
-        self.processor = _ObsidianLinkProcessor(campaign_slug, alias_index, raw_targets, resolved_links)
+        self.processor = _ObsidianLinkProcessor(
+            campaign_slug, alias_index, raw_targets, resolved_links,
+            highlight_unavailable_links=highlight_unavailable_links,
+        )
 
     def extendMarkdown(self, md):
         # Markdown has already recognized code, escapes, ordinary links and
@@ -195,11 +201,16 @@ class _WikiTables(TableExtension):
         md.parser.blockprocessors.register(_WikiTableProcessor(md.parser, self.getConfigs()), "table", 75)
 
 
-def wiki_markdown_renderer(campaign_slug, alias_index, *, raw_targets=None, resolved_links=None):
+def wiki_markdown_renderer(
+    campaign_slug, alias_index, *, raw_targets=None, resolved_links=None, highlight_unavailable_links=True,
+):
     return markdown.Markdown(extensions=[
         *WIKI_MARKDOWN_EXTENSIONS,
         _WikiTables(),
-        _ObsidianLinks(campaign_slug, alias_index, raw_targets, resolved_links),
+        _ObsidianLinks(
+            campaign_slug, alias_index, raw_targets, resolved_links,
+            highlight_unavailable_links=highlight_unavailable_links,
+        ),
     ])
 
 
@@ -629,7 +640,9 @@ def render_page_content(campaign: Campaign, page: Page, page_store: Any) -> str:
 
     body = load_page_content(campaign, page, page_store)
     resolved_links: list[str] = []
-    page.body_html = render_campaign_page_markdown(campaign, body, resolved_links=resolved_links)
+    page.body_html = render_campaign_page_markdown(
+        campaign, body, resolved_links=resolved_links, highlight_unavailable_links=False,
+    )
     page.resolved_links = resolved_links
     page.html_loaded = True
     return page.body_html
@@ -637,7 +650,11 @@ def render_page_content(campaign: Campaign, page: Page, page_store: Any) -> str:
 
 def render_campaign_page_markdown(
     campaign: Campaign, body: str, *, resolved_links: list[str] | None = None,
+    highlight_unavailable_links: bool = True,
 ) -> str:
     """Render already selected page Markdown with normal campaign link and HTML rules."""
-    renderer = wiki_markdown_renderer(campaign.slug, campaign.alias_index, resolved_links=resolved_links)
+    renderer = wiki_markdown_renderer(
+        campaign.slug, campaign.alias_index, resolved_links=resolved_links,
+        highlight_unavailable_links=highlight_unavailable_links,
+    )
     return normalize_campaign_markdown_hrefs(sanitize_rich_html(renderer.convert(body)), campaign.slug)

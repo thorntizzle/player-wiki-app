@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Callable
 
-from flask import Flask, current_app, flash, redirect, render_template, request, url_for
+from flask import Flask, current_app, redirect, render_template, request, url_for
 
 from .auth_store import CredentialIssueConflict
 
@@ -34,6 +34,14 @@ def register_auth_sign_in_routes(
 
         next_url = request.args.get("next", "").strip()
         return render_template("sign_in.html", next_url=next_url)
+
+    def render_failed_sign_in(email: str, next_url: str) -> tuple[str, int]:
+        return render_template(
+            "sign_in.html",
+            email=email,
+            next_url=next_url,
+            sign_in_error=dependencies.sign_in_failure_message(),
+        ), 400
 
     def sign_in_submit() -> str:
         if dependencies.get_current_user() is not None:
@@ -70,8 +78,7 @@ def register_auth_sign_in_routes(
                     next_url=next_url,
                     retry_after=decision.retry_after,
                 )
-            flash(dependencies.sign_in_failure_message(), "error")
-            return render_template("sign_in.html", email=email, next_url=next_url), 400
+            return render_failed_sign_in(email, next_url)
 
         try:
             raw_token, _ = store.create_session(
@@ -84,13 +91,11 @@ def register_auth_sign_in_routes(
             dependencies.begin_browser_session(raw_token)
         except CredentialIssueConflict:
             throttle.cancel(attempt)
-            flash(dependencies.sign_in_failure_message(), "error")
-            return render_template("sign_in.html", email=email, next_url=next_url), 400
+            return render_failed_sign_in(email, next_url)
         except Exception:
             throttle.cancel(attempt)
             raise
         throttle.record_success(attempt)
-        flash(f"Signed in as {user.display_name}.", "success")
         return redirect(dependencies.resolve_next_url(next_url))
 
     app.add_url_rule(

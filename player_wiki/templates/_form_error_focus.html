@@ -1,0 +1,20 @@
+<script nonce="{{ csp_nonce() }}">
+  (() => {
+    const field = document.querySelector("[data-form-error-focus]");
+    if (!field) return;
+
+    const root = document.documentElement;
+    const observer = new MutationObserver(focusAfterLoading);
+
+    function focusAfterLoading() {
+      if (root.classList.contains("app-loading") || root.classList.contains("app-loading-closing")) return;
+      observer.disconnect();
+      if (document.activeElement !== document.body && document.activeElement !== field) return;
+      field.focus({ preventScroll: true });
+      field.scrollIntoView({ block: "center" });
+    }
+
+    observer.observe(root, { attributes: true, attributeFilter: ["class"] });
+    focusAfterLoading();
+  })();
+</script>

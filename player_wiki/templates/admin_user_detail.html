@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_destructive_confirmation.html" import destructive_confirmation %}
 
 {% block title %}{{ managed_user.display_name }} | Admin{% endblock %}
 
@@ -12,85 +13,47 @@
       {% if managed_user.is_admin %} | App admin{% endif %}
     </p>
     <div class="hero-actions">
-      <a class="ghost-button" href="{{ url_for('admin_dashboard') }}">Back to admin dashboard</a>
+      <a class="ghost-button" href="{{ dashboard_url }}">Back to admin dashboard</a>
+      <a class="ghost-button" href="#account-actions">Account actions</a>
     </div>
   </section>
 
-  <section class="page-layout admin-layout">
+  <section class="page-layout admin-layout admin-user-layout">
     <article class="card admin-panel">
-      <h2>Campaign membership</h2>
-      <form method="post" action="{{ url_for('admin_set_membership', user_id=managed_user.id) }}" class="stack-form">
-        {{ csrf_input() }}
-        <label class="field">
-          <span>Campaign</span>
-          <select name="campaign_slug" required>
-            {% for campaign in campaign_choices %}
-              <option value="{{ campaign.slug }}" {% if membership_form_defaults.campaign_slug == campaign.slug %}selected{% endif %}>
-                {{ campaign.title }}
-              </option>
-            {% endfor %}
-          </select>
-        </label>
-        <label class="field">
-          <span>Role</span>
-          <select name="role" required>
-            <option value="dm" {% if membership_form_defaults.role == "dm" %}selected{% endif %}>DM</option>
-            <option value="player" {% if membership_form_defaults.role == "player" %}selected{% endif %}>Player</option>
-            <option value="observer" {% if membership_form_defaults.role == "observer" %}selected{% endif %}>Observer</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>Status</span>
-          <select name="status" required>
-            <option value="active" {% if membership_form_defaults.status == "active" %}selected{% endif %}>Active</option>
-            <option value="invited" {% if membership_form_defaults.status == "invited" %}selected{% endif %}>Invited</option>
-            <option value="removed" {% if membership_form_defaults.status == "removed" %}selected{% endif %}>Removed</option>
-          </select>
-        </label>
-        <button type="submit">Save membership</button>
-      </form>
-    </article>
-
-    <article class="card admin-panel">
-      <h2>Character assignment</h2>
-      <p class="meta">
-        Assignments require an active player membership in the same campaign.
-      </p>
-      <form method="post" action="{{ url_for('admin_assign_character', user_id=managed_user.id) }}" class="stack-form">
-        {{ csrf_input() }}
-        <label class="field">
-          <span>Character</span>
-          <select name="character_ref" required>
-            {% for character in character_choices %}
-              <option value="{{ character.value }}" {% if assignment_form_defaults.character_ref == character.value %}selected{% endif %}>
-                {{ character.label }}
-              </option>
-            {% endfor %}
-          </select>
-        </label>
-        <button type="submit">Assign character</button>
-      </form>
-    </article>
-  </section>
-
-  <section class="page-layout admin-layout">
-    <article class="card admin-panel">
-      <h2>Current memberships</h2>
+      <div class="section-heading">
+        <h2>Current memberships</h2>
+        {% if new_membership_campaign_choices and not edit_membership %}
+          <a href="#campaign-membership">Add campaign membership</a>
+        {% endif %}
+      </div>
       {% if memberships %}
         <ul class="plain-list">
           {% for membership in memberships %}
+            {% set saved_names = saved_assignment_names.get(membership.campaign_slug, []) %}
+            {% set show_effect = membership.status == "active" or saved_names %}
             <li class="admin-item-row">
               <div>
                 <strong>{{ campaign_lookup.get(membership.campaign_slug, membership.campaign_slug) }}</strong>
                 <span class="meta">{{ membership.role | title }} | {{ membership.status | title }}</span>
+                {% if show_effect %}
+                  <p class="meta" id="membership-effect-{{ membership.id }}">
+                    {% if membership.status == "active" %}Removes access granted by this membership.{% endif %}
+                    {% if saved_names %}
+                      {% if membership.status != "removed" %}Saved assignments stay in place.{% endif %}
+                      An active Player membership can restore access to {{ saved_names | join(", ") }}.
+                    {% endif %}
+                  </p>
+                {% endif %}
               </div>
               <div class="admin-item-actions">
-                <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, edit_membership_campaign_slug=membership.campaign_slug) }}">Edit</a>
+                {% if membership.campaign_slug in campaign_lookup %}
+                  <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, edit_membership_campaign_slug=membership.campaign_slug, _anchor='campaign-membership', **dashboard_return_params) }}" aria-label="Edit {{ campaign_lookup[membership.campaign_slug] }} membership"{% if saved_names %} aria-describedby="membership-effect-{{ membership.id }}"{% endif %}>Edit</a>
+                {% endif %}
                 {% if membership.status != "removed" %}
                   <form method="post" action="{{ url_for('admin_remove_membership', user_id=managed_user.id) }}">
                     {{ csrf_input() }}
                     <input type="hidden" name="campaign_slug" value="{{ membership.campaign_slug }}">
-                    <button type="submit">Remove</button>
+                    <button type="submit"{% if show_effect %} aria-describedby="membership-effect-{{ membership.id }}"{% endif %}>Remove membership</button>
                   </form>
                 {% endif %}
               </div>
@@ -107,18 +70,30 @@
       {% if assignments %}
         <ul class="plain-list">
           {% for assignment in assignments %}
+            {% set membership = membership_by_campaign.get(assignment.campaign_slug) %}
             <li class="admin-item-row">
               <div>
                 <strong>{{ campaign_lookup.get(assignment.campaign_slug, assignment.campaign_slug) }}</strong>
                 <span class="meta">{{ assignment_character_labels.get(assignment.id, assignment.character_slug) }} | {{ assignment.assignment_type | title }}</span>
+                {% if not membership or membership.status != "active" or membership.role != "player" %}
+                  <p class="meta">
+                    Saved assignment ·
+                    {% if not membership %}No campaign membership
+                    {% elif membership.status == "active" %}Active {{ membership.role | title }} membership
+                    {% else %}Membership {{ membership.status }}
+                    {% endif %}
+                  </p>
+                {% endif %}
               </div>
               <div class="admin-item-actions">
-                <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, edit_assignment_campaign_slug=assignment.campaign_slug, edit_assignment_character_slug=assignment.character_slug) }}">Edit</a>
+                {% if (assignment.campaign_slug ~ "::" ~ assignment.character_slug) in assignable_character_refs %}
+                  <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, edit_assignment_campaign_slug=assignment.campaign_slug, edit_assignment_character_slug=assignment.character_slug, _anchor='character-assignment', **dashboard_return_params) }}">Edit</a>
+                {% endif %}
                 <form method="post" action="{{ url_for('admin_remove_character_assignment', user_id=managed_user.id) }}">
                   {{ csrf_input() }}
                   <input type="hidden" name="campaign_slug" value="{{ assignment.campaign_slug }}">
                   <input type="hidden" name="character_slug" value="{{ assignment.character_slug }}">
-                  <button type="submit">Clear</button>
+                  <button type="submit">Clear assignment</button>
                 </form>
               </div>
             </li>
@@ -130,9 +105,109 @@
     </article>
   </section>
 
-  <section class="page-layout admin-layout">
+  <section class="page-layout admin-layout admin-user-layout">
     <article class="card admin-panel">
-      <h2>Account actions</h2>
+      <h2 id="campaign-membership" tabindex="-1">
+        {% if edit_membership %}Edit {{ campaign_lookup[edit_membership.campaign_slug] }} membership
+        {% else %}Add campaign membership{% endif %}
+      </h2>
+      {% if edit_membership or new_membership_campaign_choices %}
+        {% set membership_role = edit_membership.role if edit_membership else "player" %}
+        {% set membership_status = edit_membership.status if edit_membership else "active" %}
+        {% set explains_assignments = saved_assignment_names.get(edit_membership.campaign_slug) if edit_membership else assignments %}
+        <form method="post" action="{{ url_for('admin_set_membership', user_id=managed_user.id) }}" class="stack-form" aria-labelledby="campaign-membership">
+          {{ csrf_input() }}
+          <input type="hidden" name="membership_action" value="{{ 'edit' if edit_membership else 'add' }}">
+          {% if edit_membership %}
+            <input type="hidden" name="campaign_slug" value="{{ edit_membership.campaign_slug }}">
+          {% else %}
+            <label class="field">
+              <span>Campaign</span>
+              <select name="campaign_slug" required>
+                <option value="" disabled selected>Choose a campaign</option>
+                {% for campaign in new_membership_campaign_choices %}
+                  <option value="{{ campaign.slug }}">{{ campaign.title }}</option>
+                {% endfor %}
+              </select>
+            </label>
+          {% endif %}
+          <label class="field">
+            <span>Role</span>
+            <select name="role" required>
+              <option value="dm" {% if membership_role == "dm" %}selected{% endif %}>DM</option>
+              <option value="player" {% if membership_role == "player" %}selected{% endif %}>Player</option>
+              <option value="observer" {% if membership_role == "observer" %}selected{% endif %}>Observer</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Status</span>
+            <select name="status" required>
+              <option value="active" {% if membership_status == "active" %}selected{% endif %}>Active</option>
+              <option value="invited" {% if membership_status == "invited" %}selected{% endif %}>Invited</option>
+              <option value="removed" {% if membership_status == "removed" %}selected{% endif %}>Removed</option>
+            </select>
+          </label>
+          {% if explains_assignments %}
+            <p class="meta" id="membership-assignment-effect">An active Player membership can restore access to Characters already assigned in {{ "this campaign" if edit_membership else "the selected campaign" }}.</p>
+          {% endif %}
+          <div class="action-group">
+            <button type="submit"{% if explains_assignments %} aria-describedby="membership-assignment-effect"{% endif %}>{{ "Save membership" if edit_membership else "Add membership" }}</button>
+            {% if edit_membership %}
+              <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, _anchor='campaign-membership', **dashboard_return_params) }}">Cancel</a>
+            {% endif %}
+          </div>
+        </form>
+      {% elif campaign_choices %}
+        <p class="meta">This account already has a membership for every campaign.</p>
+      {% else %}
+        <p class="meta">No campaigns available.</p>
+      {% endif %}
+    </article>
+
+    <article class="card admin-panel">
+      <h2 id="character-assignment">Character assignment</h2>
+      {% if character_choices %}
+        <form method="post" action="{{ url_for('admin_assign_character', user_id=managed_user.id) }}" class="stack-form">
+          {{ csrf_input() }}
+          <label class="field">
+            <span>Character</span>
+            <select name="character_ref" required>
+              <option value="" disabled {% if not assignment_form_defaults.character_ref %}selected{% endif %}>Choose a character</option>
+              {% for character in character_choices %}
+                <option value="{{ character.value }}" {% if assignment_form_defaults.character_ref == character.value %}selected{% endif %}>
+                  {{ character.label }} · {{ character.owner_name }}
+                </option>
+              {% endfor %}
+            </select>
+          </label>
+          <button type="submit">Assign character</button>
+        </form>
+      {% elif assignment_eligible_campaigns %}
+        <p class="meta">No Characters are available in this account’s active Player campaigns.</p>
+      {% else %}
+        <p class="meta">Add an active Player membership to assign a character.</p>
+      {% endif %}
+      {% if assignment_memberships_to_edit %}
+        <details {% if not character_choices %}open{% endif %}>
+          <summary>{{ "Other campaign memberships" if character_choices else "Edit campaign membership" }}</summary>
+          <ul class="plain-list">
+            {% for membership in assignment_memberships_to_edit %}
+              <li>
+                <a href="{{ url_for('admin_user_detail', user_id=managed_user.id, edit_membership_campaign_slug=membership.campaign_slug, _anchor='campaign-membership', **dashboard_return_params) }}">Edit {{ campaign_lookup[membership.campaign_slug] }} membership</a>
+                <span class="meta">{{ membership.role | title }} | {{ membership.status | title }}</span>
+              </li>
+            {% endfor %}
+          </ul>
+        </details>
+      {% elif not assignment_eligible_campaigns and campaign_choices %}
+        <a href="#campaign-membership">Go to campaign membership</a>
+      {% endif %}
+    </article>
+  </section>
+
+  <section class="page-layout admin-layout admin-user-layout admin-user-layout--activity">
+    <article class="card admin-panel">
+      <h2 id="account-actions" tabindex="-1">Account actions</h2>
       <div class="admin-action-stack">
         {% if managed_user.status == "invited" %}
           <form method="post" action="{{ url_for('admin_issue_invite', user_id=managed_user.id) }}">
@@ -154,21 +229,31 @@
             <button type="submit">Re-enable user</button>
           </form>
         {% elif can_manage_account and managed_user.status != "disabled" %}
-          <form method="post" action="{{ url_for('admin_disable_user', user_id=managed_user.id) }}">
+          {% call destructive_confirmation(
+            "disable-user",
+            url_for("admin_disable_user", user_id=managed_user.id),
+            "Disable user",
+            "Disable " ~ managed_user.display_name ~ "?",
+            managed_user.email ~ " will be signed out immediately. Sign-in is blocked until you re-enable the account.",
+            "Review the account status before trying again.",
+            "Confirm disable",
+            fallback_cancel_with_post=true
+          ) %}
             {{ csrf_input() }}
-            <button type="submit">Disable user</button>
-          </form>
+            <input type="hidden" name="disable_confirmation" value="{{ disable_confirmation }}">
+          {% endcall %}
         {% endif %}
 
         {% if can_manage_account %}
           <form method="post" action="{{ url_for('admin_delete_user', user_id=managed_user.id) }}">
             {{ csrf_input() }}
             <p class="meta">Delete {{ managed_user.display_name }} ({{ managed_user.email }}), account ID {{ managed_user.id }}.</p>
+            <p class="meta" id="delete-user-effects">Deleting this account permanently removes its sign-in access, campaign memberships, and Character assignments. Past activity may appear under “Deleted account.”</p>
             <label class="field">
               <span>Type <code>DELETE USER {{ managed_user.id }}</code> exactly to confirm</span>
-              <input type="text" name="confirm_account" autocomplete="off" spellcheck="false" required {% if delete_error %}aria-invalid="true"{% endif %} aria-describedby="delete-user-confirmation-help{% if delete_error %} delete-user-confirmation-error{% endif %}">
+              <input type="text" name="confirm_account" autocomplete="off" spellcheck="false" required {% if delete_error %}aria-invalid="true"{% endif %} aria-describedby="delete-user-effects delete-user-confirmation-help{% if delete_error %} delete-user-confirmation-error{% endif %}">
             </label>
-            <p class="meta" id="delete-user-confirmation-help">This permanently deletes this account. The confirmation is case-sensitive.</p>
+            <p class="meta" id="delete-user-confirmation-help">The confirmation is case-sensitive.</p>
             {% if delete_error %}<p class="flash flash-error" id="delete-user-confirmation-error" role="alert">{{ delete_error }}</p>{% endif %}
             <button type="submit" class="ghost-button">Delete user</button>
           </form>
@@ -179,8 +264,11 @@
     </article>
 
     <article class="card admin-panel">
-      <h2>Recent activity for this user</h2>
-      <form method="get" action="{{ url_for('admin_user_detail', user_id=managed_user.id) }}" class="audit-filter-form">
+      <h2 id="admin-user-activity" tabindex="-1" data-focus-on-arrival>Recent activity for this user</h2>
+      <form method="get" action="{{ url_for('admin_user_detail', user_id=managed_user.id, _anchor='admin-user-activity') }}" class="audit-filter-form">
+        {% for key, value in dashboard_return_params.items() %}
+          <input type="hidden" name="{{ key }}" value="{{ value }}">
+        {% endfor %}
         <label class="field">
           <span>Search</span>
           <input type="text" name="audit_q" value="{{ activity_filters.query }}" placeholder="campaign, character, event">
@@ -209,7 +297,7 @@
         </label>
         <div class="audit-filter-form__actions">
           <button type="submit">Filter activity</button>
-          <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id) }}">Clear</a>
+          <a class="ghost-button" href="{{ url_for('admin_user_detail', user_id=managed_user.id, _anchor='admin-user-activity', **dashboard_return_params) }}">Clear</a>
           <a class="ghost-button" href="{{ export_url }}">Export CSV</a>
         </div>
       </form>
@@ -275,4 +363,10 @@
       {% endif %}
     </article>
   </section>
+{% endblock %}
+
+{% block scripts %}
+  {% if can_manage_account and managed_user.status != "disabled" %}
+    <script src="{{ static_asset_url('presentation-controller.js') }}"></script>
+  {% endif %}
 {% endblock %}

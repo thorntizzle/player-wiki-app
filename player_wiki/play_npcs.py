@@ -1,5 +1,6 @@
-"""Read-only GM reference for campaign statblocks and enabled Systems monsters."""
+"""GM NPC library and selected encounter controls within Play."""
 from contextvars import ContextVar
+from pathlib import Path
 
 from flask import abort, current_app, request
 
@@ -7,6 +8,7 @@ from ._native_read_policy import _capture_function_recipe, _function_recipe_matc
 from .auth import (
     campaign_systems_search_visibilities,
     can_access_campaign_systems_entry,
+    can_manage_campaign_combat,
     can_manage_campaign_dm_content,
     get_effective_campaign_systems_entry_visibility,
     get_systems_service,
@@ -15,6 +17,7 @@ from .campaign_dm_content_service import CampaignDMContentService
 from .campaign_dm_content_store import CampaignDMContentStore
 from .character_presenter import render_campaign_markdown
 from .combat_models import COMBAT_SOURCE_KIND_DM_STATBLOCK, COMBAT_SOURCE_KIND_SYSTEMS_MONSTER
+from .db import get_db
 from .systems_service import SystemsService
 from .systems_store import SystemsStore
 from .system_policy import supports_combat_tracker
@@ -107,7 +110,7 @@ def _native_monster_source_provider(systems):
     )
 
 
-def _statblock_id(value):
+def _npc_record_id(value):
     try:
         statblock_id = int(value)
     except (TypeError, ValueError):
@@ -131,7 +134,7 @@ def combat_npc_detail_arguments(campaign_slug, combatants, *, visible_to, is_adm
         if not row.is_npc:
             continue
         if row.source_kind == COMBAT_SOURCE_KIND_DM_STATBLOCK:
-            statblocks[row.id] = _statblock_id(row.source_ref)
+            statblocks[row.id] = _npc_record_id(row.source_ref)
         elif row.source_kind == COMBAT_SOURCE_KIND_SYSTEMS_MONSTER:
             monsters[row.id] = row.source_ref.strip() if len(row.source_ref) <= 512 else ""
 
@@ -166,52 +169,131 @@ def combat_npc_detail_arguments(campaign_slug, combatants, *, visible_to, is_adm
 
 
 def can_open_play_npcs(campaign) -> bool:
-    return supports_combat_tracker(campaign.system) and can_manage_campaign_dm_content(campaign.slug)
+    return supports_combat_tracker(campaign.system) and (
+        can_manage_campaign_dm_content(campaign.slug) or can_manage_campaign_combat(campaign.slug)
+    )
+
+
+_PLAY_NPC_MUTATIONS = frozenset({
+    "campaign_combat_set_current_turn", "campaign_combat_update_turn_value",
+    "campaign_combat_update_vitals", "campaign_combat_update_resources",
+    "campaign_combat_update_npc_resource", "campaign_combat_update_player_detail_visibility",
+    "campaign_combat_add_condition", "campaign_combat_update_condition", "campaign_combat_delete_condition",
+    "campaign_combat_delete_combatant",
+})
+
+
+def is_play_npc_action():
+    return (request.method == "POST" and request.endpoint in _PLAY_NPC_MUTATIONS
+            and request.form.get("return_view") == "play-npcs")
+
+
+def _encounter_context(campaign_slug, combatant_ref, *, include_source_notes):
+    from .play_combat_read import _combat_read_view, play_combat_editor_fields
+
+    context = {}
+    if not can_manage_campaign_combat(campaign_slug):
+        return context, None
+    service = current_app.extensions["campaign_combat_service"]
+    combatant_id = _npc_record_id(combatant_ref)
+    with _combat_read_view(get_db()):
+        npcs = [row for row in service.list_combatants(campaign_slug) if row.is_npc]
+        context["play_npc_encounter"] = npcs
+        selected = next((row for row in npcs if row.id == combatant_id), None)
+        if selected is None:
+            return context, None
+        tracker = service.get_tracker(campaign_slug)
+        ids = [selected.id]
+        conditions = service.list_conditions_by_combatant(campaign_slug, combatant_ids=ids)
+        counters = service.list_resource_counters_by_combatant(campaign_slug, combatant_ids=ids)
+        notes = service.list_resource_notes_by_combatant(campaign_slug, combatant_ids=ids) if include_source_notes else {}
+        context.update(
+            play_npc_controls={
+                **play_combat_editor_fields(selected, conditions.get(selected.id, ())),
+                "id": selected.id, "name": selected.display_name, "turn_value": selected.turn_value,
+                "current": selected.id == tracker.current_combatant_id,
+                "hp": selected.current_hp, "max_hp": selected.max_hp, "temp_hp": selected.temp_hp,
+            },
+            play_npc_revision=tracker.revision,
+            play_npc_counters=counters.get(selected.id, ()),
+            play_npc_notes=notes.get(selected.id, ()),
+        )
+    return context, selected
 
 
 def build_play_npc_context(campaign):
+    """Build the authorized library, or return None for an unavailable detail."""
     if not can_open_play_npcs(campaign):
         abort(404)
     campaign_slug = campaign.slug
-    content = current_app.extensions["campaign_dm_content_service"]
+    library_access = can_manage_campaign_dm_content(campaign_slug)
     query = request.args.get("q", "").strip()[:100]
     statblock_ref = request.args.get("statblock")
     monster_ref = request.args.get("monster")
-    if statblock_ref is not None and monster_ref is not None:
+    combatant_ref = request.args.get("combatant")
+    if sum(value is not None for value in (statblock_ref, monster_ref, combatant_ref)) > 1:
         abort(404)
+    if not library_access and any(key in request.args for key in ("q", "statblock", "monster")):
+        return None
+    encounter, selected = _encounter_context(campaign_slug, combatant_ref, include_source_notes=library_access)
+    encounter["play_npc_library_access"] = library_access
+    if combatant_ref is not None and selected is None:
+        return None
+    if not library_access:
+        return encounter
+    content = current_app.extensions["campaign_dm_content_service"]
+    if selected is not None:
+        if selected.source_kind == COMBAT_SOURCE_KIND_DM_STATBLOCK:
+            statblock_ref = selected.source_ref
+        elif selected.source_kind == COMBAT_SOURCE_KIND_SYSTEMS_MONSTER:
+            monster_ref = selected.source_ref
 
     details = None
     if statblock_ref is not None:
-        statblock_id = _statblock_id(statblock_ref)
+        statblock_id = _npc_record_id(statblock_ref)
         statblock = (content.get_statblock(campaign_slug, statblock_id)
                      if statblock_id is not None else None)
-        if statblock is None:
-            abort(404)
-        details = {
-            "title": statblock.title,
-            "subtitle": statblock.subsection,
-            "body_html": render_campaign_markdown(campaign, statblock.body_markdown),
-        }
+        if statblock is not None:
+            source_stats = (
+                ("Armor class", statblock.armor_class),
+                ("Max HP", statblock.max_hp),
+                ("Speed", statblock.speed_text),
+                ("Initiative", f"{statblock.initiative_bonus:+d}"),
+            )
+            details = {
+                "title": statblock.title,
+                "subtitle": statblock.subsection,
+                "source_stats": [(label, value) for label, value in source_stats if value is not None and value != ""],
+                "body_html": render_campaign_markdown(campaign, statblock.body_markdown),
+            }
 
     visibilities = campaign_systems_search_visibilities(campaign_slug) if query or monster_ref is not None else ()
     if monster_ref is not None:
-        if not monster_ref or len(monster_ref) > 512 or not visibilities:
-            abort(404)
-        systems = get_systems_service()
-        entry = _load_monster(campaign_slug, monster_ref, systems)
-        if entry is None:
-            abort(404)
-        details = {
-            "title": entry.title,
-            "subtitle": entry.source_id,
-            "body_html": entry.rendered_html,
-        }
+        if monster_ref and len(monster_ref) <= 512 and visibilities:
+            from .systems_importer import Dnd5eSystemsImporter
+
+            systems = get_systems_service()
+            entry = _load_monster(campaign_slug, monster_ref, systems)
+            if entry is not None:
+                # The shared D&D formatter only reads the admitted record. No import files are needed.
+                renderer = Dnd5eSystemsImporter(store=systems.store, systems_service=systems, data_root=Path())
+                details = {"title": entry.title, "subtitle": f"Systems · {entry.source_id}",
+                           "body_html": renderer.render_stored_monster_reference(entry)}
+
+    if details is None and (statblock_ref is not None or monster_ref is not None) and selected is None:
+        return None
+    encounter["play_npc_detail"] = details
+    if selected is not None:
+        encounter["play_npc_source_unavailable"] = details is None and (statblock_ref is not None or monster_ref is not None)
+        if details is None:
+            encounter["play_npc_notes"] = ()
+        return encounter
 
     return {
+        **encounter,
         "play_npc_query": query,
         "play_npc_statblocks": content.list_statblock_summaries(campaign_slug, query=query),
         "play_npc_monsters": get_systems_service().search_entries_for_campaign(
             campaign_slug, query=query, entry_type="monster", limit=24, visible_to=visibilities,
         ) if query and visibilities else (),
-        "play_npc_detail": details,
     }

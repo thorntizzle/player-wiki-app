@@ -3,6 +3,12 @@
 {% set character_glance_inline_vitals_page = character_glance_inline_vitals_page | default(character_subpage, true) %}
 {% set character_glance_is_xianxia = character_glance_is_xianxia | default(false, true) %}
 <h2>At a glance</h2>
+{% if character_glance_controls_hint %}
+  <p class="meta">{{ character_glance_controls_hint }}</p>
+{% endif %}
+{% if character_glance_inline_vitals_enabled %}
+  {% include "_character_autosave_hint.html" %}
+{% endif %}
 {% if character.overview_stat_rows %}
   {% for row in character.overview_stat_rows %}
     {% set row_index = loop.index %}

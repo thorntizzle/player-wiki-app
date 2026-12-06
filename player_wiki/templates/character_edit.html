@@ -4,12 +4,8 @@
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Character editor</p>
+    <p class="eyebrow">Advanced Editor</p>
     <h1>Edit {{ character.name }}</h1>
-    <p class="lede">
-      Advanced campaign-time adjustments and durable reference text for this character are managed here; sheet subpages
-      stay the primary editor for everyday state updates.
-    </p>
     <div class="hero-actions">
       <a class="ghost-button" href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Back to sheet</a>
       {% if character.class_level_text %}
@@ -18,14 +14,67 @@
     </div>
   </section>
 
-  <article class="card character-edit-sheet">
+  {% if 'conflict_comparisons' in edit_context %}
+    <section id="character-edit-conflict" class="card" aria-labelledby="character-edit-conflict-heading">
+      <h2 id="character-edit-conflict-heading">Review the newer sheet</h2>
+      <p>This sheet changed while you had it open. Review the saved values and copy the changes you want to keep into the editor below.</p>
+      {% if edit_context.conflict_draft_incomplete %}
+        <p>Some submitted values are unavailable here. Keep any separate copy of your draft.</p>
+      {% endif %}
+      {% for comparison in edit_context.conflict_comparisons %}
+        <article class="detail-card">
+          <h3>{{ comparison.label }}</h3>
+          <div class="detail-grid character-edit-grid">
+            {% if comparison.saved is not none %}
+              <label class="field">
+                <span>Saved value</span>
+                <textarea rows="3" readonly placeholder="Empty">{{ '\n' }}{{ comparison.saved }}</textarea>
+              </label>
+            {% elif comparison.linked_choice %}
+              <p>Review the available choices in the editor below.</p>
+            {% else %}
+              <p>No matching saved field.</p>
+            {% endif %}
+            <label class="field">
+              <span>Your draft</span>
+              <textarea rows="3" readonly placeholder="Empty">{{ '\n' }}{{ comparison.draft }}</textarea>
+            </label>
+          </div>
+        </article>
+      {% endfor %}
+      <p><a href="#character-edit-form">Go to the editor</a></p>
+    </section>
+  {% endif %}
+
+  <article id="character-edit-form" class="card character-edit-sheet" tabindex="-1">
+    <nav id="character-edit-sections" class="action-group character-edit-sections" aria-label="Edit sheet sections" tabindex="-1">
+      {% if edit_context.background_choice_fields or edit_context.background_choice_message %}
+        <a href="#character-edit-background">Background instrument</a>
+      {% endif %}
+      <a href="#character-edit-proficiencies">Proficiencies</a>
+      <a href="#character-edit-reference">Reference text</a>
+      <a href="#character-edit-adjustments">Adjustments</a>
+      {% if edit_context.ability_recovery_rows %}
+        <a href="#ability-recovery-heading">Ability recovery</a>
+      {% endif %}
+      <a href="#character-edit-penalties">Penalties</a>
+      <a href="#character-edit-features">Features</a>
+      <a href="#character-edit-equipment">Equipment</a>
+      {% if edit_context.external_proficiency_allowed %}
+        <a href="#character-edit-acquired-proficiency">Acquired proficiency</a>
+      {% endif %}
+      <a href="#character-edit-save">Go to save</a>
+    </nav>
     <form class="stack-form" method="post">
       {{ csrf_input() }}
       <input type="hidden" name="expected_revision" value="{{ edit_context.state_revision }}">
+      {% if edit_context.definition_generation is not none %}
+        <input type="hidden" name="expected_generation" value="{{ edit_context.definition_generation }}">
+      {% endif %}
 
       {% if edit_context.background_choice_fields or edit_context.background_choice_message %}
       <section class="read-section">
-        <h2>Background instrument proficiency</h2>
+        <h2 id="character-edit-background" tabindex="-1">Background instrument proficiency</h2>
         <p class="meta">Choose the instrument granted by the current background. This grants proficiency and does not add equipment or replay starting grants.</p>
         {% if edit_context.background_choice_message %}<p role="status">{{ edit_context.background_choice_message }}</p>{% endif %}
         {% for field in edit_context.background_choice_fields %}
@@ -43,14 +92,14 @@
 
       <section class="read-section">
         <div class="section-heading">
-          <h2>Proficiencies</h2>
+          <h2 id="character-edit-proficiencies" tabindex="-1">Proficiencies</h2>
         </div>
         <div class="detail-grid character-edit-grid">
           {% for field in edit_context.proficiency_fields %}
             <article class="detail-card">
               <label class="field">
                 <span>{{ field.label }}</span>
-                <textarea name="{{ field.name }}" rows="6">{{ field.value }}</textarea>
+                <textarea name="{{ field.name }}" rows="6">{{ '\n' }}{{ field.value }}</textarea>
               </label>
               <p class="meta">{{ field.help_text }}</p>
             </article>
@@ -60,14 +109,14 @@
 
       <section class="read-section">
         <div class="section-heading">
-          <h2>Reference Text</h2>
+          <h2 id="character-edit-reference" tabindex="-1">Reference Text</h2>
         </div>
         <div class="detail-grid character-edit-grid">
           {% for field in edit_context.reference_fields %}
             <article class="detail-card">
               <label class="field">
                 <span>{{ field.label }}</span>
-                <textarea name="{{ field.name }}" rows="6">{{ field.value }}</textarea>
+                <textarea name="{{ field.name }}" rows="6">{{ '\n' }}{{ field.value }}</textarea>
               </label>
               <p class="meta">{{ field.help_text }}</p>
             </article>
@@ -77,7 +126,7 @@
 
       <section class="read-section">
         <div class="section-heading">
-          <h2>Campaign Adjustments</h2>
+          <h2 id="character-edit-adjustments" tabindex="-1">Campaign Adjustments</h2>
         </div>
         <p class="meta">Use these controlled numeric adjustments when campaign play has changed the sheet math outside the normal builder and level-up rules.</p>
         <div class="detail-grid character-edit-grid">
@@ -97,7 +146,7 @@
         <div class="section-heading">
           {% if edit_context.ability_recovery_rows %}
           <section aria-labelledby="ability-recovery-heading">
-            <h2 id="ability-recovery-heading">Recover original ability scores</h2>
+            <h2 id="ability-recovery-heading" tabindex="-1">Recover original ability scores</h2>
             <p>The original input could not be recovered from the saved score. Confirm each requested input to enable changes that recalculate this character. If a bonus or minimum also hid the original value, enter the score before those changes.</p>
             {% for row in edit_context.ability_recovery_rows %}
             <label>{{ row.label }} {{ row.stage_label }}
@@ -107,7 +156,7 @@
             {% endfor %}
           </section>
           {% endif %}
-          <h2>Recoverable Penalties</h2>
+          <h2 id="character-edit-penalties" tabindex="-1">Recoverable Penalties</h2>
         </div>
         <p class="meta">Track sourced max-HP and ability-score reductions here when the penalty can later be reduced or removed. Recovery is handled by lowering the amount or clearing the row, and restoring max HP does not automatically heal current HP.</p>
         <div class="character-edit-stack">
@@ -135,7 +184,7 @@
               </div>
               <label class="field">
                 <span>Notes</span>
-                <textarea name="recoverable_penalty_notes_{{ row.index }}" rows="3">{{ row.notes }}</textarea>
+                <textarea name="recoverable_penalty_notes_{{ row.index }}" rows="3">{{ '\n' }}{{ row.notes }}</textarea>
               </label>
             </article>
           {% endfor %}
@@ -144,7 +193,7 @@
 
       <section class="read-section">
         <div class="section-heading">
-          <h2>Custom Features</h2>
+          <h2 id="character-edit-features" tabindex="-1">Custom Features</h2>
         </div>
         {% if edit_context.linked_feature_authoring_supported %}
           <p class="meta">Campaign boons, curses, training rewards, and other custom feature text.</p>
@@ -177,7 +226,7 @@
                 </label>
                 <label class="field">
                   <span>Description (Markdown)</span>
-                  <textarea name="custom_feature_description_{{ row.index }}" rows="6">{{ row.description_markdown }}</textarea>
+                  <textarea name="custom_feature_description_{{ row.index }}" rows="6">{{ '\n' }}{{ row.description_markdown }}</textarea>
                 </label>
                 <div class="character-edit-row__grid">
                   <label class="field">
@@ -223,7 +272,7 @@
 
       <section class="read-section">
         <div class="section-heading">
-          <h2>Manual Equipment</h2>
+          <h2 id="character-edit-equipment" tabindex="-1">Manual Equipment</h2>
         </div>
         {% if edit_context.existing_managed_equipment %}
           <article class="detail-card">
@@ -268,16 +317,16 @@
               </label>
               <label class="field">
                 <span>Notes</span>
-                <textarea name="manual_item_notes_{{ row.index }}" rows="4">{{ row.notes }}</textarea>
+                <textarea name="manual_item_notes_{{ row.index }}" rows="4">{{ '\n' }}{{ row.notes }}</textarea>
               </label>
             </article>
           {% endfor %}
         </div>
       </section>
 
-      <div class="hero-actions">
-        <button type="submit">Save character edits</button>
-        <a class="ghost-button" href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug) }}">Back to sheet</a>
+      <div class="action-group character-edit-actions">
+        <button type="submit" id="character-edit-save">Save character edits</button>
+        <a href="#character-edit-sections">Sections</a>
       </div>
     </form>
   </article>

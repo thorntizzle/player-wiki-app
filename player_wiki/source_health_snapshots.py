@@ -158,7 +158,7 @@ def unavailable_source_health_view() -> dict[str, object]:
     return {
         "state": "error", "state_label": "Source Health unavailable",
         "message": "This report is unavailable, expired, or could not finish within its limits. Refresh the report to retry.",
-        "findings": [], "total": None, "generation_utc": "",
+        "findings": [], "total": None, "healthy_count": None, "generation_utc": "",
         "page_number": 0, "page_count": 0, "range_start": 0, "range_end": 0,
         "previous_continuation": "", "next_continuation": "", "first_continuation": "",
     }
@@ -366,10 +366,12 @@ class SourceHealthSnapshotService:
             continuation = next_cursor
         else:
             raise SourceHealthSnapshotUnavailable()
-        nonhealthy = any(row["classification"] != "healthy" for row in rows)
-        expected_state = "empty" if not rows else "findings" if nonhealthy else "healthy"
+        healthy_count = sum(row["classification"] == "healthy" for row in rows)
+        expected_state = "empty" if not rows else "healthy" if healthy_count == len(rows) else "findings"
         if final_state != expected_state:
             raise SourceHealthSnapshotUnavailable()
+        # Prioritize attention checks across the report and preserve inventory order within each group.
+        rows.sort(key=lambda row: row["classification"] == "healthy")
         pages = tuple(_json_bytes(rows[offset:offset + 50]) for offset in range(0, len(rows), 50)) or (b"[]",)
         if any(len(page) > SOURCE_HEALTH_PAYLOAD_LIMIT_BYTES for page in pages):
             raise SourceHealthSnapshotUnavailable()
@@ -379,6 +381,7 @@ class SourceHealthSnapshotService:
             "message": "This report shows reference checks collected when it was generated. Refresh to check later changes.",
             "generation_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
             "total": len(rows),
+            "healthy_count": healthy_count,
         })
         size = len(metadata) + sum(map(len, pages))
         if size > REPORT_MAX_BYTES:
@@ -420,15 +423,22 @@ def validate_source_health_view(view: object, campaign_slug: str) -> dict[str, o
     if view["state"] not in {"empty", "healthy", "findings"}:
         raise SourceHealthSnapshotUnavailable()
     total, page, count = view["total"], view["page_number"], view["page_count"]
+    healthy_count = view["healthy_count"]
     if (any(type(value) is not int for value in (total, page, count, view["range_start"], view["range_end"]))
             or not 0 <= total <= BUILD_CHECK_LIMIT or count != max(1, (total + 49) // 50)
             or not 1 <= page <= count):
         raise SourceHealthSnapshotUnavailable()
+    if (type(healthy_count) is not int or not 0 <= healthy_count <= total
+            or (view["state"] == "healthy") != (total > 0 and healthy_count == total)):
+        raise SourceHealthSnapshotUnavailable()
     rows = _safe_rows(view["findings"], campaign_slug)
+    page_healthy_count = sum(row["classification"] == "healthy" for row in rows)
     expected_rows = min(50, max(0, total - (page - 1) * 50))
     if (len(rows) != expected_rows or view["range_start"] != ((page - 1) * 50 + 1 if total else 0)
             or view["range_end"] != (page - 1) * 50 + expected_rows
-            or (view["state"] == "empty") != (total == 0)):
+            or (view["state"] == "empty") != (total == 0)
+            or page_healthy_count > healthy_count
+            or len(rows) - page_healthy_count > total - healthy_count):
         raise SourceHealthSnapshotUnavailable()
     for key, limit in (("state_label", 80), ("message", 256), ("generation_utc", 32)):
         _bounded_text(view[key], limit)

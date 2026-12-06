@@ -1,4 +1,5 @@
 {% from "_destructive_confirmation.html" import destructive_confirmation %}
+{% from "_combat_tie_priority.html" import tie_priority_field %}
 
 {% if selected_combatant %}
   <section class="card sidebar-card">
@@ -16,24 +17,18 @@
       <input type="hidden" name="combatant" value="{{ selected_combatant.id }}">
       <input type="hidden" name="expected_combatant_revision" value="{{ selected_combatant.combatant_revision }}">
       <label class="field">
-        <span>Turn value</span>
+        <span>Initiative</span>
         <input type="number" name="turn_value" value="{{ selected_combatant.turn_value }}">
       </label>
-      <label class="field">
-        <span>Priority</span>
-        <input
-          type="number"
-          name="initiative_priority"
-          min="1"
-          value="{{ selected_combatant.initiative_priority }}"
-        >
-      </label>
-      <p class="meta">Dex tie-breaker: {{ selected_combatant.dexterity_modifier_label }}.</p>
+      {{ tie_priority_field('combat-status-priority-' ~ selected_combatant.id, selected_combatant.initiative_priority) }}
+      <p class="meta">Dexterity modifier: {{ selected_combatant.dexterity_modifier_label }}</p>
       <button type="submit">Save turn order</button>
     </form>
 
     {% if selected_combatant.can_toggle_player_detail_visibility %}
       <form
+        id="npc-player-detail-visibility-{{ selected_combatant.id }}"
+        tabindex="-1"
         method="post"
         action="{{ url_for('campaign_combat_update_player_detail_visibility', campaign_slug=campaign.slug, combatant_id=selected_combatant.id) }}"
         class="stack-form combat-form combat-form--compact"
@@ -81,7 +76,7 @@
           <input type="number" name="max_hp" value="{{ selected_combatant.max_hp }}">
         </label>
         <label class="field">
-          <span>Speed</span>
+          <span>Speed (ft.)</span>
           <input type="number" name="movement_total" value="{{ selected_combatant.movement_total }}">
         </label>
         <button type="submit">Save NPC structure</button>

@@ -138,8 +138,16 @@ class AccountDisableDenied(Exception):
     """The originating Admin authority changed before the account write."""
 
 
+class AccountDisableConfirmationConflict(Exception):
+    """The reviewed account state changed before disable."""
+
+
 class AccountAdminValidationError(ValueError):
     """The requested account operation no longer matches its current state."""
+
+
+class AccountInviteDuplicateEmail(AccountAdminValidationError):
+    """An invitation would reuse an existing account email."""
 
 
 class AccountAdminTargetMissing(LookupError):
@@ -531,6 +539,7 @@ class AuthStore:
     def disable_user(
         self, user_id: int, *, actor_user_id: int | None, source: str,
         authorize: Callable[[], bool] | None = None,
+        reviewed_auth_version: int | None = None,
     ) -> UserAccount | None:
         """Commit the account status, credential revocations, and audit together."""
         connection = get_db()
@@ -540,6 +549,12 @@ class AuthStore:
             connection.execute("BEGIN IMMEDIATE")
             if authorize is not None and not authorize():
                 raise AccountDisableDenied()
+            if reviewed_auth_version is not None:
+                current = self.get_user_by_id(user_id)
+                if current is None:
+                    return None
+                if current.auth_version != reviewed_auth_version or current.status == "disabled":
+                    raise AccountDisableConfirmationConflict()
             now = isoformat(utcnow())
             updated = connection.execute(
                 "UPDATE users SET status = 'disabled', auth_version = auth_version + 1, updated_at = ? WHERE id = ?",
@@ -607,11 +622,18 @@ class AuthStore:
     def change_account_membership(
         self, user_id: int, campaign_slug: str, *, actor_user_id: int | None, source: str,
         role: str | None = None, status: str = "removed", authorize: Callable[[], bool] | None = None,
+        expected_existing: bool | None = None,
     ) -> CampaignMembership:
         """Save membership and its audit. An omitted role removes an existing membership."""
         with self._account_mutation(authorize):
             self._require_account(user_id)
             previous = self.get_membership(user_id, campaign_slug, statuses=None)
+            if expected_existing is False and previous is not None:
+                raise AccountAdminValidationError(
+                    "This account already has a membership for that campaign. Open it from Current memberships."
+                )
+            if expected_existing is True and previous is None:
+                raise AccountAdminValidationError("This membership no longer exists. Choose a campaign to add a membership.")
             if role is None:
                 if previous is None:
                     raise AccountAdminValidationError("Choose a valid membership to remove.")
@@ -640,7 +662,7 @@ class AuthStore:
     ) -> tuple[UserAccount, str]:
         with self._account_mutation(authorize):
             if self.get_user_by_email(email) is not None:
-                raise AccountAdminValidationError(f"User already exists: {email}")
+                raise AccountInviteDuplicateEmail(f"User already exists: {email}")
             user = self.create_user(email, display_name, is_admin=is_admin, status="invited", commit=False)
             token = self.issue_invite_token(
                 user.id, expires_in=expires_in, created_by_user_id=actor_user_id, commit=False,
@@ -1087,6 +1109,24 @@ class AuthStore:
         ).fetchone()
         return self._map_assignment(row)
 
+    def list_character_assignment_owner_names(self, campaign_slugs: tuple[str, ...]) -> dict[tuple[str, str], str]:
+        if not campaign_slugs:
+            return {}
+        placeholders = ", ".join("?" for _ in campaign_slugs)
+        rows = get_db().execute(
+            f"""
+            SELECT assignment.campaign_slug, assignment.character_slug, account.display_name
+            FROM character_assignments AS assignment
+            LEFT JOIN users AS account ON account.id = assignment.user_id AND account.retired_at IS NULL
+            WHERE assignment.campaign_slug IN ({placeholders})
+            """,
+            campaign_slugs,
+        ).fetchall()
+        return {
+            (row["campaign_slug"], row["character_slug"]): row["display_name"] or "Assigned account"
+            for row in rows
+        }
+
     def list_session_recipient_assignments(self, campaign_slug: str) -> list[tuple[int, str, str | None]]:
         """Read ordered eligible players and their optional assignment identities."""
         rows = get_db().execute(
@@ -1189,39 +1229,44 @@ class AuthStore:
         assignment_type: str = "owner",
         commit: bool = True,
     ) -> CharacterAssignment:
-        now = isoformat(utcnow())
-        existing = self.get_character_assignment(campaign_slug, character_slug)
         connection = get_db()
-        if existing is None:
-            connection.execute(
-                """
-                INSERT INTO character_assignments (
-                    user_id,
-                    campaign_slug,
-                    character_slug,
-                    assignment_type,
-                    created_at,
-                    updated_at
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self.get_character_assignment(campaign_slug, character_slug)
+            now = utcnow()
+            if existing is None:
+                connection.execute(
+                    """
+                    INSERT INTO character_assignments (
+                        user_id, campaign_slug, character_slug, assignment_type, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (user_id, campaign_slug, character_slug, assignment_type, isoformat(now), now.isoformat()),
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (user_id, campaign_slug, character_slug, assignment_type, now, now),
-            )
-        else:
-            connection.execute(
-                """
-                UPDATE character_assignments
-                SET user_id = ?, assignment_type = ?, updated_at = ?
-                WHERE campaign_slug = ? AND character_slug = ?
-                """,
-                (user_id, assignment_type, now, campaign_slug, character_slug),
-            )
-        if commit:
-            connection.commit()
-        assignment = self.get_character_assignment(campaign_slug, character_slug)
-        if assignment is None:
-            raise RuntimeError("Failed to persist character assignment.")
-        return assignment
+            else:
+                # Advance the assignment marker even when ownership changes
+                # twice in one clock tick or the clock moves backwards.
+                updated = max(now, existing.updated_at + timedelta(microseconds=1))
+                connection.execute(
+                    """
+                    UPDATE character_assignments
+                    SET user_id = ?, assignment_type = ?, updated_at = ?
+                    WHERE campaign_slug = ? AND character_slug = ?
+                    """,
+                    (user_id, assignment_type, updated.isoformat(), campaign_slug, character_slug),
+                )
+            assignment = self.get_character_assignment(campaign_slug, character_slug)
+            if assignment is None:
+                raise RuntimeError("Failed to persist character assignment.")
+            if commit:
+                connection.commit()
+            return assignment
+        except BaseException:
+            if commit:
+                connection.rollback()
+            raise
 
     def delete_character_assignment(
         self,

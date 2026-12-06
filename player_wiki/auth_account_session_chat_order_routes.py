@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from flask import Flask, abort, flash, g, redirect, request, url_for
+from flask import Flask, abort, flash, g, request
 
 
 @dataclass(frozen=True)
@@ -12,6 +12,7 @@ class AuthAccountSessionChatOrderRouteDependencies:
     get_current_user: Callable[..., object]
     is_valid_session_chat_order: Callable[..., object]
     render_account_settings_page: Callable[..., object]
+    redirect_account_settings_page: Callable[..., object]
     normalize_session_chat_order: Callable[..., object]
     get_auth_store: Callable[..., object]
     session_chat_order_labels: Callable[..., object]
@@ -42,17 +43,18 @@ def register_auth_account_session_chat_order_route(
                 f"Live session chat order already set to {dependencies.session_chat_order_labels()[normalized_order]}.",
                 "success",
             )
-            return redirect(url_for("account_settings_view"))
-
-        updated_preferences = dependencies.get_auth_store().set_user_session_chat_order(
-            user.id, normalized_order
+        else:
+            updated_preferences = dependencies.get_auth_store().set_user_session_chat_order(
+                user.id, normalized_order
+            )
+            g.current_user_preferences = updated_preferences
+            flash(
+                f"Live session chat order updated to {dependencies.session_chat_order_labels()[normalized_order]}.",
+                "success",
+            )
+        return dependencies.redirect_account_settings_page(
+            pending_theme=request.form.get("theme_key", "")
         )
-        g.current_user_preferences = updated_preferences
-        flash(
-            f"Live session chat order updated to {dependencies.session_chat_order_labels()[normalized_order]}.",
-            "success",
-        )
-        return redirect(url_for("account_settings_view"))
 
     app.add_url_rule(
         "/account/session-chat-order",

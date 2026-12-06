@@ -7,11 +7,13 @@
     url_for('campaign_combat_clear', campaign_slug=campaign.slug),
     "Clear tracker",
     "Clear combat tracker?",
-    "This removes all combatants and their encounter-only conditions, resource counters, and resource notes. Round resets to 1 and the current turn is cleared. Character sheets and source records remain unchanged.",
+    "This removes the encounter’s combatants, conditions, counters, and notes. Combat returns to round 1 with no current turn.",
     "The result could not be confirmed. Refresh Combat before repeating this action.",
     "Clear tracker",
     risk="higher",
-    acknowledgement_label="I understand this clears every combatant from this encounter."
+    acknowledgement_label="I understand this clears every combatant from this encounter.",
+    fallback_cancel_url=combat_dm_view_controls_url,
+    compact=true
   ) %}
     {{ csrf_input() }}
     <input type="hidden" name="combat_view" value="dm">

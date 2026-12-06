@@ -4,7 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
-from flask import abort, current_app, render_template, request
+from flask import abort, current_app, render_template, request, url_for
 
 from .character_read_foundation import ordinary_reconstruction_catalog as _ordinary_reconstruction_review_catalog
 from .character_source_repair import SourceRepairError
@@ -513,7 +513,9 @@ def _held_reconstruction_response(dependencies, campaign_slug, character_slug):
 
 
 def reconstruction_view(dependencies, campaign_slug, character_slug, *, preview_only):
-    from .character_reconstruction import reconstruction_context, bounded_inputs, STATIC_FIELDS, KEYS
+    from .character_reconstruction import (
+        KEYS, STATIC_FIELDS, ReconstructionSourcePrerequisite, bounded_inputs, reconstruction_context,
+    )
     from .character_update_preview_routes import _project_plan
     from .committed_character_publication import CharacterOperationHeld
     from .committed_publication import active
@@ -529,6 +531,7 @@ def reconstruction_view(dependencies, campaign_slug, character_slug, *, preview_
     if not (dependencies.is_dnd_5e_system(campaign.system) and dependencies.is_dnd_5e_system(record.definition.system)):
         abort(400)
     error, review, status = None, None, 200
+    source_setup = None
     language_fields = []
     values = {}
     context = None
@@ -573,8 +576,26 @@ def reconstruction_view(dependencies, campaign_slug, character_slug, *, preview_
         return _held_reconstruction_response(dependencies, campaign_slug, character_slug)
     except (SourceRepairError, ValueError) as exc:
         error, status = str(exc), 400
+        if isinstance(exc, ReconstructionSourcePrerequisite):
+            error = f"Confirm the {exc.kind} source before reconstructing this sheet."
+            if context is None and not preview_only and dependencies.can_manage_campaign_session(campaign_slug):
+                from .character_builder_progression import native_level_up_readiness
+
+                try:
+                    readiness = native_level_up_readiness(
+                        service, campaign_slug, record.definition, campaign_page_records=pages,
+                    )
+                except ValueError:
+                    readiness = {}
+                if readiness.get("status") == "repairable":
+                    anchor = "level-up-classes" if exc.kind in {"class", "subclass"} else f"level-up-{exc.kind}"
+                    source_setup = {
+                        "label": f"Confirm {exc.kind} source",
+                        "href": url_for("character_progression_repair_view", campaign_slug=campaign_slug,
+                                        character_slug=character_slug, _anchor=anchor),
+                    }
     return render_template("character_reconstruction.html", campaign=campaign, character=record.definition,
-        reconstruction=context, values=values, keys=KEYS, error=error, review=review,
+        reconstruction=context, values=values, keys=KEYS, error=error, review=review, source_setup=source_setup,
         language_elective_fields=language_fields,
         external_language_options=list(record.definition.proficiencies.get("languages", [])),
         available=available, preview_only=preview_only, active_nav="characters"), status

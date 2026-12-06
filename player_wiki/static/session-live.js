@@ -436,15 +436,97 @@
       };
 
       const restoreComposerFocus = () => {
-        if (!(composerRoot instanceof HTMLElement)) {
+        const field = composerRoot?.querySelector(
+          "[data-session-composer-form]:not([data-live-authority-unavailable]) textarea[name='body']",
+        );
+        if (!(field instanceof HTMLTextAreaElement)) return null;
+        field.focus({ preventScroll: true });
+        return field;
+      };
+
+      const pauseComposerDraft = (form, currentSessionId) => {
+        const recovery = form.querySelector("[data-session-draft-recovery]");
+        const feedback = form.querySelector("[data-session-form-feedback]");
+        const body = form.elements.namedItem("body");
+        const expectedId = form.elements.namedItem("expected_session_id")?.value || "";
+        if (!recovery || !feedback || !body) return;
+
+        const validId = /^[1-9][0-9]{0,18}$/.test(expectedId);
+        const reason = !validId || expectedId === currentSessionId
+          ? "unverified" : currentSessionId ? "replaced" : "ended";
+        if (feedback.dataset.draftReason !== reason) {
+          const guidance = document.createElement("p");
+          guidance.setAttribute("role", "alert");
+          guidance.textContent = recovery.dataset[reason];
+          feedback.replaceChildren(guidance);
+          feedback.dataset.draftReason = reason;
+          const heading = form.closest(".session-composer-card")?.querySelector("h2");
+          if (heading) heading.textContent = "Recover your unsent message";
+        }
+        form.dataset.liveAuthorityUnavailable = "1";
+        form.dataset.sessionDraftPaused = "1";
+        form.querySelector("[data-live-draft-authority]")?.remove();
+        form.querySelector('button[type="submit"]').disabled = true;
+        form.elements.namedItem("recipient_scope").disabled = true;
+        form.elements.namedItem("recipient_user_id").disabled = true;
+        body.readOnly = true;
+        recovery.hidden = false;
+        const copy = recovery.querySelector("[data-session-copy-draft]");
+        copy.disabled = false;
+        return copy;
+      };
+
+      const focusDraftRecovery = (copy) => {
+        if (!copy) return;
+        copy.focus({ preventScroll: true });
+        copy.scrollIntoView({ block: "nearest", inline: "nearest" });
+      };
+
+      const syncComposerRecipientRequirement = () => {
+        const audience = composerRoot?.querySelector("#session-chat-audience-select");
+        const recipient = composerRoot?.querySelector("#session-chat-recipient-select");
+        if (audience instanceof HTMLSelectElement && recipient instanceof HTMLSelectElement) {
+          recipient.required = audience.value === "player";
+        }
+      };
+
+      const replaceChat = (html, sameSession) => {
+        const feed = chatCard.querySelector("[data-session-chat-scroll]");
+        const order = feed?.dataset.sessionChatScroll;
+        const top = feed?.scrollTop ?? 0;
+        const newestFirst = order === "newest-first";
+        const followNewest = feed && (newestFirst ? top <= 2
+          : feed.scrollHeight - feed.clientHeight - top <= 2);
+        const visible = [];
+        if (feed && sameSession && !followNewest) {
+          const viewport = feed.getBoundingClientRect();
+          for (const entry of feed.querySelectorAll("[data-session-chat-entry]")) {
+            const bounds = entry.getBoundingClientRect();
+            if (bounds.bottom > viewport.top && bounds.top < viewport.bottom) {
+              visible.push({ key: entry.dataset.sessionChatEntry, offset: bounds.top - viewport.top });
+            }
+          }
+        }
+
+        chatCard.innerHTML = html;
+        const next = chatCard.querySelector("[data-session-chat-scroll]");
+        if (!sameSession || !next || next.dataset.sessionChatScroll !== order) return;
+        if (followNewest) {
+          next.scrollTop = newestFirst ? 0 : next.scrollHeight;
           return;
         }
-        const nextComposerField = composerRoot.querySelector(
-          "[data-session-composer-form] textarea[name='body']",
-        );
-        if (nextComposerField instanceof HTMLElement) {
-          nextComposerField.focus({ preventScroll: true });
+
+        const entries = new Map(Array.from(next.querySelectorAll("[data-session-chat-entry]"),
+          entry => [entry.dataset.sessionChatEntry, entry]));
+        for (const anchor of visible) {
+          const entry = entries.get(anchor.key);
+          if (entry) {
+            const offset = entry.getBoundingClientRect().top - next.getBoundingClientRect().top;
+            next.scrollTop += offset - anchor.offset;
+            return;
+          }
         }
+        next.scrollTop = top;
       };
 
       const createDeferredReplacementResult = (replacedRegions) => ({
@@ -469,6 +551,7 @@
         replaceSubmittedDialog = false,
       } = {}) => {
         const replacedRegions = [];
+        let composerRecoveryFocus = null;
         const replaceRegion = (region, html, apply = () => { region.innerHTML = html; }, options = {}) => {
           const replaced = fragmentGuard ? fragmentGuard.replace(region, html, apply, {
             ignoreForms: acceptedForm ? [acceptedForm] : [],
@@ -486,16 +569,16 @@
         if (statusCard && (statusOnlyDm || !isHiddenDmRegion(statusCard)) && typeof payload.status_html === "string") {
           replaceRegion(statusCard, payload.status_html);
         }
+        const nextActiveSessionId = payload.active_session_id ? String(payload.active_session_id) : "";
+        const sessionChanged = nextActiveSessionId !== activeSessionId;
         if (chatCard && typeof payload.chat_html === "string") {
-          replaceRegion(chatCard, payload.chat_html);
+          replaceRegion(chatCard, payload.chat_html, () => replaceChat(payload.chat_html, !sessionChanged));
         }
 
-        const nextActiveSessionId = payload.active_session_id ? String(payload.active_session_id) : "";
         const nextManagerStateToken = typeof payload.manager_state_token === "string"
           ? payload.manager_state_token : managerStateToken;
         const nextManagerProjectionToken = typeof payload.manager_projection_token === "string"
           ? payload.manager_projection_token : managerProjectionToken;
-        const sessionChanged = nextActiveSessionId !== activeSessionId;
         const managerChanged = nextManagerStateToken !== managerStateToken
           || nextManagerProjectionToken !== managerProjectionToken;
 
@@ -506,7 +589,16 @@
           && !isHiddenDmRegion(composerRoot)
           && typeof payload.composer_html === "string"
         ) {
+          const focused = document.activeElement;
           replaceRegion(composerRoot, payload.composer_html);
+          const retained = composerRoot.querySelector("[data-session-composer-form]");
+          if (retained && retained.elements.namedItem("expected_session_id")?.value !== nextActiveSessionId) {
+            const copy = pauseComposerDraft(retained, nextActiveSessionId);
+            if (focused instanceof HTMLElement && retained.contains(focused)
+              && focused.matches("select, button[type='submit']")) {
+              composerRecoveryFocus = copy;
+            }
+          }
         }
         if ((sessionChanged || managerChanged || forceManager) && controlsRoot && !isHiddenDmRegion(controlsRoot) && typeof payload.controls_html === "string") {
           const closeDialogOpen = markOpenSessionCloseConfirmationStale(controlsRoot, payload.controls_html);
@@ -617,6 +709,7 @@
           uiStateTools.restoreFocus(liveRoot, focusState);
           uiStateTools.restoreViewportAnchor(liveRoot, viewportAnchor);
         }
+        focusDraftRecovery(composerRecoveryFocus);
         if (!suppressAnchor) {
           scrollToAnchor(payload.anchor || "");
         }
@@ -824,6 +917,7 @@
         }
 
         const buttons = Array.from(form.querySelectorAll("button, input[type='submit']"));
+        const articleStageReceipt = form.querySelector("[data-session-article-stage-receipt]");
         const submittingArticleDetail = form.closest("details[data-session-article-id]");
         const submittingArticleId = submittingArticleDetail instanceof HTMLElement
           ? String(submittingArticleDetail.dataset.sessionArticleId || "")
@@ -839,6 +933,7 @@
           markActivity();
           hideDestructiveRecovery(form);
           hideArticleMutationRecovery(form);
+          articleStageReceipt?.replaceChildren();
           setDestructiveFormBusy(form, true);
           if (!form.matches("[data-destructive-confirmation-form]")) {
             form.setAttribute("aria-busy", "true");
@@ -879,6 +974,7 @@
           logLiveDiagnostics(`session-${liveViewName}-mutation`, response, payload);
           const isComposerForm = form.matches("[data-session-composer-form]");
           const composerValidationFailed = isComposerForm && payload.ok === false;
+          const composerSessionConflict = composerValidationFailed && response.status === 409;
           const destructiveValidationFailed = form.matches("[data-destructive-confirmation-form]")
             && payload.ok === false;
           const articleValidationFailed = form.matches("[data-session-article-form]")
@@ -898,17 +994,25 @@
             forceComposer: !composerValidationFailed,
             preserveComposer: composerValidationFailed,
             forceFlash: !composerValidationFailed,
-            sessionFeedbackForm: composerValidationFailed ? form : null,
-            suppressAnchor: composerValidationFailed || destructiveValidationFailed,
+            sessionFeedbackForm: composerValidationFailed && !composerSessionConflict ? form : null,
+            suppressAnchor: isComposerForm || destructiveValidationFailed || (payload.ok && Boolean(articleStageReceipt)),
             ignoreDirtyStagedArticleIds: payload.ok && submittingArticleId
               ? [submittingArticleId]
               : [],
           });
+          if (composerSessionConflict) {
+            flashRoot?.replaceChildren();
+            focusDraftRecovery(pauseComposerDraft(form, activeSessionId));
+          }
           if (isComposerForm && payload.ok === true) {
             restoreComposerFocus();
           }
           if (payload.ok && form.matches("[data-session-article-form]")) {
             clearSessionArticleForm(form);
+            const receipt = flashRoot?.querySelector("[data-session-staged-handoff]")?.closest("[data-feedback]");
+            if (articleStageReceipt && receipt) {
+              articleStageReceipt.append(receipt);
+            }
           }
         } catch (_) {
           if (asyncPolicy) {
@@ -960,6 +1064,36 @@
       initializeFileFields();
       initializeSessionArticleSourceSearch();
       initializePresentation(liveRoot);
+      syncComposerRecipientRequirement();
+      liveRoot.addEventListener("change", (event) => {
+        if (event.target instanceof HTMLSelectElement && event.target.id === "session-chat-audience-select") {
+          syncComposerRecipientRequirement();
+        }
+      });
+      liveRoot.addEventListener("click", async (event) => {
+        const copy = event.target instanceof Element ? event.target.closest("[data-session-copy-draft]") : null;
+        if (!(copy instanceof HTMLButtonElement) || !copy.form) return;
+        const body = copy.form.elements.namedItem("body");
+        const status = copy.form.querySelector("[data-session-copy-status]");
+        if (!(body instanceof HTMLTextAreaElement) || !status) return;
+        try {
+          await navigator.clipboard.writeText(body.value);
+          status.textContent = "Message copied.";
+        } catch (_) {
+          body.focus();
+          body.select();
+          status.textContent = "Message selected. Use your device’s copy command.";
+        }
+      });
+      liveRoot.addEventListener("click", (event) => {
+        if (!(event.target instanceof Element) || !event.target.closest("[data-session-compose-link]")
+          || event.defaultPrevented || event.button !== 0
+          || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        const field = restoreComposerFocus();
+        if (!field) return;
+        event.preventDefault();
+        field.scrollIntoView({ block: "nearest" });
+      });
       liveRoot.addEventListener("close", (event) => {
         const dialog = event.target;
         if (!(dialog instanceof HTMLDialogElement)
@@ -1027,6 +1161,7 @@
         liveRoot.addEventListener(eventName, markActivity, true);
       });
       window.addEventListener("pageshow", () => {
+        syncComposerRecipientRequirement();
         if (isPaused()) {
           return;
         }

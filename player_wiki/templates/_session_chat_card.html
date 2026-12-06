@@ -1,10 +1,24 @@
-<div class="section-heading">
-  <h2>Chat window</h2>
-  <p class="meta">{% if chat_is_open %}Live feed{% else %}Waiting room{% endif %}</p>
-  {% if session_chat_has_older %}
-    <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id) }}" target="_blank" rel="noopener" data-live-focus-key="session-chat-history-{{ active_session_id }}">View chat history</a>
-  {% endif %}
-</div>
-{% set empty_feed_message = "No chat activity has been posted yet." if chat_is_open else "When the DM begins a session, chat messages and revealed articles will appear here." %}
-{% set session_feed_reverse = current_user_preferences.session_chat_order == "newest_first" %}
-{% include "_session_feed.html" %}
+{% if chat_is_open %}
+  <div class="section-heading session-chat-heading">
+    <div>
+      <h2 id="session-chat-window-heading">Chat window</h2>
+      {% if not can_post_messages %}<p class="meta">Read-only Session</p>{% endif %}
+    </div>
+    {% if can_post_messages or session_chat_has_older %}
+      <div class="session-chat-heading__actions">
+        {% if can_post_messages %}
+          <a class="ghost-button" href="#session-chat-compose" data-session-compose-link data-live-focus-key="session-chat-compose-link">Write a message</a>
+        {% endif %}
+        {% if session_chat_has_older %}
+          <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id) }}" target="_blank" rel="noopener" data-live-focus-key="session-chat-history-{{ active_session_id }}">Chat history (new tab)</a>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+  {% set empty_feed_message = "No chat activity has been posted yet." %}
+  {% set session_feed_reverse = current_user_preferences.session_chat_order == "newest_first" %}
+  <div class="session-chat-scroll" data-session-chat-scroll="{{ 'newest-first' if session_feed_reverse else 'oldest-first' }}"
+       role="region" aria-labelledby="session-chat-window-heading"{% if session_messages %} tabindex="0" data-live-focus-key="session-chat-scroll"{% endif %}>
+    {% with live_chat_feed = true %}{% include "_session_feed.html" %}{% endwith %}
+  </div>
+{% endif %}

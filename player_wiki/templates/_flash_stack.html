@@ -1,7 +1,26 @@
 {% from "_feedback.html" import feedback %}
 {% with messages = get_flashed_messages(with_categories=true) %}
+  {% if character_subpage|default("") == "controls" and character_controls|default(none)
+        and character_controls.can_delete_character and character_controls.delete_review_category %}
+    {% set refusal_notes = messages|selectattr("0", "equalto", character_controls.delete_review_category)|list %}
+    {% if refusal_notes %}
+      <div class="flash flash-error feedback feedback--persistent"
+           data-feedback data-feedback-placement="persistent" data-feedback-tone="error" data-character-delete-review>
+        <div role="alert" aria-atomic="true">
+          <strong>Deletion refused.</strong> <span>{{ refusal_notes[-1][1] }}</span>
+        </div>
+        <a class="ghost-button" href="{{ url_for('character_read_view', campaign_slug=campaign.slug, character_slug=character.slug, page='controls') }}">Reload Controls and review</a>
+      </div>
+    {% endif %}
+  {% endif %}
   {% for category, message in messages %}
-    {% set tone = category if category in ("success", "info", "warning", "error") else "info" %}
-    {{ feedback(message, tone=tone, placement="transient") }}
+    {% if category is string and category.startswith("character-delete-success:") %}
+      {% if category == visible_character_delete_receipt_category|default(none) %}
+        {{ feedback(message, tone="success", placement="transient") }}
+      {% endif %}
+    {% elif category is not string or not category.startswith(("admin-access-link:", "character-delete-review:")) %}
+      {% set tone = category if category in ("success", "info", "warning", "error") else "info" %}
+      {{ feedback(message, tone=tone, placement="transient") }}
+    {% endif %}
   {% endfor %}
 {% endwith %}

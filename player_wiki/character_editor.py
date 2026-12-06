@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .character_page_records import list_visible_character_page_records
+from .character_ability_inputs import LABELS as ABILITY_LABELS
 from .character_ability_inputs import mechanics_changed, recover_inputs, recovery_rows, require_resolved_ability_inputs
 from .character_source_authority import build_reconciled_source_authority
 
@@ -2841,11 +2842,11 @@ def native_character_edit_recovery_fields(
     if not edit_context.get("linked_feature_authoring_supported"):
         edit_context = {**edit_context, "feature_rows": ()}
     visible = set(_native_character_edit_form_values_from_context(edit_context))
-    visible.update(row["name"] for row in edit_context.get("ability_recovery_rows", ()))
+    visible.update(f"recover_ability_{key}" for key in ABILITY_LABELS)
     drafts = []
     incomplete = False
     for name in submitted:
-        if name in {"_csrf_token", "expected_revision"} or re.fullmatch(
+        if name in {"_csrf_token", "expected_revision", "expected_generation"} or re.fullmatch(
             r"(?:recoverable_penalty|custom_feature|manual_item)_id_[1-9][0-9]*", name,
         ):
             continue
@@ -2856,6 +2857,64 @@ def native_character_edit_recovery_fields(
     # Preserve useful text and selections before empty form controls exhaust the limit.
     drafts.sort(key=lambda name: not submitted[name].strip())
     return tuple(drafts), incomplete
+
+
+def native_character_edit_comparison(
+    saved_context: dict[str, Any], draft_context: dict[str, Any], submitted: dict[str, str],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Compare visible draft controls against the latest form without rebasing them."""
+    draft_names, incomplete = native_character_edit_recovery_fields(draft_context, submitted)
+    saved_values = _native_character_edit_form_values_from_context(saved_context)
+    saved_values.update({row["name"]: row["value"] for row in saved_context["ability_recovery_rows"]})
+    labels = {
+        field["name"]: field["label"]
+        for group in ("proficiency_fields", "reference_fields", "stat_adjustment_fields", "background_choice_fields")
+        for field in draft_context[group]
+    }
+    labels.update({f"recover_ability_{key}": f"Original {label} score" for key, label in ABILITY_LABELS.items()})
+    linked_choices = {
+        field["name"]: field["label"]
+        for row in draft_context["feature_rows"]
+        for field in row.get("choice_fields", ())
+    }
+    row_groups = {
+        "recoverable_penalty": "recoverable_penalty_rows",
+        "custom_feature": "feature_rows",
+        "manual_item": "equipment_rows",
+    }
+    saved_row_indices = {
+        prefix: {row["id"]: row["index"] for row in reversed(saved_context[group])}
+        for prefix, group in row_groups.items()
+    }
+    if not saved_context.get("linked_feature_authoring_supported"):
+        saved_row_indices["custom_feature"] = {}
+    row_field = re.compile(r"(recoverable_penalty|custom_feature|manual_item)_[a-z_]+_([1-9][0-9]*)(?:_.*)?")
+    comparisons = []
+    for name in draft_names:
+        draft = submitted[name]
+        # Neither a row ID nor a choice's position proves that the old and
+        # current linked page offered the same option. Keep the choice separate.
+        if name in linked_choices:
+            comparisons.append({"label": linked_choices[name], "saved": None, "draft": draft, "linked_choice": True})
+            continue
+        saved = saved_values.get(name)
+        match = row_field.fullmatch(name)
+        if match:
+            prefix, index = match.groups()
+            draft_id = submitted.get(f"{prefix}_id_{index}", "").strip()
+            saved_index = saved_row_indices[prefix].get(draft_id)
+            saved = None
+            if saved_index is not None:
+                start, end = match.span(2)
+                saved_name = f"{name[:start]}{saved_index}{name[end:]}"
+                saved = saved_values.get(saved_name)
+        if draft.replace("\r\n", "\n") != (saved or "").replace("\r\n", "\n"):
+            comparisons.append({
+                "label": labels.get(name, name.replace("_", " ").capitalize()),
+                "saved": saved,
+                "draft": draft,
+            })
+    return comparisons, incomplete
 
 
 def require_replacement_editor_values(

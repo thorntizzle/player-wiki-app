@@ -19,6 +19,14 @@ STATIC_FIELDS = frozenset({"confirm_build", "hp_pool_numerator", "hp_pool_denomi
     | {f"{prefix}_{key}" for prefix in ("base", "species", "advancement", "provenance") for key in KEYS})
 
 
+class ReconstructionSourcePrerequisite(SourceRepairError):
+    """Identify the core source selection that stopped reconstruction."""
+
+    def __init__(self, message: str, kind: str):
+        super().__init__(message)
+        self.kind = kind
+
+
 def retain_reconstruction_content(composed, derived):
     """Merge rule outputs onto retained owners, never persist a read projection.
 
@@ -146,18 +154,25 @@ def reconstruction_context(definition, service, pages, values=None, *, state=Non
     rows = profile_class_rows(definition.profile)
     if len(rows) != 1:
         raise SourceRepairError("Native reconstruction currently needs one exact class row.")
-    def entry(ref, types):
+    def entry(ref, types, *, prerequisite=None):
         if not isinstance(ref, dict) or not ref.get("entry_key"):
-            raise SourceRepairError("A reconstruction source needs an exact source identity.")
-        result = service.get_entry_for_campaign(definition.campaign_slug, ref["entry_key"])
-        if (result is None or result.entry_type not in types
-                or any(ref.get(key) and ref[key] != getattr(result, key, None) for key in ("entry_key", "slug", "source_id", "entry_type"))):
-            raise SourceRepairError("A reconstruction source is missing, disabled, or belongs to another owner.")
-        return result
-    cls = entry(rows[0].get("systems_ref"), {"class"})
-    species = entry(definition.profile.get("species_ref"), {"race", "subrace"})
-    background = entry(definition.profile.get("background_ref"), {"background"})
-    subclass = entry(rows[0]["subclass_ref"], {"subclass"}) if rows[0].get("subclass_ref") else None
+            message = "A reconstruction source needs an exact source identity."
+        else:
+            result = service.get_entry_for_campaign(definition.campaign_slug, ref["entry_key"])
+            if (result is not None and result.entry_type in types
+                    and all(not ref.get(key) or ref[key] == getattr(result, key, None)
+                            for key in ("entry_key", "slug", "source_id", "entry_type"))):
+                return result
+            message = "A reconstruction source is missing, disabled, or belongs to another owner."
+        if prerequisite:
+            raise ReconstructionSourcePrerequisite(message, prerequisite)
+        raise SourceRepairError(message)
+
+    cls = entry(rows[0].get("systems_ref"), {"class"}, prerequisite="class")
+    species = entry(definition.profile.get("species_ref"), {"race", "subrace"}, prerequisite="species")
+    background = entry(definition.profile.get("background_ref"), {"background"}, prerequisite="background")
+    subclass_ref = rows[0].get("subclass_ref")
+    subclass = entry(subclass_ref, {"subclass"}, prerequisite="subclass") if subclass_ref else None
     choices, feature_selections, feat_selections, owner_entries = [], [], [], {}
     feat_sources = set()
     for feature in definition.features:

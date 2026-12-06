@@ -11,11 +11,31 @@ Last updated: 2026-10-05
 - Published wiki pages are read-only for players and manageable by DMs/admins through DM Content -> `Player Wiki` or the content API.
 - New browser wiki pages and Session-article editor prefills start unpublished. Content managers can find and edit drafts in DM Content; players cannot discover drafts in section lists or search, and direct player detail reads do not expose them. A manager can explicitly publish a saved draft later.
 - Campaign Home is the player-facing landing view for a campaign. It shows the latest visible published session summary as a news-style card above the section list, while section and article pages use section navigation and backlinks.
-- Campaign Home section cards, wiki section navigation, page cards, backlinks, and rendered internal article-body links use ordinary Flask `href` values. Internal links resolve an exact visible canonical path first, then a unique visible normalized fallback. Ambiguous or hidden targets remain broken and produce no backlink; rendered links and backlink discovery use the same resolution.
+- Campaign Home uses one named link per assigned Character and Wiki section.
+  Section cards show a page count. The featured recap shows its session number
+  when the title omits the matching number. Wiki cards retain article summaries.
+- When Campaign Home is accessible and the Wiki is restricted, the Wiki panel describes the eligible audience. Its signed-out Sign in link returns to the same Campaign Home after authentication. Signed-in nonmembers see the campaign access handoff for a members-only Wiki. A Wiki with no available pages and a search with no matches have distinct messages.
+- Unavailable section and article URLs share the same 404 message. Readers who
+  can browse the campaign Wiki and Campaign Home can return there with Browse
+  this campaign’s Wiki. Back to campaigns is also available.
+- Campaign Home section cards, wiki section navigation, page cards, backlinks, and rendered internal article-body links use ordinary Flask `href` values. Internal links resolve an exact visible canonical path first, then a unique visible normalized fallback. Published Wiki pages show the label of an unavailable or ambiguous reference as ordinary text. Rendered links and backlinks use the same visible target resolution. Authorized saved previews highlight unavailable references, and removal checks include references from unpublished pages.
 - With committed sources, the stock Campaign Home and Wiki section, article, and API reads build the requested campaign once inside a checked read snapshot. Access, redirects, links, and navigation use that campaign view. Wiki search filters the same proved page collection while retaining the unfiltered visible navigation. Configured repository providers and legacy databases retain their existing read path.
 - Wiki, Session and Character Markdown share Obsidian link parsing. Code examples and escaped brackets stay literal. Text in raw HTML comments, attributes and existing anchors adds no Wiki reference. Page links and public backlinks use the same parsed target, including escaped delimiters in an alias. Removal checks still consider genuine references from hidden pages and every candidate for an ambiguous alias. Existing page generations keep their saved projection proof, and readers derive link targets from the proved Markdown.
-- The shared global search row is the ordinary ad hoc lookup path for visible wiki pages and accessible Systems entries. Eligibility is applied before the existing result cap and hydration, so hidden early matches cannot crowd out visible later matches. Wiki precedence and ordering, Systems ordering, source/entry overrides, and View As rules remain in force; the assigned Character option has its own separate scope. Flask Campaign Home no longer owns a visible page-local search form, though old `?q=` URLs remain compatible.
-- Page detail views lead with article title and optional summary. They can render an optional image between summary and body.
+- The shared global search row is the ordinary ad hoc lookup path for visible wiki pages and accessible Systems entries. Eligibility is applied before the existing result cap and hydration, so hidden early matches cannot crowd out visible later matches. Wiki precedence and ordering, Systems ordering, source/entry overrides, and View As rules remain in force; the assigned Character option has its own separate scope. Campaign Home retains old `?q=` URLs. When a query has no matches, **Browse all sections** returns to unfiltered Campaign Home through a native link.
+- Wiki section pages link to Campaign Home above the title. Published article
+  pages put Campaign Home and the section above the title, followed by an
+  optional summary and image. Pages that link here groups visible backlinks
+  beside the article above 960 px. At narrower widths the article uses
+  the full column, with links between the article title and the backlinks
+  below it. Articles without backlinks use a single column.
+- Published articles with four or more linkable body headings offer a native
+  **On this page** disclosure. Links move focus to a heading and can be opened
+  directly. Unique authored heading IDs are retained and other headings receive
+  IDs derived from their titles.
+- Wiki articles and authorized saved previews keep wide tables inside the
+  article. Overflowing tables have a labeled horizontal scroll region that
+  accepts keyboard focus. Native documents retain a labeled region. Enhanced
+  documents remove the extra tab stop when the table fits.
 - Article images are campaign-owned protected assets, not public static files. PNG/JPG image uploads are converted to WebP by the shared image-publishing helper, while GIF/WebP uploads pass through validation; character portrait uploads reuse that same conversion rule.
 - Protected campaign assets follow Wiki-scope access. Existing legacy assets remain readable within that scope even when no visible published page links to them; path traversal outside the campaign asset root remains denied. Newly uploaded browser Wiki images, copied Session-prefill images, and direct one-shot conversion copies use unique immutable refs under `wiki-managed/v1/`. A content manager can GET/HEAD a canonical managed image for draft preview even without Wiki-scope access; other viewers need Wiki-scope access, an exact currently published, nondeprecated, reveal-eligible page in that campaign referencing it, and no active publication/deletion reconciliation journal owning the page or image. Denied reads return 404; authorized and denied managed responses use `private, no-store`, including Range and conditional responses. Symlinked or noncanonical aliases cannot bypass the managed boundary. The generic content asset API cannot PUT or DELETE this reserved namespace, though authorized managers can still read it. The generic content asset API accepts only byte-validated PNG, JPEG, GIF, and WebP images whose bytes match the asset reference suffix (case-insensitively, with `.jpg` and `.jpeg` both JPEG). Validation is limited to 8 MiB of file bytes, 16 million pixels per frame, 64 million decoded pixels total, and 256 frames. GIF validation also allows at most 65,536 encoded extension bytes total, counting each extension introducer, label, sub-block length, payload, and zero terminator; image data is excluded. It preserves accepted bytes, including animation, without conversion. Raster assets within those limits display inline; unsupported, unknown, invalid, or over-budget legacy assets download as `application/octet-stream` attachments with `nosniff` and a restrictive document CSP. Character portraits use the same safe serving rule under Characters-scope access. New Wiki and Session article uploads, Session-to-Wiki copies, and Character portrait uploads share the raster limits before conversion or storage. Approved PNG and JPEG sources still convert to WebP where the Wiki or portrait workflow owns conversion. GIF and WebP keep their accepted bytes. Legacy inline delivery uses the validated byte snapshot. Larger retained files remain available as attachments and authorized manager API detail keeps the complete base64 payload using bounded server chunks.
 - A legacy page image remains readable under Wiki scope, but activated Wiki-to-Session pull omits its mutable bytes. The manager receives an omission notice when committed page text is staged; an image-only legacy page needs conversion to a managed page image or a separate manual Session article image upload. Managed page images used in activated pulls must match the selected committed revision's proved BLOB.
@@ -46,6 +66,12 @@ Last updated: 2026-10-05
 - `Bestiary` is the dedicated player-facing section for enemy or monster articles the party has encountered; do not place those articles in `Discoveries`.
 - The Campaign Home latest-session card is selected from visible published pages where `section: Sessions` and `type: session`, ordered by highest `reveal_after_session` with stable title/slug tie-breaks.
 - Grouped section pages can use subsections and top-level featured pages.
+- Browse groups lists the visible groups below any featured pages. Its links
+  jump to and open the chosen group, retaining the state of other groups.
+- **Collapse groups** and **Expand groups** affect the subsection
+  disclosures. The browser tab remembers collapsed groups for each
+  campaign section when readers return from an article. Top-level featured
+  pages stay visible.
 - Pages with `display_order < 10000` render as pinned featured cards at the top of their section or subsection.
 - Gods use subsection-aware display labels in cards and search results.
 - Item, spell, and mechanic detail pages suppress the summary lede even when summaries appear in cards/search.
@@ -85,7 +111,15 @@ Last updated: 2026-10-05
   [Phase 8 Local Candidate And Release Boundary](ops-deploy.md#phase-8-local-candidate-and-release-boundary)
   for the retained evidence hashes. This documentation reconciliation
   performs no content or database write.
-- Browser Player Wiki management can create, edit, search, attach inline page images, promote staged/session articles, unpublish/archive, and hard-delete published pages. Publishing transport owns the six edit, session-article prefill, create, update, unpublish/archive, and checked-delete handlers shown inside the DM Content product surface.
+- Wiki article detail and the saved-page preview size the lead image against
+  the reading area and viewport height. The image keeps its aspect ratio,
+  alternative text, and caption. **Open full-size image** uses the same asset
+  URL as the inline image.
+- Browser Player Wiki management can create, edit, search, preview saved pages,
+  attach inline images, promote staged or Session articles, unpublish and archive,
+  and hard-delete published pages. Publishing transport owns the edit, saved-preview,
+  Session-article prefill, create, update, unpublish/archive, and checked-delete
+  routes within DM Content.
 - The management page leads with search and then recently updated pages. With
   no query, pages are ordered by descending `updated_at` with stable title and
   page-reference tie ordering. A query remains in the search field, matching
@@ -114,7 +148,11 @@ Last updated: 2026-10-05
   beside known validation feedback but does not claim success, failure,
   rollback, repair, or safe retry and does not expose journal state, blind
   retry, or a draft preview.
-- Those handlers retain the supported bare Flask endpoint identifiers `campaign_dm_content_edit_player_wiki_page`, `campaign_dm_content_new_player_wiki_page_from_session_article`, `campaign_dm_content_create_player_wiki_page`, `campaign_dm_content_update_player_wiki_page`, `campaign_dm_content_unpublish_player_wiki_page`, and `campaign_dm_content_delete_player_wiki_page`. Their route-policy and manifest ownership remains `dm-content`; product-surface ownership is distinct from publishing transport/module ownership.
+- Supported Flask endpoint identifiers include `campaign_dm_content_edit_player_wiki_page`,
+  `campaign_dm_content_preview_player_wiki_page`, `campaign_dm_content_new_player_wiki_page_from_session_article`,
+  `campaign_dm_content_create_player_wiki_page`, `campaign_dm_content_update_player_wiki_page`,
+  `campaign_dm_content_unpublish_player_wiki_page`, and `campaign_dm_content_delete_player_wiki_page`.
+  Their route-policy, manifest, and browser product surface belong to `dm-content`.
 - Creating a page with a nonblank `source_session_article_id` also requires Session-manager authority. That check occurs before source-article lookup or mutation side effects, so unauthorized callers receive the same 403 for valid and nonexistent source IDs. Blank or absent source IDs retain ordinary content-manager page creation behavior.
 - Browser page create, update, and unpublish plus API page upsert use the
   `player_wiki_reconciliation` coordinator to publish authoritative mirrored
@@ -226,12 +264,13 @@ Last updated: 2026-10-05
   or operator CLI. DM Content -> `Systems` does not render a browser lane for
   that operation; DM Content -> `Player Wiki` remains the place to edit the
   public item article.
-- Archive/unpublish is the normal visible removal action and hides a page
+- **Archive page** is the normal removal action and hides a page
   without deleting its Markdown or page record. On each published-page card,
   the action opens a named confirmation with Cancel and a native no-JavaScript
   disclosure fallback. It distinguishes immediate loss of player access for a
-  visible page from preventing a scheduled page's future reveal; the retained
-  page can be edited and republished by a manager. Pages blocked by backlinks,
+  visible page from preventing a scheduled page's future reveal. It returns
+  to the archived card in the matching search results. A manager can edit and
+  republish the retained page. Pages blocked by backlinks,
   character hooks or sheet references, session article source refs, or
   session-article conversion provenance show the exact blockers and archive
   guidance but no browser hard-delete disclosure, form, acknowledgement,
@@ -276,12 +315,13 @@ Last updated: 2026-10-05
   committed page/image readable; and a response fault after the revision bump
   does not repeat that bump. Normal one-shot success bumps the live revision
   once. Immediate content redirects to its readable wiki page, while a future
-  reveal returns to the conversion form as `Already converted` and remains 404
-  to players until its reveal threshold.
+  reveal returns to a `Scheduled for session N` receipt with the current
+  session and an authorized editor link. Players receive 404 until the campaign
+  reaches the reveal session.
 - The direct one-shot path deliberately omits the browser
   `campaign_wiki_page_created` audit; the Player Wiki editor promotion path
   retains it. Existing manager authorization, CSRF, validation, submitted-form
-  preservation, route, flash, and redirect behavior remains unchanged.
+  preservation, route, and redirect behavior remains unchanged.
 
 ## Current Tests Or Verification
 

@@ -10,12 +10,12 @@
     data-session-shell-active="{{ active_session_shell_pane }}"
   >
     <section class="hero compact">
-      <p class="eyebrow">Session Workspace</p>
       <h1>Session</h1>
-      <p class="lede">Live play workspace.</p>
-      <div class="hero-actions">
-        {% include "_session_view_switch.html" %}
-      </div>
+      {% if can_manage_session or show_session_character_tab %}
+        <nav class="hero-actions" aria-label="Session views">
+          {% include "_session_view_switch.html" %}
+        </nav>
+      {% endif %}
     </section>
 
     <div

@@ -3,22 +3,35 @@
 {% block content %}
 <div class="session-shell" data-session-shell-root data-play-shell data-play-url="{{ url_for('campaign_play_view', campaign_slug=campaign.slug) }}" data-play-character-url="{{ url_for("campaign_play_view", view="character", campaign_slug=campaign.slug) }}" data-session-shell-active="{{ play_pane }}">
   <section class="hero compact">
-    <p class="eyebrow">Play workspace · isolated prototype</p><h1>Play</h1>
-    <nav class="hero-actions" aria-label="Play views">
+    <h1>Play</h1>
+    <nav class="hero-actions" aria-label="Play views" data-play-view-navigation>
       {% for key, label in [('session','Session'),('combat','Combat'),('character','Character'),('npcs','NPCs')] if key in play_allowed %}
-        <a class="{{ 'button-link' if key == play_pane else 'ghost-button' }}" {% if key != 'npcs' %}data-session-switch="1" data-session-switch-target="{{ key }}" data-session-switch-full-href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view=key) }}"{% endif %} href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view=key) }}">{{ label }}</a>
+        {% set view_url = play_character_canonical_url if key == 'character' and play_combat_character and 'session' not in play_allowed else url_for('campaign_play_view', campaign_slug=campaign.slug, view=key) %}
+        <a class="{{ 'button-link' if key == play_pane else 'ghost-button' }}"
+           data-session-switch-target="{{ key }}"
+           {% if key != 'npcs' %}data-session-switch="1" data-session-switch-full-href="{{ view_url }}"{% endif %}
+           {% if key == play_pane %}aria-current="page"{% endif %}
+           href="{{ view_url }}">{{ label }}</a>
       {% endfor %}
-    </nav>
-    <p class="meta">Session and initiative refresh independently. Resource edits use the shared Character view.</p>
-    <div class="hero-actions">
-      {% if 'session' in play_allowed %}<a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug) }}">Standalone Session</a>{% endif %}
-      {% if play_can_manage_session %}<a href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='tools') }}">DM Session tools</a>{% endif %}
-      {% if 'combat' in play_allowed and can_manage_campaign_combat(campaign.slug) %}
-        <a href="{{ url_for('campaign_combat_dm_view', campaign_slug=campaign.slug, view='controls') }}">Encounter setup</a>
+      {% if 'session' in play_allowed %}
+        <span class="play-session-opening visually-hidden" data-play-session-opening role="status"></span>
       {% endif %}
-      {% if play_can_manage_characters %}<a href="{{ url_for('character_roster_view', campaign_slug=campaign.slug) }}">Main Character management</a>{% endif %}
-    </div>
+    </nav>
+    {% set show_encounter_setup = 'combat' in play_allowed and can_manage_campaign_combat(campaign.slug) %}
+    {% if play_can_manage_session or show_encounter_setup %}
+      <div class="hero-actions">
+        {% if play_can_manage_session %}
+          <a href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='tools') }}">Session controls</a>
+        {% endif %}
+        {% if show_encounter_setup %}
+          <a href="{{ url_for('campaign_combat_dm_view', campaign_slug=campaign.slug, view='controls') }}">Encounter setup</a>
+        {% endif %}
+      </div>
+    {% endif %}
   </section>
+  {% if 'combat' in play_allowed %}
+    <p class="visually-hidden" data-play-combat-turn-status role="status" aria-live="polite" aria-atomic="true"></p>
+  {% endif %}
   {% for key in ['session','combat','character','npcs'] if key in play_allowed %}
     {% set fragment_href = url_for('campaign_session_view', campaign_slug=campaign.slug, fragment='1') if key == 'session' else url_for("campaign_play_view", view="character", campaign_slug=campaign.slug, fragment='1') if key == 'character' else '' %}
     <section class="session-shell-pane" data-session-shell-pane="{{ key }}" data-session-shell-pane-loaded="{{ '1' if play_pane == key or key == 'combat' else '0' }}" data-session-shell-pane-url="{{ play_character_fragment_url if key == 'character' and play_combat_character else fragment_href }}" {% if key == 'combat' %}data-play-combat-url="{{ url_for('campaign_play_combat_reference', campaign_slug=campaign.slug, poll='1') }}"{% endif %} {% if play_pane != key %}hidden{% endif %}>
@@ -36,6 +49,7 @@
 {% include '_live_ui_helper.html' %}
 {% include '_combat_workspace_scripts.html' %}
 <script src="{{ static_asset_url('play-combat.js') }}"></script>
+{% if play_pane == 'npcs' and play_npc_detail %}<script src="{{ static_asset_url('play-npc-statblock.js') }}"></script>{% endif %}
 {% include '_session_shell_scripts.html' %}
 {% include '_session_live_scripts.html' %}
 {% endblock %}

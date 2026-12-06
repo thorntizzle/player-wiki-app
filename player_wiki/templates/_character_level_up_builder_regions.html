@@ -135,42 +135,49 @@
 {% endif %}
 
 {% if "preview-summary" in requested_regions %}
-  <section class="card sidebar-card" data-live-builder-region="preview-summary">
-    <h2>Preview</h2>
-    <div class="builder-preview-list">
-      <div>
-        <span class="meta">Current Classes</span>
-        <strong>{{ level_up.current_class_rows | join(" / ") }}</strong>
-      </div>
-      <div>
-        <span class="meta">Resulting Classes</span>
-        <strong>{{ level_up.preview.class_level_text }}</strong>
-      </div>
-      <div>
-        <span class="meta">Preview Max HP</span>
-        <strong>{{ level_up.preview.max_hp }}</strong>
-      </div>
-      <div>
-        <span class="meta">Carrying Capacity</span>
-        <strong>{{ level_up.preview.carrying_capacity or "Not set" }}</strong>
-      </div>
-      <div>
-        <span class="meta">Push / Drag / Lift</span>
-        <strong>{{ level_up.preview.push_drag_lift or "Not set" }}</strong>
-      </div>
+  {% set review = level_up.browser_advancement_review %}
+  <section class="builder-section" aria-labelledby="advancement-review-heading" data-live-builder-region="preview-summary">
+    <h3 id="advancement-review-heading">Review advancement</h3>
+    <div aria-live="polite">
+      <p><strong>{{ level_up.preview.class_level_text }}</strong></p>
+      {% if review %}
+        <p>Maximum HP <strong>{% if review.current_max is not none %}{{ review.current_max }} → {% endif %}{{ level_up.preview.max_hp }}</strong></p>
+      {% elif level_up.preview.max_hp is string %}
+        <p class="meta">{{ level_up.preview.max_hp }}</p>
+      {% else %}
+        <p class="meta">Enter the HP gain to review the new maximum.</p>
+      {% endif %}
     </div>
-    {% if level_up.preview.class_rows %}
-      <ul class="plain-list builder-feature-list">
-        {% for row_label in level_up.preview.class_rows %}
-          <li>{{ row_label }}</li>
-        {% endfor %}
-      </ul>
+    {% if level_up.browser_review_message %}<p class="feedback feedback--persistent flash flash-warning" role="status">{{ level_up.browser_review_message }}</p>{% endif %}
+    {% if review %}
+      <input type="hidden" name="advancement_review" value="{{ review.token }}">
+      {% if review.requires_confirmation %}
+        <p id="advancement-hp-note">This gain exceeds the class Hit Die maximum plus your permanent Constitution modifier.</p>
+        <label class="checkbox-label">
+          <input type="checkbox" name="confirm_advancement_hp" value="yes" aria-describedby="advancement-hp-note" required>
+          <span>Confirm this HP gain</span>
+        </label>
+      {% endif %}
+    {% endif %}
+    <p class="meta" role="status" data-live-preview-error hidden>Live preview could not update. Use Refresh preview to review your choices.</p>
+    <div class="builder-actions">
+      <button class="ghost-button" type="submit" formnovalidate data-live-refresh-fallback>Refresh preview</button>
+      {% if review %}<button type="submit" formmethod="post" name="_csrf_token" value="{{ csrf_token() }}">Save advancement</button>{% endif %}
+    </div>
+    {% if level_up.preview.carrying_capacity or level_up.preview.push_drag_lift %}
+      <details>
+        <summary>Carrying capacity</summary>
+        <div class="builder-preview-list">
+          <div><span class="meta">Carry</span><strong>{{ level_up.preview.carrying_capacity or "Not set" }}</strong></div>
+          <div><span class="meta">Push / Drag / Lift</span><strong>{{ level_up.preview.push_drag_lift or "Not set" }}</strong></div>
+        </div>
+      </details>
     {% endif %}
   </section>
 {% endif %}
 
 {% if "preview-features" in requested_regions %}
-  <section class="card sidebar-card" data-live-builder-region="preview-features">
+  <section class="card sidebar-card level-up-preview__detail" data-live-builder-region="preview-features"{% if not level_up.preview.gained_features %} hidden{% endif %}>
     <h2>Features Gained</h2>
     {% if level_up.preview.gained_features %}
       <ul class="plain-list builder-feature-list">
@@ -178,14 +185,12 @@
           <li>{{ feature_name }}</li>
         {% endfor %}
       </ul>
-    {% else %}
-      <p class="meta">This advancement does not currently add any new modeled feature rows.</p>
     {% endif %}
   </section>
 {% endif %}
 
 {% if "preview-resources" in requested_regions %}
-  <section class="card sidebar-card" data-live-builder-region="preview-resources">
+  <section class="card sidebar-card level-up-preview__detail" data-live-builder-region="preview-resources"{% if not level_up.preview.resources %} hidden{% endif %}>
     <h2>Resources After Level Up</h2>
     {% if level_up.preview.resources %}
       <ul class="plain-list builder-feature-list">
@@ -193,14 +198,12 @@
           <li>{{ resource_line }}</li>
         {% endfor %}
       </ul>
-    {% else %}
-      <p class="meta">No modeled limited-use resources are on the resulting sheet yet.</p>
     {% endif %}
   </section>
 {% endif %}
 
 {% if "preview-attacks" in requested_regions %}
-  <section class="card sidebar-card" data-live-builder-region="preview-attacks">
+  <section class="card sidebar-card level-up-preview__detail" data-live-builder-region="preview-attacks"{% if not level_up.preview.attacks %} hidden{% endif %}>
     <h2>Attacks After Level Up</h2>
     {% if level_up.preview.attacks %}
       <ul class="plain-list builder-feature-list">
@@ -208,14 +211,12 @@
           <li>{{ attack_name }}</li>
         {% endfor %}
       </ul>
-    {% else %}
-      <p class="meta">Modeled attack updates will appear here when this advancement changes your attack rows.</p>
     {% endif %}
   </section>
 {% endif %}
 
 {% if "preview-spell-slots" in requested_regions %}
-  <section class="card sidebar-card" data-live-builder-region="preview-spell-slots">
+  <section class="card sidebar-card level-up-preview__detail" data-live-builder-region="preview-spell-slots"{% if not level_up.preview.spell_slots %} hidden{% endif %}>
     <h2>Spell Slots</h2>
     {% if level_up.preview.spell_slots %}
       <ul class="plain-list builder-feature-list">
@@ -223,14 +224,12 @@
           <li>{{ slot_line }}</li>
         {% endfor %}
       </ul>
-    {% else %}
-      <p class="meta">No spell-slot changes are modeled for this advancement.</p>
     {% endif %}
   </section>
 {% endif %}
 
 {% if "preview-spells" in requested_regions %}
-  <section class="card sidebar-card" data-live-builder-region="preview-spells">
+  <section class="card sidebar-card level-up-preview__detail" data-live-builder-region="preview-spells"{% if not level_up.preview.new_spells %} hidden{% endif %}>
     <h2>Spell Additions</h2>
     {% if level_up.preview.new_spells %}
       <ul class="plain-list builder-feature-list">
@@ -238,8 +237,6 @@
           <li>{{ spell_name }}</li>
         {% endfor %}
       </ul>
-    {% else %}
-      <p class="meta">Choose spell options on the left to preview the additions here.</p>
     {% endif %}
   </section>
 {% endif %}

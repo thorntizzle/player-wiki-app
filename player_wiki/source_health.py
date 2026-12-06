@@ -598,7 +598,7 @@ def source_health_action_destination(
     elif action == "review_source":
         routes = ((rf"{re.escape(prefix)}/systems/entries/{segment}", ""),)
     elif action == "manage_source_policy":
-        routes = ((rf"{re.escape(prefix)}/dm-content", "lane"),)
+        routes = ((rf"{re.escape(prefix)}/systems/control-panel", ""),)
     else:
         return ""
     for path_pattern, query_kind in routes:
@@ -617,8 +617,6 @@ def source_health_action_destination(
         if query_kind == "combatant" and len(query) == 1:
             key, value = query[0]
             return candidate if key == "combatant" and value.isdigit() and int(value) > 0 else ""
-        if query_kind == "lane" and query == [("lane", "systems")]:
-            return candidate
         if query_kind == "statblocks" and query == [("lane", "statblocks")]:
             return candidate
         return ""

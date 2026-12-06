@@ -8,6 +8,7 @@ from flask import abort, flash, redirect, request, url_for
 from .auth import campaign_scope_access_required
 from .character_builder import CharacterBuildError
 from .character_path_safety import CharacterPathSafetyError
+from .character_reconciliation import CharacterPublicationExistsError
 from .character_spell_grants import (
     ACQUISITION_FIELD, TRUSTED_ACQUISITION_KEY, GrantContractError,
     resolve_acquisition_intent,
@@ -239,11 +240,14 @@ def register_character_create_route(
             return dependencies.render_character_builder_page(
                 campaign_slug, builder_context, status_code=400
             )
-        except FileExistsError:
-            flash(
-                f"A character with slug '{definition.character_slug}' already exists in this campaign.",
-                "error",
+        except CharacterPublicationExistsError:
+            return dependencies.render_character_builder_page(
+                campaign_slug,
+                {**builder_context, "duplicate_character_slug": definition.character_slug},
+                status_code=409,
             )
+        except FileExistsError:
+            flash("Character creation could not be confirmed. Check the roster before trying again.", "error")
             return dependencies.render_character_builder_page(
                 campaign_slug, builder_context, status_code=409
             )

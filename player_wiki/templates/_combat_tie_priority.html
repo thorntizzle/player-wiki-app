@@ -1,0 +1,8 @@
+{% macro tie_priority_field(field_id, value=1, name="initiative_priority", required=false) -%}
+  <div class="field">
+    <label for="{{ field_id }}"><span>Tie priority</span></label>
+    <input id="{{ field_id }}" type="number" name="{{ name }}" value="{{ value }}" min="1"
+           aria-describedby="{{ field_id }}-help"{% if required %} required{% endif %}>
+    <small class="meta" id="{{ field_id }}-help">If initiative and Dexterity modifiers match, lower priority goes first.</small>
+  </div>
+{%- endmacro %}

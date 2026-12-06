@@ -1,30 +1,53 @@
 {% extends "base.html" %}
 
-{% block title %}Repair Character source{% if not blocked %} | {{ character.name }}{% endif %}{% endblock %}
+{% block title %}Character repair{% if not blocked %} | {{ character.name }}{% endif %}{% endblock %}
+
+{% macro skill_value(row) -%}
+  {% if row is mapping %}
+    {{ (row.proficiency_level or 'Unrecorded proficiency') | replace('_', ' ') | capitalize }}
+    {% if row.bonus is integer %} · {{ '%+d' | format(row.bonus) }} bonus{% endif %}
+  {% else %}
+    Unavailable
+  {% endif %}
+{%- endmacro %}
+
+{% macro reviewed_value(value) -%}
+  {% if value is none %}Unavailable{% elif value is sameas true %}Yes{% elif value is sameas false %}No{% else %}{{ value }}{% endif %}
+{%- endmacro %}
+
+{% macro reviewed_changes(rows) -%}
+  <dl>
+    {% for row in rows %}
+      <dt>{{ row.label }}</dt><dd>{{ reviewed_value(row.before) }} → {{ reviewed_value(row.after) }}</dd>
+    {% endfor %}
+  </dl>
+{%- endmacro %}
 
 {% block content %}
   <div class="character-update-preview page-stack">
     <header class="card">
-      <p class="eyebrow">DND-5E Character manager</p>
-      <h1>{% if blocked %}Character source needs manager repair{% else %}Repair source for {{ character.name }}{% endif %}</h1>
+      <h1>{% if blocked %}Character source needs manager repair{% else %}Repair {{ character.name }}’s sheet{% endif %}</h1>
       {% if blocked %}
-      <p>The committed Character is blocked. Inspect the operation and refresh after repair. Source review and apply are unavailable.</p>
-      {% else %}
-      <p>Select one exact Character instance and one current source. The preview shows effective grants gained and lost before applying.</p>
-      <p class="meta">Committed Character generation {{ manager_generation.revision }} is the current source. Mirror files are draft copies.</p>
+        <p>Resolve the interrupted Character operation before reviewing a repair.</p>
       {% endif %}
-      {% for issue in manager_generation.issues %}
-        <p class="meta">Repair: {{ issue.reason | replace('_', ' ') }}{% if issue.journal_kind %}; {{ issue.journal_kind }} journal {{ issue.journal_state }}{% endif %}. Affected action: {{ issue.affected_action | replace('_', ' ') }}. Retry: {{ issue.safe_retry | replace('_', ' ') }}.{% if issue.definition_mirror %} Current definition mirror: {{ issue.definition_mirror }}; import mirror: {{ issue.import_mirror }}.{% endif %}{% if issue.mirror_last_replay_state %} Last replay state: {{ issue.mirror_last_replay_state }}.{% endif %}</p>
-      {% endfor %}
-      {% if manager_generation.import_choice_required %}
-        <p class="meta">Choose explicitly whether to retain the committed generation or review the mirror draft for import. This source repair does not import mirror files.</p>
+      {% if manager_generation.issues or manager_generation.revision is not none %}
+        <details class="feature-detail"{% if manager_generation.issues %} open{% endif %}>
+          <summary>{% if manager_generation.issues %}Recovery details{% else %}Saved sheet details{% endif %}</summary>
+          {% if manager_generation.revision is not none %}
+            <p>Saved Character generation {{ manager_generation.revision }} is authoritative. Mirror files are draft copies.</p>
+          {% endif %}
+          {% for issue in manager_generation.issues %}
+            <p class="meta">Repair: {{ issue.reason | replace('_', ' ') }}{% if issue.journal_kind %}; {{ issue.journal_kind }} journal {{ issue.journal_state }}{% endif %}. Affected action: {{ issue.affected_action | replace('_', ' ') }}. Retry: {{ issue.safe_retry | replace('_', ' ') }}.{% if issue.definition_mirror %} Current definition mirror: {{ issue.definition_mirror }}; import mirror: {{ issue.import_mirror }}.{% endif %}{% if issue.mirror_last_replay_state %} Last replay state: {{ issue.mirror_last_replay_state }}.{% endif %}</p>
+          {% endfor %}
+          {% if manager_generation.import_choice_required %}
+            <p>Choose whether to keep the saved generation or use the separate import workflow to review the draft.</p>
+          {% endif %}
+        </details>
       {% endif %}
-      {% if not blocked %}<a class="ghost-button" href="{{ url_for('character_update_preview_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Back to Character Update</a>{% endif %}
+      {% if not blocked %}<a class="ghost-button" href="{{ url_for('character_update_preview_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Back to Guided Update</a>{% endif %}
     </header>
 
     {% if not blocked %}
-    <p><a href="{{ url_for('character_feature_class_association_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Repair a missing feature class association</a></p>
-    <p><a href="{{ url_for('character_managed_resource_restoration_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Restore a missing managed resource tracker</a></p>
     {% if outcome %}
       <section class="callout" role="status">
         <p>{{ outcome }}</p>
@@ -34,8 +57,31 @@
 
     {% if review %}
       <section class="card" aria-labelledby="repair-review-heading">
-        <h2 id="repair-review-heading">Review exact manager action</h2>
-        <p>{{ review.summary }}</p>
+        {% if review.skill is defined %}
+          <h2 id="repair-review-heading">Review {{ review.skill.name }} correction</h2>
+          <dl>
+            <dt>Saved skill</dt><dd>{{ skill_value(review.skill.before) }}</dd>
+            <dt>After saving</dt><dd>{{ skill_value(review.skill.after) }}</dd>
+            {% if review.skill.passive is defined %}
+              <dt>{{ review.skill.passive.label }}</dt>
+              <dd>{{ review.skill.passive.before if review.skill.passive.before is not none else 'Unavailable' }} → {{ review.skill.passive.after if review.skill.passive.after is not none else 'Unavailable' }}</dd>
+            {% endif %}
+          </dl>
+        {% elif review.relink is defined %}
+          <h2 id="repair-review-heading">Review source for {{ review.relink.target }}</h2>
+          <p>New source: {{ review.relink.source }}</p>
+          {% if review.relink.item is defined and review.relink.item.sheet_changes %}
+            <h3>Saved sheet values</h3>
+            {{ reviewed_changes(review.relink.item.sheet_changes) }}
+          {% endif %}
+          {% if review.relink.item is defined and review.relink.item.play_changes %}
+            <h3>Equipment and resource changes</h3>
+            {{ reviewed_changes(review.relink.item.play_changes) }}
+          {% endif %}
+        {% else %}
+          <h2 id="repair-review-heading">Review repair</h2>
+          <p>{{ review.summary }}</p>
+        {% endif %}
         {% if review.native is defined %}
           <p>Complete prospective audit: {{ review.native.audit_bytes }} of 65,536 UTF-8 bytes. Apply rechecks the full sanitized payload and current publication revisions before writing.</p>
           {% if review.native.atomic_item_adoption is defined %}
@@ -101,16 +147,33 @@
             <ul>{% for source in review.native.sources %}<li>{{ source }}</li>{% endfor %}</ul>
           </details>
         {% endif %}
-        {% if review.links is defined %}
-          <p>Systems mechanics: {{ review.links.systems or 'none' }}. {{ review.links.page_role }}: {{ review.links.page or 'none' }}.</p>
-          <h3>Exact link changes</h3>
-          {% if review.links.changes %}<ul>{% for change in review.links.changes %}<li>{{ change }}</li>{% endfor %}</ul>{% else %}<p>No source link changes.</p>{% endif %}
-        {% endif %}
         {% if review.effects.gained is defined %}
-          <h3>Effective effects gained</h3>
-          {% if review.effects.gained %}<ul>{% for effect in review.effects.gained %}<li>{{ effect }}</li>{% endfor %}</ul>{% else %}<p>None.</p>{% endif %}
-          <h3>Effective effects lost</h3>
-          {% if review.effects.lost %}<ul>{% for effect in review.effects.lost %}<li>{{ effect }}</li>{% endfor %}</ul>{% else %}<p>None.</p>{% endif %}
+          {% if review.effects.gained %}
+            <h3>Source grants gained</h3>
+            <ul>{% for effect in review.effects.gained %}<li>{{ effect }}</li>{% endfor %}</ul>
+          {% endif %}
+          {% if review.effects.lost %}
+            <h3>Source grants lost</h3>
+            <ul>{% for effect in review.effects.lost %}<li>{{ effect }}</li>{% endfor %}</ul>
+          {% endif %}
+        {% else %}
+          <p>This authorizes the selected spell value as a manual choice without adding automatic source effects.</p>
+        {% endif %}
+        <details class="feature-detail">
+          <summary>Exact source and state details</summary>
+          {% if review.relink is defined %}
+            <p>Character entry ID: {{ review.relink.target_id }}. Source ID: {{ review.relink.source_id }}.</p>
+          {% endif %}
+          {% if review.manual_target_id is defined %}<p>Spell entry ID: {{ review.manual_target_id }}.</p>{% endif %}
+          {% if review.links is defined %}
+            <p>Systems mechanics: {{ review.links.systems or 'none' }}. {{ review.links.page_role }}: {{ review.links.page or 'none' }}.</p>
+            <h3>Exact link changes</h3>
+            {% if review.links.changes %}<ul>{% for change in review.links.changes %}<li>{{ change }}</li>{% endfor %}</ul>{% else %}<p>No source link changes.</p>{% endif %}
+          {% endif %}
+          {% if review.relink is defined and review.relink.item is defined and review.relink.item.item_fields %}
+            <h3>Saved item state</h3>
+            {{ reviewed_changes(review.relink.item.item_fields) }}
+          {% endif %}
           {% if review.effects.statuses is defined %}
             <h3>Raw and safe status changes</h3>
             {% if review.effects.statuses %}
@@ -119,10 +182,15 @@
               {% endfor %}</ul>
             {% else %}<p>No effective status changed.</p>{% endif %}
           {% endif %}
+          <p>Apply checks the same sheet, play state, and source catalog reviewed here.</p>
+        </details>
+        {% if review.native is defined %}
+          <p>Current resource counts are preserved. Reviewed capacities may change.</p>
+        {% elif review.relink is defined and review.relink.item is defined and review.relink.item.changes_play_state %}
+          <p>Saving updates the item’s play state.</p>
         {% else %}
-          <p>This action will mark only the selected spell or source-row metric as manager-authorized MANUAL. It does not add automatic source effects.</p>
+          <p>Play state is preserved.</p>
         {% endif %}
-        <p>{% if review.native is defined %}Current resource counts stay preserved; reviewed capacities may change.{% else %}Character state remains at its current revision.{% endif %} Applying requires this exact definition, state, and source catalog.</p>
         <form method="post">
           {{ csrf_input() }}
           <input type="hidden" name="review_token" value="{{ review.token }}">
@@ -130,39 +198,55 @@
         </form>
       </section>
     {% else %}
+      <nav class="card" aria-labelledby="repair-tasks-heading">
+        <h2 id="repair-tasks-heading">What needs fixing?</h2>
+        <ul>
+          <li><a href="#repair-link-heading">Reconnect an item, feature, or spell</a></li>
+          <li><a href="#skill-correction-heading">Correct a skill</a></li>
+          <li><a href="#native-currentness-heading">Review progression</a></li>
+          <li><a href="#manual-heading">Confirm a spell value</a></li>
+          <li><a href="#numeric-heading">Confirm a stat or resource</a></li>
+          <li><a href="{{ url_for('character_feature_class_association_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Connect a feature to its class</a></li>
+          <li><a href="{{ url_for('character_managed_resource_restoration_view', campaign_slug=campaign.slug, character_slug=character.character_slug) }}">Restore a missing resource tracker</a></li>
+        </ul>
+      </nav>
       <section class="card" aria-labelledby="repair-link-heading">
-        <h2 id="repair-link-heading">Relink one item, feature, or spell</h2>
-        <p>Choose a source by its exact identity. Names are shown only for orientation.</p>
+        <h2 id="repair-link-heading" tabindex="-1">Reconnect an item, feature, or spell</h2>
+        <p>Choose an entry on the sheet and the source it should use.</p>
         <form method="post">
           {{ csrf_input() }}
           <input type="hidden" name="action" value="relink">
           <div class="field">
-            <label for="repair-family">Instance family</label>
+            <label for="repair-family">Entry type</label>
             <select id="repair-family" name="family" required>
               <option value="item">Item</option><option value="feature">Feature</option><option value="spell">Spell</option>
             </select>
           </div>
           <div class="field">
-            <label for="repair-target">Character instance</label>
+            <label for="repair-target">Entry on the sheet</label>
             <select id="repair-target" name="target_id" required>
-              <option value="">Choose an instance</option>
-              {% for target in targets %}<option value="{{ target.target_id }}">{{ target.family }}: {{ target.label }} ({{ target.target_id }})</option>{% endfor %}
+              <option value="">Choose an entry</option>
+              {% for family, entries in targets | groupby('family') %}
+                <optgroup label="{{ family | capitalize }}">{% for target in entries %}<option value="{{ target.target_id }}">{{ target.option_label }}</option>{% endfor %}</optgroup>
+              {% endfor %}
             </select>
           </div>
           <div class="field">
             <label for="repair-source">Current source</label>
             <select id="repair-source" name="source" required>
-              <option value="">Choose an exact source</option>
-              {% for source in sources %}<option value="{{ source.value }}">{{ source.family }}: {{ source.label }} — {{ source.kind }} {{ source.identity }}</option>{% endfor %}
+              <option value="">Choose a source</option>
+              {% for family, entries in sources | groupby('family') %}
+                <optgroup label="{{ family | capitalize }}">{% for source in entries %}<option value="{{ source.value }}">{{ source.option_label }}</option>{% endfor %}</optgroup>
+              {% endfor %}
             </select>
           </div>
-          <button type="submit" name="intent" value="review">Preview source repair</button>
+          <button type="submit" name="intent" value="review">Review source link</button>
         </form>
       </section>
 
       <section class="card" aria-labelledby="manual-heading">
-        <h2 id="manual-heading">Authorize one manual spell metric</h2>
-        <p>A manager action creates a durable audit witness. Historical imports and generic manual labels cannot authorize this metric.</p>
+        <h2 id="manual-heading" tabindex="-1">Confirm a spell value</h2>
+        <p>Record a spell value you’ve checked against the Character’s source.</p>
         <form method="post">
           {{ csrf_input() }}
           <input type="hidden" name="action" value="manual_authorize">
@@ -174,14 +258,14 @@
       </section>
 
       <section class="card" aria-labelledby="skill-correction-heading">
-        <h2 id="skill-correction-heading">Correct one skill choice</h2>
-        <p>Confirm the intended proficiency level for one existing skill. Review recalculates its bonus from current qualified abilities, proficiency bonus, and source effects. Investigation, Insight, and Perception also update their dependent passive score. Other choices and play state are preserved.</p>
+        <h2 id="skill-correction-heading" tabindex="-1">Correct a skill</h2>
+        <p>Choose the proficiency the Character should have. Review shows the recalculated bonus and any dependent passive score.</p>
         <form method="post">
           {{ csrf_input() }}
           <input type="hidden" name="action" value="numeric_attest">
           <input type="hidden" name="target_kind" value="proficiency">
           <input type="hidden" name="metric" value="grant">
-          <div class="field"><label for="skill-correction-target">Existing skill</label><select id="skill-correction-target" name="target_id" required><option value="">Choose a skill</option>{% for target in numeric_targets %}{% if target.kind == 'proficiency' and target.id.startswith('skills.') %}<option value="{{ target.id }}">{{ target.id }}</option>{% endif %}{% endfor %}</select></div>
+          <div class="field"><label for="skill-correction-target">Existing skill</label><select id="skill-correction-target" name="target_id" required><option value="">Choose a skill</option>{% for target in numeric_targets %}{% if target.kind == 'proficiency' and target.id.startswith('skills.') %}<option value="{{ target.id }}">{{ target.label }}</option>{% endif %}{% endfor %}</select></div>
           <div class="field"><label for="skill-correction-level">Confirmed proficiency level</label><select id="skill-correction-level" name="confirmed_skill_level" required><option value="">Choose a level</option><option value="none">None</option><option value="half_proficient">Half proficient</option><option value="proficient">Proficient</option><option value="expertise">Expertise</option></select></div>
           <div class="field"><label><input type="checkbox" name="confirm_value" value="yes" required> I independently checked this skill choice against the Character's intended progression.</label></div>
           <button type="submit" name="intent" value="review">Review skill correction</button>
@@ -189,8 +273,8 @@
       </section>
 
       <section class="card" aria-labelledby="native-currentness-heading">
-        <h2 id="native-currentness-heading">Revalidate native progression</h2>
-        <p>Review confirmed native ability inputs, progression and proficiency choices against the currently available sources. Current values are derived again; spent resources and inventory stay preserved. Missing or disputed history must be repaired separately.</p>
+        <h2 id="native-currentness-heading" tabindex="-1">Review progression</h2>
+        <p>Check the Character’s saved advancement choices against current sources. Spent resources and inventory are preserved.</p>
         <form method="post">
           {{ csrf_input() }}
           <input type="hidden" name="action" value="native_requalify">
@@ -238,7 +322,7 @@
       </section>
 
       <section class="card" aria-labelledby="numeric-heading">
-        <h2 id="numeric-heading">Confirm one independent stat or resource owner</h2>
+        <h2 id="numeric-heading" tabindex="-1">Confirm a stat or resource</h2>
         <p>Inspect the Character's raw value and its current source before confirming a baseline, final value, proficiency grant, or resource owner/reset rule. This action attests only the selected exact target. A missing ability base can be entered explicitly below.</p>
         <form method="post">
           {{ csrf_input() }}

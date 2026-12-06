@@ -1,6 +1,7 @@
 (() => {
   const pane = document.querySelector('[data-play-combat-url]');
   if (!(pane instanceof HTMLElement)) return;
+  const turnStatus = document.querySelector("[data-play-combat-turn-status]");
   const activePollIntervalMs = 1000;
   const idlePollIntervalMs = 3000;
   const pollInterval = () => pane.querySelector("[data-play-combat-current]")
@@ -11,9 +12,128 @@
   let active = false, timer = 0, generation = 0, request = null;
   let revision = '', token = '';
   let mutating = false, recovery = null, actionFocus = null;
+  let draftBoard = null;
+  const turnAction = "[data-play-combat-turn-action]";
   const liveUi = window.__playerWikiLiveUiTools;
   const guard = liveUi?.createFragmentGuard(pane, { canFlush: () => !mutating });
   const ready = () => active && !mutating && !pane.hidden && !document.hidden && navigator.onLine;
+  const desktopEditor = window.matchMedia("(min-width: 70rem) and (min-height: 36rem)");
+  const openEditor = ".play-combat-editor[open]";
+  const editorFields = ".play-combat-editor-fields";
+  let editorFrame = 0;
+  pane.dataset.playCombatSideReady = "";
+
+  // Keep the editor inside its card in the DOM so the live guard can retain
+  // focused controls and drafts while it updates initiative beside them.
+  const positionEditor = () => {
+    if (!desktopEditor.matches || pane.hidden || !pane.querySelector(openEditor)) return;
+    const workspace = pane.querySelector(".play-combat-workspace").getBoundingClientRect();
+    const header = pane.querySelector(".play-combat-header").getBoundingClientRect();
+    const top = Math.min(Math.max(workspace.top, header.bottom + 12), workspace.bottom - 224);
+    const height = Math.min(workspace.bottom, document.documentElement.clientHeight - 12) - top;
+    pane.style.setProperty("--play-combat-panel-offset", `${Math.max(0, top - workspace.top)}px`);
+    pane.style.setProperty("--play-combat-panel-height", `${Math.max(0, height)}px`);
+  };
+  const scheduleEditorPosition = () => {
+    if (editorFrame || !desktopEditor.matches || pane.hidden || !pane.querySelector(openEditor)) return;
+    editorFrame = window.requestAnimationFrame(() => {
+      editorFrame = 0;
+      positionEditor();
+    });
+  };
+  const setDesktopEditor = (selected) => {
+    if (!desktopEditor.matches || !selected) return;
+    for (const editor of pane.querySelectorAll(openEditor)) {
+      if (editor !== selected) editor.open = false;
+    }
+    positionEditor();
+  };
+  desktopEditor.addEventListener("change", () => {
+    const focused = document.activeElement?.closest(openEditor);
+    setDesktopEditor(focused || pane.querySelector(openEditor));
+  });
+  window.addEventListener("scroll", scheduleEditorPosition, { passive: true });
+  window.addEventListener("resize", scheduleEditorPosition);
+  if (window.ResizeObserver) new ResizeObserver(scheduleEditorPosition).observe(pane);
+  pane.addEventListener("toggle", (event) => {
+    if (event.target.matches(openEditor)) setDesktopEditor(event.target);
+  }, true);
+
+  const closeEditor = (editor) => {
+    editor.open = false;
+    editor.querySelector("summary").focus({ preventScroll: true });
+  };
+  pane.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-play-combat-close-editor]");
+    const opened = button?.closest(openEditor);
+    if (opened) closeEditor(opened);
+    const editor = event.target.closest(".play-combat-editor > summary")?.parentElement;
+    if (!desktopEditor.matches || !editor || editor.open) return;
+    window.requestAnimationFrame(() => {
+      if (!pane.contains(editor) || !editor.open || pane.hidden) return;
+      const header = pane.querySelector(".play-combat-header");
+      const headerTop = header.getBoundingClientRect().top;
+      if (headerTop > 120) window.scrollBy({ top: headerTop - 8, behavior: "instant" });
+      positionEditor();
+    });
+  });
+  pane.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !desktopEditor.matches || !event.target.closest(editorFields)) return;
+    const editor = event.target.closest(openEditor);
+    if (!editor) return;
+    event.preventDefault();
+    closeEditor(editor);
+  });
+  const rememberEditorScroll = () => {
+    const editor = desktopEditor.matches ? pane.querySelector(openEditor) : null;
+    const scrollTop = editor?.querySelector(editorFields).scrollTop;
+    return () => queueMicrotask(() => {
+      positionEditor();
+      if (scrollTop) pane.querySelector(`#${CSS.escape(editor.id)}[open] ${editorFields}`)?.scrollTo(0, scrollTop);
+    });
+  };
+  const npcReturnHash = window.location.hash;
+  if (!pane.hidden && /^#combatant-\d+-npc$/.test(npcReturnHash)) {
+    const root = document.documentElement;
+    const loadingObserver = new MutationObserver(focusNpcReturn);
+    function focusNpcReturn() {
+      if (root.classList.contains("app-loading") || root.classList.contains("app-loading-closing")) return;
+      loadingObserver.disconnect();
+      if (pane.hidden || window.location.hash !== npcReturnHash) return;
+      const origin = pane.querySelector(npcReturnHash);
+      const target = origin || pane.querySelector("[data-play-combat-heading]");
+      if (target && (document.activeElement === document.body || document.activeElement === target)) {
+        target.focus({ preventScroll: true });
+        target.scrollIntoView({ block: origin ? "start" : "nearest" });
+      }
+    }
+    loadingObserver.observe(root, { attributes: true, attributeFilter: ["class"] });
+    focusNpcReturn();
+  }
+  const readTurn = () => {
+    const board = pane.querySelector("[data-play-combat-reference]");
+    if (!board) return null;
+    const summary = board.querySelector("[data-play-combat-current-summary]");
+    return {
+      actor: summary?.dataset.turnActor,
+      round: summary?.dataset.turnRound,
+      name: summary?.querySelector("strong")?.textContent.trim(),
+    };
+  };
+  let renderedTurn = readTurn();
+  const clearTurnStatus = () => {
+    if (turnStatus?.textContent) turnStatus.textContent = "";
+  };
+  const announceTurnChange = () => {
+    if (!turnStatus || !active || pane.hidden || document.hidden) return;
+    const previous = renderedTurn;
+    const next = readTurn();
+    renderedTurn = next;
+    if (!previous || !next || (previous.actor === next.actor && previous.round === next.round)) return;
+    turnStatus.textContent = next.actor
+      ? `${next.name}’s turn, round ${next.round}.`
+      : "No current turn.";
+  };
   const releaseActionFocus = () => { actionFocus = null; };
   const stop = () => {
     generation += 1;
@@ -66,8 +186,47 @@
       pane.querySelector("[data-play-combat-heading]")?.focus({ preventScroll: true });
     }
   };
-  // Disabling a submit button can blur it. Only keep its claim while the user
-  // has not moved on elsewhere, including when a draft defers the replacement.
+  const rememberBoardFocus = (acceptedForm) => {
+    const submittedControl = actionFocus?.form === acceptedForm ? actionFocus : null;
+    const previousControl = focusedControl() || submittedControl;
+    const key = previousControl?.dataset.liveFocusKey;
+    const rowId = previousControl?.closest("[data-play-combat-row]")?.id;
+    return () => {
+      if (submittedControl) releaseActionFocus();
+      if (key) queueMicrotask(() => restoreBoardFocus(key, rowId));
+    };
+  };
+  const showDraftControls = () => {
+    if (!draftBoard) return;
+    const { deferred, ignoreForms } = draftBoard;
+    const status = pane.querySelector("[data-play-combat-draft-status]");
+    const draftControls = pane.querySelector("[data-play-combat-draft-controls]");
+    if (!status || !draftControls) return;
+    const dirty = guard.isProtected(pane, { ignoreForms, protectFocus: false });
+    const message = !deferred ? "" : dirty
+      ? "New Combat update. Save or discard your edits to refresh the board."
+      : "New Combat update. Leave the active field to refresh the board.";
+    if (status.textContent !== message) status.textContent = message;
+    draftControls.hidden = !dirty;
+    if (!deferred) return;
+    for (const button of pane.querySelectorAll(`${turnAction} button[type=submit]`)) {
+      button.setAttribute("aria-disabled", "true");
+      button.setAttribute("aria-describedby", status.id);
+    }
+  };
+  for (const eventName of ["input", "reset"]) {
+    pane.addEventListener(eventName, () => {
+      if (draftBoard) queueMicrotask(showDraftControls);
+    });
+  }
+  pane.addEventListener("click", (event) => {
+    if (!event.target.closest("[data-play-combat-discard]") || mutating) return;
+    pane.querySelector("[data-play-combat-heading]")?.focus({ preventScroll: true });
+    for (const form of pane.querySelectorAll("form[data-play-combat-action]")) form.reset();
+    guard?.flush();
+  });
+  // A pending save may blur its button. Keep its focus claim until the
+  // replacement unless the user moves on first.
   document.addEventListener("focusin", releaseActionFocus);
   document.addEventListener("pointerdown", releaseActionFocus, true);
   document.addEventListener("keydown", (event) => {
@@ -77,16 +236,16 @@
     pane.querySelector("[data-play-combat-stale]")?.remove();
     if (payload.changed) {
       const apply = () => {
-        const submittedControl = actionFocus?.form === acceptedForm ? actionFocus : null;
-        const previousControl = focusedControl() || submittedControl;
-        if (submittedControl) releaseActionFocus();
-        const key = previousControl?.dataset.liveFocusKey;
-        const rowId = previousControl?.closest("[data-play-combat-row]")?.id;
+        const restoreFocus = rememberBoardFocus(acceptedForm);
+        const restoreEditorScroll = rememberEditorScroll();
         pane.innerHTML = payload.html;
+        announceTurnChange();
+        draftBoard = null;
         showRecoveryStatus();
         // The fragment guard restores disclosures before a row's controls can
         // be focused. It also handles named fields and their text selection.
-        if (key) queueMicrotask(() => restoreBoardFocus(key, rowId));
+        restoreEditorScroll();
+        restoreFocus();
       };
       if (payload.can_manage === false && pane.querySelector("[data-play-combat-manager]")) {
         recovery = null;
@@ -94,11 +253,30 @@
         apply();
       } else if (guard) {
         const recoveringForm = recovery?.form.isConnected ? recovery.form : null;
-        guard.replace(pane, payload.html, apply, {
-          ignoreForms: [acceptedForm, recoveringForm].filter(Boolean),
-          retainInteractions: Boolean(recoveringForm),
-          afterRetained: showRecoveryStatus,
+        const ignoreForms = [acceptedForm, recoveringForm].filter(Boolean);
+        const restoreFocus = rememberBoardFocus(acceptedForm);
+        const restoreEditorScroll = rememberEditorScroll();
+        const applied = guard.replace(pane, payload.html, apply, {
+          ignoreForms,
+          retainInteractions: true,
+          afterRetained: () => {
+            const board = pane.querySelector("[data-play-combat-reference]");
+            board.dataset.liveRevision = String(payload.live_revision);
+            board.dataset.liveViewToken = payload.live_view_token;
+            announceTurnChange();
+            draftBoard = { deferred: false, ignoreForms };
+            showDraftControls();
+            showRecoveryStatus();
+            restoreEditorScroll();
+            restoreFocus();
+          },
         });
+        if (!applied) {
+          const anchor = liveUi.captureViewportAnchor(pane);
+          draftBoard = { deferred: true, ignoreForms };
+          showDraftControls();
+          liveUi.restoreViewportAnchor(pane, anchor);
+        }
       } else {
         apply();
       }
@@ -139,7 +317,10 @@
       if (accessLost) {
         recovery = null;
         guard?.clearPending();
+        draftBoard = null;
         pane.textContent = 'Combat is unavailable.';
+        renderedTurn = null;
+        clearTurnStatus();
         revision = ''; token = '';
       } else {
         showStaleBoard();
@@ -162,6 +343,7 @@
     if (!(form instanceof HTMLFormElement) || !form.matches("[data-play-combat-action]")) return;
     event.preventDefault();
     if (!ready() || form.dataset.playCombatLocked || recovery?.form.isConnected) return;
+    if (draftBoard?.deferred && form.matches(turnAction)) return;
     recovery = null;
     showActionStatus("");
     stop();
@@ -240,6 +422,8 @@
   window.__playerWikiPlayCombat = {
     activate(value) {
       stop(); active = value;
+      if (!active) clearTurnStatus();
+      announceTurnChange();
       if (ready()) refresh();
     },
   };

@@ -11,22 +11,46 @@ Last updated: 2026-09-28
 - DM Content is a campaign page with default `dm` visibility.
 - Current lanes are `Statblocks`, `Player Wiki`, `Systems`, `Staged Articles`, and `Conditions`.
 - The compatibility `/dm-content` entry still defaults to the statblock lane.
+- Each lane opens with its task heading and marks the current link in the lane
+  navigation. Managers can jump directly to the saved DM Content visibility
+  setting. Combat and Session handoff notes sit beside the relevant actions.
 - Navigation badges count inactive statblocks, Conditions and Staged Articles
   without loading their Markdown. The active lane reads its own detail rows,
   and the staged list supplies its own badge count. Player Wiki removal checks
   use Session article provenance without article bodies.
-- Flask covers ordinary statblock/condition management, staged-article prep, Player Wiki create/search/load/edit/archive/checked-delete, image asset upload, and Systems management lane behavior. DM Content remains the product surface and route-policy/manifest domain for Player Wiki management, while the publishing transport owns its six edit, session-article prefill, create, update, unpublish/archive, and checked-delete handlers. DM Content likewise remains the product and policy domain for statblocks and custom conditions, while `player_wiki/dm_content_routes.py` owns their six upload/create, update, and delete mutation controllers.
+- Flask covers statblock and condition management, staged-article prep, Player
+  Wiki management, image uploads, and Systems management. DM Content owns the
+  Player Wiki management surface and its route policy. The publishing module
+  owns edit, saved-preview, Session-article prefill, create, update,
+  unpublish/archive, and checked-delete routes. `player_wiki/dm_content_routes.py`
+  owns the six statblock and condition upload/create, update, and delete mutations.
 
 ## Lane Contracts
 
-- Statblocks accepts UTF-8 `.md` or `.markdown` uploads and can edit stored source Markdown body/subsection labels. The parser uses frontmatter `title`/`name`, then first non-generic heading, then `Name:`, then filename. The DM Content service and store persist statblock bodies and parsed fields in SQLite only; these routes do not retain the upload or create mirrored Markdown. A subsection change preserves the saved statblock text and parsed values. Replacing the submitted Markdown recalculates combat values from that text and any supplied frontmatter. A stale browser form asks the manager to reload the saved statblock before editing.
+- Statblocks accepts UTF-8 `.md` or `.markdown` uploads and can edit stored source Markdown body/subsection labels. The parser uses frontmatter `title`/`name`, then first non-generic heading, then `Name:`, then filename. The DM Content service and store persist statblock bodies and parsed fields in SQLite only; these routes do not retain the upload or create mirrored Markdown. A subsection change preserves the saved statblock text and parsed values. Replacing the submitted Markdown recalculates combat values from that text and any supplied frontmatter.
+- The browser upload form shows the required Hit Points and Speed lines and a
+  Markdown example with optional Armor Class and Dexterity. If the upload is
+  rejected, the form keeps the entered group, shows the reason, and prompts the
+  DM to select the file again after correcting it.
+- The Statblock library filters saved cards by title or group without a page
+  reload. Matching groups open automatically, and clearing the filter restores
+  the prior group state. Upload a statblock opens the native form above the
+  library. It opens automatically for an empty library or upload validation.
+- A stale browser edit returns a private recovery copy of the submitted group
+  and Markdown. Compare it with the saved version and open the current editor
+  in a new tab to apply the intended changes. If the statblock was deleted,
+  the recovery page keeps a copy of the draft.
+- Statblock and Condition library cards name the item and its Combat consequence
+  before deletion. Both use a confirmation dialog with a native disclosure
+  fallback. Cancel returns to the item. Browser deletes require confirmation,
+  and the JSON delete routes retain their existing contract.
 - Player Wiki preserves unknown frontmatter and blocks unsafe hard delete
   through the shared removal-safety rules. Browser create, update, and
   unpublish route sanitized mirrored-Markdown, optional changed-image, SQLite
   read-model, browser-audit, and repository-refresh work through the durable
   `player_wiki_reconciliation` coordinator. Its private recovery journal is
-  not exposed in DM Content, APIs, logs, audits, or ordinary page reads. The six
-  publishing-owned management handlers retain their supported bare Flask
+  not exposed in DM Content, APIs, logs, audits, or ordinary page reads. The
+  publishing-owned management handlers use the supported bare Flask
   endpoint identifiers rather than Blueprint-namespaced identifiers. The page
   editor section choices include `Bestiary` for encountered-enemy or monster
   articles.
@@ -34,11 +58,13 @@ Last updated: 2026-09-28
   its result list. Unfiltered pages use descending `updated_at` ordering with
   stable title and page-reference ties; matching searches retain the query and
   use a `Search results` state, while no-match searches use an explicit empty
-  state. The native details-based editor follows search and conservative
-  outcome guidance, precedes results, and is closed by default. It opens for
+  state. The native details-based editor follows search, precedes results,
+  and is closed by default. It opens for
   edit, Session prefill, retained submitted validation/error state, and
-  advanced-field state when required. Primary authoring fields stay visible;
-  provenance and image fields remain nested. Publication and reveal timing sit
+  advanced-field state when required. Primary authoring fields stay visible.
+  Page metadata and Page image open separately, with related short fields
+  sharing a row where width permits. Validation opens any affected optional
+  group. Publication and reveal timing sit
   beside Save, with a summary of draft, visible-now, or scheduled result.
   Ordinary new pages and Session-article editor prefills start unpublished;
   edits retain the existing publication state, and managers can publish a
@@ -46,22 +72,32 @@ Last updated: 2026-09-28
   lists, search, and direct detail do not reveal them. The native form remains
   usable without JavaScript. Direct GETs, editor anchors, and the staged
   Session handoff remain intact.
-- Static Player Wiki guidance says to refresh or search the current page list
+- Opening a saved page from Wiki search keeps the query through editor
+  saves, recovery, and saved previews. **Back to search results** returns to
+  the selected page while it still matches, or to the results heading.
+- The Wiki editor opens saved unpublished or scheduled pages in a separate
+  read-only preview tab. The preview uses the manager's DM Content access,
+  normal Wiki formatting, player-visible link resolution, and the existing
+  asset route. It reads the saved page and leaves unsaved edits in the editor.
+- Search and **New Wiki page** sit at the top of the Player Wiki management
+  list. The new page editor links to staged Session articles. **Archive and delete help**
+  explains Markdown retention and says to refresh or search the current page list
   before repeating an action whose result could not be confirmed. It coexists
   with known validation feedback, makes no success, failure, rollback, repair,
-  or safe-retry claim, and exposes no private journal, blind retry, repair
-  surface, or draft preview.
+  or safe-retry claim, and exposes no private journal, blind retry, or repair
+  surface.
 - Browser checked-delete retains its existing content-manager authorization,
   CSRF, explicit confirmation, reference-blocker refusal, flash/redirect, and
   status behavior. A successful delete now completes through the private
   deletion journal and records exactly one
   `campaign_wiki_page_deleted` browser audit; page assets are retained.
-- Archive/unpublish is the lane's normal visible removal action and hides a
+- **Archive page** is the lane's normal removal action and hides a
   page without deleting its Markdown or page record. Each published-page card
   presents a named confirmation with Cancel and a native no-JavaScript disclosure
   fallback, explaining immediate loss of player access or cancellation of a
-  scheduled reveal. Blocked pages show exact blockers and
-  archive guidance without any hard-delete disclosure, form, acknowledgement,
+  scheduled reveal. After archiving, the lane returns to the affected card with
+  the original search when it still matches that card. Blocked pages show exact
+  blockers without any hard-delete disclosure, form, acknowledgement,
   button, or disabled substitute. Only a currently unreferenced safe page shows
   a closed native hard-delete exception disclosure naming the exact title and
   `.md` page reference, permanent removal of the file and Player Wiki entry,
@@ -95,10 +131,15 @@ Last updated: 2026-09-28
   content, or database write.
 - Player Wiki creation with a nonblank `source_session_article_id` requires Session-manager authority before the source is looked up or any mutation-side-effect code runs. Unauthorized valid and nonexistent source IDs both return the same 403; blank or absent source IDs do not add the Session-manager requirement.
 - Systems separates Source Enablement, Entry Overrides, Custom Entries, Shared Source Imports, and Import-Run History.
+- Staged Articles opens with the Session reveal queue. Preparation sits beside
+  it at wide desktop widths and below it in a split screen. The opening links
+  jump to either section, and moving between sections retains the form draft.
 - Staged Articles and Session DM use the same article lookup controller.
   Changing the query clears and disables the old choice immediately. Only the
-  current request can fill the select. Draft title, body and uploads stay in
-  their own form controls.
+  current request can fill the select. Exact titles appear first among returned
+  matches. With multiple matches, choose a source before staging. The selected
+  source appears beside Save. Draft title, body and uploads stay in their own
+  form controls.
 - Staged Articles and Session DM share the staged-article file picker for
   upload and replacement-image fields. Enter or Space opens the chooser.
   Dropping files selects the first file and updates its field label. DM
@@ -114,6 +155,9 @@ Last updated: 2026-09-28
   a stale, malformed, missing, revealed, or deleted article refuses without
   deletion or revision change and asks the manager to refresh and compare.
 - Conditions creates, edits, and deletes SQLite-backed custom combat condition definitions, which augment the built-in DND-5E condition list by name. The six statblock/condition mutation routes retain their supported bare Flask endpoint identifiers through an explicit compatibility registration layer, with exactly one registered rule per method/path.
+- The Conditions lane opens on saved definitions. New condition expands the
+  create form and opens automatically for an empty library or after a rejected
+  creation.
   Creating or updating a custom condition reads only the campaign's existing Condition IDs and names
   for the uniqueness check inside the same write transaction. Case, punctuation and spaces use the
   existing normalized comparison. An API edit that omits a field keeps the value read inside
@@ -126,9 +170,16 @@ Last updated: 2026-09-28
 
 ## Cross-Surface Handoffs
 
-- Statblocks populate the DM-side combat NPC picker. Seeding copies the creation-time combat values, resource counters, and statblock source identity into the new combatant. Later source edits leave that snapshot and the Combat revision intact. Play Combat links to the current statblock in Play NPCs and offers Browse NPCs if the statblock is deleted. DM Combat detail resolves the current source and has its own unavailable-source fallback.
+- Statblocks populate the DM-side combat NPC picker. Seeding copies the creation-time combat values, resource counters, and statblock source identity into the new combatant. Later source edits leave that snapshot and the Combat revision intact. Play Combat links to the selected NPC's statblock and encounter controls in Play NPCs. The controls remain available if the statblock is deleted. Compatibility DM Combat detail resolves the current source and has its own unavailable-source fallback.
 - Custom conditions are name-only suggestions in the Combat picker. Active Combat conditions do not retain a definition identity, so renaming or deleting a definition changes future picker options without rewriting existing active-condition rows or bumping the Combat revision.
-- Staged articles can be edited before reveal or conversion and can open in the Player Wiki editor as unpublished prefills. Direct Session one-shot conversion remains an explicit publishing action with its own reveal timing.
+- Staged articles can be edited before reveal or conversion. Open in Player Wiki
+  editor lands at the prefilled editor and identifies the initial private draft.
+  Page metadata and image details start collapsed. The submit label follows
+  the selected outcome with Save draft, Schedule for session N, or Publish now.
+  Without JavaScript, Save Wiki page submits the same fields and the adjacent
+  text explains the outcomes. Direct Session conversion shows the article
+  preview and its reveal outcome before the Publish action.
+- The conversion receipt and Player Wiki list use the same publication status. The receipt includes the current session and links to the saved scheduled or unpublished page editor for authorized managers. When the page becomes visible, the receipt offers the published page to readers with Wiki access.
 - New Player Wiki image uploads and copied session-article images use unique immutable campaign asset refs under `wiki-managed/v1/`; previously published `wiki-pages/` refs remain readable under their legacy access rule.
 - Systems source policy and custom entries affect Systems browsing and downstream character/combat links.
 

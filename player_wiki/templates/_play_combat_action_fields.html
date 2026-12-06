@@ -1,0 +1,5 @@
+{% macro action_fields(npc_controls=false, combatant_id=none) -%}
+  {{ csrf_input() }}
+  <input type="hidden" name="return_view" value="{{ 'play-npcs' if npc_controls else 'play-combat-board' }}">
+  {% if npc_controls %}<input type="hidden" name="combatant" value="{{ combatant_id }}">{% endif %}
+{%- endmacro %}

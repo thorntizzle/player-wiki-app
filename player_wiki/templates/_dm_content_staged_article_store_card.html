@@ -1,5 +1,9 @@
-<article class="card" id="dm-content-staged-article-store" data-dm-content-staged-articles-root>
-  <h2>Stage session articles</h2>
+<article class="card" id="dm-content-staged-article-store" tabindex="-1" data-focus-on-arrival
+         aria-labelledby="dm-content-staged-article-store-heading" data-dm-content-staged-articles-root>
+  <div class="section-heading">
+    <h2 id="dm-content-staged-article-store-heading">Stage session articles</h2>
+    <a href="#dm-content-staged-articles-queue">Review staged handouts</a>
+  </div>
   <form
     method="post"
     action="{{ url_for('campaign_dm_content_create_staged_article', campaign_slug=campaign.slug) }}"
@@ -160,10 +164,11 @@
           <option value="">Search to load matching articles</option>
         </select>
       </label>
-      <p class="meta" data-session-article-source-status>
+      <p class="meta" role="status" data-session-article-source-status>
         Type at least 2 letters to search published wiki pages and Systems entries.
       </p>
     </div>
-    <button type="submit">Add to staged articles</button>
+    <p class="meta" id="dm-content-stage-source" data-session-article-source-selection hidden></p>
+    <button type="submit" aria-describedby="dm-content-stage-source">Add to staged articles</button>
   </form>
 </article>

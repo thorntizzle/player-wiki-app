@@ -1,4 +1,5 @@
 <script src="{{ static_asset_url('presentation-controller.js') }}"></script>
+<script src="{{ static_asset_url('wiki-table-scroll.js') }}"></script>
 <script nonce="{{ csp_nonce() }}">
   (() => {
     const root = document.querySelector("[data-campaign-global-search-root]");
@@ -8,6 +9,9 @@
 
     const form = root.querySelector("[data-campaign-global-search-form]");
     const queryInput = root.querySelector("[data-campaign-global-search-query]");
+    const searchButton = form?.querySelector('button[type="submit"]');
+    const panel = root.querySelector("[data-campaign-global-search-panel]");
+    const dismiss = root.querySelector("[data-campaign-global-search-dismiss]");
     const resultsRoot = root.querySelector("[data-campaign-global-search-results]");
     const status = root.querySelector("[data-campaign-global-search-status]");
     const dialog = root.querySelector("[data-campaign-global-search-dialog]");
@@ -15,10 +19,15 @@
     const presentationController = window.__playerWikiPresentationController;
     const searchUrl = root.dataset.campaignGlobalSearchUrl || "";
     const previewUrl = root.dataset.campaignGlobalSearchPreviewUrl || "";
+    const shortMessage = root.dataset.campaignGlobalSearchShortMessage || "Enter at least 2 characters to search.";
+    const emptyMessage = root.dataset.campaignGlobalSearchEmptyMessage || "No matches.";
 
     if (
       !(form instanceof HTMLFormElement)
       || !(queryInput instanceof HTMLInputElement)
+      || !(searchButton instanceof HTMLButtonElement)
+      || !(panel instanceof HTMLElement)
+      || !(dismiss instanceof HTMLButtonElement)
       || !(resultsRoot instanceof HTMLElement)
       || !(status instanceof HTMLElement)
       || !(dialog instanceof HTMLElement)
@@ -37,9 +46,12 @@
     let previewAbortController = null;
     let searchTimerId = 0;
     let resultsTerm = null;
+    let releasePreviewTables = null;
     presentationController.init(root);
 
     const setStatus = (message) => {
+      panel.hidden = !message;
+      searchButton.setAttribute("aria-expanded", String(!panel.hidden));
       status.textContent = message || "";
     };
 
@@ -63,13 +75,15 @@
     };
 
     const renderLoadingPreview = () => {
+      releasePreviewTables?.();
+      releasePreviewTables = null;
       setPreviewBusy(true);
       previewRoot.innerHTML = '<p class="meta">Loading reference preview...</p>';
     };
 
     const renderResults = (term, results, message) => {
       if (!Array.isArray(results) || !results.length) {
-        resetResults(message || "No visible wiki pages or Systems entries matched that search.");
+        resetResults(message || emptyMessage);
         return;
       }
 
@@ -96,12 +110,26 @@
         list.append(button);
       }
       resultsRoot.replaceChildren(list);
+      resultsRoot.scrollTop = 0;
       resultsTerm = term;
       showResults();
       setStatus(message || `Found ${results.length} matching references.`);
     };
 
     const searchFailure = "Could not search campaign references right now.";
+
+    const stopSearch = () => {
+      window.clearTimeout(searchTimerId);
+      searchAbortController?.abort();
+      searchAbortController = null;
+    };
+
+    const dismissSearch = (restoreFocus = false) => {
+      if (panel.hidden || dialog.hasAttribute("open")) return;
+      stopSearch();
+      resetResults();
+      if (restoreFocus) queryInput.focus({ preventScroll: true });
+    };
 
     const runSearch = async (term, controller) => {
       const ownsResults = () => searchAbortController === controller && root.isConnected
@@ -138,12 +166,10 @@
     };
 
     const startSearch = (debounce) => {
-      window.clearTimeout(searchTimerId);
-      searchAbortController?.abort();
-      searchAbortController = null;
+      stopSearch();
       const term = queryInput.value.trim();
       if (term.length < 2) {
-        resetResults(term ? "Type at least 2 letters to search." : "");
+        resetResults(term ? shortMessage : "");
         return;
       }
       resetResults("Searching...");
@@ -186,6 +212,7 @@
         previewRoot.innerHTML = typeof payload.preview_html === "string"
           ? payload.preview_html
           : '<p class="meta">Could not load that reference right now.</p>';
+        releasePreviewTables = window.__playerWikiInitTableScroll?.(previewRoot);
       } catch (error) {
         if (ownsPreview() && error?.name !== "AbortError") {
           previewRoot.innerHTML = '<p class="meta">Could not load that reference right now.</p>';
@@ -202,6 +229,8 @@
       if (dialog.hasAttribute("open")) return;
       previewAbortController?.abort();
       previewAbortController = null;
+      releasePreviewTables?.();
+      releasePreviewTables = null;
       setPreviewBusy(false);
       previewRoot.replaceChildren();
     });
@@ -212,6 +241,19 @@
     });
 
     queryInput.addEventListener("input", () => startSearch(true));
+
+    dismiss.addEventListener("click", () => dismissSearch(true));
+    root.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || panel.hidden || dialog.hasAttribute("open")) return;
+      event.preventDefault();
+      dismissSearch(true);
+    });
+    root.addEventListener("focusout", (event) => {
+      if (event.relatedTarget instanceof Node && !root.contains(event.relatedTarget)) dismissSearch();
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (event.target instanceof Node && !root.contains(event.target)) dismissSearch();
+    });
 
     resultsRoot.addEventListener("click", (event) => {
       const button = event.target instanceof Element

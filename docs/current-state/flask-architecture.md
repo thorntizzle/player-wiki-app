@@ -230,7 +230,8 @@ path. Eligibility is rechecked rather than cached as a positive verdict.
   for protected Wiki assets, section reads, and page reads; it explicitly
   preserves the supported bare endpoint identifiers `campaign_asset`,
   `section_view`, and `page_view` with exactly one rule per path.
-  The same module owns the six Player Wiki management controllers. DM Content
+  The same module owns the Player Wiki management routes, including the saved
+  preview GET. DM Content
   remains their product-surface and route-policy/manifest domain while the
   publishing module owns their browser transport. `player_wiki/dm_content_routes.py`
   owns the Blueprint/controller boundary for the six statblock and custom-condition
@@ -399,10 +400,11 @@ Foundation completion claim follows.
   presentation.
 - Combat: `CampaignCombatService` and `CampaignCombatStore` own tracker and
   combatant orchestration and persistence. `combat_routes.py` owns the
-  authorization-first `/combat/status` GET/HEAD `302` compatibility redirect
-  and the response-compatible `/combat/status/live-state`; canonical DM Status
-  presentation remains `/combat/dm`, and `/combat/character` remains a separate
-  compatibility family.
+  authorization-first GET/HEAD `302` redirects from retired Encounter Status
+  URLs to Play. It retains the legacy Status poll and mutation fragments and
+  the Encounter Setup page at `/combat/dm?view=controls`. Player access through
+  `/combat/character` retains its compatibility behavior. `combat-live.js`
+  is loaded by Encounter Setup. Play uses its separate compact board controller.
 - Character mechanics normalization uses revision-aware process caches with
   single-flight cold builds and detached results in
   `character_mechanics_projection.py`. The selected Character section builds
@@ -657,8 +659,8 @@ Foundation completion claim follows.
   `app.py` owns live metadata/diagnostic response headers and route-composed
   payloads. `session-live.js` owns Session polling and mutation transport,
   `session-shell.js` owns Session History/lazy-pane navigation and stale-pane
-  activation, and `combat-live.js` owns Combat polling, selected-target reads,
-  and mutation transport. These ownership seams do not broaden the route,
+  activation, and `combat-live.js` owns Encounter Setup polling and mutation
+  transport. These ownership seams do not broaden the route,
   access, CSRF, no-JavaScript, or durable write-outcome contracts.
 - Flask route handlers in `app.py` may return rendered HTML or JSON for
   browser/live endpoints. The Session Blueprint owns its 19 live-session browser

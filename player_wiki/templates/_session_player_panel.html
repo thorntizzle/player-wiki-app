@@ -17,29 +17,18 @@
   data-live-diagnostics-enabled="{{ '1' if live_diagnostics_enabled else '0' }}"
 >
   {% include "_live_read_status.html" %}
-  <section class="session-column">
+  <section class="session-column session-chat-column">
     <article class="card session-status-card" data-session-status-card>
       {% include "_session_status_card.html" %}
     </article>
 
-    <article class="card session-chat-card" id="session-chat" data-session-chat-card>
-      {% include "_session_chat_card.html" %}
-    </article>
-
-    {% if session_message_recovery %}
-      <section class="card" id="session-chat-recovered-draft" aria-labelledby="session-chat-recovered-title">
-        <h2 id="session-chat-recovered-title">Recover your unsent message</h2>
-        <p role="alert">{{ session_message_recovery.message }}</p>
-        <p>Intended audience {{ session_message_recovery.audience }}</p>
-        <label class="field">
-          <span>Your message</span>
-          <textarea rows="5" readonly>{{ '\n' }}{{ session_message_recovery.body }}</textarea>
-        </label>
-        <a class="ghost-button" href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, _anchor='session-chat-compose') }}" target="_blank" rel="noopener">Open Session in a new tab</a>
-      </section>
-    {% endif %}
-    <div data-session-composer-root>
-      {% include "_session_composer_card.html" %}
+    <div class="session-chat-layout">
+      <article class="card session-chat-card" id="session-chat" data-session-chat-card>
+        {% include "_session_chat_card.html" %}
+      </article>
+      <div data-session-composer-root>
+        {% include "_session_composer_card.html" %}
+      </div>
     </div>
   </section>
 

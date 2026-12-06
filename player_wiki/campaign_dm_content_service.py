@@ -34,6 +34,10 @@ class ConditionEditConflictError(CampaignDMContentValidationError):
     """The saved Condition changed since the browser opened its editor."""
 
 
+class StatblockEditConflictError(CampaignDMContentValidationError):
+    """The saved statblock is missing or differs from the reviewed version."""
+
+
 @dataclass(slots=True)
 class DMStatblockUpload:
     title: str
@@ -185,7 +189,7 @@ class CampaignDMContentService:
     ) -> CampaignDMStatblockRecord:
         existing = self.store.get_statblock(campaign_slug, statblock_id)
         if existing is None:
-            raise CampaignDMContentValidationError("That statblock could not be found.")
+            raise StatblockEditConflictError("That statblock could not be found.")
 
         # Saved parser outputs include upload frontmatter that was not retained
         # in the displayed body. An unchanged textarea is a subsection edit.
@@ -200,7 +204,7 @@ class CampaignDMContentService:
             (expected_edit_token and expected_edit_token != existing.edit_token)
             or (not expected_edit_token and (body_markdown is None or replace_body))
         ):
-            raise CampaignDMContentValidationError("That statblock changed. Reload it before saving.")
+            raise StatblockEditConflictError("That statblock changed. Reload it before saving.")
         next_subsection = existing.subsection if subsection is None else self._normalize_statblock_subsection(subsection)
         source = existing
         if replace_body:
@@ -221,7 +225,7 @@ class CampaignDMContentService:
         with get_db() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self.store.get_statblock(campaign_slug, statblock_id) != existing:
-                raise CampaignDMContentValidationError("That statblock changed. Reload it before saving.")
+                raise StatblockEditConflictError("That statblock changed. Reload it before saving.")
             return self.store.update_statblock(
                 campaign_slug,
                 statblock_id,

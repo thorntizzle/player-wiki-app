@@ -1,7 +1,7 @@
 {% set active_session_character_panel = character_subpage if character_subpage else "overview" %}
-{% set projection_warnings = character.projection_warnings %}
-{% set historical_numeric_rows = character.historical_numeric_rows %}
-{% include "_character_projection_warnings.html" %}
+{% set character_review = present_character_review(character, active_session_character_panel,
+  show_vitals=session_character_editing_enabled and active_session_character_panel != 'issues') %}
+{% set character_review_can_manage = native_character_tools_supported and can_manage_session %}
 {% include "_prepared_character_issues.html" %}
 <template data-session-character-presentation-dialog-scope></template>
 {% macro session_character_item_description_details(item, dialog_id) %}
@@ -70,23 +70,8 @@
   {% endif %}
 {% endmacro %}
 
-{% if session_character_editing_enabled and active_session_character_panel != 'issues' %}
-  {% with
-    session_character_form_page = character_subpage,
-    session_character_compact_controls = true,
-    session_character_use_glance_vitals = true
-  %}
-    {% include "_character_session_bar.html" %}
-  {% endwith %}
-  {% if rest_preview %}
-    {% with
-      session_character_controls_scope = "overview",
-      session_character_form_page = character_subpage,
-      session_character_hide_currency_controls = true
-    %}
-      {% include "_character_session_panels.html" %}
-    {% endwith %}
-  {% endif %}
+{% if character_review and character_review.show_before_content %}
+  {% include "_character_sheet_review.html" %}
 {% endif %}
 
 {% if active_session_character_panel == 'overview' %}
@@ -96,10 +81,13 @@
   data-session-character-section="overview"
 >
   <section id="session-character-overview">
+    {% set show_inactive_controls_hint = native_character_tools_supported and not active_session_id
+      and can_view_session_workspace and (can_manage_session or campaign_role_for_current_user(campaign.slug) == 'player') %}
     {% with
       character_glance_inline_vitals_enabled = false,
       character_glance_inline_vitals_page = active_session_character_panel,
-      character_glance_is_xianxia = false
+      character_glance_is_xianxia = false,
+      character_glance_controls_hint = "Play controls open when the DM starts the Session." if show_inactive_controls_hint else ""
     %}
       {% include "_character_glance_rows.html" %}
     {% endwith %}
@@ -515,6 +503,7 @@
 {% endif %}
 
 {% if active_session_character_panel == 'notes' %}
+{% set show_note_comparison = session_character_editing_enabled and g.character_note_conflict %}
 <section
   class="read-section combat-workspace-panel"
   data-session-character-section-root
@@ -529,7 +518,7 @@
     <h2>Notes</h2>
   </div>
   <div class="reference-stack">
-    {% if character.player_notes_html %}
+    {% if character.player_notes_html and not show_note_comparison %}
       <article class="detail-card">
         <h3>Note</h3>
         <div class="article-body article-body--compact">{{ character.player_notes_html | safe_rich_html }}</div>
@@ -541,7 +530,7 @@
         <div class="article-body article-body--compact">{{ section.html | safe_rich_html }}</div>
       </article>
     {% endfor %}
-    {% if not character.player_notes_html and not character.reference_sections %}
+    {% if not character.player_notes_html and not character.reference_sections and not show_note_comparison %}
       <article class="detail-card">
         <p class="meta">No notes yet.</p>
       </article>
@@ -594,4 +583,7 @@
     {% endif %}
   </div>
 </section>
+{% endif %}
+{% if character_review and not character_review.show_before_content %}
+  {% include "_character_sheet_review.html" %}
 {% endif %}

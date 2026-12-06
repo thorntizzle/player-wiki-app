@@ -4,25 +4,33 @@ from typing import Any
 
 from flask import url_for
 
-from .play_navigation import combat_navigation_href
+from .play_navigation import play_workspace_views
 
 from .auth import (
     can_access_campaign_scope,
     can_manage_campaign_combat,
+    can_manage_campaign_dm_content,
     can_manage_campaign_session,
     can_manage_campaign_systems,
     can_manage_campaign_visibility,
     can_post_campaign_session_messages,
     get_campaign_role,
+    get_current_auth_source,
     get_current_user,
     get_effective_campaign_visibility,
+    get_owned_character_slugs,
 )
 from .campaign_visibility import (
     CAMPAIGN_VISIBILITY_SCOPE_LABELS,
     CAMPAIGN_VISIBILITY_SCOPES,
     VISIBILITY_LABELS,
 )
-from .system_policy import DND_5E_SYSTEM_CODE, supports_combat_tracker, supports_native_character_tools
+from .system_policy import (
+    DND_5E_SYSTEM_CODE,
+    character_mechanics_paused,
+    supports_combat_tracker,
+    supports_native_character_tools,
+)
 
 SESSION_CHARACTER_ACTIVE_EDIT_SCOPE = (
     "Vitals and rests on Overview",
@@ -71,11 +79,6 @@ COMBAT_AND_SESSION_SESSION_SCOPE = (
     "HP, temp HP, tracked resources, spell slot usage, rests, inventory quantities, currency, and notes",
     "Broader in-play character reference outside the encounter view",
 )
-COMBAT_AND_SESSION_SESSION_SUMMARY = (
-    "the broader live-session workflow, rests, inventory quantities, currency, and player notes, plus HP/temp HP, tracked resources, and spell slot usage"
-)
-
-
 def build_help_surface(
     *,
     anchor: str,
@@ -128,7 +131,7 @@ def build_campaign_help_viewer_context(campaign_slug: str) -> dict[str, str]:
             "role_label": "Dungeon Master",
             "role_summary": (
                 "DMs can use the player-facing surfaces plus campaign management routes "
-                "such as Session DM, Encounter status, Encounter controls, DM Content, "
+                "such as Session DM, NPCs in Play, Encounter controls, DM Content, "
                 "and Control."
             ),
         }
@@ -166,6 +169,145 @@ def build_campaign_help_viewer_context(campaign_slug: str) -> dict[str, str]:
     }
 
 
+def _visible_help_scopes(campaign_slug: str) -> dict[str, str]:
+    return {
+        scope: get_effective_campaign_visibility(campaign_slug, scope)
+        for scope in CAMPAIGN_VISIBILITY_SCOPES
+        if can_access_campaign_scope(campaign_slug, scope)
+    }
+
+
+def _show_play_character_help(
+    campaign_slug: str, play_views: tuple[str, ...], can_manage_session: bool, can_view_session: bool,
+) -> bool:
+    return "character" in play_views and (
+        can_manage_session or not can_view_session or bool(get_owned_character_slugs(campaign_slug))
+    )
+
+
+def build_campaign_browser_help_context(campaign_slug: str, *, campaign: object) -> dict[str, object]:
+    scopes = _visible_help_scopes(campaign_slug)
+    play_views = tuple(play_workspace_views(campaign))
+    previewing = get_current_auth_source() == "view_as"
+    manages_session = can_manage_campaign_session(campaign_slug)
+    manages_combat = "combat" in play_views and can_manage_campaign_combat(campaign_slug)
+    paused = character_mechanics_paused(campaign.system)
+
+    def link(label: str, endpoint: str, **params: str) -> dict[str, str]:
+        return {"label": label, "href": url_for(endpoint, campaign_slug=campaign_slug, **params)}
+
+    def task(anchor: str, title: str, summary: str, *links: dict[str, str]) -> dict[str, object]:
+        return {"anchor": anchor, "title": title, "summary": summary, "links": links}
+
+    play_tasks = {}
+    if "session" in play_views:
+        session = link("Open Session in Play", "campaign_play_view", view="session")
+        if manages_session:
+            play_tasks["session"] = task(
+                "session", "Run the session",
+                "Start or close the session and reveal prepared handouts. Review the saved log after closing.",
+                link("Session controls", "campaign_session_dm_view", dm_view="tools"), session,
+            )
+        else:
+            can_post = not previewing and can_post_campaign_session_messages(campaign_slug)
+            play_tasks["session"] = task(
+                "session", "Join the session" if can_post else "Read the session feed",
+                "Read chat and revealed handouts. You can post while a session is active."
+                if can_post else "Read chat and handouts the DM has revealed.", session,
+            )
+
+    if _show_play_character_help(campaign_slug, play_views, manages_session, "session" in scopes):
+        play_tasks["character"] = task(
+            "play-character", "Read archived sheets" if paused else "Use a character sheet",
+            "Read saved Xianxia notes and resources while mechanics are paused."
+            if paused else "Check your sheet during play. Use the full sheet in Characters for more detail.",
+            link("Open Character in Play", "campaign_play_view", view="character"),
+        )
+
+    if "combat" in play_views:
+        board = link("Open Combat board", "campaign_play_view", view="combat")
+        play_tasks["combat"] = task(
+            "combat", "Run an encounter", "Use Encounter setup to add combatants, then run turns on the shared board.",
+            board, link("Encounter setup", "campaign_combat_dm_view", view="controls"),
+        ) if manages_combat else task(
+            "combat", "Follow the encounter", "Check initiative, the current turn and encounter conditions.", board,
+        )
+
+    if "npcs" in play_views:
+        browses_npc_sources = can_manage_campaign_dm_content(campaign_slug)
+        play_tasks["npcs"] = task(
+            "npcs", "Look up NPCs" if browses_npc_sources else "Manage encounter NPCs",
+            "Read available NPC statblocks during or between encounters." if browses_npc_sources
+            else "Open a tracked NPC to review and edit its encounter state.",
+            link("Open NPCs in Play", "campaign_play_view", view="npcs"),
+        )
+
+    order = ("session", "combat", "character", "npcs") if manages_session or manages_combat else (
+        "session", "character", "combat", "npcs",
+    )
+    other_tasks = []
+    if "dm_content" in scopes:
+        if can_manage_campaign_dm_content(campaign_slug):
+            other_tasks.append(task(
+                "dm-content", "Prepare and publish content",
+                "Review drafts and reveal settings before publishing. Session handouts stay in Session until published to the Wiki.",
+                link("Manage Player Wiki", "campaign_dm_content_subpage_view", dm_content_subpage="player-wiki"),
+                link("Open DM Content", "campaign_dm_content_view"),
+            ))
+        else:
+            other_tasks.append(task(
+                "dm-content", "Browse DM Content", "Read the campaign references available to your account.",
+                link("Open DM Content", "campaign_dm_content_view"),
+            ))
+
+    other_tasks.append(task(
+        "campaign-home", "Read campaign pages",
+        "Browse published pages and session summaries. Scheduled pages appear when their session is reached."
+        if "wiki" in scopes else "Check Campaign Home for the access needed to read this campaign’s Wiki.",
+        link("Open Campaign Home", "campaign_view"),
+    ))
+    if "characters" in scopes:
+        other_tasks.append(task(
+            "characters", "Browse full character sheets",
+            "Read archived Xianxia sheets. App admins can manage account assignments in Controls."
+            if paused else "Open a full sheet for portraits, spell lists, equipment and character updates.",
+            link("Open Characters", "character_roster_view"),
+        ))
+    if "systems" in scopes:
+        system_links = [link("Browse Systems", "campaign_systems_index")]
+        if can_manage_campaign_systems(campaign_slug):
+            system_links.append(link("Systems Policy", "campaign_systems_control_panel_view"))
+        other_tasks.append(task("systems", "Find rules and references",
+                                "Browse the rules, sources and entries available to this campaign.", *system_links))
+    if "combat" in scopes and not supports_combat_tracker(campaign.system):
+        other_tasks.append(task(
+            "combat", "Check Combat availability", f"The Combat board is available in {DND_5E_SYSTEM_CODE} campaigns.",
+            link("Combat availability", "campaign_combat_view"),
+        ))
+    if can_manage_campaign_visibility(campaign_slug):
+        other_tasks.append(task(
+            "control", "Change campaign access",
+            "If campaign and area settings differ, the stricter setting applies. Private is reserved for app admins.",
+            link("Open Control", "campaign_control_panel_view"),
+        ))
+
+    audiences = {"public": "Public", "players": "Campaign players, DMs, and app admins", "dm": "Campaign DMs and app admins",
+                 "private": "App admins"}
+    return {
+        "campaign": campaign,
+        "play_allowed": play_views,
+        "help_play_href": url_for("campaign_play_view", campaign_slug=campaign_slug),
+        "help_play_tasks": [play_tasks[view] for view in order if view in play_tasks],
+        "help_other_tasks": other_tasks,
+        "help_previewing": previewing,
+        "help_visibility_rows": [
+            {"label": CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope], "audience": audiences[visibility]}
+            for scope, visibility in scopes.items()
+        ],
+        "active_nav": "help",
+    }
+
+
 def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict[str, object]:
     viewer_context = build_campaign_help_viewer_context(campaign_slug)
     current_user = get_current_user()
@@ -187,6 +329,7 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
     can_view_combat = can_access_campaign_scope(campaign_slug, "combat")
     can_view_dm_content = can_access_campaign_scope(campaign_slug, "dm_content")
     can_view_characters = can_access_campaign_scope(campaign_slug, "characters")
+    play_views = tuple(play_workspace_views(campaign))
 
     can_manage_systems = can_manage_campaign_systems(campaign_slug)
     can_manage_session = can_manage_campaign_session(campaign_slug)
@@ -196,6 +339,19 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
     native_character_tools_supported = supports_native_character_tools(getattr(campaign, "system", ""))
     combat_system_supported = supports_combat_tracker(campaign.system)
     system_label = str(getattr(campaign, "system", "") or "").strip() or "Unspecified"
+    show_play_character_help = _show_play_character_help(campaign_slug, play_views, can_manage_session, can_view_session)
+    play_help_views = [view for view in play_views if view != "character" or show_play_character_help]
+    play_descriptions = {
+        "session": ("Session", "Session for chat and revealed articles."),
+        "combat": ("Combat", "Combat for the current turn and initiative."),
+        "character": (
+            "Character",
+            "Character for player character sheets and actions."
+            if native_character_tools_supported
+            else "Character for viewing saved sheets.",
+        ),
+        "npcs": ("NPCs", "NPCs for statblock reference during or between encounters."),
+    }
     combat_source_seed_capability = (
         "NPC combatants can be seeded from Systems monsters and DM Content statblocks when those source libraries are available."
     )
@@ -230,11 +386,11 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
             "meta": "",
         },
     ]
-    if can_view_session:
+    if show_play_character_help and native_character_tools_supported:
         character_guidance_cards.append(
             {
-                "title": "Session Character",
-                "body": "Use Session Character during an active session when you need live-play edits without leaving the Session feature.",
+                "title": "Character in Play",
+                "body": "Open Character in Play to use your sheet during a Session.",
                 "items": list(SESSION_CHARACTER_ACTIVE_EDIT_SCOPE),
                 "meta": (
                     "Keep the full character page for "
@@ -242,13 +398,13 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
                 ),
             }
         )
-    if can_view_combat:
+    if "combat" in play_views:
         character_guidance_cards.append(
             {
-                "title": "Combat",
-                "body": "Use Combat when the character is in the tracker and encounter context matters.",
+                "title": "Combat board",
+                "body": "Use Combat in Play for the turn order and encounter state.",
                 "items": list(COMBAT_AND_SESSION_COMBAT_SCOPE),
-                "meta": f"Keep Session for {COMBAT_AND_SESSION_SESSION_SUMMARY}.",
+                "meta": "",
             }
         )
     character_guidance_cards.extend(
@@ -273,6 +429,16 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
     )
 
     help_surfaces = [
+        build_help_surface(
+            anchor="play",
+            label="Play",
+            summary="The shared workspace for table play.",
+            status_label="Open" if play_views else "Hidden",
+            access_note="Play shows the views available to you in this campaign.",
+            capabilities=[play_descriptions[view][1] for view in play_help_views],
+            limits=["Your role and campaign access determine which actions you can take."],
+            links=[{"label": "Open Play", "href": url_for("campaign_play_view", campaign_slug=campaign_slug)}],
+        ),
         build_help_surface(
             anchor="campaign-home",
             label="Campaign Home",
@@ -355,15 +521,15 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
         build_help_surface(
             anchor="session",
             label="Session",
-            summary="Live play surface for chat, revealed articles, and in-session lookup.",
+            summary="Chat and revealed articles in Play.",
             status_label="Open" if can_view_session else "Hidden",
             access_note=(
                 (
-                    f"You can open Session right now. Current Session visibility: {session_visibility_label}."
+                    f"Session visibility is {session_visibility_label}."
                     + (
-                        " This viewer can post chat during an active session."
+                        " You can post during an active Session."
                         if can_post_campaign_session_messages(campaign_slug)
-                        else " This viewer can read the surface but cannot post live chat messages."
+                        else " You can read the feed."
                     )
                 )
                 if can_view_session
@@ -371,29 +537,26 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
             ),
             capabilities=[
                 "Follow the live session feed for chat and DM-revealed articles.",
-                "Use the wiki lookup widget to preview player-visible published pages without leaving Session.",
-                (
-                    "DMs can stage manual, upload, or wiki-backed articles, reveal them live, and convert session-only content into published wiki pages."
-                    if can_manage_session
-                    else "Assigned players, DMs, and admins can use the separate Session Character surface for in-play sheet access while chat and article tools stay on the main Session page."
-                ),
-            ],
+                "Use campaign search for published pages and Systems rules.",
+            ] + (
+                ["DMs can stage manual, upload, or wiki-backed articles, reveal them live, and convert session-only content into published wiki pages."]
+                if can_manage_session else []
+            ),
             limits=[
                 "Live updates use lightweight polling rather than websockets.",
                 "Session-only articles stay out of the published wiki and search until a DM converts them.",
-                "The Session Character surface intentionally keeps a smaller in-play slice than the full character page.",
             ],
             links=(
                 [
                     {
-                        "label": "Open Session",
-                        "href": url_for("campaign_session_view", campaign_slug=campaign.slug),
+                        "label": "Open Play Session",
+                        "href": url_for("campaign_play_view", campaign_slug=campaign.slug, view="session"),
                     }
                 ]
                 + (
                     [
                         {
-                            "label": "Open DM Page",
+                            "label": "Session controls",
                             "href": url_for(
                                 "campaign_session_dm_view",
                                 campaign_slug=campaign.slug,
@@ -409,7 +572,7 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
         build_help_surface(
             anchor="combat",
             label="Combat",
-            summary="Encounter tracker and in-combat character workspace.",
+            summary="The shared initiative board in Play." if combat_system_supported else "Combat availability for this campaign.",
             status_label=(
                 "Open"
                 if can_view_combat and combat_system_supported
@@ -419,11 +582,11 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
             ),
             access_note=(
                 (
-                    f"You can open Combat right now. Current Combat visibility: {combat_visibility_label}."
+                    f"Combat visibility is {combat_visibility_label}."
                     + (
                         ""
                         if combat_system_supported
-                        else f" This campaign uses {system_label}, so combat stays limited until non-{DND_5E_SYSTEM_CODE} support exists."
+                        else f" This campaign uses {system_label}. The compact board supports {DND_5E_SYSTEM_CODE}."
                     )
                 )
                 if can_view_combat
@@ -432,12 +595,12 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
             capabilities=[
                 "Track turn order, HP, conditions, movement, and encounter state during play.",
                 (
-                    "DMs split encounter work between Encounter status for selected-combatant state and Encounter controls for setup, seeding, structural edits, and cleanup."
+                    "Managers use Encounter setup for adding combatants and configuring encounters."
                     if can_manage_combat
-                    else "Use Play Combat for initiative and compact HP/status, and Play Character for character actions."
+                    else "Use the compact board to follow the encounter."
                 ),
                 combat_source_seed_capability,
-            ],
+            ] if combat_system_supported else ["Open Combat availability for this campaign."],
             limits=[
                 f"Combat is currently implemented for {DND_5E_SYSTEM_CODE} campaigns.",
                 "Player edits stay limited to their own allowed combat-facing character state.",
@@ -446,21 +609,26 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
             links=(
                 [
                     {
-                        "label": "Open Combat",
-                        "href": combat_navigation_href(campaign),
+                        "label": "Open Combat board" if combat_system_supported else "Combat availability",
+                        "href": (
+                            url_for("campaign_play_view", campaign_slug=campaign.slug, view="combat")
+                            if combat_system_supported
+                            else url_for("campaign_combat_view", campaign_slug=campaign.slug)
+                        ),
                     }
                 ]
                 + (
                     [
                         {
-                            "label": "Open Encounter Status",
+                            "label": "Open NPCs in Play",
                             "href": url_for(
-                                "campaign_combat_dm_view",
+                                "campaign_play_view",
                                 campaign_slug=campaign.slug,
+                                view="npcs",
                             ),
                         },
                         {
-                            "label": "Open Encounter Controls",
+                            "label": "Encounter setup",
                             "href": url_for(
                                 "campaign_combat_dm_view",
                                 campaign_slug=campaign.slug,
@@ -468,7 +636,7 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
                             ),
                         },
                     ]
-                    if can_manage_combat
+                    if can_manage_combat and combat_system_supported
                     else []
                 )
             ),
@@ -660,18 +828,11 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
         surface for surface in help_surfaces if surface["status_label"] in {"Open", "Limited"}
     ]
 
-    visibility_rows = []
-    for scope in CAMPAIGN_VISIBILITY_SCOPES:
-        viewer_can_open = can_access_campaign_scope(campaign_slug, scope)
-        if not viewer_can_open:
-            continue
-        visibility_rows.append(
-            {
-                "label": CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope],
-                "visibility_label": VISIBILITY_LABELS[get_effective_campaign_visibility(campaign_slug, scope)],
-                "viewer_can_open": viewer_can_open,
-            }
-        )
+    visibility_rows = [
+        {"label": CAMPAIGN_VISIBILITY_SCOPE_LABELS[scope], "visibility_label": VISIBILITY_LABELS[visibility],
+         "viewer_can_open": True}
+        for scope, visibility in _visible_help_scopes(campaign_slug).items()
+    ]
 
     available_surface_labels = [
         surface["label"]
@@ -719,6 +880,8 @@ def build_campaign_help_context(campaign_slug: str, *, campaign: object) -> dict
     return {
         "campaign": campaign,
         "help_surfaces": visible_help_surfaces,
+        "play_allowed": play_views,
+        "help_play_view_labels": format_help_label_list([play_descriptions[view][0] for view in play_help_views]),
         "help_viewer_role_label": viewer_context["role_label"],
         "help_viewer_role_summary": viewer_context["role_summary"],
         "help_campaign_system_label": system_label,

@@ -4,9 +4,8 @@
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Campaign</p>
     <h1>Campaign Home</h1>
-    <p class="lede">{{ campaign.summary }}</p>
+    {% if campaign.summary %}<p class="lede">{{ campaign.summary }}</p>{% endif %}
   </section>
 
   {% if own_character_links %}
@@ -16,7 +15,6 @@
         {% for entry in own_character_links %}
           <article class="card page-card">
             <h3><a href="{{ entry.href }}">{{ entry.name }}</a></h3>
-            <p><a href="{{ entry.href }}">Open full sheet</a></p>
           </article>
         {% endfor %}
       </div>
@@ -60,10 +58,8 @@
                 {{ latest_session_summary.title }}
               </a>
             </h2>
-            {% if latest_session_summary.reveal_after_session > 0 %}
-              <p class="meta">Session {{ latest_session_summary.reveal_after_session }}</p>
-            {% else %}
-              <p class="meta">{{ latest_session_summary.display_type }}</p>
+            {% if latest_session_label %}
+              <p class="meta">{{ latest_session_label }}</p>
             {% endif %}
             {% if latest_session_summary.summary %}
               <p class="page-card__summary">{{ latest_session_summary.summary }}</p>
@@ -71,23 +67,20 @@
           </article>
         </section>
       {% endif %}
-      <section class="section-list">
+      <section class="section-list" aria-labelledby="campaign-wiki-sections-heading">
         <div class="section-block">
           <div class="section-heading">
-            <h2>Browse By Section</h2>
-            <p class="meta">{{ grouped_pages|length }} section{% if grouped_pages|length != 1 %}s{% endif %}</p>
+            <h2 id="campaign-wiki-sections-heading">Browse by section</h2>
           </div>
           <div class="grid">
             {% for section_name, pages in grouped_pages.items() %}
               <article class="card page-card section-card">
-                <p class="card-kicker">Section</p>
                 <h3>
                   <a href="{{ url_for('section_view', campaign_slug=campaign.slug, section_slug=slugify(section_name)) }}">
                     {{ section_name }}
                   </a>
                 </h3>
-                <p>{{ pages|length }} page{% if pages|length != 1 %}s{% endif %} available in this section.</p>
-                <p><a href="{{ url_for('section_view', campaign_slug=campaign.slug, section_slug=slugify(section_name)) }}">Open {{ section_name }}</a></p>
+                <p class="meta">{{ pages|length }} page{% if pages|length != 1 %}s{% endif %}</p>
               </article>
             {% endfor %}
           </div>
@@ -95,21 +88,38 @@
       </section>
     {% endif %}
   {% elif can_view_wiki %}
-    <section class="card">
+    <section class="card" aria-labelledby="campaign-wiki-state-heading">
       {% if query %}
-        <h2>No matching pages</h2>
-        <p>Try a broader search term or remove the query.</p>
+        <h2 id="campaign-wiki-state-heading">No pages match this search</h2>
+        <div class="action-group">
+          <a class="button-link" href="{{ url_for('campaign_view', campaign_slug=campaign.slug) }}">Browse all sections</a>
+        </div>
       {% else %}
-        <h2>No visible pages yet</h2>
-        <p>This campaign does not currently have any published pages available to players.</p>
+        <h2 id="campaign-wiki-state-heading">No Wiki pages are available yet.</h2>
       {% endif %}
     </section>
   {% else %}
-    <section class="card">
-      <h2>Wiki visibility restricted</h2>
-      <p>
-        The player wiki for this campaign currently requires {{ wiki_visibility_label }} access.
-      </p>
+    <section class="card" aria-labelledby="campaign-wiki-state-heading">
+      <h2 id="campaign-wiki-state-heading">
+        {% if wiki_visibility == 'players' and not current_user %}
+          Sign in to read this campaign’s Wiki
+        {% elif wiki_visibility == 'players' %}
+          This Wiki is available to campaign members.
+        {% elif wiki_visibility == 'dm' %}
+          This Wiki is available to campaign DMs and app admins.
+        {% elif wiki_visibility == 'private' %}
+          This Wiki is available to app admins.
+        {% else %}
+          This Wiki is restricted.
+        {% endif %}
+      </h2>
+      {% if not current_user %}
+        <div class="action-group">
+          <a class="button-link" href="{{ url_for('sign_in', next=url_for('campaign_view', campaign_slug=campaign.slug)) }}">Sign in</a>
+        </div>
+      {% elif wiki_visibility == 'players' %}
+        <p>Ask an app admin for campaign access.</p>
+      {% endif %}
     </section>
   {% endif %}
 {% endblock %}

@@ -1,26 +1,15 @@
 {% extends "base.html" %}
 
-{% block title %}{% if combat_dm_view == 'controls' %}Encounter controls{% else %}DM status{% endif %} | {{ campaign.title }}{% endblock %}
+{% block title %}Encounter controls | {{ campaign.title }}{% endblock %}
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">{% if combat_dm_view == 'controls' %}Encounter controls{% else %}DM status{% endif %}</p>
-    <h1>{% if combat_dm_view == 'controls' %}Encounter controls{% else %}DM status{% endif %}</h1>
-    <p class="lede">Encounter setup, seeding, cleanup, and authority changes.</p>
-    <nav aria-label="DM encounter subview">
-      <a
-        class="{% if combat_dm_view == 'status' %}button-link{% else %}ghost-button{% endif %}"
-        href="{{ combat_dm_view_status_url }}"
-      >
-        DM status
-      </a>
-      <a
-        class="{% if combat_dm_view == 'controls' %}button-link{% else %}ghost-button{% endif %}"
-        href="{{ combat_dm_view_controls_url }}"
-      >
-        Controls
-      </a>
-    </nav>
+    <h1>Encounter controls</h1>
+    {% if combat_system_supported %}
+      <nav class="hero-actions" aria-label="Encounter navigation">
+        <a class="ghost-button" href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='combat') }}">Combat board</a>
+      </nav>
+    {% endif %}
   </section>
 
   {% if not combat_system_supported %}
@@ -33,12 +22,10 @@
     </datalist>
 
     <div
-      class="page-layout combat-layout{% if combat_dm_view in ['status', 'controls'] %} combat-layout--workspace{% endif %}"
+      class="page-layout combat-layout combat-layout--workspace"
       data-combat-live-root
       data-combat-subpage="dm"
       data-combat-dm-view="{{ combat_dm_view }}"
-      {% if campaign.slug in config.PREPARED_DM_STATUS_CAMPAIGNS %}data-combat-prepared-status="1"{% endif %}
-      data-combat-detail-state-token="{% if combat_dm_view == 'status' %}{{ combat_status_state_token }}{% else %}{% endif %}"
       data-selected-combatant-id="{{ selected_combatant_id or '' }}"
       data-loading="0"
       data-combat-live-url="{{ combat_dm_live_url }}"
@@ -50,50 +37,15 @@
       data-live-idle-threshold-ms="{{ combat_poll_idle_threshold_ms }}"
       data-live-diagnostics-enabled="{{ '1' if live_diagnostics_enabled else '0' }}"
     >
-      {% if combat_dm_view == 'status' %}
-        <section class="section-list combat-workspace-stack">
-          <div data-combat-summary-root>
-            {% set combat_summary_compact = combat_dm_view == 'status' %}
-            {% set combat_summary_show_focus_picker = combat_dm_view == 'controls' %}
-            {% include "_combat_summary_card.html" %}
-          </div>
-
-          <div data-combat-tracker-root>
-            <div data-combat-status-tracker-root>
-              {% set combatant_navigation_mode = "carousel" %}
-              {% include "_combat_combatant_navigation.html" %}
-            </div>
-            <div data-combat-status-detail-root>
-              <div
-                class="combat-status-selection-loading"
-                data-combat-status-selection-loading
-                role="status"
-                aria-live="polite"
-                aria-atomic="true"
-                hidden
-              >
-                Loading selected combatant...
-              </div>
-              <div data-combat-status-detail-content-root>
-                {% include "_combat_status_detail.html" %}
-              </div>
-            </div>
-            <div data-combat-status-authority-root>
-              {% include "_combat_dm_selected_authority.html" %}
-            </div>
-          </div>
-        </section>
-      {% else %}
-        <section class="section-list">
-          <div data-combat-controls-root>
-            {% include "_combat_dm_controls.html" %}
-          </div>
-          {% if combat_preset_browser %}
-            {% include "_combat_preset_browser.html" %}
-          {% endif %}
-          {% include "_combat_dm_clear_confirmation.html" %}
-        </section>
-      {% endif %}
+      <section class="section-list">
+        <div data-combat-controls-root>
+          {% include "_combat_dm_controls.html" %}
+        </div>
+        {% if combat_preset_browser %}
+          {% include "_combat_preset_browser.html" %}
+        {% endif %}
+        {% include "_combat_dm_clear_confirmation.html" %}
+      </section>
       {% include "_live_read_status.html" %}
     </div>
   {% endif %}
@@ -101,6 +53,5 @@
 
 {% block scripts %}
   {% include "_live_ui_helper.html" %}
-  {% include "_combat_workspace_scripts.html" %}
   {% include "_combat_live_scripts.html" %}
 {% endblock %}

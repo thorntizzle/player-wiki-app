@@ -9,7 +9,7 @@ from flask import Flask, current_app, flash, g, redirect, render_template, reque
 @dataclass(frozen=True)
 class AuthInviteSetupRouteDependencies:
     get_auth_store: Callable[..., object]
-    validate_password_inputs: Callable[..., object]
+    password_field_errors: Callable[[str, str], dict[str, str]]
     generate_password_hash: Callable[..., object]
     timedelta: Callable[..., object]
     begin_browser_session: Callable[..., object]
@@ -43,19 +43,19 @@ def register_auth_invite_setup_route(
             display_name = request.form.get("display_name", user.display_name).strip()
             password = request.form.get("password", "")
             password_confirmation = request.form.get("password_confirmation", "")
-            errors = dependencies.validate_password_inputs(password, password_confirmation)
+            errors = {}
             if not display_name:
-                errors.append("Display name is required.")
+                errors["display_name"] = "Display name is required."
+            errors.update(dependencies.password_field_errors(password, password_confirmation))
 
             if errors:
-                for error in errors:
-                    flash(error, "error")
                 return render_template(
                     "invite_setup.html",
                     mode="invite",
                     token_valid=True,
                     page_title="Set your password",
                     display_name=display_name,
+                    field_errors=errors,
                     user=user,
                 ), 400
 

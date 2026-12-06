@@ -1,47 +1,47 @@
+{% set search_copy = campaign_global_search_copy(campaign.slug) %}
+{% if search_copy.label %}
 <section
   class="campaign-global-search"
   aria-label="Global campaign search"
   data-campaign-global-search-root
   data-campaign-global-search-url="{{ url_for('campaign_global_search', campaign_slug=campaign.slug) }}"
   data-campaign-global-search-preview-url="{{ url_for('campaign_global_search_preview', campaign_slug=campaign.slug) }}"
+  data-campaign-global-search-short-message="{{ search_copy.short_message }}"
+  data-campaign-global-search-empty-message="{{ search_copy.empty_message }}"
 >
   <form class="campaign-global-search__form" data-campaign-global-search-form>
     <label class="campaign-global-search__field">
-      <span class="visually-hidden">Search wiki pages and Systems entries</span>
+      <span class="visually-hidden">{{ search_copy.label }}</span>
       <input
         type="search"
         autocomplete="off"
-        placeholder="Search wiki or Systems"
+        placeholder="{{ search_copy.label }}"
+        aria-controls="campaign-global-search-panel"
         data-campaign-global-search-query
       >
     </label>
-    <button type="submit">Search</button>
+    <button type="submit" aria-controls="campaign-global-search-panel" aria-expanded="false">Search</button>
   </form>
-  <p class="meta campaign-global-search__status" aria-live="polite" data-campaign-global-search-status></p>
-  <div
-    class="campaign-global-search__results"
-    data-campaign-global-search-results
-    hidden
-  ></div>
+  <div class="campaign-global-search__popover" id="campaign-global-search-panel" data-campaign-global-search-panel hidden>
+    <div class="campaign-global-search__popover-heading">
+      <p class="meta campaign-global-search__status" aria-live="polite" data-campaign-global-search-status></p>
+      <button class="ghost-button" type="button" data-campaign-global-search-dismiss>Dismiss results</button>
+    </div>
+    <div class="campaign-global-search__results" data-campaign-global-search-results hidden></div>
+  </div>
   <dialog
     class="spell-detail-dialog campaign-global-search-dialog"
-    aria-labelledby="campaign-global-search-dialog-title"
+    aria-label="Reference preview"
     data-presentation-dialog
     data-campaign-global-search-dialog
   >
     <div class="spell-detail-dialog__panel campaign-global-search-dialog__panel">
-      <div class="spell-detail-dialog__header">
-        <div>
-          <p class="eyebrow">Reference preview</p>
-          <h2 id="campaign-global-search-dialog-title">Campaign Search</h2>
-        </div>
-        <button
-          type="button"
-          class="ghost-button"
-          data-presentation-dialog-close
-          data-presentation-dialog-initial-focus
-        >Close</button>
-      </div>
+      <button
+        type="button"
+        class="ghost-button campaign-global-search-dialog__close"
+        data-presentation-dialog-close
+        data-presentation-dialog-initial-focus
+      >Close</button>
       <div
         class="campaign-global-search-dialog__body"
         data-campaign-global-search-preview
@@ -51,3 +51,6 @@
     </div>
   </dialog>
 </section>
+{% else %}
+<p class="meta campaign-global-search campaign-global-search__status">{{ search_copy.empty_message }}</p>
+{% endif %}

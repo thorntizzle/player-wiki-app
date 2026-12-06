@@ -125,15 +125,17 @@ def _audit(connection, actor, campaign, event, *, metadata=None):
 def authorize_actor(actor, campaign):
     from .auth_store import AuthStore
     from .committed_publication import config
-    store=AuthStore(); user=store.get_user_by_id(actor)
-    membership=store.get_membership(actor,campaign,statuses=('active',))
+    user = AuthStore().get_user_by_id(actor)
+    if user is None or not user.is_active or not user.is_admin:
+        raise ValueError('Current app admin authorization is required')
     config(campaign)
-    if user is None or not user.is_active or not (user.is_admin or membership is not None and membership.role=='dm'):
-        raise ValueError('Current campaign manager authorization is required')
 
 
 def _preparable_settings(settings):
-    payload = project(settings)
+    try:
+        payload = project(settings)
+    except (TypeError, RecursionError) as exc:
+        raise ValueError('Unsupported source defaults; native settings remain available') from exc
     parsed = _effective_settings(payload)
     if parsed['system'] != 'DND-5E':
         raise ValueError('Prepared rules settings v1 supports DND-5E only')
@@ -148,7 +150,7 @@ def _preparation_choices(connection, campaign, payload, digest, selected_id):
     selected = None
     if selected_id is not None:
         selected = connection.execute(
-            "SELECT id, created_at, (abi=? AND digest=? AND payload_json=?) AS compatible "
+            "SELECT id, created_at, payload_json, digest, abi, (abi=? AND digest=? AND payload_json=?) AS compatible "
             "FROM main.campaign_rules_preparations WHERE campaign_slug=? AND id=?",
             (ABI, digest, payload, campaign, selected_id),
         ).fetchone()
@@ -159,7 +161,7 @@ def _preparation_choices(connection, campaign, payload, digest, selected_id):
         # Use the campaign/ID index for a stable representative of equivalent
         # immutable rows. The digest narrows candidates before the exact check.
         compatible = connection.execute(
-            "SELECT id, created_at, 1 AS compatible FROM main.campaign_rules_preparations "
+            "SELECT id, created_at, payload_json, digest, abi, 1 AS compatible FROM main.campaign_rules_preparations "
             "WHERE campaign_slug=? AND abi=? AND digest=? AND payload_json=? ORDER BY id LIMIT 1",
             (campaign, ABI, digest, payload),
         ).fetchone()
@@ -410,20 +412,73 @@ def before_commit(connection):
 
 
 @dataclass(frozen=True)
+class RulesSettingsChoice:
+    id: str
+    created_at: str
+    created_at_label: str
+    compatible: bool
+    settings: dict[str, object] | None
+
+
+@dataclass(frozen=True)
 class RulesSettingsOverview:
     supported: bool
     can_prepare: bool
     label: str
     detail: str = ""
     selected: sqlite3.Row | None = None
-    choices: tuple[sqlite3.Row, ...] = ()
+    choices: tuple[RulesSettingsChoice, ...] = ()
+    current_settings: dict[str, object] | None = None
+    using_saved: bool = False
+
+
+def _display_settings(settings):
+    from .campaign_visibility import VISIBILITY_LABELS, normalize_visibility_choice
+
+    # The Systems default map uses the last configured row for each source.
+    defaults = {}
+    for item in settings.get('systems_sources', []):
+        if isinstance(item, dict) and (source_id := str(item.get('source_id') or '').strip()):
+            visibility = normalize_visibility_choice(str(item.get('default_visibility') or ''))
+            defaults[source_id] = {
+                'enabled': bool(item['enabled']) if 'enabled' in item else None,
+                'visibility': VISIBILITY_LABELS.get(visibility, 'Library default'),
+            }
+    return {
+        'system': settings['system'],
+        'library': settings['systems_library'],
+        'sources': defaults,
+        'allow_infusion_deactivation': settings.get('allow_artificer_infusion_deactivation') is True,
+    }
+
+
+def _display_choice(row):
+    from .auth_store import parse_timestamp
+    from .session_presenter import format_session_timestamp
+
+    try:
+        timestamp = parse_timestamp(row['created_at'])
+    except ValueError:
+        timestamp = None
+    settings = None
+    payload = row['payload_json']
+    if row['abi'] == ABI and hashlib.sha256(payload.encode()).hexdigest() == row['digest']:
+        try:
+            settings = _display_settings(_effective_settings(payload))
+        except (ValueError, RecursionError):
+            pass
+    label = format_session_timestamp(timestamp) if timestamp else 'Save time unavailable'
+    return RulesSettingsChoice(
+        row['id'], row['created_at'], label,
+        bool(row['compatible']), settings,
+    )
 
 
 def manager_rules_settings_overview(campaign_slug, *, include_choices=False):
     from flask import current_app
     from .committed_publication import CommittedSourceConflict, active, config, read_snapshot
     from .db import get_db
-    from .system_policy import normalize_system_code
+    from .system_policy import normalize_system_code, resolve_systems_library_slug
 
     @read_snapshot
     def inspect():
@@ -436,14 +491,21 @@ def manager_rules_settings_overview(campaign_slug, *, include_choices=False):
         except CommittedSourceConflict:
             return RulesSettingsOverview(False, False, "Settings unavailable",
                                          "The current campaign settings could not be verified.")
-        if normalize_system_code(settings.get("system", "")) != "DND-5E":
+        system = normalize_system_code(settings.get("system", ""))
+        if system != "DND-5E":
             return RulesSettingsOverview(False, False, "DND-5E only",
                                          "Preparation is available for DND-5E campaigns.")
         selected = connection.execute(
             "SELECT * FROM main.campaign_rules_selections WHERE campaign_slug=?", (campaign_slug,),
         ).fetchone()
         choices = ()
+        current_settings = None
         if include_choices:
+            current_settings = _display_settings({
+                **settings,
+                "system": system,
+                "systems_library": resolve_systems_library_slug(system, settings.get("systems_library")),
+            })
             projection = connection.execute(
                 "SELECT payload_json FROM main.campaign_rules_config_projections "
                 "WHERE campaign_slug=? AND config_revision=?", (campaign_slug, source["revision"]),
@@ -451,8 +513,10 @@ def manager_rules_settings_overview(campaign_slug, *, include_choices=False):
             payload = projection["payload_json"] if projection is not None else None
             digest = hashlib.sha256(payload.encode()).hexdigest() if payload is not None else None
             selected_id = selected["preparation_id"] if selected is not None else None
-            choices = _preparation_choices(connection, campaign_slug, payload, digest, selected_id)
+            choices = tuple(_display_choice(row) for row in
+                            _preparation_choices(connection, campaign_slug, payload, digest, selected_id))
         selected_enabled = selected is not None and selected["enabled"]
+        using_saved = False
         can_prepare = False
         label, detail = "Current campaign settings", ""
         try:
@@ -472,20 +536,22 @@ def manager_rules_settings_overview(campaign_slug, *, include_choices=False):
                 effective = resolve(campaign_slug)
             except (CommittedSourceConflict, ValueError):
                 label = "Selection unavailable"
-                detail = "The selected preparation could not be verified. You can explicitly deactivate it."
+                detail = "The saved selection could not be verified. An app admin can return to current settings."
             else:
                 if effective is not None:
-                    label, detail = "Prepared settings active", ""
+                    using_saved = True
+                    label, detail = "Saved rules settings active", ""
                 elif label == "Catalog unavailable":
                     detail = "Current campaign settings are in use while the catalog is unavailable."
-        return RulesSettingsOverview(True, can_prepare, label, detail, selected, choices)
+        return RulesSettingsOverview(True, can_prepare, label, detail, selected, choices, current_settings, using_saved)
 
     return inspect()
 
 
 def register_routes(app):
     from flask import abort, current_app, flash, redirect, render_template, request, url_for
-    from .auth import campaign_scope_access_required, can_manage_campaign_content, get_current_user
+    from .auth import (campaign_scope_access_required, can_manage_campaign_content,
+                       get_authenticated_user, get_view_as_user)
     from .db import get_db
 
     @app.route('/campaigns/<campaign_slug>/manager-tools/rules-settings', methods=['GET', 'POST'])
@@ -493,21 +559,22 @@ def register_routes(app):
     def campaign_rules_settings(campaign_slug):
         if not can_manage_campaign_content(campaign_slug):
             abort(403)
-        user = get_current_user()
-        if user is None:
-            abort(403)
+        actor = get_authenticated_user()
+        can_operate = bool(actor and actor.is_admin and actor.is_active and not get_view_as_user())
         if request.method == 'POST':
+            if not can_operate:
+                abort(403)
             connection = get_db()
             action = request.form.get('action')
             try:
                 if action == 'prepare':
-                    prepare(connection, campaign_slug, user.id)
-                    flash("Rules settings prepared.", "success")
+                    prepare(connection, campaign_slug, actor.id)
+                    flash("Saved the current rules settings.", "success")
                 elif action in ('activate', 'deactivate'):
                     select(connection, campaign_slug, request.form.get('preparation_id', ''),
-                           int(request.form.get('expected_serial', '')), user.id,
+                           int(request.form.get('expected_serial', '')), actor.id,
                            enabled=action == 'activate')
-                    message = "Rules settings activated." if action == 'activate' else "Rules settings deactivated."
+                    message = "Saved rules settings are active." if action == 'activate' else "Returned to current campaign settings."
                     flash(message, "success")
                 else:
                     abort(400)
@@ -522,6 +589,7 @@ def register_routes(app):
         return render_template(
             "campaign_rules_settings.html", campaign=campaign, active_nav="manager_tools",
             rules=manager_rules_settings_overview(campaign_slug, include_choices=True),
+            can_operate_rules=can_operate,
         )
 
 

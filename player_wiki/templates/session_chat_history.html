@@ -1,24 +1,37 @@
 {% extends "base.html" %}
 
-{% block title %}Chat history | {{ campaign.title }}{% endblock %}
+{% set history_title = "Chat history unavailable" if history_unavailable else "Chat history" %}
+{% block title %}{{ history_title }} | {{ campaign.title }}{% endblock %}
+
+{% macro history_pagination(label) %}
+  {% if before_id or oldest_message_id %}
+    <nav class="hero-actions" aria-label="{{ label }}">
+      {% if before_id %}
+        <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id) }}">Latest entries</a>
+      {% endif %}
+      {% if oldest_message_id %}
+        <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id, before=oldest_message_id) }}">Older entries</a>
+      {% endif %}
+    </nav>
+  {% endif %}
+{% endmacro %}
 
 {% block content %}
   <section class="hero compact">
-    <h1>Chat history</h1>
-    <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='session') }}">Back to live chat</a>
-  </section>
-  <article class="card session-chat-card">
-    {% set empty_feed_message = "No chat entries on this page." %}
-    {% include "_session_feed.html" %}
-    {% if before_id or oldest_message_id %}
-      <nav class="hero-actions" aria-label="Chat history pages">
-        {% if before_id %}
-          <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id) }}">Latest entries</a>
-        {% endif %}
-        {% if oldest_message_id %}
-          <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id, before=oldest_message_id) }}">Older entries</a>
-        {% endif %}
-      </nav>
+    <h1>{{ history_title }}</h1>
+    {% if history_unavailable %}
+      <p class="lede">Chat history is available for the active Session.</p>
+      <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='session') }}">Return to Session</a>
+    {% else %}
+      <a href="{{ url_for('campaign_play_view', campaign_slug=campaign.slug, view='session') }}">Back to live chat</a>
+      {{ history_pagination("Chat history pages") }}
     {% endif %}
-  </article>
+  </section>
+  {% if not history_unavailable %}
+    <article class="card session-chat-card">
+      {% set empty_feed_message = "No chat entries on this page." %}
+      {% include "_session_feed.html" %}
+      {{ history_pagination("Chat history pages after entries") }}
+    </article>
+  {% endif %}
 {% endblock %}

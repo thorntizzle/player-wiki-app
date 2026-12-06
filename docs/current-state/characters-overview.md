@@ -10,7 +10,10 @@ Last updated: 2026-10-19
 
 ## Current User-Facing Behavior
 
-- Campaign character roster and detail pages are available through Flask `/campaigns/...` routes.
+- The Character roster links to each visible sheet by name and shows its class,
+  level, species, and background when available. An empty search offers
+  **Clear search** to return to the full visible roster. Eligible managers can
+  create characters or open the DND-5E import instructions from the roster.
 - Character roster, detail, Portrait and authorized Controls are available through
   Flask and the JSON API. DND-5E supports native creation and import, Advanced
   Editor, Progression Repair, Level Up, Retraining and selected live state edits.
@@ -22,7 +25,13 @@ Last updated: 2026-10-19
   Campaign Home, accessible Session Character, and selected-PC Combat expose
   direct full-sheet links where supported. Available DND-5E edits keep their
   authorization and revision checks.
-- Controls shows the owner a small self workspace; assignment and deletion details remain manager-facing. Character JSON omits manager import/source and other-user metadata for non-managers, while the exact owner still receives their sheet and supported edit links.
+- Controls tells the assigned player that the sheet is assigned to them. DMs
+  see the owner status and can ask an app admin to assign or change the player.
+  App admins can assign and clear ownership. The clear action explains that a
+  player who relies on ownership to open the sheet will lose that access.
+  Assignment and deletion details remain manager-facing. Character JSON omits
+  manager import/source and other-user metadata for non-managers, while the
+  exact owner still receives their sheet and supported edit links.
 - Character detail pages default to the normal read shell. Legacy `?mode=session` URLs remain compatibility aliases that render the normal Character page for the requested subpage.
 - After an eligible DND-5E vitals save, the read shell can request the
   `quick-v1` fragment at `?page=quick`. The native and prepared readers
@@ -30,8 +39,20 @@ Last updated: 2026-10-19
   ordinary navigation. Prepared responses recheck the actor, source, and
   live state before returning the fragment.
 - The character read header is stable above the subpage navigation. Its identity summary can display the portrait image/caption and character identity details, but HP, Temp HP, Hit Dice, System, and resource previews live on their owning sheet sections instead of the header summary.
-- Character Controls includes a theme-aware destructive delete card that keeps the warning copy, slug-confirmation input, and destructive action readable across supported themes.
+- Standalone Character navigation identifies the current subpage in direct
+  documents and when the browser mounts or restores a section. Shared DND-5E
+  ability cards use the ability name as the heading and show a prominent score
+  above the modifier, save, and associated skills.
+- The Character Controls delete card names the Character and the saved data
+  and assignment that deletion removes. The manager types the exact sheet
+  identifier to confirm. If the confirmation is refused, the same manager’s
+  Controls show the reason and a link to reload at the top of the page.
+  Unconfirmed results still go to the roster for inspection.
 - Shared spell detail popups show resolved upcasting mechanics (`At Higher Levels`) when present and omit the field when no upcast payload is available.
+- Character and Play spell details show the effect directly after the casting
+  facts. Preparation status, source, grants, and casting restrictions follow.
+  Slot availability appears with each pool's counter or read-only row, and the
+  combined summary reports overlapping pools or unresolved totals.
 - Normal DND-5E Character read-shell item, prepared-spell, and current-spell detail dialogs use the shared presentation lifecycle for trigger, open, Close/Escape/backdrop dismissal, initial Close focus, and focus return. Character still owns their sheet content and real links, page/mode query and History state, panel cache, draft and submitted values, focus and viewport restoration, access, and scoped initialization after every initial, cached, subpage, or mutation-response panel insertion. Every dialog has a unique resolved heading label, and the legacy Character dialog hooks remain available to existing selectors.
 - If the shared controller or its `init` function is absent, Character leaves enhancement trigger templates inert without creating ancestor gates or setting an unavailable state; native spell disclosures and item noscript content remain visible, `spell-modal-js` is not activated, and real reference links and direct subpage navigation remain available. When `init` is present, Character clones triggers into hidden ancestor gates until scoped initialization enables every trigger. A present `init` that returns without enabling them or throws leaves those gates hidden, marks the scope unavailable, keeps the native fallback visible, and does not activate `spell-modal-js`; later Character initialization continues. This Slice 5.6a adoption did not extend to Session Character or Combat dialog surfaces.
 - DND-5E Session Character item and spell detail dialogs adopt the same shared lifecycle. Session retains content, real links and native fallbacks, scoped initialization after initial, lazy, or mutation-response fragment insertion, query and History state, draft, focus, viewport, mounted Session, polling, and access behavior. Dialogs retain unique resolved labels. Absent shared initialization leaves inert templates without gates or unavailable state; a present no-op or throwing initializer leaves gates hidden and the scope unavailable while preserving fallbacks and later Session initialization. Success exposes every trigger atomically and idempotently. Combat dialogs were adopted separately in the later Phase 5 Combat slice.
@@ -41,14 +62,28 @@ Last updated: 2026-10-19
   entry, allowing another Back or Forward attempt. The sheet's section
   links also remain available for retry.
 - Character Notes uses the shared revision-checked note mutation for both saving and confirmed note deletion; editable users can clear their character note while read-only users cannot see the delete action.
+- The Character note field in Play and on the full DND-5E sheet describes the audience based on the campaign's effective Character visibility.
+- After an ordinary stale note save, Play and the full DND-5E sheet show the
+  latest saved note beside the draft. Save reviewed note checks the latest
+  displayed revision before writing.
+- Full-sheet Quick Reference places vitals ahead of the projection notices.
+  Editable Character forms in the full sheet and Play explain autosave and show
+  the result beside the edited control. A confirmed save can still be waiting
+  for the sheet to refresh. Rests retain their explicit review and submit step.
+- Full-sheet and Play warnings name the saved values needing review and identify
+  affected edits. Saved values and diagnostic details are available in a
+  disclosure, with a source-review link for authorized managers.
 - DND resource cards on the shared CharacterPane use the existing revision-checked resource mutation, retain autosubmit on blur, and expose a compact per-card `Save` action wherever the current-value field is editable.
 - Inventory and Equipment item presentation on Character, Session Character, and Combat selected-PC surfaces uses compact up-to-three-column grids where space allows, stepping down to two columns on tablet/narrow layouts and one column on mobile while preserving item detail dialogs, quantity fields, equipment state toggles, and autosave behavior.
 - DND rest confirmations and native saves use the same automatic recovery
   evaluation. Preview changes and repair notices come from the decisions that
   restore eligible tracked resources, item uses, spell slots, and Long Rest
-  Hit Dice or preserve their unqualified observations. Current HP and Hit
-  Dice fields start from the modeled state. The existing revision check
-  applies to final adjustments.
+  Hit Dice or preserve their unqualified observations. Play and standalone
+  Character show automatic recovery separately from editable final HP and
+  Hit Dice. Those fields start from the modeled state, and saving checks
+  the revision that the player or manager reviewed.
+  A confirmed Play rest reads the saved sheet immediately while its prepared
+  projection can refresh.
   Character and Play Character preserve the selected rest in the confirmation URL.
   Returning to a confirmation through browser history reads a fresh preview. An
   ordinary Character pane does not restore a confirmation, and a pending
@@ -62,6 +97,9 @@ Last updated: 2026-10-19
   in Play Character, and DM NPC statblocks open in the separate NPC view.
   Standalone Combat detail and DM status consumers still use the shared
   Character presentation and state-edit contracts where applicable.
+- With no sheet open, Play Character lists the manager's available sheets by
+  name at the top of the pane. A player with multiple assignments can switch
+  above the open sheet using named links, with their current sheet marked.
 - A normal Character read constructs only the managers and catalogs required by
   the selected section. One request-level campaign-page scan is reused by the
   selected presentation and any required manager instead of repeating the scan
@@ -307,6 +345,10 @@ Last updated: 2026-10-19
   deletion preserves its established
   no-audit behavior. Unrelated files and historical Combat references remain
   intact.
+- Controls deletion opens the Character roster with a named receipt for the
+  authorized manager after a confirmed delete. A stale confirmation refreshes Controls for review. If the
+  result cannot be confirmed, the browser opens the roster with guidance to
+  inspect it before trying again.
 - Older interrupted publication and deletion records remain private archived
   evidence. Their Character operation holds protect the affected keys from
   ordinary reads and writes, keep unrelated Characters available, and appear

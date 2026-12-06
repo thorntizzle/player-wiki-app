@@ -1,8 +1,9 @@
 {% extends "base.html" %}
 {% from "_destructive_confirmation.html" import destructive_confirmation %}
+{% from "_feedback.html" import feedback %}
 
-{% macro render_dm_statblock_card(campaign, statblock, can_manage_dm_content, form_override=None) -%}
-  <article class="dm-content-item" id="dm-statblock-{{ statblock.id }}">
+{% macro render_dm_statblock_card(campaign, statblock, can_manage_dm_content, form_override=None, edit_id=None) -%}
+  <article class="dm-content-item" id="dm-statblock-{{ statblock.id }}" data-dm-statblock-title="{{ statblock.title }}">
     <div class="dm-content-item__header">
       <div>
         <h3>{{ statblock.title }}</h3>
@@ -22,7 +23,7 @@
       <pre class="dm-content-preview">{{ statblock.body_markdown }}</pre>
     </details>
     {% if can_manage_dm_content %}
-      <details class="feature-detail" {% if form_override %}open{% endif %}>
+      <details id="dm-statblock-editor-{{ statblock.id }}" class="feature-detail"{% if form_override or edit_id == statblock.id %} open{% endif %}>
         <summary>Edit statblock source</summary>
         <form method="post" action="{{ url_for('campaign_dm_content_update_statblock', campaign_slug=campaign.slug, statblock_id=statblock.id) }}" class="stack-form">
           {{ csrf_input() }}
@@ -33,21 +34,31 @@
           <label class="field">
             <span>Source markdown body</span>
             <input type="hidden" name="expected_edit_token" value="{{ form_override.expected_edit_token if form_override else statblock.edit_token }}">
-            <textarea name="body_markdown" rows="14" aria-describedby="dm-statblock-source-hint-{{ statblock.id }}">{{ form_override.body_markdown if form_override and form_override.body_markdown is not none else statblock.body_markdown }}</textarea>
+            <textarea name="body_markdown" rows="14" aria-describedby="dm-statblock-source-hint-{{ statblock.id }}">{{ '\n' }}{{ form_override.body_markdown if form_override and form_override.body_markdown is not none else statblock.body_markdown }}</textarea>
             <span class="meta" id="dm-statblock-source-hint-{{ statblock.id }}">Changing this text recalculates AC, HP, speed, and initiative from the Markdown and any YAML frontmatter you include.</span>
           </label>
           <button type="submit">Save statblock</button>
         </form>
       </details>
-      <form method="post" action="{{ url_for('campaign_dm_content_delete_statblock', campaign_slug=campaign.slug, statblock_id=statblock.id) }}">
+      {% call destructive_confirmation(
+        "delete-statblock-" ~ statblock.id,
+        url_for('campaign_dm_content_delete_statblock', campaign_slug=campaign.slug, statblock_id=statblock.id),
+        "Delete statblock",
+        "Delete “" ~ statblock.title ~ "” from the statblock library?",
+        "Future encounters can no longer add it from this source. Existing combatants keep their current stats.",
+        "Refresh the statblock library to check whether the statblock is still there.",
+        "Confirm delete",
+        fallback_cancel_with_post=true
+      ) %}
         {{ csrf_input() }}
-        <button class="ghost-button" type="submit">Delete statblock</button>
-      </form>
+        <input type="hidden" name="confirm_delete" value="1">
+      {% endcall %}
     {% endif %}
   </article>
 {%- endmacro %}
 
 {% macro render_player_wiki_page_form(campaign, form, section_choices, action, mode, page_ref=None, advanced_open=False, image_reselection_required=False) -%}
+  {% set handout_create = mode == "create" and form.source_session_article_id %}
   {% if mode == "recovery" %}
   <div class="stack-form dm-content-wiki-form">
   {% else %}
@@ -60,82 +71,95 @@
       <input type="hidden" name="source_session_article_id" value="{{ form.source_session_article_id }}">
     {% endif %}
   {% endif %}
-    <label class="field">
-      <span>Title</span>
-      <input type="text" name="title" maxlength="200" value="{{ form.title }}" required>
-    </label>
-    {% if mode == "create" %}
+    <div class="dm-content-wiki-fields">
       <label class="field">
-        <span>Slug</span>
-        <input type="text" name="slug_leaf" maxlength="120" value="{{ form.slug_leaf }}" placeholder="field-report" required>
+        <span>Title</span>
+        <input type="text" name="title" maxlength="200" value="{{ form.title }}" required>
       </label>
-    {% elif page_ref %}
-      <p class="meta">Page file: {{ page_ref }}.md</p>
-    {% endif %}
-    <label class="field">
-      <span>Section</span>
-      <select name="section">
-        {% for choice in section_choices %}
-          <option value="{{ choice.label }}" {% if form.section == choice.label %}selected{% endif %}>
-            {{ choice.label }}
-          </option>
-        {% endfor %}
-      </select>
-    </label>
-    <label class="field">
-      <span>Page type</span>
-      <input type="text" name="page_type" maxlength="80" value="{{ form.page_type }}" required>
-    </label>
+      {% if mode == "create" %}
+        <label class="field">
+          <span>Slug</span>
+          <input type="text" name="slug_leaf" maxlength="120" value="{{ form.slug_leaf }}" placeholder="field-report" required>
+        </label>
+      {% elif page_ref %}
+        <p class="meta">Page file: {{ page_ref }}.md</p>
+      {% endif %}
+      <label class="field">
+        <span>Section</span>
+        <select name="section">
+          {% for choice in section_choices %}
+            <option value="{{ choice.label }}" {% if form.section == choice.label %}selected{% endif %}>
+              {{ choice.label }}
+            </option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">
+        <span>Page type</span>
+        <input type="text" name="page_type" maxlength="80" value="{{ form.page_type }}" required>
+      </label>
+    </div>
     <label class="field">
       <span>Markdown body</span>
-      <textarea name="body_markdown" rows="18">{{ '\n' }}{{ form.body_markdown }}</textarea>
+      <textarea name="body_markdown" rows="15">{{ '\n' }}{{ form.body_markdown }}</textarea>
     </label>
-    <details class="feature-detail dm-content-wiki-advanced"{% if advanced_open %} open{% endif %}>
-      <summary>Advanced publishing fields</summary>
-      <div class="stack-form dm-content-wiki-advanced__fields">
-        <label class="field">
-          <span>Subsection</span>
-          <input type="text" name="subsection" maxlength="120" value="{{ form.subsection }}">
-        </label>
-        <label class="field">
-          <span>Summary</span>
-          <textarea name="summary" rows="3" maxlength="400">{{ '\n' }}{{ form.summary }}</textarea>
-        </label>
-        <label class="field">
-          <span>Aliases</span>
-          <textarea name="aliases" rows="3">{{ '\n' }}{{ form.aliases }}</textarea>
-        </label>
-        <label class="field">
-          <span>Display order</span>
-          <input type="number" name="display_order" min="0" value="{{ form.display_order }}">
-        </label>
-        <label class="field">
-          <span>Source reference / provenance</span>
-          <input type="text" name="source_ref" value="{{ form.source_ref }}">
-        </label>
-        <label class="field">
-          <span>Image path</span>
-          <input type="text" name="image" value="{{ form.image }}" placeholder="npcs/example.png">
-        </label>
-        {% if mode != "recovery" %}
+    <div class="dm-content-wiki-options">
+      <details class="feature-detail compact-form-disclosure dm-content-wiki-advanced"{% if advanced_open %} open{% endif %}>
+        <summary>Page metadata</summary>
+        <div class="dm-content-wiki-advanced__fields">
+          <div class="dm-content-wiki-fields">
+            <label class="field">
+              <span>Subsection</span>
+              <input type="text" name="subsection" maxlength="120" value="{{ form.subsection }}">
+            </label>
+            <label class="field">
+              <span>Display order</span>
+              <input type="number" name="display_order" min="0" value="{{ form.display_order }}">
+            </label>
+            <label class="field">
+              <span>Summary</span>
+              <textarea name="summary" rows="3" maxlength="400">{{ '\n' }}{{ form.summary }}</textarea>
+            </label>
+            <label class="field">
+              <span>Aliases</span>
+              <textarea name="aliases" rows="3">{{ '\n' }}{{ form.aliases }}</textarea>
+            </label>
+          </div>
           <label class="field">
-            <span>Upload image</span>
-            <input type="file" name="image_file" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp">
+            <span>Source reference / provenance</span>
+            <input type="text" name="source_ref" value="{{ form.source_ref }}">
           </label>
-        {% endif %}
-        {% if image_reselection_required %}
-          <p class="field-help meta">Choose the image file again before resubmitting; browsers do not retain file selections after validation.</p>
-        {% endif %}
-        <label class="field">
-          <span>Image alt text</span>
-          <input type="text" name="image_alt" value="{{ form.image_alt }}">
-        </label>
-        <label class="field">
-          <span>Image caption</span>
-          <input type="text" name="image_caption" value="{{ form.image_caption }}">
-        </label>
-      </div>
-    </details>
+        </div>
+      </details>
+      <details class="feature-detail compact-form-disclosure dm-content-wiki-image"{% if advanced_open or image_reselection_required %} open{% endif %}>
+        <summary>Page image</summary>
+        <div class="dm-content-wiki-advanced__fields">
+          <div class="dm-content-wiki-fields">
+            {% if mode != "recovery" %}
+              <label class="field">
+                <span>Upload image</span>
+                <input type="file" name="image_file" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp">
+              </label>
+            {% endif %}
+            <label class="field">
+              <span>Image path</span>
+              <input type="text" name="image" value="{{ form.image }}" placeholder="npcs/example.png">
+            </label>
+            <label class="field">
+              <span>Image alt text</span>
+              <input type="text" name="image_alt" value="{{ form.image_alt }}">
+            </label>
+            <label class="field">
+              <span>Image caption</span>
+              <input type="text" name="image_caption" value="{{ form.image_caption }}">
+            </label>
+          </div>
+          {% if image_reselection_required %}
+            <p class="field-help meta">Choose the image file again before resubmitting; browsers do not retain file selections after validation.</p>
+          {% endif %}
+        </div>
+      </details>
+    </div>
     <div class="stack-form" data-wiki-publication-choice data-current-session="{{ campaign.current_session }}">
       <h3>Publication on save</h3>
       <label class="checkbox-label">
@@ -149,12 +173,20 @@
       {% if form.invalid_reveal_after_session %}
         <p class="field-help meta" id="wiki-reveal-session-error">“{{ form.invalid_reveal_after_session }}” was not valid. Enter a whole session number, zero or greater.</p>
       {% endif %}
-      <p class="meta" data-wiki-publication-summary>With a valid reveal session, unchecked saves a draft. If published, a page appears to players with wiki access when its reveal session is at or below the current session ({{ campaign.current_session }}); a later session schedules it.</p>
+      {% if handout_create %}
+        <p class="meta" id="handout-publication-summary" data-wiki-publication-summary aria-live="polite" aria-atomic="true">Unchecked saves a private draft. When checked, a future reveal session schedules the page, and the current session or earlier publishes it now.</p>
+      {% else %}
+        <p class="meta" data-wiki-publication-summary>With a valid reveal session, unchecked saves a draft. If published, a page appears to players with wiki access when its reveal session is at or below the current session ({{ campaign.current_session }}); a later session schedules it.</p>
+      {% endif %}
     </div>
   {% if mode == "recovery" %}
   </div>
   {% else %}
-    <button type="submit">{% if mode == "create" %}Create wiki page{% else %}Save wiki page{% endif %}</button>
+    {% if handout_create %}
+      <button type="submit" data-wiki-publication-submit aria-describedby="handout-publication-summary">Save Wiki page</button>
+    {% else %}
+      <button type="submit">{% if mode == "create" %}Create wiki page{% else %}Save wiki page{% endif %}</button>
+    {% endif %}
   </form>
   {% endif %}
 {%- endmacro %}
@@ -163,51 +195,31 @@
 
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">DM content</p>
-    <h1>DM Content</h1>
-    <p class="lede">
-      {% if dm_content_subpage == "player-wiki" %}
-        Published player wiki page management.
-      {% elif dm_content_subpage == "systems" %}
-        Systems policy, custom entries, imports, and history.
-      {% elif dm_content_subpage == "statblocks" %}
-        DM-side statblocks for Combat NPC seeding.
-      {% elif dm_content_subpage == "staged-articles" %}
-        Session reveal article prep.
-      {% else %}
-        Custom combat conditions.
-      {% endif %}
-    </p>
-    <nav class="character-subpage-nav" aria-label="DM Content subpages">
+    <h1>{{ "Statblock library" if dm_content_subpage == "statblocks" else dm_content_subpage_label }}</h1>
+    <nav class="character-subpage-nav dm-content-nav" aria-label="DM Content subpages">
       {% for subpage in dm_content_subpages %}
-        <a class="{% if subpage.is_active %}button-link{% else %}ghost-button{% endif %}" href="{{ subpage.href }}">
+        <a class="{% if subpage.is_active %}button-link{% else %}ghost-button{% endif %}" href="{{ subpage.href }}"{% if subpage.is_active %} aria-current="page"{% endif %}>
           <span>{{ subpage.label }}</span>
           <span class="meta-badge">{{ subpage.count }}</span>
         </a>
       {% endfor %}
     </nav>
+    {% if dm_content_subpage == "staged-articles" and can_manage_session %}
+      <nav class="hero-actions" aria-label="Staged article tasks">
+        <a class="ghost-button" href="#dm-content-staged-articles-queue">Review staged handouts</a>
+        <a class="ghost-button" href="#dm-content-staged-article-store">Prepare handout</a>
+      </nav>
+    {% endif %}
+    {% if can_manage_campaign_visibility(campaign.slug) %}
+      <p class="meta"><a href="{{ url_for('campaign_control_panel_view', campaign_slug=campaign.slug, _anchor='visibility-dm_content-current') }}">DM Content visibility</a></p>
+    {% endif %}
   </section>
 
-  <div class="page-layout dm-content-layout">
+  <div class="dm-content-layout{% if dm_content_subpage == 'staged-articles' and can_manage_session %} dm-content-layout--staged{% endif %}">
     <section class="section-list">
       {% if dm_content_subpage == "player-wiki" %}
         <section class="card" id="dm-content-player-wiki-pages">
-          <div class="section-heading">
-            <div>
-              <h2>Player wiki workflow</h2>
-              <p class="meta">{{ player_wiki_page_count }} page{% if player_wiki_page_count != 1 %}s{% endif %}</p>
-            </div>
-            <div class="action-group">
-              {% if player_wiki_edit_record %}
-                <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki') }}#dm-content-player-wiki-editor">New page</a>
-              {% endif %}
-              {% if can_manage_session %}
-                <a class="ghost-button" href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged', _anchor='session-staged-articles') }}">Open staged Session articles</a>
-              {% endif %}
-            </div>
-          </div>
-
-          <form method="get" action="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki') }}" class="stack-form dm-content-search-form">
+          <form method="get" action="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki') }}" class="stack-form dm-content-search-form" role="search" aria-label="Search Wiki pages">
             <label class="field">
               <span>Search pages</span>
               <input type="search" name="q" value="{{ player_wiki_query }}" placeholder="Title, section, path, summary">
@@ -215,11 +227,9 @@
             <button type="submit">Search</button>
           </form>
 
-          <section class="state-panel" id="dm-content-player-wiki-outcome-guidance" aria-labelledby="dm-content-player-wiki-outcome-guidance-heading">
-            <h3 class="visually-hidden" id="dm-content-player-wiki-outcome-guidance-heading">Unconfirmed result guidance</h3>
-            <p>If a result could not be confirmed, refresh or search the current page list before repeating the action.</p>
-            <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki') }}">Refresh current page list</a>
-          </section>
+          {% if player_wiki_edit_record %}
+            <p><a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', _anchor='dm-content-player-wiki-editor') }}">New Wiki page</a></p>
+          {% endif %}
 
           <details class="feature-detail dm-content-wiki-editor" id="dm-content-player-wiki-editor"{% if player_wiki_editor_open %} open{% endif %}>
             <summary>
@@ -230,7 +240,7 @@
               {% elif player_wiki_form.source_session_article_id %}
                 Review session article and create player wiki page
               {% else %}
-                Create player wiki page
+                New Wiki page
               {% endif %}
             </summary>
             <div class="dm-content-wiki-editor__body">
@@ -240,23 +250,38 @@
                     <h2>Your unsaved Wiki draft</h2>
                     <p role="alert">{{ player_wiki_edit_conflict }} Copy the changes you want to keep before leaving this page.</p>
                     {% if player_wiki_edit_record %}
-                      <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, _anchor='dm-content-player-wiki-editor') }}" target="_blank" rel="noopener">Open the latest editor in a new tab</a>
+                      <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none, _anchor='dm-content-player-wiki-editor') }}" target="_blank" rel="noopener">Open the latest editor in a new tab</a>
                     {% endif %}
                   {% elif player_wiki_edit_record %}
                     <h2>Edit player wiki page</h2>
                     <p class="meta">{{ player_wiki_edit_record.page.title }}</p>
                   {% elif player_wiki_form.source_session_article_id %}
                     <h2>Create wiki page from session article</h2>
-                    <p class="meta">Review the staged article fields here before it becomes durable player wiki content.</p>
+                    {% if player_wiki_session_prefill %}
+                      <p class="meta">This handout starts as a private Wiki draft. Review the page before publishing.</p>
+                    {% endif %}
                   {% else %}
-                    <h2>Create player wiki page</h2>
-                    <p class="meta">Direct authoring for durable player-facing reference pages.</p>
+                    <h2>New Wiki page</h2>
+                    {% if can_manage_session %}
+                      <p class="meta"><a href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged', _anchor='session-staged-articles') }}">Open staged Session articles</a></p>
+                    {% endif %}
                   {% endif %}
                 </div>
                 {% if not player_wiki_edit_conflict and player_wiki_edit_record and player_wiki_edit_record.page.published and player_wiki_edit_record.page.reveal_after_session <= campaign.current_session %}
                   <a class="ghost-button" href="{{ url_for('page_view', campaign_slug=campaign.slug, page_slug=player_wiki_edit_record.page.route_slug) }}">Open published page</a>
+                {% elif can_manage_content and not player_wiki_edit_conflict and player_wiki_edit_record and not player_wiki_edit_record.page.is_deprecated_wiki_overview %}
+                  <div>
+                    <a class="ghost-button" href="{{ url_for('campaign_dm_content_preview_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none) }}" target="_blank" rel="noopener">Preview saved page</a>
+                    <p class="meta">Opens in a new tab. Save changes to include them in the preview.</p>
+                  </div>
                 {% endif %}
               </div>
+
+              {% if player_wiki_edit_record or player_wiki_edit_conflict %}
+                {% set matching_page = (player_wiki_pages | selectattr('page_ref', 'equalto', player_wiki_edit_record.page_ref) | first) if player_wiki_edit_record else none %}
+                {% set results_anchor = ('wiki-page-' ~ matching_page.dom_id) if matching_page else 'dm-content-player-wiki-results' %}
+                <a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, _anchor=results_anchor) }}">{{ "Back to search results" if player_wiki_query else "Back to Wiki pages" }}</a>
+              {% endif %}
 
               {% if can_manage_content %}
                 {% if player_wiki_edit_conflict %}
@@ -270,7 +295,7 @@
                     campaign,
                     player_wiki_form,
                     player_wiki_section_choices,
-                    url_for('campaign_dm_content_update_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref),
+                    url_for('campaign_dm_content_update_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none),
                     "edit",
                     player_wiki_edit_record.page_ref,
                     player_wiki_advanced_open,
@@ -284,7 +309,7 @@
                     url_for('campaign_dm_content_create_player_wiki_page', campaign_slug=campaign.slug),
                     "create",
                     none,
-                    player_wiki_advanced_open,
+                    player_wiki_advanced_open and not player_wiki_session_prefill,
                     player_wiki_image_reselection_required
                   ) }}
                 {% endif %}
@@ -296,19 +321,27 @@
 
           <div class="section-heading dm-content-wiki-results-heading">
             <div>
-              <h2>{% if player_wiki_query %}Search results{% else %}Recently updated pages{% endif %}</h2>
+              <h2 id="dm-content-player-wiki-results" tabindex="-1" data-focus-on-arrival>{% if player_wiki_query %}Search results{% else %}Recently updated pages{% endif %}</h2>
               {% if player_wiki_query %}
                 <p class="meta">Matches for “{{ player_wiki_query }}”</p>
               {% else %}
-                <p class="meta">All pages, newest update first.</p>
+                <p class="meta">{{ player_wiki_page_count }} page{% if player_wiki_page_count != 1 %}s{% endif %}</p>
               {% endif %}
             </div>
           </div>
 
+          <details class="feature-detail dm-content-wiki-removal-help" id="dm-content-player-wiki-outcome-guidance">
+            <summary>Archive and delete help</summary>
+            <p>Archiving hides a page and keeps its Markdown file.</p>
+            <p>If a result could not be confirmed, refresh or search the current page list before repeating the action.</p>
+            <a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none) }}">Refresh current page list</a>
+          </details>
+
           {% if player_wiki_pages %}
             <div class="dm-content-list">
               {% for wiki_page in player_wiki_pages %}
-                <article class="dm-content-item" id="wiki-page-{{ wiki_page.dom_id }}">
+                {% set row_id = 'wiki-page-' ~ wiki_page.dom_id %}
+                <article class="dm-content-item" id="{{ row_id }}" tabindex="-1" data-focus-on-arrival>
                   <div class="dm-content-item__header">
                     <div>
                       <h3>{{ wiki_page.title }}</h3>
@@ -326,50 +359,46 @@
                       {% if wiki_page.image_path %}
                         <span class="meta-badge">Image</span>
                       {% endif %}
-                      <span class="meta-badge">{{ wiki_page.removal_status_label }}</span>
                     </div>
                   </div>
                   {% if wiki_page.source_ref %}
                     <p class="meta">Source: {{ wiki_page.source_ref }}</p>
                   {% endif %}
-                  <div class="dm-content-removal-safety">
-                    <p class="meta"><strong>Removal safety:</strong> {{ wiki_page.removal_guidance }}</p>
-                    {% if wiki_page.hard_delete_blockers %}
-                      <ul class="plain-list">
-                        {% for blocker in wiki_page.hard_delete_blockers %}
-                          <li class="meta">{{ blocker }}</li>
-                        {% endfor %}
-                      </ul>
-                    {% endif %}
-                  </div>
+                  {% if wiki_page.hard_delete_blockers %}
+                    <ul class="plain-list">
+                      {% for blocker in wiki_page.hard_delete_blockers %}
+                        <li class="meta">{{ blocker }}</li>
+                      {% endfor %}
+                    </ul>
+                  {% endif %}
                   <div class="dm-content-item__actions">
-                    <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref) }}#dm-content-player-wiki-editor">Edit</a>
+                    <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref, q=player_wiki_query or none, _anchor='dm-content-player-wiki-editor') }}">Edit</a>
                     {% if wiki_page.is_visible %}
                       <a class="ghost-button" href="{{ url_for('page_view', campaign_slug=campaign.slug, page_slug=wiki_page.route_slug) }}">Open</a>
                     {% endif %}
                     {% if wiki_page.published %}
+                      {% set archive_retention = " The page stays available to managers to edit and republish." %}
                       {% if wiki_page.is_visible %}
-                        {% set archive_scope = "“" ~ wiki_page.title ~ "” in " ~ wiki_page.section ~ " is currently visible. Players immediately lose access through Player Wiki, search, and the direct page link. Its Markdown file and page record remain available to managers for editing and later republishing." %}
+                        {% set archive_scope = "Players will immediately lose access through Player Wiki, search, and the direct page link." %}
+                      {% elif wiki_page.scheduled_reveal_session is not none %}
+                        {% set archive_scope = "This cancels the scheduled reveal for session " ~ wiki_page.scheduled_reveal_session ~ ". The page will stay hidden in Player Wiki, search, and at its direct link." %}
                       {% else %}
-                        {% set archive_scope = "“" ~ wiki_page.title ~ "” in " ~ wiki_page.section ~ " is not currently visible to players. If scheduled for a future reveal, players will not gain access through Player Wiki, search, or the direct page link at that reveal. Its Markdown file and page record remain available to managers for editing and later republishing." %}
+                        {% set archive_scope = "This page is already hidden from players." %}
                       {% endif %}
                       {% call destructive_confirmation(
                         "wiki-unpublish-confirmation-" ~ loop.index,
-                        url_for('campaign_dm_content_unpublish_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref),
-                        "Archive/unpublish",
-                        "Archive/unpublish “" ~ wiki_page.title ~ "” from " ~ wiki_page.section ~ "?",
-                        archive_scope,
+                        url_for('campaign_dm_content_unpublish_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref, q=player_wiki_query or none),
+                        "Archive page",
+                        "Archive “" ~ wiki_page.title ~ "” from " ~ wiki_page.section ~ "?",
+                        archive_scope ~ archive_retention,
                         "If the result could not be confirmed, refresh or search the current page list before repeating the action.",
-                        "Archive/unpublish",
-                        fallback_cancel_url=url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query, _anchor='dm-content-player-wiki-pages')
+                        "Archive page",
+                        fallback_cancel_url=url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, _anchor='dm-content-player-wiki-pages')
                       ) %}
                         {{ csrf_input() }}
                       {% endcall %}
                     {% endif %}
                   </div>
-                  {% if wiki_page.published %}
-                    <p class="meta">Archive/unpublish is the normal removal action. It hides the page without deleting its Markdown file.</p>
-                  {% endif %}
                   {% if wiki_page.can_hard_delete %}
                     <details class="feature-detail dm-content-delete-exception">
                       <summary>Hard delete page file (exception)</summary>
@@ -400,28 +429,53 @@
         {% include "_systems_management_panel.html" %}
       {% elif dm_content_subpage == "statblocks" %}
         <section class="card" id="dm-content-statblocks">
-          <div class="section-heading">
-            <div>
-              <h2>Statblock library</h2>
-              <p class="meta">Uploaded here for DM-side encounter prep. Campaigns can pull these directly into Combat.</p>
+          {% if dm_statblocks %}
+            <div class="dm-statblock-filter" data-dm-statblock-filter hidden>
+              <label class="field">
+                <span>Find a statblock by title or group</span>
+                <input type="search" data-dm-statblock-query>
+              </label>
+              <button class="ghost-button" type="button" data-dm-statblock-clear hidden>Clear statblock search</button>
+              <p class="meta" role="status" data-dm-statblock-count></p>
             </div>
-          </div>
-
+          {% endif %}
           {% if can_manage_dm_content %}
             {% if dm_content_system_supported %}
-              <form method="post" action="{{ url_for('campaign_dm_content_upload_statblock', campaign_slug=campaign.slug) }}" enctype="multipart/form-data" class="stack-form">
-                {{ csrf_input() }}
-                <label class="field">
-                  <span>Statblock markdown file</span>
-                  <input type="file" name="statblock_file" accept=".md,.markdown,text/markdown,text/plain">
-                </label>
-                <label class="field">
-                  <span>Wiki-style subsection</span>
-                  <input type="text" name="subsection" placeholder="Malverine Minions">
-                  <small class="field-help meta">Optional. Matching subsection labels group related statblocks together on this page.</small>
-                </label>
-                <button type="submit">Upload statblock</button>
-              </form>
+              <details class="feature-detail dm-statblock-upload"{% if statblock_upload_error or not dm_statblocks %} open{% endif %}>
+                <summary>Upload a statblock</summary>
+                <form method="post" action="{{ url_for('campaign_dm_content_upload_statblock', campaign_slug=campaign.slug) }}" enctype="multipart/form-data" class="stack-form">
+                  {{ csrf_input() }}
+                  <p class="meta">Uploaded statblocks appear in the Combat NPC picker.</p>
+                  <div class="field">
+                    <label for="dm-statblock-upload-file">Statblock Markdown file</label>
+                    <input id="dm-statblock-upload-file" type="file" name="statblock_file" accept=".md,.markdown,text/markdown,text/plain"
+                           aria-describedby="dm-statblock-upload-hint{% if statblock_upload_error %} dm-statblock-upload-error{% endif %}{% if statblock_upload_reselect %} dm-statblock-upload-retry{% endif %}"
+                           {% if statblock_upload_error %}data-form-error-focus{% endif %}>
+                    <small class="field-help meta" id="dm-statblock-upload-hint">Use a <code>.md</code> or <code>.markdown</code> file with a name, <code>Hit Points: 15</code>, and <code>Speed: 25 ft.</code></small>
+                    {% if statblock_upload_error %}
+                      {{ feedback(statblock_upload_error, tone="error", feedback_id="dm-statblock-upload-error") }}
+                      {% if statblock_upload_reselect %}
+                        <small class="field-help meta" id="dm-statblock-upload-retry">Choose the file again after correcting it.</small>
+                      {% endif %}
+                    {% endif %}
+                  </div>
+                  <details class="feature-detail">
+                    <summary>Example Markdown</summary>
+                    <pre class="dm-content-preview dm-content-preview--compact"># Marsh Scout
+
+Hit Points: 15
+Speed: 25 ft.
+Armor Class: 13
+DEX 14 (+2)</pre>
+                    <p class="meta">Armor Class and Dexterity are optional. The Dexterity modifier sets initiative in this example.</p>
+                  </details>
+                  <label class="field">
+                    <span>Group (optional)</span>
+                    <input type="text" name="subsection" maxlength="80" value="{{ statblock_upload_group|default('') }}">
+                  </label>
+                  <button type="submit">Upload statblock</button>
+                </form>
+              </details>
             {% else %}
               <p class="meta">Statblock upload is only implemented for DND-5E right now.</p>
             {% endif %}
@@ -443,14 +497,14 @@
             {% if dm_statblock_top_level %}
               <div class="dm-content-list">
                 {% for statblock in dm_statblock_top_level %}
-                  {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id)) }}
+                  {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id), dm_statblock_edit_id|default(none)) }}
                 {% endfor %}
               </div>
             {% endif %}
             {% if dm_statblock_subsection_groups %}
               <section class="section-list">
                 {% for group in dm_statblock_subsection_groups %}
-                  <details class="section-block section-block--collapsible" data-collapsible-section open>
+                  <details class="section-block section-block--collapsible" data-collapsible-section data-dm-statblock-group="{{ group.name }}" open>
                     <summary class="section-toggle-summary">
                       <span class="section-toggle-summary__content">
                         <span class="section-title">{{ group.name }}</span>
@@ -463,7 +517,7 @@
                     <div class="section-block__body">
                       <div class="dm-content-list">
                         {% for statblock in group.statblocks %}
-                          {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id)) }}
+                          {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id), dm_statblock_edit_id|default(none)) }}
                         {% endfor %}
                       </div>
                     </div>
@@ -477,8 +531,10 @@
         </section>
       {% elif dm_content_subpage == "staged-articles" %}
         {% if can_manage_session %}
-          {% include "_dm_content_staged_article_store_card.html" %}
-          {% include "_dm_content_staged_articles_card.html" %}
+          <div class="dm-content-staged-lanes">
+            {% include "_dm_content_staged_articles_card.html" %}
+            {% include "_dm_content_staged_article_store_card.html" %}
+          </div>
         {% else %}
           <section class="card" id="dm-content-staged-article-store">
             <div class="section-heading">
@@ -492,26 +548,25 @@
         {% endif %}
       {% else %}
         <section class="card" id="dm-content-conditions">
-          <div class="section-heading">
-            <div>
-              <h2>Custom conditions</h2>
-              <p class="meta">These names appear in the combat condition picker alongside the standard DND-5E condition list.</p>
-            </div>
-          </div>
-
+          <h2>Saved conditions</h2>
+          <p class="meta">Custom conditions appear in the Combat condition picker alongside standard DND-5E conditions.</p>
           {% if can_manage_dm_content %}
-            <form method="post" action="{{ url_for('campaign_dm_content_add_condition_definition', campaign_slug=campaign.slug) }}" class="stack-form">
-              {{ csrf_input() }}
-              <label class="field">
-                <span>Condition name</span>
-                <input type="text" name="name" maxlength="80" placeholder="Marked for Judgment" required>
-              </label>
-              <label class="field">
-                <span>Description</span>
-                <textarea name="description_markdown" rows="4" maxlength="4000" placeholder="Optional reminder text for how this condition works."></textarea>
-              </label>
-              <button type="submit">Save custom condition</button>
-            </form>
+            <details class="feature-detail compact-form-disclosure dm-content-conditions__create" id="dm-condition-create" tabindex="-1" data-focus-on-arrival
+                     {% if not custom_condition_definitions or request.args.get('new_condition') == '1' %}open{% endif %}>
+              <summary>New condition</summary>
+              <form method="post" action="{{ url_for('campaign_dm_content_add_condition_definition', campaign_slug=campaign.slug) }}" class="stack-form">
+                {{ csrf_input() }}
+                <label class="field">
+                  <span>Condition name</span>
+                  <input type="text" name="name" maxlength="80" placeholder="Marked for Judgment" required>
+                </label>
+                <label class="field">
+                  <span>Description</span>
+                  <textarea name="description_markdown" rows="4" maxlength="4000" placeholder="Optional reminder text for how this condition works."></textarea>
+                </label>
+                <button type="submit">Save custom condition</button>
+              </form>
+            </details>
           {% else %}
             <p class="meta">Visible to you; only the DM or an admin can manage its contents.</p>
           {% endif %}
@@ -549,7 +604,7 @@
                     <p class="meta">No description saved.</p>
                   {% endif %}
                   {% if can_manage_dm_content %}
-                    <details class="feature-detail" {% if condition_form_override %}open{% endif %}>
+                    <details class="feature-detail compact-form-disclosure" {% if condition_form_override %}open{% endif %}>
                       <summary>Edit condition</summary>
                       <form method="post" action="{{ url_for('campaign_dm_content_update_condition_definition', campaign_slug=campaign.slug, condition_definition_id=condition.id) }}" class="stack-form">
                         {{ csrf_input() }}
@@ -566,10 +621,19 @@
                       </form>
                     </details>
                     <div class="dm-content-item__actions">
-                      <form method="post" action="{{ url_for('campaign_dm_content_delete_condition_definition', campaign_slug=campaign.slug, condition_definition_id=condition.id) }}">
+                      {% call destructive_confirmation(
+                        "delete-condition-" ~ condition.id,
+                        url_for('campaign_dm_content_delete_condition_definition', campaign_slug=campaign.slug, condition_definition_id=condition.id),
+                        "Delete condition",
+                        "Delete “" ~ condition.name ~ "” from the condition picker?",
+                        "Conditions already applied in Combat stay in place.",
+                        "Refresh the condition library to check whether the definition is still there.",
+                        "Confirm delete",
+                        fallback_cancel_with_post=true
+                      ) %}
                         {{ csrf_input() }}
-                        <button class="ghost-button" type="submit">Delete condition</button>
-                      </form>
+                        <input type="hidden" name="confirm_delete" value="1">
+                      {% endcall %}
                     </div>
                   {% endif %}
                 </article>
@@ -581,86 +645,56 @@
         </section>
       {% endif %}
     </section>
-
-    <aside class="sidebar">
-      {% if dm_content_subpage == "player-wiki" %}
-        <section class="card sidebar-card">
-          <h2>Publication state</h2>
-          <p class="meta">Pages marked published appear to players when their reveal session is at or below the campaign's current session.</p>
-          <p class="meta">Unpublish hides a page without deleting the Markdown file.</p>
-        </section>
-      {% elif dm_content_subpage == "systems" %}
-        {# Systems task navigation is owned by the shared management partial. #}
-      {% elif dm_content_subpage == "statblocks" %}
-        <section class="card sidebar-card">
-          <h2>Combat integration</h2>
-          <p class="meta">Statblocks uploaded here populate the DM-side NPC picker on the Combat page.</p>
-          <p class="meta">NPC combatants copied from DM Content start with the statblock HP, speed, and initiative bonus already filled in.</p>
-        </section>
-      {% elif dm_content_subpage == "staged-articles" %}
-        <section class="card sidebar-card">
-          <h2>Session handoff</h2>
-          <p class="meta">Articles created here go straight into the Session DM staged queue.</p>
-          {% if active_session %}
-            <p class="meta">A session is active now. Reveal timing still happens on Session DM so players only see articles when you choose.</p>
-          {% else %}
-            <p class="meta">No session is active right now. Queue articles before the next session begins.</p>
-          {% endif %}
-          <a class="ghost-button" href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged') }}">Open Session DM</a>
-        </section>
-      {% else %}
-        <section class="card sidebar-card">
-          <h2>Combat integration</h2>
-          <p class="meta">Custom condition names saved here merge into the combat condition picker for DM and player combat workflows.</p>
-          <p class="meta">Use short names for quick entry and optional description text for reminders during play.</p>
-        </section>
-      {% endif %}
-
-      <section class="card sidebar-card">
-        <h2>Visibility</h2>
-        <p class="meta">DM Content defaults to DM visibility, but the campaign control panel can widen or tighten that scope later.</p>
-        <p class="meta">Admins can always view and manage everything in the app.</p>
-        {% if dm_content_subpage == "player-wiki" %}
-          <p class="meta">Published pages still follow the player wiki visibility and reveal rules when viewed outside this DM surface.</p>
-        {% endif %}
-        {% if dm_content_subpage == "staged-articles" %}
-          <p class="meta">This staged-article lane keeps DM-only management even when revealed articles later become player-visible on the live Session page.</p>
-        {% endif %}
-        {% if dm_content_subpage == "systems" %}
-          <p class="meta">Systems entries still follow the Systems scope, source policy, and entry override rules outside this DM surface.</p>
-        {% endif %}
-      </section>
-    </aside>
   </div>
 {% endblock %}
 
 {% block scripts %}
+  {% if statblock_upload_error %}
+    {% include "_form_error_focus.html" %}
+  {% endif %}
   {% if dm_content_subpage == "player-wiki" and can_manage_content %}
     <script nonce="{{ csp_nonce() }}">
       (() => {
+        document.querySelectorAll("form.dm-content-wiki-form").forEach((form) => {
+          form.addEventListener("invalid", (event) => {
+            const disclosure = event.target.closest(".dm-content-wiki-options details");
+            if (disclosure) disclosure.open = true;
+          }, true);
+        });
         document.querySelectorAll("[data-wiki-publication-choice]").forEach((choice) => {
           const published = choice.querySelector('[name="published"]');
           const reveal = choice.querySelector('[name="reveal_after_session"]');
           const summary = choice.querySelector("[data-wiki-publication-summary]");
+          const submit = choice.closest("form")?.querySelector("[data-wiki-publication-submit]");
           const currentSession = BigInt(choice.dataset.currentSession);
           let redisplayedInvalidReveal = {{ 'true' if player_wiki_form.invalid_reveal_after_session else 'false' }};
+          const showOutcome = (message, label) => {
+            summary.textContent = message;
+            if (submit) submit.textContent = label;
+          };
           const updateSummary = () => {
             const rawRevealSession = reveal.value.trim();
             const revealSession = rawRevealSession === ""
               ? currentSession
               : /^[0-9]+$/.test(rawRevealSession) ? BigInt(rawRevealSession) : null;
             if (redisplayedInvalidReveal || !reveal.validity.valid || revealSession === null) {
-              summary.textContent = "Enter a valid reveal session before saving.";
+              showOutcome("Enter a valid reveal session before saving.", "Save Wiki page");
               return;
             }
             if (!published.checked) {
-              summary.textContent = "Draft: saving keeps this page out of the player wiki.";
+              showOutcome("Draft: saving keeps this page out of the player wiki.", "Save draft");
               return;
             }
             if (revealSession > currentSession) {
-              summary.textContent = `Scheduled: players with wiki access can see this page when the current session reaches ${revealSession}. Current session: ${currentSession}.`;
+              showOutcome(
+                `Scheduled: players with wiki access can see this page when the current session reaches ${revealSession}. Current session: ${currentSession}.`,
+                `Schedule for session ${revealSession}`,
+              );
             } else {
-              summary.textContent = `Visible now to players with wiki access after saving. Current session: ${currentSession}.`;
+              showOutcome(
+                `Visible now to players with wiki access after saving. Current session: ${currentSession}.`,
+                "Publish now",
+              );
             }
           };
           published.addEventListener("change", updateSummary);
@@ -680,31 +714,70 @@
       })();
     </script>
   {% endif %}
-  {% if dm_content_subpage == "statblocks" and dm_statblock_show_subsections %}
+  {% if dm_content_subpage == "statblocks" and dm_statblocks %}
     <script nonce="{{ csp_nonce() }}">
       (() => {
-        const controls = document.querySelector("[data-subsection-controls]");
-        const collapsibleSections = Array.from(document.querySelectorAll("[data-collapsible-section]"));
-        if (!controls || collapsibleSections.length === 0) {
-          return;
+        const library = document.getElementById("dm-content-statblocks");
+        const filter = library.querySelector("[data-dm-statblock-filter]");
+        const query = filter.querySelector("[data-dm-statblock-query]");
+        const clear = filter.querySelector("[data-dm-statblock-clear]");
+        const count = filter.querySelector("[data-dm-statblock-count]");
+        const controls = library.querySelector("[data-subsection-controls]");
+        const groups = [...library.querySelectorAll("[data-dm-statblock-group]")];
+        const entries = [...library.querySelectorAll("[data-dm-statblock-title]")].map((card) => {
+          const group = card.closest("[data-dm-statblock-group]");
+          const text = [card.dataset.dmStatblockTitle, group?.dataset.dmStatblockGroup].join(" ").toLowerCase();
+          return { card, group, text };
+        });
+        let openGroupsBeforeSearch = null;
+
+        function updateFilter() {
+          const value = query.value.trim().toLowerCase();
+          const terms = value ? value.split(/\s+/) : [];
+          if (value && !openGroupsBeforeSearch) {
+            openGroupsBeforeSearch = new Set(groups.filter((group) => group.open));
+          }
+          const matches = new Set();
+          let visible = 0;
+          for (const { card, group, text } of entries) {
+            const match = terms.every((term) => text.includes(term));
+            card.hidden = !match;
+            if (match) {
+              visible += 1;
+              if (group) matches.add(group);
+            }
+          }
+          for (const group of groups) {
+            group.hidden = !!value && !matches.has(group);
+            if (value && !group.hidden) group.open = true;
+            if (!value && openGroupsBeforeSearch) group.open = openGroupsBeforeSearch.has(group);
+          }
+          if (!value) openGroupsBeforeSearch = null;
+          clear.hidden = !query.value;
+          if (controls) controls.hidden = !!value && matches.size < 2;
+          const noun = visible === 1 ? "statblock" : "statblocks";
+          count.textContent = value && !visible
+            ? "No matching statblocks."
+            : `${visible} ${value ? "matching " : ""}${noun}`;
         }
 
-        controls.hidden = false;
-
-        const collapseAllButton = controls.querySelector("[data-collapse-all]");
-        const expandAllButton = controls.querySelector("[data-expand-all]");
-
-        collapseAllButton?.addEventListener("click", () => {
-          collapsibleSections.forEach((section) => {
-            section.open = false;
-          });
+        query.addEventListener("input", updateFilter);
+        clear.addEventListener("click", () => {
+          query.value = "";
+          updateFilter();
+          query.focus();
         });
+        filter.hidden = false;
+        updateFilter();
 
-        expandAllButton?.addEventListener("click", () => {
-          collapsibleSections.forEach((section) => {
-            section.open = true;
+        if (controls) {
+          controls.querySelector("[data-collapse-all]").addEventListener("click", () => {
+            groups.filter((group) => !group.hidden).forEach((group) => { group.open = false; });
           });
-        });
+          controls.querySelector("[data-expand-all]").addEventListener("click", () => {
+            groups.filter((group) => !group.hidden).forEach((group) => { group.open = true; });
+          });
+        }
       })();
     </script>
   {% endif %}

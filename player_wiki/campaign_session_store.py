@@ -261,6 +261,7 @@ class CampaignSessionStore:
             SELECT
                 c.id AS closeout_id,
                 c.session_id,
+                s.started_at AS session_started_at,
                 c.status,
                 c.revision,
                 c.updated_at,
@@ -1372,6 +1373,7 @@ class CampaignSessionStore:
         return CampaignSessionCloseoutSummary(
             closeout_id=int(row["closeout_id"]),
             session_id=int(row["session_id"]),
+            session_started_at=parse_timestamp(row["session_started_at"]),
             status=str(row["status"]),
             revision=int(row["revision"]),
             updated_at=parse_timestamp(row["updated_at"]) or utcnow(),

@@ -40,12 +40,12 @@
       </div>
       <div class="combatant-badges">
         <span class="combat-badge">Round {{ combat_tracker.round_number }}</span>
-        <span class="combat-badge">Turn {{ selected_combatant.turn_value }}</span>
+        <span class="combat-badge">Initiative {{ selected_combatant.turn_value }}</span>
         {% if selected_combatant.dexterity_modifier_label %}
           <span class="combat-badge combat-badge--muted">Dex {{ selected_combatant.dexterity_modifier_label }}</span>
         {% endif %}
         {% if selected_combatant.initiative_bonus_label != "0" %}
-          <span class="combat-badge combat-badge--muted">Init {{ selected_combatant.initiative_bonus_label }}</span>
+          <span class="combat-badge combat-badge--muted">Initiative bonus {{ selected_combatant.initiative_bonus_label }}</span>
         {% endif %}
         {% if selected_combatant.is_current_turn %}
           <span class="combat-badge combat-badge--active">Current turn</span>
@@ -209,23 +209,31 @@
           <input type="hidden" name="has_action" value="{{ '1' if selected_combatant.has_action else '0' }}">
           <input type="hidden" name="has_bonus_action" value="{{ '1' if selected_combatant.has_bonus_action else '0' }}">
           <input type="hidden" name="has_reaction" value="{{ '1' if selected_combatant.has_reaction else '0' }}">
-          <span class="meta">Movement</span>
+          <span class="meta">Movement left (ft.)</span>
           <div class="combat-inline-value">
             <input
               class="combat-stat-input combat-stat-input--number"
               type="number"
               name="movement_remaining"
               value="{{ selected_combatant.movement_remaining or 0 }}"
-              {% if not selected_combatant.character_slug %}min="0" max="{{ selected_combatant.movement_total }}"{% endif %}
-              aria-label="Remaining movement for {{ selected_combatant.name }}"
+              {% if not selected_combatant.character_slug %}
+                min="0" max="{{ selected_combatant.movement_total }}"
+                aria-describedby="combat-status-movement-range-{{ selected_combatant.id }}"
+              {% endif %}
+              aria-label="Movement left (ft.) for {{ selected_combatant.name }}"
             >
-            <span class="combat-inline-divider">/</span>
-            <strong>{{ selected_combatant.movement_total }}</strong>
+            {% if selected_combatant.character_slug %}
+              <span class="combat-inline-divider">/</span>
+              <strong>{{ selected_combatant.movement_total }}</strong>
+            {% endif %}
           </div>
+          {% if not selected_combatant.character_slug %}
+            <small class="meta" id="combat-status-movement-range-{{ selected_combatant.id }}">0–{{ selected_combatant.movement_total }} ft.</small>
+          {% endif %}
         </form>
       {% else %}
         <div class="combat-stat">
-          <span class="meta">Movement</span>
+          <span class="meta">Movement left (ft.)</span>
           <strong>{{ selected_combatant.movement_remaining }} / {{ selected_combatant.movement_total }}</strong>
         </div>
       {% endif %}

@@ -2,11 +2,11 @@
 
 {% block title %}Session Closeout | {{ campaign.title }}{% endblock %}
 
+{# Prefix textarea values with the newline HTML discards so the draft keeps its own leading line breaks. #}
 {% block content %}
   <section class="hero compact">
-    <p class="eyebrow">Post-Session checklist</p>
     <h1>Session Closeout</h1>
-    <p class="lede">Review the six independent follow-up items for the Session that closed {{ session_header.ended_at_label }}.</p>
+    <p class="meta">Session closed {{ session_header.ended_at_label }}</p>
     <div class="action-group">
       <a class="ghost-button" href="{{ url_for('campaign_session_closeouts_view', campaign_slug=campaign.slug) }}">Back to Session Closeouts</a>
       <a class="ghost-button" href="{{ url_for('campaign_session_log_view', campaign_slug=campaign.slug, session_id=session_header.id) }}">View stored Session log</a>
@@ -27,13 +27,54 @@
     </div>
     <p><strong>{{ closeout.status_label }}</strong></p>
     <p>{{ closeout.resolved_count }} of {{ closeout.item_count }} items resolved.</p>
-    <p class="meta">Closing an item records only this checklist. It does not change Characters, Combat, Player Wiki content, staged articles, source records, or any external archive.</p>
+    {% if closeout.item_with_error %}
+      <p><a href="#{{ closeout.item_with_error.anchor }}-error">Review {{ closeout.item_with_error.title }}</a></p>
+    {% endif %}
+    <div id="closeout-lifecycle" tabindex="-1">
+      {% if closeout.lifecycle_error %}
+        <p class="field-error flash flash-error feedback feedback--persistent" id="closeout-lifecycle-error" role="alert" tabindex="-1" autofocus data-closeout-first-error-focus>{{ closeout.lifecycle_error }}</p>
+      {% endif %}
+      {% if closeout.can_reopen %}
+        <p class="meta">Reopening keeps the saved items.</p>
+        <form method="post" action="{{ url_for('campaign_session_closeout_reopen', campaign_slug=campaign.slug, session_id=session_header.id) }}">
+          {{ csrf_input() }}
+          <input type="hidden" name="expected_revision" value="{{ closeout.revision }}">
+          <button type="submit"{% if closeout.lifecycle_error and closeout.lifecycle_focus == "reopen" %} aria-describedby="closeout-lifecycle-error"{% endif %}>Reopen closeout</button>
+        </form>
+      {% elif closeout.can_complete %}
+        <p class="meta">Completing makes the checklist read-only until reopened.</p>
+        <form method="post" action="{{ url_for('campaign_session_closeout_complete', campaign_slug=campaign.slug, session_id=session_header.id) }}">
+          {{ csrf_input() }}
+          <input type="hidden" name="expected_revision" value="{{ closeout.revision }}">
+          <button type="submit"{% if closeout.lifecycle_error and closeout.lifecycle_focus == "complete" %} aria-describedby="closeout-lifecycle-error"{% endif %}>Complete closeout</button>
+        </form>
+      {% elif closeout.next_unresolved_item %}
+        <p><a href="#{{ closeout.next_unresolved_item.anchor }}">Next unresolved item</a></p>
+      {% endif %}
+    </div>
+    <nav aria-label="Closeout items" class="session-closeout-index">
+      <ol class="plain-list">
+        {% for item in closeout["items"] %}
+          <li>
+            <a href="#{{ item.anchor }}" aria-describedby="{{ item.anchor }}-overview-status">{{ item.title }}</a>
+            <span class="meta" id="{{ item.anchor }}-overview-status">{{ item.overview_status_label }}</span>
+          </li>
+        {% endfor %}
+      </ol>
+    </nav>
+    <p class="meta">This checklist records what you did in the linked tools.</p>
   </section>
 
   <section class="detail-grid session-closeout-grid" aria-label="Session closeout items">
     {% for item in closeout["items"] %}
-      <article class="detail-card" id="{{ item.anchor }}" data-session-closeout-item>
-        <h2>{{ item.title }}</h2>
+      <article class="detail-card" id="{{ item.anchor }}" tabindex="-1" aria-labelledby="{{ item.anchor }}-title" data-session-closeout-item>
+        <h2 id="{{ item.anchor }}-title">{{ item.title }}</h2>
+        {% if item.error %}
+          <p class="field-error flash flash-error feedback feedback--persistent" id="{{ item.anchor }}-error" role="alert" tabindex="-1" autofocus data-closeout-first-error-focus>
+            {% if item.stale_conflict and closeout.completed %}This closeout was completed. Compare the current saved value with your draft.
+            {% else %}{{ item.error }}{% endif %}
+          </p>
+        {% endif %}
         <p><strong>{{ item.status_label }}</strong></p>
         <p>{{ item.description }}</p>
         {% if item.owner_href %}
@@ -44,19 +85,19 @@
           <p class="meta">{{ item.owner_unavailable }}</p>
         {% endif %}
 
-        {% if item.editable %}
-          {% if item.error %}
-            <p class="field-error" id="{{ item.anchor }}-error" role="alert">{{ item.error }}</p>
-          {% endif %}
-          {% if item.stale_conflict %}
-            <div class="flash flash-warning feedback feedback--persistent" aria-labelledby="{{ item.anchor }}-saved-title">
-              <h3 id="{{ item.anchor }}-saved-title">Currently saved</h3>
-              <p><strong>{{ item.saved_status_label }}</strong></p>
-              <p>{% if item.saved_note %}{{ item.saved_note }}{% else %}No saved note.{% endif %}</p>
+        {% if item.stale_conflict or (item.error and not item.editable) %}
+          <div class="flash flash-warning feedback feedback--persistent" aria-labelledby="{{ item.anchor }}-saved-title">
+            <h3 id="{{ item.anchor }}-saved-title">Currently saved</h3>
+            <p><strong>{{ item.saved_status_label }}</strong></p>
+            <p class="session-closeout-saved-note">{% if item.saved_note %}{{ item.saved_note }}{% else %}No saved note.{% endif %}</p>
+            {% if item.editable %}
               <p class="meta">Your attempted values remain in the form below. Saving again uses the refreshed closeout state.</p>
-            </div>
-          {% endif %}
-          <form method="post" action="{{ url_for('campaign_session_closeout_item_update', campaign_slug=campaign.slug, session_id=session_header.id, item_key=item.key) }}" class="stack-form">
+            {% endif %}
+          </div>
+        {% endif %}
+
+        {% if item.editable %}
+          <form method="post" action="{{ url_for('campaign_session_closeout_item_update', campaign_slug=campaign.slug, session_id=session_header.id, item_key=item.key) }}" class="stack-form"{% if item.error %} aria-describedby="{{ item.anchor }}-error"{% endif %}>
             {{ csrf_input() }}
             <input type="hidden" name="expected_revision" value="{{ closeout.revision }}">
             <label class="field" for="{{ item.anchor }}-status">
@@ -64,8 +105,6 @@
               <select
                 id="{{ item.anchor }}-status"
                 name="status"
-                {% if item.error %}aria-invalid="true" aria-describedby="{{ item.anchor }}-error"{% endif %}
-                {% if item.autofocus %}autofocus data-closeout-first-error-focus{% endif %}
               >
                 {% for option in item.status_options %}
                   <option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ option.label }}</option>
@@ -73,47 +112,48 @@
               </select>
             </label>
             <label class="field" for="{{ item.anchor }}-note">
-              <span>Private Session-history note</span>
-              <textarea id="{{ item.anchor }}-note" name="note" maxlength="500" rows="4">{{ item.form_note }}</textarea>
+              <span>Private note (optional, up to 500 characters)</span>
+              <textarea id="{{ item.anchor }}-note" name="note" maxlength="500" rows="4">
+{{ item.form_note }}</textarea>
             </label>
-            <p class="meta">Optional. Maximum 500 characters and 2,000 UTF-8 bytes. This note is private Session-history data.</p>
             {% if item.external_archive %}
               <p class="meta">Do not enter an external archive URL. The app stores only your acknowledgement and optional non-URL note.</p>
             {% endif %}
-            <button type="submit">Save item</button>
+            {% if closeout.can_complete %}
+              <div class="action-group">
+                <button type="submit">Save item</button>
+                <a class="ghost-button session-closeout-item-handoff" href="#closeout-lifecycle">Review and complete closeout</a>
+              </div>
+            {% else %}
+              <button type="submit">Save item</button>
+            {% endif %}
           </form>
+        {% elif item.error %}
+          <p><strong>Draft result:</strong> {{ item.draft_status_label }}</p>
+          <label class="field" for="{{ item.anchor }}-draft-note">
+            <span>Draft note</span>
+            <textarea id="{{ item.anchor }}-draft-note" rows="4" readonly>
+{{ item.form_note }}</textarea>
+          </label>
+          {% if closeout.can_reopen %}
+            <p class="meta">Copy your draft before you <a href="#closeout-lifecycle">reopen the closeout</a>.</p>
+          {% endif %}
         {% else %}
           <p><strong>Saved note:</strong> {% if item.saved_note %}{{ item.saved_note }}{% else %}No note saved.{% endif %}</p>
         {% endif %}
       </article>
     {% endfor %}
   </section>
+  {% if closeout.can_complete %}
+    <div class="hero-actions session-closeout-footer-handoff">
+      <a class="ghost-button" href="#closeout-lifecycle">Review and complete closeout</a>
+    </div>
+  {% endif %}
 
-  <section class="card" id="closeout-lifecycle" aria-labelledby="closeout-lifecycle-title">
-    <h2 id="closeout-lifecycle-title">Closeout lifecycle</h2>
-    {% if closeout.lifecycle_error %}
-      <p class="field-error" id="closeout-lifecycle-error" role="alert">{{ closeout.lifecycle_error }}</p>
-    {% endif %}
-    {% if closeout.can_reopen %}
-      <p>Reopening keeps every saved item value and makes the checklist editable again.</p>
-      <form method="post" action="{{ url_for('campaign_session_closeout_reopen', campaign_slug=campaign.slug, session_id=session_header.id) }}">
-        {{ csrf_input() }}
-        <input type="hidden" name="expected_revision" value="{{ closeout.revision }}">
-        <button type="submit"{% if closeout.lifecycle_focus == 'reopen' %} autofocus data-closeout-first-error-focus aria-describedby="closeout-lifecycle-error"{% endif %}>Reopen closeout</button>
-      </form>
-    {% elif closeout.can_complete %}
-      <p>Every item is resolved. Completing makes the checklist read-only until it is explicitly reopened.</p>
-      <form method="post" action="{{ url_for('campaign_session_closeout_complete', campaign_slug=campaign.slug, session_id=session_header.id) }}">
-        {{ csrf_input() }}
-        <input type="hidden" name="expected_revision" value="{{ closeout.revision }}">
-        <button type="submit"{% if closeout.lifecycle_focus == 'complete' %} autofocus data-closeout-first-error-focus aria-describedby="closeout-lifecycle-error"{% endif %}>Complete closeout</button>
-      </form>
-    {% elif closeout.completed %}
-      <p>This closeout is completed and its item values are read-only.</p>
-    {% elif closeout.read_only %}
-      <p>Lifecycle changes are unavailable in View As.</p>
-    {% else %}
-      <p>Resolve all six items before completion.</p>
-    {% endif %}
-  </section>
+{% endblock %}
+
+{% block scripts %}
+  {% if closeout.item_with_error or closeout.lifecycle_error %}
+    <script src="{{ static_asset_url('session-closeout-error.js') }}"></script>
+  {% endif %}
 {% endblock %}

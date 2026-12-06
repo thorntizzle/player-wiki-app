@@ -1,0 +1,33 @@
+{% from '_play_combat_action_fields.html' import action_fields %}
+{% if play_npc_counters or play_npc_notes %}
+  <section class="combat-npc-resources" aria-labelledby="play-npc-resources">
+    <h4 id="play-npc-resources" tabindex="-1">Source resources</h4>
+    {% for resource in play_npc_counters %}
+      {% set resource_id = 'play-npc-resource-' ~ resource.id %}
+      <div class="combat-npc-resource-row">
+        <div class="combat-npc-resource-row__identity">
+          <strong>{{ resource.label }}</strong>
+          <span class="meta">Reset: {{ resource.reset_label }} · Source: {{ resource.source_label }}</span>
+        </div>
+        <form class="combat-npc-resource-row__form" method="post" action="{{ url_for('campaign_combat_update_npc_resource', campaign_slug=slug, combatant_id=row.id) }}">
+          {{ action_fields(true, row.id) }}
+          <input type="hidden" name="expected_combatant_revision" value="{{ row.combatant_revision }}">
+          <input type="hidden" name="resource_key" value="{{ resource.resource_key }}">
+          <label for="{{ resource_id }}-current">Current</label>
+          <div class="combat-npc-resource-row__value">
+            <input id="{{ resource_id }}-current" aria-label="Current {{ resource.label }}" class="combat-stat-input combat-stat-input--number" type="number" name="current_value" value="{{ resource.current_value }}" min="0" max="{{ resource.max_value }}" step="1" required>
+            <strong>/ {{ resource.max_value }}</strong>
+          </div>
+          <button type="submit">Update</button>
+        </form>
+      </div>
+    {% endfor %}
+    {% for note in play_npc_notes %}
+      <div class="combat-npc-resource-note">
+        <strong>{{ note.label }}</strong>
+        <p>{{ note.note }}</p>
+        <span class="meta">Source: {{ note.source_label }}</span>
+      </div>
+    {% endfor %}
+  </section>
+{% endif %}
