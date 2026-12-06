@@ -243,7 +243,8 @@ def _descriptive_editor_feature_ids(features):
 
 
 def _native_baseline_bases(definition, state, *, systems_service, statuses,
-                           verified_class_rows, source_snapshot_digest, pages, feature_composition=None, verified_actions=()):
+                           verified_class_rows, source_snapshot_digest, pages, feature_composition=None,
+                           verified_actions=(), field_paths=None):
     """Bind native producer attestations to current owners and target inputs.
 
     These digests grant nothing without an independently confirmed create or
@@ -361,7 +362,9 @@ def _native_baseline_bases(definition, state, *, systems_service, statuses,
         "stats.carrying_capacity": {"str"}, "stats.push_drag_lift": {"str"},
     }
     result, legacy = {}, {}
-    for (kind, path, metric), value in numeric_target_values(definition, state).items():
+    targets = (numeric_target_values(definition, state, field_paths=field_paths) if field_paths is not None
+               else numeric_target_values(definition, state))
+    for (kind, path, metric), value in targets.items():
         if parent_language_invalid and kind == "proficiency" and path.startswith("proficiencies.languages."):
             continue
         if (not (native_baseline_target(kind, path, metric)
@@ -792,6 +795,7 @@ def numeric_value_digest(value: Any) -> str:
 
 def numeric_target_values(
     definition: CharacterDefinition, state: dict[str, Any],
+    *, field_paths: frozenset[str] | None = None, only_tracker: str | None = None,
 ) -> dict[tuple[str, str, str], Any]:
     """Exact raw values bound by v2 manager/native audit witnesses.
 
@@ -807,29 +811,40 @@ def numeric_target_values(
                        ("wis", "wisdom"), ("cha", "charisma")):
         row = dict(abilities.get(key) or abilities.get(label) or {})
         score_path = f"stats.ability_scores.{key}.score"
-        if (isinstance(inputs.get(key), dict)
+        if ((field_paths is None or score_path in field_paths) and isinstance(inputs.get(key), dict)
                 and inputs[key].get("stage") in {"base", "pre_penalty"}
                 and type(inputs[key].get("score")) is int):
             values[("field", score_path, "base")] = deepcopy(inputs[key])
         for metric in ("score", "modifier", "save_bonus"):
-            values[("field", f"stats.ability_scores.{key}.{metric}", "final")] = row.get(metric)
+            path = f"stats.ability_scores.{key}.{metric}"
+            if field_paths is None or path in field_paths:
+                values[("field", path, "final")] = row.get(metric)
     for key in ("proficiency_bonus", "max_hp", "armor_class", "initiative_bonus",
                 "speed", "passive_perception", "passive_insight",
                 "passive_investigation", "carrying_capacity", "push_drag_lift"):
-        values[("field", f"stats.{key}", "final")] = stats.get(key)
+        path = f"stats.{key}"
+        if field_paths is None or path in field_paths:
+            values[("field", path, "final")] = stats.get(key)
     for row in list(definition.skills or []):
         if isinstance(row, dict) and _text(row.get("name")):
-            values[("proficiency", f"skills.{_text(row['name']).casefold()}", "grant")] = deepcopy(row)
-    for kind, rows in dict(definition.proficiencies or {}).items():
-        for value in list(rows or []):
-            if _text(value):
-                values[("proficiency", f"proficiencies.{kind}.{_text(value).casefold()}", "grant")] = value
+            path = f"skills.{_text(row['name']).casefold()}"
+            if field_paths is None or path in field_paths:
+                values[("proficiency", path, "grant")] = deepcopy(row)
+    if field_paths is None:
+        for kind, rows in dict(definition.proficiencies or {}).items():
+            for value in list(rows or []):
+                if _text(value):
+                    values[("proficiency", f"proficiencies.{kind}.{_text(value).casefold()}", "grant")] = value
+    elif only_tracker is None:
+        return values
     withheld_resources = set(dict(definition.source or {}).get(
         "item_transition_withheld_resources") or [])
     resource_state = _observed_list(state.get("resources"))
     for row in list(definition.resource_templates or []):
         if isinstance(row, dict) and _text(row.get("id")):
             resource_id = _text(row["id"])
+            if only_tracker is not None and resource_id != only_tracker:
+                continue
             if resource_id in withheld_resources:
                 matches = [current for current in resource_state
                            if isinstance(current, dict)
@@ -845,6 +860,8 @@ def numeric_target_values(
                     # but it is no longer a current numeric proof target.
                     continue
             values[("resource", f"resource:{_text(row['id'])}", "owner_reset")] = deepcopy(row)
+    if only_tracker is not None:
+        return values
     for row in _observed_list(state.get("spell_slots")):
         if isinstance(row, dict) and type(row.get("level")) is int and row["level"] > 0:
             stable_id = f"{_text(row.get('slot_lane_id'))}:{row['level']}"
@@ -1553,7 +1570,7 @@ class SourceAuthority:
 
     def _projected_numeric_field_rows(self, definition, *, context, recipe_scores,
             historical_resource_custody=False, item_catalog=None,
-            systems_service=None, campaign_page_records=None):
+            systems_service=None, campaign_page_records=None, _passive_read=False):
         """Private arithmetic shared by binding and worker display; returns rows only."""
         stats = dict(definition.stats or {})
         abilities = dict(stats.get("ability_scores") or {})
@@ -1614,7 +1631,7 @@ class SourceAuthority:
             recipes = _qualified_native_aggregate_values(
                 current_inputs, definition, item_catalog=item_catalog,
                 systems_service=systems_service, campaign_page_records=campaign_page_records,
-                numeric_context=context, requested_paths=eligible,
+                numeric_context=context, requested_paths=eligible, _passive_read=_passive_read,
             )
             for path in eligible:
                 expected = recipes.get(path)
@@ -2063,16 +2080,17 @@ class SourceAuthority:
             bases=self.spell_property_bases, item_entries=self.spell_property_item_entries(definition),
             native_view=self.native_grant_view, native_custody_confirmed=self.native_grant_custody_confirmed)
 
-    def effective_definition(self, definition: CharacterDefinition) -> CharacterDefinition:
+    def effective_definition(self, definition: CharacterDefinition, *, _passive_read=False) -> CharacterDefinition:
         """Replace historical effect copies with current approved payloads."""
         payload = deepcopy(definition.to_dict())
         from .character_feature_history import declared_ids
         history_ids = declared_ids(definition, self.verified_numeric_actions)
-        for attack in list(payload.get("attacks") or []):
-            if isinstance(attack, dict):
-                for key in tuple(attack):
-                    if key.startswith("authority_"):
-                        attack.pop(key, None)
+        if not _passive_read:
+            for attack in list(payload.get("attacks") or []):
+                if isinstance(attack, dict):
+                    for key in tuple(attack):
+                        if key.startswith("authority_"):
+                            attack.pop(key, None)
         for kind, field, effect_fields in (
             ("feature", "features", _FEATURE_EFFECT_FIELDS),
             ("item", "equipment_catalog", _ITEM_EFFECT_FIELDS),
@@ -2153,6 +2171,8 @@ class SourceAuthority:
                 from .character_feature_composition import apply_effective_composition
                 approved_rows = apply_effective_composition(approved_rows, self.feature_composition)
             payload[field] = approved_rows
+        if _passive_read:
+            return CharacterDefinition.from_dict(payload)
         spellcasting = dict(payload.get("spellcasting") or {})
         # Keep saved formula provenance through derivation. A failed current
         # witness must remain a formula so suppress_unknown_numbers can withhold
@@ -3893,10 +3913,11 @@ def _native_aggregate_feature_rows(authority, retained_definition, effective_fea
 
 
 def _qualified_native_aggregate_values(authority, definition, *, item_catalog, systems_service,
-                                       campaign_page_records, numeric_context, requested_paths):
+                                       campaign_page_records, numeric_context, requested_paths, _passive_read=False):
     """Recompute only closed native recipes; saved aggregate totals are removed."""
     from .character_builder_derivation import (
-        _derive_definition_armor_class, _derive_definition_stats, _derive_definition_skills, _extract_speed_label,
+        _derive_definition_armor_class, _derive_definition_stats, _derive_definition_skills, _derive_passive_score_values,
+        PASSIVE_CHECK_ABILITIES, _extract_speed_label,
         _extract_size_label, _normalize_size_label, SIZE_CARRYING_CAPACITY_MULTIPLIERS,
         _effect_speed_bonus,
         _armor_class_ability_dependencies,
@@ -3909,8 +3930,10 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
 
     # Owner identity does not authorize stale copied mechanics. Use the same
     # current approved payload frame and exact catalogue as ordinary derivation.
+    passive_paths = {name: f"stats.passive_{name}" for name in PASSIVE_CHECK_ABILITIES}
+    passives_only = _passive_read
     retained_definition = definition
-    definition = authority.effective_definition(definition)
+    definition = authority.effective_definition(definition, _passive_read=passives_only)
     definition.features = _native_aggregate_feature_rows(
         authority, retained_definition, definition.features)
 
@@ -4011,21 +4034,22 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
         elif kind == "page":
             records = page_lookup.get(key, [])
             row["name"] = _text(_field(_field(records[0], "page"), "title")) if len(records) == 1 else ""
-    for row in definition.equipment_catalog:
-        source_selectors(row, exact_entry(row.get("systems_ref"), {"item"}))
-    item_catalog = read_item_catalog_for_definition(
-        definition, item_catalog=item_catalog, systems_service=systems_service,
-        campaign_page_records=campaign_page_records,
-    )
     features = list(definition.features or [])
-    gear_ok = all(authority.status_for("item", item_id) == VERIFIED for item_id in authority.requested_active_item_ids)
-    ac_dependencies = _armor_class_ability_dependencies(
-        equipment_catalog=list(definition.equipment_catalog or []), features=features,
-        class_names=[row.get("class_name", "") for row in rows],
-        subclass_names=[row.get("subclass_name", "") for row in rows], item_catalog=item_catalog,
-        allow_plain_unarmored_base=definition.source.get("source_type") == "native_character_builder",
-    )
-    ac_inputs_ready = classes_ok and features_ok and gear_ok and ac_dependencies <= scores.keys()
+    if not passives_only:
+        for row in definition.equipment_catalog:
+            source_selectors(row, exact_entry(row.get("systems_ref"), {"item"}))
+        item_catalog = read_item_catalog_for_definition(
+            definition, item_catalog=item_catalog, systems_service=systems_service,
+            campaign_page_records=campaign_page_records,
+        )
+        gear_ok = all(authority.status_for("item", item_id) == VERIFIED for item_id in authority.requested_active_item_ids)
+        ac_dependencies = _armor_class_ability_dependencies(
+            equipment_catalog=list(definition.equipment_catalog or []), features=features,
+            class_names=[row.get("class_name", "") for row in rows],
+            subclass_names=[row.get("subclass_name", "") for row in rows], item_catalog=item_catalog,
+            allow_plain_unarmored_base=definition.source.get("source_type") == "native_character_builder",
+        )
+        ac_inputs_ready = classes_ok and features_ok and gear_ok and ac_dependencies <= scores.keys()
     if requested_paths == {"stats.armor_class"}:
         if (not ac_inputs_ready or "stats.armor_class" in blocked
                 or "stats.armor_class" in authority.unqualified_native_aggregate_adjustments
@@ -4042,13 +4066,10 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
             value += _transient_numeric_adjustment(
                 numeric_context["effects"].get("stat_adjustments"), "armor_class")
         return {"stats.armor_class": value}
-    species = (exact_entry(definition.profile.get("species_ref"), {"race", "subrace"})
-               if not definition.profile.get("species_page_ref") else None)
     effects = _extract_character_effect_keys(features)
     invalid = set(authority.unqualified_native_aggregate_adjustments)
     initiative_abilities = {"dex"}
     initiative_pb = False
-    passive_paths = {name: f"stats.passive_{name}" for name in ("perception", "insight", "investigation")}
     for effect in effects:
         parts = _split_effect_key(effect)
         kind = normalize_lookup(parts[0]) if parts else ""
@@ -4103,11 +4124,25 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
     payload["stats"].pop("manual_adjustments", None)
     scratch = CharacterDefinition.from_dict(payload)
     skills = _derive_definition_skills(scratch, ability_scores=arithmetic_scores,
-        proficiency_bonus=pb_status.effective if pb_ok else 0, source_authority=authority)
+        proficiency_bonus=pb_status.effective if pb_ok else 0, source_authority=authority,
+        selected_skills=frozenset(PASSIVE_CHECK_ABILITIES) if passives_only else None)
     qualified = set()
     def qualify(path, inputs_ready):
         if inputs_ready and path not in invalid and path not in blocked:
             qualified.add(path)
+    for name, path in passive_paths.items():
+        matching = [row for row in definition.skills if normalize_lookup(row.get("name")) == name]
+        skill_status = fields.get(f"skills.{name}")
+        explicit = len(matching) == 1 and matching[0].get("proficiency_level") in {"none", "half_proficient", "proficient", "expertise"}
+        qualify(path, features_ok and pb_ok and PASSIVE_CHECK_ABILITIES[name] in scores
+               and explicit and skill_status is not None and skill_status.is_effective)
+    if passives_only:
+        passive_scores = _derive_passive_score_values(arithmetic_scores, skills, effects,
+            selected={name for name, path in passive_paths.items() if path in qualified & requested_paths})
+        return {f"stats.{key}": value for key, value in passive_scores.items()}
+
+    species = (exact_entry(definition.profile.get("species_ref"), {"race", "subrace"})
+               if not definition.profile.get("species_page_ref") else None)
     qualify("stats.armor_class", ac_inputs_ready)
     recipe = dict(definition.source.get("native_progression") or {}).get("hp_recipe")
     if isinstance(recipe, dict):
@@ -4127,12 +4162,6 @@ def _qualified_native_aggregate_values(authority, definition, *, item_catalog, s
     size_ok = normalize_lookup(size) in SIZE_CARRYING_CAPACITY_MULTIPLIERS
     for path in ("stats.carrying_capacity", "stats.push_drag_lift"):
         qualify(path, features_ok and "str" in scores and size_ok)
-    for name, path in passive_paths.items():
-        matching = [row for row in definition.skills if normalize_lookup(row.get("name")) == name]
-        skill_status = fields.get(f"skills.{name}")
-        explicit = len(matching) == 1 and matching[0].get("proficiency_level") in {"none", "half_proficient", "proficient", "expertise"}
-        qualify(path, features_ok and pb_ok and ("int" if name == "investigation" else "wis") in scores
-               and explicit and skill_status is not None and skill_status.is_effective)
     calculated = _derive_definition_stats(scratch, ability_scores=arithmetic_scores,
         proficiency_bonus=pb_status.effective if pb_ok else 0, skills=skills, features=features,
         item_catalog=item_catalog or {}, selected_species=species, source_authority=authority,
@@ -4693,6 +4722,7 @@ def _source_derived_resource_bases(
     pages: dict[str, list[Any]], verified_class_rows: frozenset[str],
     feature_statuses: tuple[AuthorityStatus, ...],
     field_statuses: tuple[EffectiveStatus, ...], feature_composition=None, armor_selectors=None, tracker_bindings=(),
+    only_tracker: str | None = None,
 ) -> dict[str, str]:
     """Prove exact current owner and formula inputs for durable resource witnesses.
 
@@ -4781,6 +4811,8 @@ def _source_derived_resource_bases(
         if not isinstance(template, dict):
             continue
         template_id = _text(template.get("id"))
+        if only_tracker is not None and template_id != only_tracker:
+            continue
         owners = [feature for feature in definition.features
                   if isinstance(feature, dict) and _text(feature.get("tracker_ref")) == template_id]
         pool = pools.get(template_id)
@@ -4886,6 +4918,8 @@ def _source_derived_resource_bases(
                 continue
             basis_payload["local_rules"] = {"metadata": publication.metadata, "body": publication.body}
         bases[f"resource:{template_id}"] = numeric_value_digest(basis_payload)
+    if only_tracker is not None:
+        return bases
     # Hit Die faces must come from the current class payload, not a copied
     # class-row override or the fallback die used for an unknown class.
     if set(class_ids) == set(verified_class_rows):
@@ -5600,6 +5634,8 @@ def _numeric_statuses(
     *,
     retained_page_feature_bases: dict[str, str] | None = None,
     legacy_native_bases: dict[str, str] | None = None,
+    field_paths: frozenset[str] | None = None,
+    only_tracker: str | None = None,
 ) -> tuple[tuple[EffectiveStatus, ...], tuple[EffectiveStatus, ...]]:
     """Classify legacy numeric owners before any normalizer uses saved totals.
 
@@ -5610,7 +5646,8 @@ def _numeric_statuses(
     stats = dict(definition.stats or {})
     abilities = dict(stats.get("ability_scores") or {})
     markers = list(dict(definition.source or {}).get("source_authorizations") or [])
-    target_values = numeric_target_values(definition, state)
+    target_values = (numeric_target_values(definition, state, field_paths=field_paths, only_tracker=only_tracker)
+                     if field_paths is not None else numeric_target_values(definition, state))
     resource_bases = resource_basis_digests or {}
     owner_payload = None
     owner_inputs_checked = False
@@ -5723,6 +5760,8 @@ def _numeric_statuses(
         payload = dict(abilities.get(key) or abilities.get(label) or {})
         for metric in ("score", "modifier", "save_bonus"):
             path = f"stats.ability_scores.{key}.{metric}"
+            if field_paths is not None and path not in field_paths:
+                continue
             if metric == "score" and isinstance(target_values.get(("field", path, "base")), dict):
                 base_status = decide(path, "field", "base", payload.get(metric),
                                      "ability_baseline_owner_unproven")
@@ -5735,6 +5774,8 @@ def _numeric_statuses(
                 "speed", "passive_perception", "passive_insight",
                 "passive_investigation", "carrying_capacity", "push_drag_lift"):
         path = f"stats.{key}"
+        if field_paths is not None and path not in field_paths:
+            continue
         status = decide(path, "field", "final", stats.get(key), "aggregate_owner_unproven")
         fields.append(_with_recoverable_hp_penalty(status, stats) if key == "max_hp" else status)
     skill_counts: dict[str, int] = {}
@@ -5748,18 +5789,23 @@ def _numeric_statuses(
         name = _text(row.get("name")).casefold()
         if name:
             path = f"skills.{name}"
+            if field_paths is not None and path not in field_paths:
+                continue
             fields.append(
                 EffectiveStatus(path, CONFLICT, deepcopy(row), None, "skill_identity_conflict")
                 if skill_counts[name] > 1 else
                 decide(path, "proficiency", "grant", row, "skill_grant_owner_unproven")
             )
-    for kind, values in dict(definition.proficiencies or {}).items():
-        for value in list(values or []):
-            label = _text(value).casefold()
-            if label:
-                path = f"proficiencies.{kind}.{label}"
-                fields.append(decide(path, "proficiency", "grant", value,
-                                     "proficiency_owner_unproven"))
+    if field_paths is None:
+        for kind, values in dict(definition.proficiencies or {}).items():
+            for value in list(values or []):
+                label = _text(value).casefold()
+                if label:
+                    path = f"proficiencies.{kind}.{label}"
+                    fields.append(decide(path, "proficiency", "grant", value,
+                                         "proficiency_owner_unproven"))
+    elif only_tracker is None:
+        return tuple(fields), ()
 
     resources: list[EffectiveStatus] = []
     seen: set[str] = set()
@@ -5767,6 +5813,8 @@ def _numeric_statuses(
         if not isinstance(template, dict):
             continue
         stable_id = _text(template.get("id"))
+        if only_tracker is not None and stable_id != only_tracker:
+            continue
         path = f"resource:{stable_id}"
         status = CONFLICT if not stable_id or path in seen else UNKNOWN
         seen.add(path)
@@ -5774,6 +5822,8 @@ def _numeric_statuses(
                                          "resource_identity_conflict") if status == CONFLICT
                          else decide(path, "resource", "owner_reset", template,
                                      "resource_owner_unproven"))
+    if only_tracker is not None:
+        return tuple(fields), tuple(resources)
     for slot in _observed_list(state.get("spell_slots")):
         if not isinstance(slot, dict):
             continue
@@ -5858,13 +5908,14 @@ def _current_native_input_bases(
     definition, state, *, systems_service, statuses, verified_class_rows,
     source_snapshot_digest, pages, composition, state_revision,
     verified_manual_actions, verified_numeric_actions,
-    prospective_spell_checkpoint, warnings,
+    prospective_spell_checkpoint, warnings, field_paths=None,
 ):
     """Resolve the current native input bases used by numeric witnesses."""
     native_bases, legacy_native_bases = _native_baseline_bases(
         definition, state, systems_service=systems_service, statuses=statuses,
         verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
         pages=pages, feature_composition=composition, verified_actions=verified_numeric_actions,
+        field_paths=field_paths,
     )
     current_inputs = None
     if isinstance(definition.source.get("native_reconstruction_choices"), dict):
@@ -5933,6 +5984,112 @@ def _source_snapshot_digest(campaign_slug: str, systems_service: Any, pages: dic
     }).encode("utf-8")).hexdigest()
 
 
+def _unique_authority_grants(grants, statuses, warnings):
+    by_id = {}
+    disputed = set()
+    for grant in grants:
+        prior = by_id.get(grant.grant_id)
+        if prior is not None and prior.payload_json != grant.payload_json:
+            disputed.add(grant.grant_id)
+        else:
+            by_id[grant.grant_id] = grant
+    for grant_id in disputed:
+        warnings.append(("source_collision", "Conflicting current source effects need manager attention."))
+        statuses.append(AuthorityStatus(grant_id[0], grant_id[3], NEEDS_ATTENTION, "conflicting current effect"))
+    return tuple(grant for grant_id, grant in by_id.items() if grant_id not in disputed)
+
+
+def _source_grant_owners(grants, statuses, warnings):
+    source_owners: dict[str, set[tuple[str, str, str]]] = {}
+    item_source_ids: set[str] = set()
+    for grant in grants:
+        payload = json.loads(grant.payload_json)
+        row_ids = _source_row_ids(payload)
+        if grant.kind == "item" and isinstance(payload.get("spell_support"), dict):
+            from .item_spell_support import parse_item_spell_support
+            parsed = parse_item_spell_support([payload["spell_support"]])
+            row_ids.update(record.source_row_id for record in parsed.records if record.source_row_id)
+            row_ids.update(source_id for _, source_id, _, _ in parsed.source_declarations if source_id)
+        for row_id in row_ids:
+            source_owners.setdefault(row_id, set()).add((grant.kind, grant.source_key, grant.instance_id))
+            if grant.kind == "item":
+                item_source_ids.add(row_id)
+    # Physical copies may share a current exact Systems source and its spell
+    # row. A distinct source, including a non-item owner, still disputes it.
+    disputed_rows = frozenset(
+        row_id for row_id, owners in source_owners.items()
+        if len(owners) > 1 and not (
+            all(kind == "item" for kind, _, _ in owners)
+            and len({source_key for _, source_key, _ in owners}) == 1
+        )
+    )
+    for row_id in disputed_rows:
+        statuses.append(AuthorityStatus("source_row", row_id, NEEDS_ATTENTION, "conflicting current owners"))
+        warnings.append(("source_row_collision", "Conflicting spell source rows need manager attention."))
+    return source_owners, item_source_ids, disputed_rows
+
+
+def _passive_score_authority(
+    definition, state, *, systems_service, pages, digest, state_revision, source_snapshot_digest,
+    grants, statuses, warnings, verified_class_rows, composition, attained_feature_owners,
+    verified_manual_actions, verified_numeric_actions, active_item_ids, inert_page_companions,
+    armor_selectors, tracker_bindings,
+):
+    from .character_builder_derivation import PASSIVE_CHECK_ABILITIES
+    from .character_current_proficiencies import qualify_class_proficiency_bonus
+    from .character_feature_history import CONVERSION, declared_ids, qualify_authority
+
+    # Native baseline custody can depend on the current status of saved spell
+    # links. Check those identities without interpreting the enabled spell catalog.
+    statuses.extend(status for status, _, _ in _current_spell_source_links(definition, systems_service, pages))
+    clean_grants = _unique_authority_grants(grants, statuses, warnings)
+    _source_grant_owners(clean_grants, statuses, warnings)
+    paths = frozenset({"stats.proficiency_bonus", "stats.ability_scores.wis.score", "stats.ability_scores.int.score",
+                       *(f"skills.{skill}" for skill in PASSIVE_CHECK_ABILITIES),
+                       *(f"stats.passive_{skill}" for skill in PASSIVE_CHECK_ABILITIES)})
+    native_bases, _, legacy_bases = _current_native_input_bases(
+        definition, state, systems_service=systems_service, statuses=statuses,
+        verified_class_rows=verified_class_rows, source_snapshot_digest=source_snapshot_digest,
+        pages=pages, composition=composition, state_revision=state_revision,
+        verified_manual_actions=verified_manual_actions, verified_numeric_actions=verified_numeric_actions,
+        prospective_spell_checkpoint=None, warnings=warnings, field_paths=paths,
+    )
+    fields, resource_statuses = _numeric_statuses(definition, state, verified_numeric_actions, native_bases,
+        source_snapshot_digest, legacy_native_bases=legacy_bases, field_paths=paths)
+    conversion_history = declared_ids(definition, verified_numeric_actions, relation=CONVERSION)
+    if conversion_history:
+        # Historical rows are inert, but their current owner must qualify for
+        # the same repair status. Flexible Casting requires exactly this pool.
+        pool_bases = _source_derived_resource_bases(definition, systems_service=systems_service,
+            pages=pages, verified_class_rows=frozenset(verified_class_rows), feature_statuses=tuple(statuses),
+            field_statuses=fields, feature_composition=composition, armor_selectors=armor_selectors,
+            tracker_bindings=tracker_bindings, only_tracker="sorcery-points")
+        fields, resource_statuses = _numeric_statuses(definition, state, verified_numeric_actions,
+            {**pool_bases, **native_bases}, source_snapshot_digest, legacy_native_bases=legacy_bases,
+            field_paths=paths, only_tracker="sorcery-points")
+    fields = qualify_class_proficiency_bonus(definition, profile_class_rows(definition.profile),
+        fields, verified_class_rows)
+    authority = SourceAuthority(
+        definition_digest=digest, state_digest=numeric_value_digest(state), state_revision=state_revision,
+        grants=clean_grants, statuses=tuple(statuses), warnings=tuple(warnings), verified_manual_actions=(),
+        verified_class_rows=frozenset(verified_class_rows), field_statuses=fields, resource_statuses=resource_statuses,
+        verified_numeric_actions=tuple(_numeric_witness_identity(witness) for witness in verified_numeric_actions
+                                       if isinstance(witness, dict)),
+        active_item_ids=frozenset(active_item_ids), source_snapshot_digest=source_snapshot_digest,
+        inert_page_companions=frozenset(inert_page_companions), feature_composition=composition,
+        unqualified_native_aggregate_adjustments=_unqualified_native_aggregate_adjustments(definition.stats),
+        passive_member_frames=_passive_member_frames(definition, attained_feature_owners,
+            tuple(statuses), frozenset(verified_class_rows)),
+    )
+    if conversion_history:
+        from .character_spell_slots import bind_slot_grants
+        pools = _current_managed_pool_owners(definition, systems_service=systems_service, pages=pages,
+            verified_class_rows=authority.verified_class_rows, feature_statuses=authority.statuses,
+            feature_composition=composition, armor_selectors=armor_selectors, tracker_bindings=tracker_bindings)
+        authority = bind_slot_grants(authority, definition, state, systems_service, pools)
+    return qualify_authority(authority, definition, state, systems_service)
+
+
 def build_source_authority(
     *, definition: CharacterDefinition, state: dict[str, Any],
     systems_service: Any, campaign_page_records: list[Any] | None,
@@ -5943,12 +6100,16 @@ def build_source_authority(
     prospective_spell_checkpoint: Any | None = None,
     _canonical_phase_pages: bool = False,
     _equipment_armor_id: str | None = None,
+    _passive_read: bool = False,
 ) -> SourceAuthority | None:
-    """Classify exact current links. Equipment can request a checked armor-only input view."""
+    """Classify current links, with private input scopes for armor and passive scores."""
     from .character_source_reads import BuilderPhaseReader, phase_of, SourceReadConflict
     if isinstance(systems_service, BuilderPhaseReader):
         raise SourceReadConflict("A builder cache adapter cannot issue source authority.")
     phase = phase_of(systems_service)
+    if _passive_read and (phase is None or phase.purpose != "selected-character-read"
+                          or pending_page_feature_actions or prospective_spell_checkpoint is not None):
+        raise SourceReadConflict("Passive scores require an owned selected Character read.")
     from .character_state_normalization import native_normalization_phase
     if _canonical_phase_pages and (phase is None
             or (phase.purpose != "selected-character-read" and not native_normalization_phase(phase))
@@ -6185,6 +6346,16 @@ def build_source_authority(
     statuses = composed_statuses
     if composition.withheld_ids or composition.unresolved_ids:
         warnings.append(("replacement_source_needs_repair", "A retained feature replacement needs current source and owner repair."))
+    if _passive_read:
+        return _passive_score_authority(
+            definition, state, systems_service=systems_service, pages=pages, digest=digest,
+            state_revision=state_revision, source_snapshot_digest=source_snapshot_digest,
+            grants=grants, statuses=statuses, warnings=warnings, verified_class_rows=verified_class_rows,
+            composition=composition, attained_feature_owners=attained_feature_owners,
+            verified_manual_actions=verified_manual_actions, verified_numeric_actions=verified_numeric_actions,
+            active_item_ids=active_item_ids, inert_page_companions=inert_page_companions,
+            armor_selectors=armor_branches, tracker_bindings=tracker_bindings,
+        )
     if _equipment_armor_id is not None:
         if (phase is None or phase.purpose != "selected-character-read" or definition.features
                 or history_ids or grants or warnings or prospective_spell_checkpoint is not None
@@ -6247,18 +6418,7 @@ def build_source_authority(
             if owner and source_kind.startswith("systems"):
                 current_spell_keys.add((spell_id, owner))
         statuses.append(status)
-    by_id: dict[tuple[str, str, str, str, str], AuthorityGrant] = {}
-    disputed: set[tuple[str, str, str, str, str]] = set()
-    for grant in grants:
-        prior = by_id.get(grant.grant_id)
-        if prior is not None and prior.payload_json != grant.payload_json:
-            disputed.add(grant.grant_id)
-        else:
-            by_id[grant.grant_id] = grant
-    for grant_id in disputed:
-        warnings.append(("source_collision", "Conflicting current source effects need manager attention."))
-        statuses.append(AuthorityStatus(grant_id[0], grant_id[3], NEEDS_ATTENTION, "conflicting current effect"))
-    clean_grants = tuple(grant for grant_id, grant in by_id.items() if grant_id not in disputed)
+    clean_grants = _unique_authority_grants(grants, statuses, warnings)
     list_spells = getattr(systems_service, "list_enabled_entries_for_campaign", None)
     entries = (read_enabled_spell_entries(systems_service, definition.campaign_slug)
                if callable(list_spells) else None)
@@ -6268,32 +6428,7 @@ def build_source_authority(
     # Grant values may be display names. Resolve them against the current
     # catalog and reject a title/slug alias shared by two eligible spells.
     current_spell_keys.update(_unambiguous_current_spell_keys(spell_key_candidates, entries, pages))
-    source_owners: dict[str, set[tuple[str, str, str]]] = {}
-    item_source_ids: set[str] = set()
-    for grant in clean_grants:
-        payload = json.loads(grant.payload_json)
-        row_ids = _source_row_ids(payload)
-        if grant.kind == "item" and isinstance(payload.get("spell_support"), dict):
-            from .item_spell_support import parse_item_spell_support
-            parsed = parse_item_spell_support([payload["spell_support"]])
-            row_ids.update(record.source_row_id for record in parsed.records if record.source_row_id)
-            row_ids.update(source_id for _, source_id, _, _ in parsed.source_declarations if source_id)
-        for row_id in row_ids:
-            source_owners.setdefault(row_id, set()).add((grant.kind, grant.source_key, grant.instance_id))
-            if grant.kind == "item":
-                item_source_ids.add(row_id)
-    # Physical copies may share a current exact Systems source and its spell
-    # row. A distinct source, including a non-item owner, still disputes it.
-    disputed_rows = frozenset(
-        row_id for row_id, owners in source_owners.items()
-        if len(owners) > 1 and not (
-            all(kind == "item" for kind, _, _ in owners)
-            and len({source_key for _, source_key, _ in owners}) == 1
-        )
-    )
-    for row_id in disputed_rows:
-        statuses.append(AuthorityStatus("source_row", row_id, NEEDS_ATTENTION, "conflicting current owners"))
-        warnings.append(("source_row_collision", "Conflicting spell source rows need manager attention."))
+    source_owners, item_source_ids, disputed_rows = _source_grant_owners(clean_grants, statuses, warnings)
     verified_item_spell_rows = {row_id for row_id, _ in verified_spell_grants}
     verified_source_rows = frozenset(
         source_owners.keys() - disputed_rows - (item_source_ids - verified_item_spell_rows)

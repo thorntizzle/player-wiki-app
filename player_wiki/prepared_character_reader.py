@@ -18,6 +18,8 @@ from flask import abort, current_app, g, request, url_for
 from werkzeug.exceptions import HTTPException
 
 from . import auth
+from .character_routes import character_portrait_url
+from .character_spell_mutation_routes import character_spell_manager_action_urls
 from .db import get_db
 from .committed_publication import CommittedSourceConflict
 from .prepared_campaign_availability import read_summary, campaign_token, character_directory
@@ -517,13 +519,20 @@ def _links(labels, endpoint, campaign, character, page, *, session=False, mode=N
     return links
 
 
-def _prepared_spell_manager(character, *, can_edit):
+def _prepared_spell_manager(character, *, campaign_slug, character_slug, can_edit):
     """Detach native capability data from fresh viewer permission."""
     manager = character.pop("prepared_spell_manager", None) if character else None
     if manager:
+        manager.update(character_spell_manager_action_urls(campaign_slug, character_slug))
         for section in manager["sections"]:
             section["can_manage"] = bool(can_edit and section.get("can_manage"))
     return manager
+
+
+def _attach_portrait_url(character, campaign_slug, character_slug):
+    portrait = character.get("portrait") if character else None
+    if portrait:
+        character["portrait"] = {**portrait, "url": character_portrait_url(campaign_slug, character_slug)}
 
 
 def _rest_preview(db, campaign, character, metadata, state, *, record=None):
@@ -650,6 +659,7 @@ def build_character_context(campaign_slug, character_slug, *, enabled,
                                          metadata, metadata["private_live_state"])
             if rest_preview is None:
                 raise LiveOverlayUnavailable()
+    _attach_portrait_url(character, campaign_slug, character_slug)
     labels = {key: value for key, value in _READ_LABELS.items()
               if key != "spellcasting" or include_spells}
     if can_edit:
@@ -672,7 +682,8 @@ def build_character_context(campaign_slug, character_slug, *, enabled,
         "level_up_readiness": readiness, "linked_feature_authoring_message": "",
         "rest_preview": rest_preview,
         "character_controls": None, "inventory_manager": inventory_manager if can_edit else None,
-        "equipment_state_manager": equipment_manager, "spell_manager": _prepared_spell_manager(character, can_edit=can_edit),
+        "equipment_state_manager": equipment_manager, "spell_manager": _prepared_spell_manager(
+            character, campaign_slug=campaign_slug, character_slug=character_slug, can_edit=can_edit),
         **_management(campaign_slug, character_slug, page),
     }
 
@@ -801,6 +812,8 @@ def build_session_context(campaign_slug, *, enabled, session_service,
         labels["issues"] = "Issues"
         links = _links(labels, "campaign_play_view", campaign_slug,
                        selected, page, session=True, counts=counts)
+    _attach_portrait_url(character, campaign_slug, selected)
+
     def surface_url(**extra):
         return url_for("campaign_play_view", view="character", campaign_slug=campaign_slug,
                        character=selected or None, page=page if selected else None, **extra)
@@ -834,7 +847,9 @@ def build_session_context(campaign_slug, *, enabled, session_service,
         "session_character_empty_state_message": "Choose a character to open its sheet." if roster else
             "Ask the DM or an admin to assign an active character to this account.",
         "character": character, "character_subpage": page, "character_subpages": links,
-        "equipment_state_manager": equipment_manager, "spell_manager": _prepared_spell_manager(character, can_edit=editing), "inventory_manager": None,
+        "equipment_state_manager": equipment_manager, "spell_manager": _prepared_spell_manager(
+            character, campaign_slug=campaign_slug, character_slug=selected, can_edit=editing),
+        "inventory_manager": None,
         "character_controls": None, "native_character_tools_supported": True,
         "can_use_session_mode": editing, "is_session_mode": editing,
         "rest_preview": rest_preview if editing else None, "session_character_editing_enabled": editing,

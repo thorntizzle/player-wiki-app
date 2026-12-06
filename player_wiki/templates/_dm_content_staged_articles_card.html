@@ -4,24 +4,37 @@
          aria-labelledby="dm-content-staged-articles-queue-heading">
   <div class="section-heading">
     <div>
-      <h2 id="dm-content-staged-articles-queue-heading">Session reveal queue</h2>
-      <p class="meta">Reveal staged articles in <a href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged', _anchor='session-staged-articles') }}">Session DM</a>.</p>
+      <h2 id="dm-content-staged-articles-queue-heading">{{ "Recover your staged article draft" if dm_content_focused_recovery else "Session reveal queue" }}</h2>
+      {% if not dm_content_focused_recovery %}<p class="meta">Reveal staged articles in <a href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged', _anchor='session-staged-articles') }}">Session DM</a>.</p>{% endif %}
     </div>
-    <p class="meta">{{ staged_articles|length }}</p>
+    {% if not dm_content_focused_recovery %}<p class="meta">{{ staged_articles|length }}</p>{% endif %}
   </div>
   {% if staged_articles %}
     <div class="session-article-stack">
       {% for article in staged_articles %}
-        <details class="feature-detail session-article-detail" data-session-article-id="{{ article.id }}" {% if article.draft_rejected %}open{% endif %}>
+        {% if article.queue_header %}
+          <div class="session-article-detail">
+            <div class="section-heading">
+              <div>
+                <h3>{{ article.title }}</h3>
+                <p class="meta">Saved {{ article.created_at_label }}</p>
+              </div>
+              <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='staged-articles', staged_article=article.id, article_mode=session_article_form_mode if session_article_form_mode != 'manual' else none, _anchor='dm-content-staged-article-' ~ article.id) }}"{% if staged_selected_article_id %} target="_blank" rel="noopener"{% endif %}>{{ "Open article in a new tab" if staged_selected_article_id else "Open article" }}</a>
+            </div>
+          </div>
+        {% else %}
+        <details class="feature-detail session-article-detail" data-session-article-id="{{ article.id }}"{% if article.opened_from_queue %} id="dm-content-staged-article-{{ article.id }}" tabindex="-1" data-focus-on-arrival{% endif %}{% if article.draft_rejected or article.opened_from_queue %} open{% endif %}>
+          {% set saved = dm_content_staged_saved_article | default(article) %}
           <summary>
-            <span>{{ article.title }}</span>
-            <span class="meta">Saved {{ article.created_at_label }}</span>
+            <span>{{ "Your draft" if dm_content_focused_recovery else article.title }}</span>
+            {% if saved.created_at_label %}<span class="meta">Saved {{ saved.created_at_label }}</span>{% endif %}
           </summary>
-          {% if article.image_url %}
+          {% if dm_content_staged_saved_article %}<p class="meta">Currently saved as {{ saved.title }}</p>{% endif %}
+          {% if saved.image_url %}
             <figure class="article-figure">
-              <img class="article-image" src="{{ article.image_url }}" alt="{{ article.image_alt or article.title }}">
-              {% if article.image_caption %}
-                <figcaption class="meta article-image__caption">{{ article.image_caption }}</figcaption>
+              <img class="article-image" src="{{ saved.image_url }}" alt="{{ saved.image_alt or saved.title }}">
+              {% if saved.image_caption %}
+                <figcaption class="meta article-image__caption">{{ saved.image_caption }}</figcaption>
               {% endif %}
             </figure>
           {% endif %}
@@ -37,12 +50,15 @@
           {% elif article.source_kind %}
             <p class="meta">{{ article.source_missing_message }}</p>
           {% endif %}
-          <div class="article-body article-body--compact">{{ article.body_html | safe_rich_html }}</div>
+          <div class="article-body article-body--compact">{{ saved.body_html | safe_rich_html }}</div>
           {% set session_article_update_action = url_for('campaign_dm_content_update_staged_article', campaign_slug=campaign.slug, article_id=article.id) %}
           {% set session_article_update_async = false %}
           {% set session_article_edit_file_id = 'dm-content-article-edit-image-' ~ article.id %}
           {% include "_session_article_edit_form.html" %}
-          {% if not article.draft_unavailable %}<div class="session-article-detail__actions">
+          {% if not article.draft_unavailable and not dm_content_focused_recovery %}<div class="session-article-detail__actions">
+            {% if article.opened_from_queue %}
+              <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='staged-articles', article_mode=session_article_form_mode if session_article_form_mode != 'manual' else none, _anchor='dm-content-staged-articles-queue') }}">Back to article queue</a>
+            {% endif %}
             <a class="ghost-button" href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='staged', _anchor='session-staged-articles') }}">Open Session DM</a>
             {% if not article.source_kind and not article.converted_page_title %}
               <a class="ghost-button" href="{{ url_for('campaign_dm_content_new_player_wiki_page_from_session_article', campaign_slug=campaign.slug, article_id=article.id, _anchor='dm-content-player-wiki-editor') }}">
@@ -66,6 +82,7 @@
             {% endcall %}
           </div>{% endif %}
         </details>
+        {% endif %}
       {% endfor %}
     </div>
   {% else %}

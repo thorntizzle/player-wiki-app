@@ -1,16 +1,31 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from copy import deepcopy
 from typing import Any
 
+from ._native_read_policy import (
+    _capture_class_recipe, _capture_function_recipe, _class_recipe_matches, _function_recipe_matches,
+)
+from .campaign_page_store import CampaignPageRecord, _native_page_record_mapping, _stock_page_memo_providers
 from .repository import normalize_lookup
+
+
+_COPY_COMBAT_PAGE_RECORDS = deepcopy
+_COMBAT_PAGE_RECORD = _capture_class_recipe(
+    CampaignPageRecord, functions=("__init__",), slots=True,
+    inherited=("__new__", "__getattribute__", "__setattr__", "__getstate__", "__reduce__", "__reduce_ex__"),
+    absent=("__getattr__", "__deepcopy__", "__getnewargs__", "__getnewargs_ex__", "__dict__", "__setstate__"),
+)
 
 
 def _normalized_sections(sections: Iterable[str] | None) -> frozenset[str]:
     return frozenset(str(section or "").strip() for section in sections or () if str(section or "").strip())
 
 
-def _committed_visible_records(page_store: Any, campaign_slug: str, *, include_body: bool) -> list[Any]:
+def _committed_visible_records(
+    page_store: Any, campaign_slug: str, *, include_body: bool, builder_sections=None,
+) -> list[Any]:
     """Select config, page proofs, and projections in one short SQLite read view."""
     from .character_source_reads import phase_of
     phase = phase_of(page_store)
@@ -19,10 +34,15 @@ def _committed_visible_records(page_store: Any, campaign_slug: str, *, include_b
             from .character_source_reads import SourceReadConflict
             raise SourceReadConflict("Cross-campaign Character page selection.")
         return phase.page_records(include_body=include_body)
+    from . import committed_publication as publication
     from .committed_publication import (
-        CommittedSourceConflict, config, current, page_rows, read_snapshot,
+        CommittedSourceConflict, compact_combat_source_snapshot, _MAPPER_STAMP_PROVIDERS,
+        _stock_page_rows_supported, config, current, page_rows, read_snapshot,
     )
+    from .character_reconstruction_inputs import current_input_scope
+    from .db import get_db
     from .models import page_sort_key
+    from .repository_store import _stock_wiki_graph_providers
 
     mapper = getattr(page_store, "_map_record", None)
     if not callable(mapper):
@@ -32,9 +52,33 @@ def _committed_visible_records(page_store: Any, campaign_slug: str, *, include_b
 
     @read_snapshot
     def select() -> list[Any]:
+        connection = get_db()
+
+        def reusable_snapshot():
+            proof = compact_combat_source_snapshot(connection) if include_body and builder_sections is None else None
+            if (proof is not None and current_input_scope() is None
+                    and deepcopy is _COPY_COMBAT_PAGE_RECORDS and _native_page_record_mapping(page_store)
+                    and _class_recipe_matches(_COMBAT_PAGE_RECORD)
+                    and _stock_page_memo_providers(page_store) and _stock_page_rows_supported(campaign_slug, connection)
+                    and _stock_wiki_graph_providers()
+                    and all(vars(publication).get(name) is provider for name, provider in _MAPPER_STAMP_PROVIDERS)):
+                return proof
+            return None
+
         settings_source, settings = config(campaign_slug)
+        proof = reusable_snapshot()
+        if proof is not None and proof.character_pages is not None:
+            saved_store, saved_slug, records = proof.character_pages
+            if saved_store is page_store and saved_slug == campaign_slug:
+                return deepcopy(records)
+        sections = (builder_sections if builder_sections is not None
+                    and _native_page_record_mapping(page_store)
+                    and _stock_page_rows_supported(campaign_slug, connection) else None)
         records = []
         for row in page_rows(campaign_slug):
+            # Stock committed projections already prove the mapped section.
+            if sections is not None and str(row["section"] or "").strip() not in sections:
+                continue
             record = mapper(row, include_body=include_body)
             page = getattr(record, "page", None)
             if (page is None or not page.published or page.is_deprecated_wiki_overview
@@ -46,7 +90,11 @@ def _committed_visible_records(page_store: Any, campaign_slug: str, *, include_b
             page.committed_revision = int(source["revision"])
             page.committed_config_revision = int(settings_source["revision"])
             records.append(record)
-        return sorted(records, key=lambda record: (*page_sort_key(record.page), record.page_ref))
+        records.sort(key=lambda record: (*page_sort_key(record.page), record.page_ref))
+        if (proof is not None and reusable_snapshot() is proof and len(records) <= 512
+                and sum(len(record.body_markdown or "") for record in records) <= 4 * 1024 * 1024):
+            proof.character_pages = page_store, campaign_slug, deepcopy(records)
+        return records
 
     return select()
 
@@ -58,13 +106,19 @@ def list_builder_campaign_page_records(
     *,
     relevant_sections: Iterable[str],
 ) -> list[object]:
-    from .committed_publication import active
+    from flask import request
+    from .committed_publication import active, character_browser_campaign_request
 
     allowed_sections = _normalized_sections(relevant_sections)
     from .character_source_reads import phase_of
     phase = phase_of(page_store)
     if phase is not None or active():
-        return [record for record in _committed_visible_records(page_store, campaign_slug, include_body=False)
+        narrow = (phase is None and character_browser_campaign_request(campaign_slug)
+                  and request.endpoint == "character_create_view")
+        return [record for record in _committed_visible_records(
+                    page_store, campaign_slug, include_body=False,
+                    builder_sections=allowed_sections if narrow else None,
+                )
                 if str(record.page.section or "").strip() in allowed_sections]
     return [
         page_record
@@ -113,6 +167,24 @@ def list_character_source_page_records(
         campaign,
         include_body=True,
         excluded_sections={"Sessions"},
+    )
+
+
+_STOCK_CHARACTER_PAGE_READERS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("list_character_source_page_records", "list_visible_character_page_records",
+                 "_committed_visible_records")
+)
+
+
+def native_character_page_source_reader(page_store, *, source_reader, visible_reader):
+    """Recognize the actual provider before reusing completed detail work."""
+    return (
+        _native_page_record_mapping(page_store)
+        and source_reader is list_character_source_page_records
+        and visible_reader is list_visible_character_page_records
+        and all(_function_recipe_matches(recipe, globals().get(name))
+                for name, recipe in _STOCK_CHARACTER_PAGE_READERS)
     )
 
 

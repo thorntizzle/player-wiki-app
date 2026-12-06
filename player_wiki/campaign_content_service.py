@@ -30,6 +30,10 @@ from .rich_text import sanitize_rich_markdown, sanitize_selected_markdown_fields
 from .system_policy import default_systems_library_slug, is_dnd_5e_system, is_xianxia_system, normalize_system_code
 
 
+_CHARACTER_FILE_YAML = yaml
+_CHARACTER_FILE_SAFE_LOAD = yaml.safe_load
+
+
 class CampaignContentError(ValueError):
     pass
 
@@ -492,25 +496,43 @@ def _load_character_file_record(campaigns_dir: Path, campaign_slug: str, charact
     except CharacterPathSafetyError:
         return None
     if active():
-        from .committed_character_publication import exact_character, portrait_bytes
+        from flask import has_request_context, request
+        from .committed_character_publication import (
+            _can_share_content_character_pair, _verified_character_pair, _verify_character_portrait,
+            exact_character, portrait_bytes,
+        )
         from .db import get_db
         connection = get_db()
         owned = not connection.in_transaction
         if owned:
             connection.execute("BEGIN")
         try:
-            source = exact_character(campaign_slug, character_slug, connection=connection)
+            reuse_pair = (has_request_context() and request.method in {"GET", "HEAD"}
+                          and request.endpoint in {"api.content_character_list", "api.content_character_detail"}
+                          and yaml is _CHARACTER_FILE_YAML and yaml.safe_load is _CHARACTER_FILE_SAFE_LOAD
+                          and _can_share_content_character_pair(connection))
+            if reuse_pair:
+                source, definition, imported = _verified_character_pair(connection, campaign_slug, character_slug)
+            else:
+                source = exact_character(campaign_slug, character_slug, connection=connection)
             if source is None:
                 return None
-            portrait_bytes(campaign_slug, character_slug, connection=connection)
+            if reuse_pair:
+                _verify_character_portrait(connection, campaign_slug, character_slug, source, definition)
+            else:
+                portrait_bytes(campaign_slug, character_slug, connection=connection)
             config = load_campaign_character_config(campaigns_dir, campaign_slug)
             if not config.characters_dir.resolve().is_relative_to(config.campaign_dir.resolve()):
                 raise CampaignContentError("Committed Character directory is unsafe.")
+            character_dir = resolve_character_path(config.characters_dir, character_slug)
+            if not reuse_pair:
+                definition = yaml.safe_load(source["primary_bytes"].decode("utf-8"))
+                imported = yaml.safe_load(source["secondary_bytes"].decode("utf-8"))
             return CampaignCharacterFileRecord(
                 character_slug=character_slug,
-                character_dir=resolve_character_path(config.characters_dir, character_slug),
-                definition=CharacterDefinition.from_dict(yaml.safe_load(source["primary_bytes"].decode("utf-8"))),
-                import_metadata=CharacterImportMetadata.from_dict(yaml.safe_load(source["secondary_bytes"].decode("utf-8"))),
+                character_dir=character_dir,
+                definition=CharacterDefinition.from_dict(definition),
+                import_metadata=CharacterImportMetadata.from_dict(imported),
                 updated_at=source["committed_at"],
             )
         finally:

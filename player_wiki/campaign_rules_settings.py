@@ -553,9 +553,11 @@ def register_routes(app):
     from .auth import (campaign_scope_access_required, can_manage_campaign_content,
                        get_authenticated_user, get_view_as_user)
     from .db import get_db
+    from .repository_store import manager_campaign_read
 
     @app.route('/campaigns/<campaign_slug>/manager-tools/rules-settings', methods=['GET', 'POST'])
     @campaign_scope_access_required('campaign')
+    @manager_campaign_read
     def campaign_rules_settings(campaign_slug):
         if not can_manage_campaign_content(campaign_slug):
             abort(403)

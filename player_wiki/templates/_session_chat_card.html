@@ -10,7 +10,7 @@
           <a class="ghost-button" href="#session-chat-compose" data-session-compose-link data-live-focus-key="session-chat-compose-link">Write a message</a>
         {% endif %}
         {% if session_chat_has_older %}
-          <a href="{{ url_for('campaign_session_view', campaign_slug=campaign.slug, history=active_session_id) }}" target="_blank" rel="noopener" data-live-focus-key="session-chat-history-{{ active_session_id }}">Chat history (new tab)</a>
+          <a href="{{ url_for('campaign_session_view', campaign_slug=campaign_slug if campaign_slug is defined else campaign.slug, history=active_session_id) }}" target="_blank" rel="noopener" data-live-focus-key="session-chat-history-{{ active_session_id }}">Chat history (new tab)</a>
         {% endif %}
       </div>
     {% endif %}

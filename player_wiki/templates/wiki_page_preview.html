@@ -8,7 +8,7 @@
       <p class="eyebrow">Saved page preview</p>
       <p class="meta">{% if page.published %}Scheduled for session {{ page.reveal_after_session }}.{% else %}Unpublished draft.{% endif %}</p>
     </div>
-    <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=page_ref, q=player_wiki_query or none, _anchor='dm-content-player-wiki-editor') }}">Back to Wiki editor</a>
+    <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=page_ref, q=player_wiki_query or none, page=player_wiki_result_page, _anchor='dm-content-player-wiki-editor') }}">Back to Wiki editor</a>
   </section>
   {% include "_wiki_page_article.html" %}
 {% endblock %}

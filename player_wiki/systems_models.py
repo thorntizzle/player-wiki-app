@@ -67,6 +67,14 @@ class SystemsEntryRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class SystemsSearchEntry:
+    source_id: str
+    entry_type: str
+    slug: str
+    title: str
+
+
+@dataclass(frozen=True, slots=True)
 class RulesReferenceEntry:
     id: int
     source_id: str

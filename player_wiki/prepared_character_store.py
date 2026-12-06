@@ -32,7 +32,8 @@ def _producer_identity():
     # semantics are a separate input, so capability changes stale old heads.
     from .prepared_counter_capability import PRODUCER_VERSION
     return recipe_identity(RECIPE_VERSION + ":" + PRODUCER_VERSION
-        + ":live-player-notes-v1:closed-long-rest-v1:closed-session-equipment-v2:equipment-dependency-v1:closed-session-inventory-v1:closed-full-inventory-v1:full-inventory-neutral-quantity-v1:current-snapshot-inventory-quantity-write-v1:closed-full-equipment-current-v1:combat-facts-v2:typed-item-spell-support-v1:native-replacement-tools-v1")
+        + ":live-player-notes-v1:closed-long-rest-v1:closed-session-equipment-v2:equipment-dependency-v1:closed-session-inventory-v1:closed-full-inventory-v1:full-inventory-neutral-quantity-v1:current-snapshot-inventory-quantity-write-v1:closed-full-equipment-current-v1:combat-facts-v2:typed-item-spell-support-v1:native-replacement-tools-v1"
+        + ":request-character-display-urls-v1")
 
 # One indexed, bounded metadata join. Canonical source bytes and page bodies are
 # absent. All selected source-input mutations advance durable epochs in the

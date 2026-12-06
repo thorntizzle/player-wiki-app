@@ -18,6 +18,20 @@ Last updated: 2026-09-28
   without loading their Markdown. The active lane reads its own detail rows,
   and the staged list supplies its own badge count. Player Wiki removal checks
   use Session article provenance without article bodies.
+- DM Content library and Wiki editor reads can share a verified campaign page
+  and configuration observation within the request. Each lane still checks
+  its own permissions. The Systems lane retains its separate catalog read.
+- Statblock upload and the Statblock, Condition, and Staged Article edit forms
+  share verified campaign facts during access checks and error recovery.
+  Failed forms retain the submitted values and return privately. On stock
+  readers, recovery shows the upload form or the affected record with a link
+  back to the library. A rejected staged draft can open the current saved
+  version in a separate tab. Write validation still checks the submitted
+  revision, and file inputs must be selected again after a rejected upload.
+- Player Wiki management searches the full catalog and displays up to 30
+  results per page, newest updates first. Returning from an editor or saved
+  preview preserves the search and result page. Removal checks still consider
+  references from across the campaign.
 - Flask covers statblock and condition management, staged-article prep, Player
   Wiki management, image uploads, and Systems management. DM Content owns the
   Player Wiki management surface and its route policy. The publishing module
@@ -34,8 +48,13 @@ Last updated: 2026-09-28
   DM to select the file again after correcting it.
 - The Statblock library filters saved cards by title or group without a page
   reload. Matching groups open automatically, and clearing the filter restores
-  the prior group state. Upload a statblock opens the native form above the
-  library. It opens automatically for an empty library or upload validation.
+  the prior group state. Use View statblock text or Edit statblock source to
+  open that statblock's saved Markdown. These links work without JavaScript.
+  With an editor open, preview and other editor links open in a new tab so
+  the draft stays available. With JavaScript the filter carries over between
+  details and the library, including after a save.
+  Upload a statblock opens the native form above the library. It opens
+  automatically for an empty library or upload validation.
 - A stale browser edit returns a private recovery copy of the submitted group
   and Markdown. Compare it with the saved version and open the current editor
   in a new tab to apply the intended changes. If the statblock was deleted,
@@ -95,8 +114,9 @@ Last updated: 2026-09-28
   page without deleting its Markdown or page record. Each published-page card
   presents a named confirmation with Cancel and a native no-JavaScript disclosure
   fallback, explaining immediate loss of player access or cancellation of a
-  scheduled reveal. After archiving, the lane returns to the affected card with
-  the original search when it still matches that card. Blocked pages show exact
+  scheduled reveal. After archiving, the lane keeps the result page and any
+  search that still matches the card. On later pages it returns to the results
+  heading because archiving can reorder the card. Blocked pages show exact
   blockers without any hard-delete disclosure, form, acknowledgement,
   button, or disabled substitute. Only a currently unreferenced safe page shows
   a closed native hard-delete exception disclosure naming the exact title and
@@ -146,6 +166,11 @@ Last updated: 2026-09-28
   Content binds the rendered page once. Session binds newly loaded regions
   and refreshes the label after a successful Article store form reset.
 - Staged Articles writes directly into the Session DM staged article queue. Editing an unrevealed article requires its original conflict baseline and commits text, image, and metadata together; stale/revealed/deleted edits are refused without replacing the draft. File inputs require reselection after a refusal. Reveal timing and revealed-article management remain on Session DM.
+- DM Content starts with the staged queue's titles and save times. **Open article**
+  loads the selected draft, protected image and current edit token. It works
+  without JavaScript. With a draft open, other articles open in a new tab.
+  **Open in Player Wiki editor** opens the prefilled private draft with a link
+  back to the Wiki library.
 - Each staged article has a named Delete confirmation showing its title and ID.
   It explains that deletion removes the prep-queue article and stored image
   while any published Player Wiki copy remains available. Cancel and a native

@@ -82,12 +82,18 @@ def build_dm_player_wiki_removal_safety_index(
     session_articles: list[object],
     character_records: list[object],
     retained_index_targets: tuple[str, ...] = (),
+    target_page_refs: set[str] | None = None,
 ) -> dict[str, dict[str, object]]:
+    # Sources remain campaign-wide even when only a page of targets is shown.
+    targets = page_records if target_page_refs is None else [
+        record for record in page_records
+        if str(getattr(record, "page_ref", "") or "").strip() in target_page_refs
+    ]
     page_ref_lookup: defaultdict[str, set[str]] = defaultdict(set)
     link_lookup: defaultdict[str, set[str]] = defaultdict(set)
     page_titles: dict[str, str] = {}
 
-    for record in page_records:
+    for record in targets:
         page = getattr(record, "page", None)
         page_ref = str(getattr(record, "page_ref", "") or "").strip()
         if not page_ref or page is None:
@@ -129,7 +135,7 @@ def build_dm_player_wiki_removal_safety_index(
     add_backlinks("index", "the retained legacy index", retained_index_targets)
 
     character_hooks_by_page_ref: defaultdict[str, list[str]] = defaultdict(list)
-    for record in page_records:
+    for record in targets:
         page_ref = str(getattr(record, "page_ref", "") or "").strip()
         metadata = dict(getattr(record, "metadata", {}) or {})
         if not page_ref:
@@ -172,7 +178,7 @@ def build_dm_player_wiki_removal_safety_index(
             session_provenance_by_page_ref[page_ref].append(article_label)
 
     safety_index: dict[str, dict[str, object]] = {}
-    for record in page_records:
+    for record in targets:
         page = getattr(record, "page", None)
         page_ref = str(getattr(record, "page_ref", "") or "").strip()
         if not page_ref or page is None:
@@ -246,13 +252,9 @@ def wiki_publication_status_label(page: Page, *, is_visible: bool) -> str:
     return f"Scheduled for session {page.reveal_after_session}"
 
 
-def build_dm_player_wiki_page_summary(campaign, record, *, removal_safety=None) -> dict[str, object]:
+def dm_player_wiki_search_text(record) -> str:
     page = record.page
-    route_slug = page.route_slug
-    route_page = campaign.pages.get(route_slug) or page
-    is_visible = campaign.is_page_visible(route_page)
-    removal_safety = dict(removal_safety or {})
-    search_text = " ".join(
+    return " ".join(
         str(part or "")
         for part in (
             record.page_ref,
@@ -264,6 +266,14 @@ def build_dm_player_wiki_page_summary(campaign, record, *, removal_safety=None) 
             page.source_ref,
         )
     ).lower()
+
+
+def build_dm_player_wiki_page_summary(campaign, record, *, removal_safety=None) -> dict[str, object]:
+    page = record.page
+    route_slug = page.route_slug
+    route_page = campaign.pages.get(route_slug) or page
+    is_visible = campaign.is_page_visible(route_page)
+    removal_safety = dict(removal_safety or {})
     return {
         "page_ref": record.page_ref,
         "dom_id": re.sub(r"[^a-zA-Z0-9_-]+", "-", record.page_ref).strip("-") or "page",
@@ -283,7 +293,7 @@ def build_dm_player_wiki_page_summary(campaign, record, *, removal_safety=None) 
             else None
         ),
         "route_slug": route_slug,
-        "search_text": search_text,
+        "search_text": dm_player_wiki_search_text(record),
         "can_hard_delete": bool(removal_safety.get("can_hard_delete", True)),
         "hard_delete_blockers": list(removal_safety.get("hard_delete_blockers", []) or []),
         "removal_status_label": str(removal_safety.get("removal_status_label") or "Hard delete available"),

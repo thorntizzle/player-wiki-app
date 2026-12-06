@@ -11,6 +11,7 @@ from .db import get_db
 from .input_limits import MAX_MARKDOWN_BYTES
 from .dm_content_models import (
     CampaignDMConditionDefinitionRecord,
+    CampaignDMStatblockLibraryEntry,
     CampaignDMStatblockRecord,
 )
 from .repository import normalize_lookup, parse_frontmatter
@@ -139,6 +140,9 @@ class CampaignDMContentService:
     def list_statblock_summaries(self, campaign_slug: str, *, query: str = "") -> list[dict]:
         return self.store.list_statblock_summaries(campaign_slug, query=query)
 
+    def list_statblock_library(self, campaign_slug: str) -> list[CampaignDMStatblockLibraryEntry]:
+        return self.store.list_statblock_library(campaign_slug)
+
 
     def get_statblock(self, campaign_slug: str, statblock_id: int) -> CampaignDMStatblockRecord | None:
         return self.store.get_statblock(campaign_slug, statblock_id)
@@ -252,6 +256,9 @@ class CampaignDMContentService:
 
     def list_condition_definitions(self, campaign_slug: str) -> list[CampaignDMConditionDefinitionRecord]:
         return self.store.list_condition_definitions(campaign_slug)
+
+    def get_condition_definition(self, campaign_slug: str, condition_definition_id: int) -> CampaignDMConditionDefinitionRecord | None:
+        return self.store.get_condition_definition(campaign_slug, condition_definition_id)
 
     def create_condition_definition(
         self,

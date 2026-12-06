@@ -2,8 +2,13 @@
 {% from "_destructive_confirmation.html" import destructive_confirmation %}
 {% from "_feedback.html" import feedback %}
 
-{% macro render_dm_statblock_card(campaign, statblock, can_manage_dm_content, form_override=None, edit_id=None) -%}
-  <article class="dm-content-item" id="dm-statblock-{{ statblock.id }}" data-dm-statblock-title="{{ statblock.title }}">
+{% macro render_dm_statblock_card(campaign, statblock, can_manage_dm_content, form_override=None) -%}
+  {% set preview_open = dm_statblock_preview_id|default(none) == statblock.id %}
+  {% set editor_open = can_manage_dm_content and (form_override or dm_statblock_edit_id|default(none) == statblock.id) %}
+  {% set has_open_editor = can_manage_dm_content and (dm_statblock_edit_id|default(none) is not none or dm_statblock_form_overrides) %}
+  {% set detail = dm_statblock_detail|default(statblock, true) %}
+  {% set query = dm_statblock_query|default('') or none %}
+  <article class="dm-content-item" id="dm-statblock-{{ statblock.id }}" data-dm-statblock-title="{{ statblock.title }}"{% if preview_open or editor_open %} data-dm-statblock-selected{% endif %} tabindex="-1" data-focus-on-arrival>
     <div class="dm-content-item__header">
       <div>
         <h3>{{ statblock.title }}</h3>
@@ -18,28 +23,42 @@
         <span class="meta-badge">Init {% if statblock.initiative_bonus > 0 %}+{% endif %}{{ statblock.initiative_bonus }}</span>
       </div>
     </div>
-    <details class="feature-detail">
-      <summary>View statblock text</summary>
-      <pre class="dm-content-preview">{{ statblock.body_markdown }}</pre>
-    </details>
-    {% if can_manage_dm_content %}
-      <details id="dm-statblock-editor-{{ statblock.id }}" class="feature-detail"{% if form_override or edit_id == statblock.id %} open{% endif %}>
+    <div class="action-group">
+      {% if not preview_open %}
+        <a class="ghost-button" data-dm-statblock-detail-link href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='statblocks', view_statblock=statblock.id, statblock_q=query, _anchor='dm-statblock-preview-' ~ statblock.id) }}"{% if has_open_editor %} target="_blank" rel="noopener"{% endif %}>{{ "View saved statblock text in a new tab" if has_open_editor else "View statblock text" }}</a>
+      {% endif %}
+      {% if can_manage_dm_content and not editor_open %}
+        <a class="ghost-button" data-dm-statblock-detail-link href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='statblocks', edit_statblock=statblock.id, statblock_q=query, _anchor='dm-statblock-editor-' ~ statblock.id) }}"{% if has_open_editor %} target="_blank" rel="noopener"{% endif %}>{{ "Edit statblock source in a new tab" if has_open_editor else "Edit statblock source" }}</a>
+      {% endif %}
+      {% if preview_open or editor_open %}
+        <a class="ghost-button" data-dm-statblock-detail-link href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='statblocks', statblock_q=query, _anchor='dm-statblock-' ~ statblock.id) }}">Back to statblock library</a>
+      {% endif %}
+    </div>
+    {% if preview_open %}
+      <details id="dm-statblock-preview-{{ statblock.id }}" class="feature-detail" open tabindex="-1" data-focus-on-arrival>
+        <summary>Statblock text</summary>
+        <pre class="dm-content-preview">{{ detail.body_markdown }}</pre>
+      </details>
+    {% elif editor_open %}
+      <details id="dm-statblock-editor-{{ statblock.id }}" class="feature-detail" open tabindex="-1" data-focus-on-arrival>
         <summary>Edit statblock source</summary>
-        <form method="post" action="{{ url_for('campaign_dm_content_update_statblock', campaign_slug=campaign.slug, statblock_id=statblock.id) }}" class="stack-form">
+        <form method="post" action="{{ url_for('campaign_dm_content_update_statblock', campaign_slug=campaign.slug, statblock_id=statblock.id, statblock_q=query) }}" class="stack-form" data-dm-statblock-detail-form>
           {{ csrf_input() }}
           <label class="field">
             <span>Subsection</span>
-            <input type="text" name="subsection" maxlength="80" value="{{ form_override.subsection if form_override and form_override.subsection is not none else statblock.subsection }}">
+            <input type="text" name="subsection" maxlength="80" value="{{ form_override.subsection if form_override and form_override.subsection is not none else detail.subsection }}">
           </label>
           <label class="field">
             <span>Source markdown body</span>
-            <input type="hidden" name="expected_edit_token" value="{{ form_override.expected_edit_token if form_override else statblock.edit_token }}">
-            <textarea name="body_markdown" rows="14" aria-describedby="dm-statblock-source-hint-{{ statblock.id }}">{{ '\n' }}{{ form_override.body_markdown if form_override and form_override.body_markdown is not none else statblock.body_markdown }}</textarea>
+            <input type="hidden" name="expected_edit_token" value="{{ form_override.expected_edit_token if form_override else detail.edit_token }}">
+            <textarea name="body_markdown" rows="14" aria-describedby="dm-statblock-source-hint-{{ statblock.id }}">{{ '\n' }}{{ form_override.body_markdown if form_override and form_override.body_markdown is not none else detail.body_markdown }}</textarea>
             <span class="meta" id="dm-statblock-source-hint-{{ statblock.id }}">Changing this text recalculates AC, HP, speed, and initiative from the Markdown and any YAML frontmatter you include.</span>
           </label>
           <button type="submit">Save statblock</button>
         </form>
       </details>
+    {% endif %}
+    {% if can_manage_dm_content %}
       {% call destructive_confirmation(
         "delete-statblock-" ~ statblock.id,
         url_for('campaign_dm_content_delete_statblock', campaign_slug=campaign.slug, statblock_id=statblock.id),
@@ -204,7 +223,9 @@
         </a>
       {% endfor %}
     </nav>
-    {% if dm_content_subpage == "staged-articles" and can_manage_session %}
+    {% if dm_content_focused_recovery %}
+      <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage=dm_content_subpage, statblock_q=dm_statblock_query or none) }}">Back to {{ dm_content_subpage_label }}</a>
+    {% elif dm_content_subpage == "staged-articles" and can_manage_session %}
       <nav class="hero-actions" aria-label="Staged article tasks">
         <a class="ghost-button" href="#dm-content-staged-articles-queue">Review staged handouts</a>
         <a class="ghost-button" href="#dm-content-staged-article-store">Prepare handout</a>
@@ -215,10 +236,13 @@
     {% endif %}
   </section>
 
-  <div class="dm-content-layout{% if dm_content_subpage == 'staged-articles' and can_manage_session %} dm-content-layout--staged{% endif %}">
+  <div class="dm-content-layout{% if dm_content_subpage == 'staged-articles' and can_manage_session and not dm_content_focused_recovery %} dm-content-layout--staged{% endif %}">
     <section class="section-list">
       {% if dm_content_subpage == "player-wiki" %}
+        {% set player_wiki_pagination = player_wiki_pagination | default({'page': 1, 'total_pages': 1, 'match_count': player_wiki_pages | length}) %}
+        {% set result_page = player_wiki_pagination.page %}
         <section class="card" id="dm-content-player-wiki-pages">
+          {% if player_wiki_catalog|default(true) %}
           <form method="get" action="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki') }}" class="stack-form dm-content-search-form" role="search" aria-label="Search Wiki pages">
             <label class="field">
               <span>Search pages</span>
@@ -226,9 +250,12 @@
             </label>
             <button type="submit">Search</button>
           </form>
+          {% else %}
+            <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page if result_page > 1 else none, _anchor='dm-content-player-wiki-results') }}">Back to Wiki pages</a>
+          {% endif %}
 
           {% if player_wiki_edit_record %}
-            <p><a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', _anchor='dm-content-player-wiki-editor') }}">New Wiki page</a></p>
+            <p><a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page, _anchor='dm-content-player-wiki-editor') }}">New Wiki page</a></p>
           {% endif %}
 
           <details class="feature-detail dm-content-wiki-editor" id="dm-content-player-wiki-editor"{% if player_wiki_editor_open %} open{% endif %}>
@@ -250,7 +277,7 @@
                     <h2>Your unsaved Wiki draft</h2>
                     <p role="alert">{{ player_wiki_edit_conflict }} Copy the changes you want to keep before leaving this page.</p>
                     {% if player_wiki_edit_record %}
-                      <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none, _anchor='dm-content-player-wiki-editor') }}" target="_blank" rel="noopener">Open the latest editor in a new tab</a>
+                      <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none, page=result_page, _anchor='dm-content-player-wiki-editor') }}" target="_blank" rel="noopener">Open the latest editor in a new tab</a>
                     {% endif %}
                   {% elif player_wiki_edit_record %}
                     <h2>Edit player wiki page</h2>
@@ -271,7 +298,7 @@
                   <a class="ghost-button" href="{{ url_for('page_view', campaign_slug=campaign.slug, page_slug=player_wiki_edit_record.page.route_slug) }}">Open published page</a>
                 {% elif can_manage_content and not player_wiki_edit_conflict and player_wiki_edit_record and not player_wiki_edit_record.page.is_deprecated_wiki_overview %}
                   <div>
-                    <a class="ghost-button" href="{{ url_for('campaign_dm_content_preview_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none) }}" target="_blank" rel="noopener">Preview saved page</a>
+                    <a class="ghost-button" href="{{ url_for('campaign_dm_content_preview_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none, page=result_page) }}" target="_blank" rel="noopener">Preview saved page</a>
                     <p class="meta">Opens in a new tab. Save changes to include them in the preview.</p>
                   </div>
                 {% endif %}
@@ -280,7 +307,7 @@
               {% if player_wiki_edit_record or player_wiki_edit_conflict %}
                 {% set matching_page = (player_wiki_pages | selectattr('page_ref', 'equalto', player_wiki_edit_record.page_ref) | first) if player_wiki_edit_record else none %}
                 {% set results_anchor = ('wiki-page-' ~ matching_page.dom_id) if matching_page else 'dm-content-player-wiki-results' %}
-                <a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, _anchor=results_anchor) }}">{{ "Back to search results" if player_wiki_query else "Back to Wiki pages" }}</a>
+                <a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page, _anchor=results_anchor) }}">{{ "Back to search results" if player_wiki_query else "Back to Wiki pages" }}</a>
               {% endif %}
 
               {% if can_manage_content %}
@@ -295,7 +322,7 @@
                     campaign,
                     player_wiki_form,
                     player_wiki_section_choices,
-                    url_for('campaign_dm_content_update_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none),
+                    url_for('campaign_dm_content_update_player_wiki_page', campaign_slug=campaign.slug, page_ref=player_wiki_edit_record.page_ref, q=player_wiki_query or none, page=result_page),
                     "edit",
                     player_wiki_edit_record.page_ref,
                     player_wiki_advanced_open,
@@ -306,7 +333,7 @@
                     campaign,
                     player_wiki_form,
                     player_wiki_section_choices,
-                    url_for('campaign_dm_content_create_player_wiki_page', campaign_slug=campaign.slug),
+                    url_for('campaign_dm_content_create_player_wiki_page', campaign_slug=campaign.slug, q=player_wiki_query or none, page=result_page),
                     "create",
                     none,
                     player_wiki_advanced_open and not player_wiki_session_prefill,
@@ -319,22 +346,37 @@
             </div>
           </details>
 
+          {% if player_wiki_catalog|default(true) %}
           <div class="section-heading dm-content-wiki-results-heading">
             <div>
               <h2 id="dm-content-player-wiki-results" tabindex="-1" data-focus-on-arrival>{% if player_wiki_query %}Search results{% else %}Recently updated pages{% endif %}</h2>
               {% if player_wiki_query %}
-                <p class="meta">Matches for “{{ player_wiki_query }}”</p>
+                <p class="meta">{{ player_wiki_pagination.match_count }} match{{ 'es' if player_wiki_pagination.match_count != 1 }} for “{{ player_wiki_query }}”</p>
               {% else %}
                 <p class="meta">{{ player_wiki_page_count }} page{% if player_wiki_page_count != 1 %}s{% endif %}</p>
               {% endif %}
             </div>
           </div>
 
+          {% if player_wiki_pagination.total_pages > 1 %}
+            <nav class="pagination-bar" aria-label="Wiki result pages">
+              <p class="meta">Page {{ result_page }} of {{ player_wiki_pagination.total_pages }}</p>
+              <div class="pagination-bar__actions">
+                {% if result_page > 1 %}
+                  <a class="ghost-button" rel="prev" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page - 1, _anchor='dm-content-player-wiki-results') }}">Previous</a>
+                {% endif %}
+                {% if result_page < player_wiki_pagination.total_pages %}
+                  <a class="ghost-button" rel="next" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page + 1, _anchor='dm-content-player-wiki-results') }}">Next</a>
+                {% endif %}
+              </div>
+            </nav>
+          {% endif %}
+
           <details class="feature-detail dm-content-wiki-removal-help" id="dm-content-player-wiki-outcome-guidance">
             <summary>Archive and delete help</summary>
             <p>Archiving hides a page and keeps its Markdown file.</p>
             <p>If a result could not be confirmed, refresh or search the current page list before repeating the action.</p>
-            <a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none) }}">Refresh current page list</a>
+            <a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page) }}">Refresh current page list</a>
           </details>
 
           {% if player_wiki_pages %}
@@ -372,7 +414,7 @@
                     </ul>
                   {% endif %}
                   <div class="dm-content-item__actions">
-                    <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref, q=player_wiki_query or none, _anchor='dm-content-player-wiki-editor') }}">Edit</a>
+                    <a class="ghost-button" href="{{ url_for('campaign_dm_content_edit_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref, q=player_wiki_query or none, page=result_page, _anchor='dm-content-player-wiki-editor') }}">Edit</a>
                     {% if wiki_page.is_visible %}
                       <a class="ghost-button" href="{{ url_for('page_view', campaign_slug=campaign.slug, page_slug=wiki_page.route_slug) }}">Open</a>
                     {% endif %}
@@ -387,13 +429,13 @@
                       {% endif %}
                       {% call destructive_confirmation(
                         "wiki-unpublish-confirmation-" ~ loop.index,
-                        url_for('campaign_dm_content_unpublish_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref, q=player_wiki_query or none),
+                        url_for('campaign_dm_content_unpublish_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref, q=player_wiki_query or none, page=result_page),
                         "Archive page",
                         "Archive “" ~ wiki_page.title ~ "” from " ~ wiki_page.section ~ "?",
                         archive_scope ~ archive_retention,
                         "If the result could not be confirmed, refresh or search the current page list before repeating the action.",
                         "Archive page",
-                        fallback_cancel_url=url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, _anchor='dm-content-player-wiki-pages')
+                        fallback_cancel_url=url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page, _anchor=row_id)
                       ) %}
                         {{ csrf_input() }}
                       {% endcall %}
@@ -406,7 +448,7 @@
                       <p>This is a reviewed, currently unreferenced exception.</p>
                       <p>Hard delete permanently removes the page file and Player Wiki entry. It cannot be undone in the browser.</p>
                       <p>Campaign assets remain retained and unchanged.</p>
-                      <form method="post" action="{{ url_for('campaign_dm_content_delete_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref) }}" class="dm-content-delete-form">
+                      <form method="post" action="{{ url_for('campaign_dm_content_delete_player_wiki_page', campaign_slug=campaign.slug, page_ref=wiki_page.page_ref, q=player_wiki_query or none, page=result_page) }}" class="dm-content-delete-form">
                         {{ csrf_input() }}
                         <label class="checkbox-label">
                           <input type="checkbox" name="confirm_delete" value="1" required>
@@ -424,22 +466,23 @@
           {% else %}
             <p class="meta">No player wiki pages yet.</p>
           {% endif %}
+          {% endif %}
         </section>
       {% elif dm_content_subpage == "systems" %}
         {% include "_systems_management_panel.html" %}
       {% elif dm_content_subpage == "statblocks" %}
         <section class="card" id="dm-content-statblocks">
-          {% if dm_statblocks %}
+          {% if dm_statblocks and not dm_content_focused_recovery %}
             <div class="dm-statblock-filter" data-dm-statblock-filter hidden>
               <label class="field">
                 <span>Find a statblock by title or group</span>
-                <input type="search" data-dm-statblock-query>
+                <input type="search" data-dm-statblock-query value="{{ dm_statblock_query|default('') }}">
               </label>
               <button class="ghost-button" type="button" data-dm-statblock-clear hidden>Clear statblock search</button>
               <p class="meta" role="status" data-dm-statblock-count></p>
             </div>
           {% endif %}
-          {% if can_manage_dm_content %}
+          {% if can_manage_dm_content and (not dm_content_focused_recovery or statblock_upload_error) %}
             {% if dm_content_system_supported %}
               <details class="feature-detail dm-statblock-upload"{% if statblock_upload_error or not dm_statblocks %} open{% endif %}>
                 <summary>Upload a statblock</summary>
@@ -479,7 +522,7 @@ DEX 14 (+2)</pre>
             {% else %}
               <p class="meta">Statblock upload is only implemented for DND-5E right now.</p>
             {% endif %}
-          {% else %}
+          {% elif not can_manage_dm_content %}
             <p class="meta">Visible to you; only the DM or an admin can manage its contents.</p>
           {% endif %}
 
@@ -497,7 +540,7 @@ DEX 14 (+2)</pre>
             {% if dm_statblock_top_level %}
               <div class="dm-content-list">
                 {% for statblock in dm_statblock_top_level %}
-                  {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id), dm_statblock_edit_id|default(none)) }}
+                  {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id)) }}
                 {% endfor %}
               </div>
             {% endif %}
@@ -517,7 +560,7 @@ DEX 14 (+2)</pre>
                     <div class="section-block__body">
                       <div class="dm-content-list">
                         {% for statblock in group.statblocks %}
-                          {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id), dm_statblock_edit_id|default(none)) }}
+                          {{ render_dm_statblock_card(campaign, statblock, can_manage_dm_content, dm_statblock_form_overrides.get(statblock.id)) }}
                         {% endfor %}
                       </div>
                     </div>
@@ -525,7 +568,7 @@ DEX 14 (+2)</pre>
                 {% endfor %}
               </section>
             {% endif %}
-          {% else %}
+          {% elif not dm_content_focused_recovery %}
             <p class="meta">No DM statblocks have been uploaded yet.</p>
           {% endif %}
         </section>
@@ -533,7 +576,7 @@ DEX 14 (+2)</pre>
         {% if can_manage_session %}
           <div class="dm-content-staged-lanes">
             {% include "_dm_content_staged_articles_card.html" %}
-            {% include "_dm_content_staged_article_store_card.html" %}
+            {% if not dm_content_focused_recovery %}{% include "_dm_content_staged_article_store_card.html" %}{% endif %}
           </div>
         {% else %}
           <section class="card" id="dm-content-staged-article-store">
@@ -550,7 +593,7 @@ DEX 14 (+2)</pre>
         <section class="card" id="dm-content-conditions">
           <h2>Saved conditions</h2>
           <p class="meta">Custom conditions appear in the Combat condition picker alongside standard DND-5E conditions.</p>
-          {% if can_manage_dm_content %}
+          {% if can_manage_dm_content and not dm_content_focused_recovery %}
             <details class="feature-detail compact-form-disclosure dm-content-conditions__create" id="dm-condition-create" tabindex="-1" data-focus-on-arrival
                      {% if not custom_condition_definitions or request.args.get('new_condition') == '1' %}open{% endif %}>
               <summary>New condition</summary>
@@ -567,7 +610,7 @@ DEX 14 (+2)</pre>
                 <button type="submit">Save custom condition</button>
               </form>
             </details>
-          {% else %}
+          {% elif not can_manage_dm_content %}
             <p class="meta">Visible to you; only the DM or an admin can manage its contents.</p>
           {% endif %}
 
@@ -639,7 +682,7 @@ DEX 14 (+2)</pre>
                 </article>
               {% endfor %}
             </div>
-          {% else %}
+          {% elif not dm_content_focused_recovery %}
             <p class="meta">No custom conditions have been saved yet.</p>
           {% endif %}
         </section>
@@ -714,7 +757,7 @@ DEX 14 (+2)</pre>
       })();
     </script>
   {% endif %}
-  {% if dm_content_subpage == "statblocks" and dm_statblocks %}
+  {% if dm_content_subpage == "statblocks" and dm_statblocks and not dm_content_focused_recovery %}
     <script nonce="{{ csp_nonce() }}">
       (() => {
         const library = document.getElementById("dm-content-statblocks");
@@ -724,6 +767,8 @@ DEX 14 (+2)</pre>
         const count = filter.querySelector("[data-dm-statblock-count]");
         const controls = library.querySelector("[data-subsection-controls]");
         const groups = [...library.querySelectorAll("[data-dm-statblock-group]")];
+        const detailLinks = [...library.querySelectorAll("[data-dm-statblock-detail-link]")];
+        const editForm = library.querySelector("[data-dm-statblock-detail-form]");
         const entries = [...library.querySelectorAll("[data-dm-statblock-title]")].map((card) => {
           const group = card.closest("[data-dm-statblock-group]");
           const text = [card.dataset.dmStatblockTitle, group?.dataset.dmStatblockGroup].join(" ").toLowerCase();
@@ -731,8 +776,21 @@ DEX 14 (+2)</pre>
         });
         let openGroupsBeforeSearch = null;
 
+        const selected = entries.find(({ card }) => card.hasAttribute("data-dm-statblock-selected"));
+        if (selected && query.value.trim().toLowerCase().split(/\s+/).some((term) => !selected.text.includes(term))) {
+          query.value = "";
+        }
+
+        function filteredDestination(href, term) {
+          const destination = new URL(href);
+          if (term) destination.searchParams.set("statblock_q", term);
+          else destination.searchParams.delete("statblock_q");
+          return destination.toString();
+        }
+
         function updateFilter() {
-          const value = query.value.trim().toLowerCase();
+          const term = query.value.trim();
+          const value = term.toLowerCase();
           const terms = value ? value.split(/\s+/) : [];
           if (value && !openGroupsBeforeSearch) {
             openGroupsBeforeSearch = new Set(groups.filter((group) => group.open));
@@ -753,6 +811,10 @@ DEX 14 (+2)</pre>
             if (!value && openGroupsBeforeSearch) group.open = openGroupsBeforeSearch.has(group);
           }
           if (!value) openGroupsBeforeSearch = null;
+          for (const link of detailLinks) {
+            link.href = filteredDestination(link.href, term);
+          }
+          if (editForm) editForm.action = filteredDestination(editForm.action, term);
           clear.hidden = !query.value;
           if (controls) controls.hidden = !!value && matches.size < 2;
           const noun = visible === 1 ? "statblock" : "statblocks";

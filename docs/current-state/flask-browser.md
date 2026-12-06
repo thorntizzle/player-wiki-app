@@ -59,11 +59,20 @@ Last updated: 2026-09-27
 - `session_api_routes.py` adds 13 live-session rules and handlers to the existing API Blueprint rather than creating another Blueprint. They preserve their supported `api.*` endpoint identifiers, methods, implicit `HEAD`/`OPTIONS` behavior, authorization wrappers, payloads, and registration order where PUT and DELETE share the article path. `api.py` retains the Blueprint, shared request/auth/error helpers, Session serializers and composition, and registrar dependency wiring.
 - `systems_api_routes.py` adds 17 rules for 16 Systems handlers to the existing API Blueprint: nine GET rules for eight read handlers, including Systems Control, plus eight mutation handlers for source policy, entry overrides, custom-entry create/update/archive/restore, campaign item-mechanics import, and app-admin DND-5E ingest. The landing and search paths keep the shared `api.systems_index` identifier; every other handler keeps its existing bare `api.*` identifier, including `api.systems_import_run_list`, `api.systems_import_run_detail`, `api.systems_item_mechanics_import`, `api.systems_import_dnd5e`, and the four `api.systems_custom_entry_*` identifiers. The two app-admin-only import-run reads remain read-only GET rules with implicit `HEAD` and `OPTIONS`. Each method/path remains registered exactly once. The shared `/systems/sources` path continues to advertise GET, HEAD, OPTIONS, and PUT through automatic OPTIONS handling; the custom-entry, item-mechanics, and DND-5E ingest POST mutations retain implicit `OPTIONS` without `HEAD`.
 - The shared loading cover remains in the Flask base template and may rotate visible campaign image assets when the viewer can access the wiki. If the main stylesheet fails or is still pending after 12 seconds, the shell removes that stylesheet, dismisses the cover, and shows a reload notice. The same timeout dismisses the cover if other resources are still loading.
+- A full Play document dismisses its cover as soon as the document and main
+  stylesheet are ready. It displays the selected decorative image while
+  loading and skips background image warming on Play. Pane fragments keep
+  their existing local loading feedback.
+- Stock Play, Session, and campaign Help documents read the selected campaign.
+  Help, the compact Combat shell, and the NPC library need campaign settings.
+  Session and selected NPC details use the linked Wiki graph for rendered
+  references. The loading cover uses the proved page catalog and checks
+  current Wiki access and asset availability when choosing its images.
   The base template chooses media when it renders the cover. Fragment responses
-  skip this selection. After dismissal the browser starts the selected image
-  first in one warmup queue with at most two unresolved Fetch API calls. Its
+  skip this selection. Outside Play, dismissal starts one warmup queue with
+  the selected image first and at most two unresolved Fetch API calls. Its
   successful response prepares it for a later navigation when the cover is
-  inactive. The optional requests stay outside the shell readiness check.
+  inactive.
 - `player_wiki/themes.py` owns the theme keys and palettes used by account
   swatches, the loading cover, and the styled shell. The base template emits
   the selected palette in its existing nonced head style before the main
@@ -173,10 +182,11 @@ Last updated: 2026-09-27
   after the findings. Signed
   direct links replay the same short-lived immutable report. Refresh report
   starts a new generation.
-  The report describes checks assembled during generation, not an atomic or
-  continuously live campaign total. Later content changes require Refresh;
-  current authorization/visibility changes or a Systems revision invalidate
-  retained links. Expired, evicted, restarted, foreign, malformed, or incomplete
+  The report describes checks assembled during generation. On the stock
+  committed path a database change during collection can require a refresh.
+  Later content changes require Refresh for new findings. Authorization or
+  visibility changes and Systems revisions invalidate retained links.
+  Expired, evicted, restarted, foreign, malformed, or incomplete
   reports show sanitized recovery without a count, target hints, or finding
   actions and never implicitly generate a replacement from an old link.
   The dedicated GET accepts one bounded `shs1` snapshot handle; old `sh2`

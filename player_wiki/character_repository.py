@@ -11,6 +11,7 @@ from typing import Any, Callable, Mapping
 
 import yaml
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .character_models import (
     CharacterDefinition, CharacterImportMetadata, CharacterRecord,
     character_import_identity_matches, load_character_import_sidecar,
@@ -742,11 +743,35 @@ class CharacterRepository:
         if character_slugs is not None and not character_slugs:
             return []
         if active():
+            from .committed_character_publication import can_read_encounter_setup_characters, read_encounter_setup_character
+            from .committed_publication import encounter_setup_read_request
+
+            setup_roster = (omit_held and character_slugs is None and _matches_definition is None
+                            and encounter_setup_read_request(campaign_slug) and type(self) is CharacterRepository
+                            and type(self.state_store) is CharacterStateStore
+                            and all(name not in vars(self.state_store) and _function_recipe_matches(
+                                recipe, vars(CharacterStateStore).get(name),
+                            ) for name, recipe in _SETUP_STOCK_STATE_READS)
+                            and "_committed_character_snapshot" not in vars(self)
+                            and vars(CharacterRepository).get("_committed_character_snapshot") is _SETUP_ROSTER_SNAPSHOT
+                            and _SETUP_ROSTER_SNAPSHOT.__code__ is _SETUP_ROSTER_SNAPSHOT_CODE
+                            and _function_recipe_matches(_SETUP_ROSTER_SNAPSHOT_BODY,
+                                _SETUP_ROSTER_SNAPSHOT.__closure__[0].cell_contents)
+                            and all(name not in vars(self) and _function_recipe_matches(
+                                recipe, _character_roster_method(name),
+                            ) for name, recipe in _SETUP_STOCK_ROSTER_READS))
             read_source = self._committed_roster_source if omit_held else self._committed_source
             selected = tuple(character_slugs) if character_slugs is not None else None
             with self._committed_character_snapshot(campaign_slug, character_slugs=selected) as (
                 connection, _, settings, pointers,
             ):
+                if setup_roster and can_read_encounter_setup_characters(connection):
+                    return [
+                        record for slug in sorted(pointers)
+                        if (record := read_encounter_setup_character(
+                            self, connection, campaign_slug, slug, pointers[slug], settings,
+                        )) is not None
+                    ]
                 records = []
                 for slug in sorted(pointers):
                     source = read_source(campaign_slug, slug, pointers[slug], connection)
@@ -1840,3 +1865,21 @@ class CharacterRepository:
         if record is None or not self.is_character_visible(record):
             return None
         return record
+
+
+def _character_roster_method(name):
+    member = vars(CharacterRepository).get(name)
+    return member.__func__ if type(member) is staticmethod else member
+
+
+_SETUP_ROSTER_SNAPSHOT = CharacterRepository._committed_character_snapshot
+_SETUP_ROSTER_SNAPSHOT_CODE = _SETUP_ROSTER_SNAPSHOT.__code__
+_SETUP_ROSTER_SNAPSHOT_BODY = _capture_function_recipe(_SETUP_ROSTER_SNAPSHOT.__wrapped__)
+_SETUP_STOCK_ROSTER_READS = tuple(
+    (name, _capture_function_recipe(_character_roster_method(name)))
+    for name in ("_committed_roster_source", "_committed_source", "_committed_definition", "_load_character")
+)
+_SETUP_STOCK_STATE_READS = tuple(
+    (name, _capture_function_recipe(vars(CharacterStateStore)[name]))
+    for name in ("get_state", "_map_state")
+)

@@ -1,17 +1,33 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
 from flask import Blueprint, abort, current_app, jsonify, request, url_for
+from flask.json.provider import DefaultJSONProvider
 
-from .auth import can_access_campaign_scope, can_manage_campaign_combat, get_current_user, get_repository
-from .campaign_combat_service import CampaignCombatRevisionConflictError, CampaignCombatValidationError
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from .auth import (
+    can_access_campaign_scope, can_manage_campaign_combat, clear_campaign_visibility_cache,
+    get_authenticated_user, get_current_auth_source, get_current_user, get_repository, has_current_request_read_identity,
+)
+from .campaign_combat_service import (
+    CampaignCombatRevisionConflictError, CampaignCombatService, CampaignCombatValidationError,
+)
+from .campaign_combat_store import CampaignCombatStore
+from .campaign_dm_content_service import CampaignDMContentService
+from .campaign_dm_content_store import CampaignDMContentStore
 from .character_presenter import present_character_detail
 from .character_profile import profile_class_level_text
+from .character_repository import CharacterRepository
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError
 from .character_workspace_sections import build_combat_character_workspace_sections_payload
 from .combat_presenter import DND_5E_CONDITION_OPTIONS, present_combat_tracker
+from .combat_observation_cache import before_combat_read
+from .committed_publication import CommittedSourceConflict, active
+from .db import get_db
 from .combat_npc_resources import (
     build_npc_resource_seeds_from_markdown,
     build_npc_resource_seeds_from_systems_entry,
@@ -32,10 +48,135 @@ from .combat_api_routes import (
 )
 from .live_presenter import (
     build_combat_live_view_token as build_shared_combat_live_view_token,
+    build_unchanged_live_payload,
     should_short_circuit_live_response,
 )
-from .play_combat_read import observe_combat_roster
+from .play_combat_read import native_play_combat_poll_scope, observe_combat_roster
 from .system_policy import supports_combat_tracker
+from .systems_service import ordinary_reconstruction_systems_service
+
+
+_API_POLL_PROVIDERS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("get_repository", "present_character_detail", "build_combat_character_workspace_sections_payload")
+)
+_API_POLL_JSON_METHODS = tuple(
+    (name, _capture_function_recipe(vars(DefaultJSONProvider)[name])) for name in ("dumps", "response")
+)
+_API_POLL_RECHECK_METHODS = tuple(
+    (kind, frozenset(fields), tuple((name, _capture_function_recipe(vars(kind)[name])) for name in methods))
+    for kind, fields, methods in (
+        (CampaignCombatService, ("store", "character_repository", "character_state_service", "source_resolver",
+                                 "session_revision_callback"),
+         ("get_tracker", "list_available_player_characters", "list_conditions_by_combatant",
+                                 "list_resource_counters_by_combatant", "list_resource_notes_by_combatant")),
+        (CampaignCombatStore, (), ("get_tracker", "list_combatants", "list_conditions", "list_resource_counters",
+                                   "list_resource_notes", "_map_tracker", "_map_combatant", "_map_condition",
+                                   "_map_resource_counter", "_map_resource_note")),
+        (CampaignDMContentService, ("store",), ("list_condition_definitions", "list_statblocks")),
+        (CampaignDMContentStore, (), ("list_condition_definitions", "list_statblocks", "_map_condition_definition",
+                                      "_map_statblock")),
+        (CharacterRepository, ("campaigns_dir", "state_store", "_character_payload_cache", "_campaign_config_cache"),
+         ("list_visible_characters", "list_characters", "_load_character")),
+    )
+)
+_STOCK_CHARACTER_VISIBILITY = vars(CharacterRepository)["is_character_visible"]
+_STOCK_CHARACTER_VISIBILITY_RECIPE = _capture_function_recipe(_STOCK_CHARACTER_VISIBILITY.__func__)
+
+
+def _native_poll_rechecks(extensions):
+    combat = extensions["campaign_combat_service"]
+    dm_content = extensions["campaign_dm_content_service"]
+    if type(combat) is not CampaignCombatService or type(dm_content) is not CampaignDMContentService:
+        return False
+    characters = extensions["character_repository"]
+    if (combat.character_repository is not characters
+            or vars(CharacterRepository).get("is_character_visible") is not _STOCK_CHARACTER_VISIBILITY
+            or not _function_recipe_matches(_STOCK_CHARACTER_VISIBILITY_RECIPE, _STOCK_CHARACTER_VISIBILITY.__func__)):
+        return False
+    return all(
+        type(receiver) is kind and vars(receiver).keys() == fields
+        and "__getattribute__" not in vars(kind) and "__getattr__" not in vars(kind)
+        and all(_function_recipe_matches(recipe, vars(kind).get(name)) for name, recipe in methods)
+        for receiver, (kind, fields, methods) in zip(
+            (combat, combat.store, dm_content, dm_content.store, characters), _API_POLL_RECHECK_METHODS, strict=True,
+        )
+    )
+
+
+@dataclass(slots=True)
+class _VersionedCombatPoll:
+    cache: Any
+    version: Any
+    viewer: tuple
+    connection: Any
+    initial_changes: int
+
+    def current(self):
+        return (get_db() is self.connection and not self.connection.in_transaction
+                and self.connection.total_changes == self.initial_changes
+                and self.cache.observe() is self.version)
+
+    def unchanged_token(self, revision, build_view_token):
+        if not self.current():
+            return None
+        receipt = self.cache.api_poll_receipt(self.version, self.viewer)
+        if receipt is None or receipt[0] != revision or not should_short_circuit_live_response(
+            request.headers, live_revision=revision, live_view_token=receipt[1],
+        ):
+            return None
+        token = build_view_token()
+        if token != receipt[1]:
+            return None
+        if not has_current_request_read_identity():
+            abort(403)
+        return token if self.current() else None
+
+    def remember(self, payload):
+        if self.current():
+            self.cache.remember_api_poll(
+                self.version, self.viewer, (payload["live_revision"], payload["live_view_token"]),
+            )
+
+
+def _observe_versioned_poll(campaign_slug):
+    """Bind a completed response to the same read inputs before skipping its rich work."""
+    if not native_play_combat_poll_scope(campaign_slug):
+        return None
+    connection = get_db()
+    extensions = current_app.extensions
+    sources_native = extensions.get("_play_combat_poll_sources_native")
+    if sources_native is None or not sources_native(connection) or not _native_poll_rechecks(extensions):
+        return None
+    systems = extensions["systems_service"]
+    if (not ordinary_reconstruction_systems_service(systems)
+            or systems.repository_store is not extensions["repository_store"]):
+        return None
+    if not all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _API_POLL_PROVIDERS):
+        return None
+    serializer = current_app.json
+    if (type(serializer) is not DefaultJSONProvider
+            or any(name in vars(serializer) or not _function_recipe_matches(recipe, vars(DefaultJSONProvider).get(name))
+                   for name, recipe in _API_POLL_JSON_METHODS)):
+        return None
+    snapshot = before_combat_read(connection, api_poll=True)
+    if snapshot is None:
+        return None
+    cache, version = snapshot
+    try:
+        if not active(connection):
+            return None
+    except CommittedSourceConflict:
+        return None  # The ordinary payload owns source errors.
+    clear_campaign_visibility_cache(campaign_slug)
+    if not has_current_request_read_identity() or not can_access_campaign_scope(campaign_slug, "combat"):
+        abort(403)
+    viewer = (
+        campaign_slug, request.endpoint, request.method, request.url_root, sha256(request.query_string).digest(),
+        getattr(get_authenticated_user(), "id", None), getattr(get_current_user(), "id", None),
+        get_current_auth_source(), current_app.config.get("BASE_URL"), str(current_app.config["CAMPAIGNS_DIR"]),
+    )
+    return _VersionedCombatPoll(cache, version, viewer, connection, connection.total_changes)
 
 
 def register_combat_api(
@@ -51,6 +192,7 @@ def register_combat_api(
     list_visible_character_page_records,
     serialize_campaign,
     flask_campaign_href,
+    can_reuse_poll_page_reader=None,
 ) -> None:
     def require_supported_combat_campaign(campaign_slug: str):
         campaign = get_repository().get_campaign(campaign_slug)
@@ -62,7 +204,9 @@ def register_combat_api(
             )
         return campaign
 
-    def build_combat_payload(campaign_slug: str, *, include_sidebar_choices: bool = True) -> dict[str, Any]:
+    def build_combat_payload(
+        campaign_slug: str, *, include_sidebar_choices: bool = True, poll: _VersionedCombatPoll | None = None,
+    ) -> dict[str, Any]:
         campaign = get_repository().get_campaign(campaign_slug)
         if campaign is None:
             abort(404)
@@ -191,22 +335,51 @@ def register_combat_api(
                 }
                 for combatant in player_character_cards
             ]
-            if selected_player_character is not None:
-                selected_player_slug = str(selected_player_character.get("character_slug") or "").strip()
-                selected_player_record = character_records_by_slug.get(selected_player_slug)
-                if selected_player_record is not None:
-                    campaign_page_records = list_visible_character_page_records(campaign_slug, campaign)
-                    selected_player_detail = present_character_detail(
-                        campaign,
-                        selected_player_record,
-                        include_player_notes_section=False,
-                        systems_service=current_app.extensions["systems_service"],
-                        campaign_page_records=campaign_page_records,
-                    )
-                    selected_player_combat_sections = build_combat_character_workspace_sections_payload(
-                        selected_player_detail
-                    )
 
+        selected_combatant_id = (
+            int(selected_combatant.get("id"))
+            if selected_combatant is not None and selected_combatant.get("id") is not None
+            else None
+        )
+        def build_view_token():
+            return build_shared_combat_live_view_token(
+                campaign_slug,
+                "player",
+                selected_combatant_id=selected_combatant_id,
+                can_manage_combat=can_manage_campaign_combat(campaign_slug),
+                owned_character_slugs=get_owned_character_slugs(campaign_slug),
+                include_dm_view_part=False,
+                combat_source_token=combat_source_token,
+                normalize_hash_parts=True,
+            )
+
+        selected_player_record = None
+        if combat_system_supported and selected_player_character is not None:
+            selected_player_slug = str(selected_player_character.get("character_slug") or "").strip()
+            selected_player_record = character_records_by_slug.get(selected_player_slug)
+
+        unchanged_token = None
+        if poll is not None:
+            poll.viewer += (
+                can_manage_combat, can_access_dm_content, can_access_systems, can_access_characters, can_access_session,
+                selected_player_record.definition.character_slug if selected_player_record is not None else None,
+            )
+            unchanged_token = poll.unchanged_token(live_revision, build_view_token)
+        if combat_system_supported:
+            if unchanged_token is None and selected_player_record is not None:
+                campaign_page_records = list_visible_character_page_records(campaign_slug, campaign)
+                selected_player_detail = present_character_detail(
+                    campaign,
+                    selected_player_record,
+                    include_player_notes_section=False,
+                    systems_service=current_app.extensions["systems_service"],
+                    campaign_page_records=campaign_page_records,
+                )
+                selected_player_combat_sections = build_combat_character_workspace_sections_payload(
+                    selected_player_detail
+                )
+
+            # Manager choices can check portrait paths outside SQLite.
             if can_manage_combat and include_sidebar_choices:
                 available_character_choices = [
                     {
@@ -243,22 +416,15 @@ def register_combat_api(
                 }
             )
 
-        selected_combatant_id = (
-            int(selected_combatant.get("id"))
-            if selected_combatant is not None and selected_combatant.get("id") is not None
-            else None
-        )
-        live_view_token = build_shared_combat_live_view_token(
-            campaign_slug,
-            "player",
-            selected_combatant_id=selected_combatant_id,
-            can_manage_combat=can_manage_campaign_combat(campaign_slug),
-            owned_character_slugs=get_owned_character_slugs(campaign_slug),
-            include_dm_view_part=False,
-            combat_source_token=combat_source_token,
-            normalize_hash_parts=True,
-        )
-
+        if unchanged_token is not None:
+            if poll.current():
+                return build_unchanged_live_payload(live_revision=live_revision, live_view_token=unchanged_token)
+            # A later source change invalidated the shortcut during the ordinary checks.
+            clear_campaign_visibility_cache(campaign_slug)
+            if not has_current_request_read_identity() or not can_access_campaign_scope(campaign_slug, "combat"):
+                abort(403)
+            return build_combat_payload(campaign_slug, include_sidebar_choices=include_sidebar_choices)
+        live_view_token = build_view_token()
         return {
             "campaign": serialize_campaign(campaign),
             "combat_system_supported": combat_system_supported,
@@ -316,12 +482,29 @@ def register_combat_api(
         }
 
 
+    def read_combat_response(campaign_slug: str, *, include_sidebar_choices: bool = True):
+        poll = None
+        if can_reuse_poll_page_reader is not None and can_reuse_poll_page_reader():
+            poll = _observe_versioned_poll(campaign_slug)
+        payload = build_combat_payload(campaign_slug, include_sidebar_choices=include_sidebar_choices, poll=poll)
+        metadata = {
+            "live_revision": payload["live_revision"],
+            "live_view_token": payload["live_view_token"],
+        }
+        changed = payload["changed"]
+        if changed and should_short_circuit_live_response(request.headers, **metadata):
+            response = jsonify({"ok": True, **build_unchanged_live_payload(**metadata)})
+        else:
+            response = jsonify({"ok": True, **payload})
+        if changed and poll is not None:
+            poll.remember(payload)
+        return response
+
     register_combat_api_read_routes(
         api,
         dependencies=CombatApiReadDependencies(
             combat_scope_access_required=api_campaign_scope_access_required("combat"),
-            build_combat_payload=build_combat_payload,
-            should_short_circuit_live_response=should_short_circuit_live_response,
+            read_combat_response=read_combat_response,
         ),
     )
 

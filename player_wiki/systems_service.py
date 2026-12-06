@@ -78,6 +78,7 @@ from .systems_models import (
     RulesReferenceEntry,
     SystemsEntryRecord,
     SystemsLibraryRecord,
+    SystemsSearchEntry,
     SystemsSourceRecord,
 )
 from .systems_store import SystemsStore, reference_catalog_identity, entry_replacement_fields
@@ -3326,17 +3327,21 @@ class SystemsService(FeatureSemantics):
         campaign_slug: str,
         entry: SystemsEntryRecord,
     ) -> list[dict[str, object]]:
-        overlay_cards: list[dict[str, object]] = []
-        seen_markers: set[tuple[str, str]] = set()
-        for record in self._list_visible_campaign_mechanics_page_records(campaign_slug):
-            overlay_cards.extend(
-                self._build_active_campaign_overlay_cards_from_record(
-                    campaign_slug,
-                    entry,
-                    record,
-                    seen_markers=seen_markers,
+        from .systems_access import read_systems_entry_overlays
+
+        overlay_cards = read_systems_entry_overlays(self, campaign_slug, entry)
+        if overlay_cards is None:
+            overlay_cards = []
+            seen_markers: set[tuple[str, str]] = set()
+            for record in self._list_visible_campaign_mechanics_page_records(campaign_slug):
+                overlay_cards.extend(
+                    self._build_active_campaign_overlay_cards_from_record(
+                        campaign_slug,
+                        entry,
+                        record,
+                        seen_markers=seen_markers,
+                    )
                 )
-            )
         return sorted(
             overlay_cards,
             key=lambda item: (
@@ -3666,11 +3671,18 @@ class SystemsService(FeatureSemantics):
         if not related_refs_by_anchor:
             return {}
 
-        entries_by_identity, exact_title_lookup = self._build_book_section_entity_lookups(campaign_slug)
+        from .systems_access import read_book_section_entry_lookups
+
+        current_source_id = str(entry.source_id or "").strip().upper()
+        lookups = read_book_section_entry_lookups(
+            self, campaign_slug, entry, related_refs_by_anchor, current_source_id,
+        )
+        if lookups is None:
+            lookups = self._build_book_section_entity_lookups(campaign_slug)
+        entries_by_identity, exact_title_lookup = lookups
         if not entries_by_identity and not exact_title_lookup:
             return {}
 
-        current_source_id = str(entry.source_id or "").strip().upper()
         related_by_anchor: dict[str, list[dict[str, object]]] = {}
         for anchor, related_refs in related_refs_by_anchor.items():
             grouped_entries = self._resolve_book_section_entity_refs(
@@ -4078,15 +4090,9 @@ class SystemsService(FeatureSemantics):
         normalized_title = str(related_ref.get("title") or "").strip()
         if not normalized_title:
             return None
-        explicit_source_id = str(related_ref.get("source_id") or "").strip().upper()
         entry_type = str(related_ref.get("entry_type") or "").strip().lower() or None
-        source_ids = (
-            (explicit_source_id,)
-            if explicit_source_id
-            else self._candidate_book_section_entity_source_ids(
-                current_source_id=current_source_id,
-                entry_type=entry_type,
-            )
+        source_ids = self._book_section_entity_ref_sources(
+            related_ref, current_source_id=current_source_id, entry_type=entry_type,
         )
         if not source_ids:
             return None
@@ -4103,6 +4109,16 @@ class SystemsService(FeatureSemantics):
             if len(candidates) == 1:
                 return candidates[0]
         return None
+
+    def _book_section_entity_ref_sources(
+        self, related_ref: dict[str, str | None], *, current_source_id: str, entry_type: str | None,
+    ) -> tuple[str, ...]:
+        explicit_source_id = str(related_ref.get("source_id") or "").strip().upper()
+        if explicit_source_id:
+            return (explicit_source_id,)
+        return self._candidate_book_section_entity_source_ids(
+            current_source_id=current_source_id, entry_type=entry_type,
+        )
 
     def _candidate_book_section_entity_source_ids(
         self,
@@ -5012,7 +5028,8 @@ class SystemsService(FeatureSemantics):
         entry_type: str | None,
         limit: int,
         visible_to: tuple[str, ...] | None,
-    ) -> list[SystemsEntryRecord]:
+        search_cards: bool = False,
+    ) -> list[SystemsEntryRecord] | list[SystemsSearchEntry] | None:
         # None preserves the enabled-option contract of non-browser Character callers.
         enabled_sources = {row.source.source_id: row for row in source_states if row.is_enabled}
         if include_source_ids is not None:
@@ -5032,6 +5049,12 @@ class SystemsService(FeatureSemantics):
                     "fallback": self.clamp_visibility_for_source(row.source, "") in visible_to,
                     **{visibility: self.clamp_visibility_for_source(row.source, visibility) in visible_to for visibility in (VISIBILITY_PUBLIC, VISIBILITY_PLAYERS, VISIBILITY_DM, VISIBILITY_PRIVATE)},
                 }
+        if search_cards:
+            return self.store._search_eligible_campaign_entries(
+                library_slug, campaign_slug=campaign_slug, query=query.strip().lower(),
+                source_ids=sorted(enabled_sources), entry_type=entry_type, limit=limit, offset=0,
+                source_visibility=source_visibility, search_cards=True,
+            )
         return self.store.search_entries(
             library_slug, query=query, source_ids=sorted(enabled_sources),
             entry_type=entry_type, limit=limit, campaign_slug=campaign_slug,
@@ -5665,6 +5688,22 @@ class SystemsService(FeatureSemantics):
         else:
             body_html = self._build_campaign_page_body_html(campaign_slug, page_ref)
 
+        return self._collect_active_campaign_overlay_cards(
+            campaign_slug, entry, record, page_ref=page_ref, page_title=page_title,
+            body_html=body_html, seen_markers=seen_markers,
+        )
+
+    def _collect_active_campaign_overlay_cards(
+        self,
+        campaign_slug: str,
+        entry: SystemsEntryRecord,
+        record: object,
+        *,
+        page_ref: str,
+        page_title: str,
+        body_html: str,
+        seen_markers: set[tuple[str, str]],
+    ) -> list[dict[str, object]]:
         overlay_cards: list[dict[str, object]] = []
         page_option = build_campaign_page_character_option(record, default_kind="feature")
         page_option_card = self._build_active_campaign_overlay_card(

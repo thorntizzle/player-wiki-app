@@ -96,10 +96,17 @@ def apply_response_privacy(response) -> None:
         response.vary.add("Authorization")
         response.vary.add("Cookie")
 
+    from .committed_publication import DM_CONTENT_FORM_ENDPOINTS
+
+    private_form_recovery = (
+        request.method == "POST" and response.status_code in {400, 409}
+        and request.endpoint in DM_CONTENT_FORM_ENDPOINTS
+    )
     private_document = (
         request.endpoint in _CREDENTIAL_RESPONSE_ENDPOINTS
         or request.endpoint in _PRIVATE_DIAGNOSTIC_ENDPOINTS
         or _PRIVATE_DIAGNOSTIC_PATH.fullmatch(request.path) is not None
+        or private_form_recovery
         or (response.status_code == 409 and request.endpoint == "campaign_systems_control_panel_update_shared_entry")
         or is_session_chat_history_request()
     )

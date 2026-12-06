@@ -3,11 +3,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import abort, request
+from flask import abort, request, url_for
 
 from .auth import campaign_scope_access_required
 from .character_mechanics_projection import build_character_mechanics_projection
 from .committed_publication import active
+
+
+def character_spell_manager_action_urls(campaign_slug: str, character_slug: str) -> dict[str, str]:
+    """Build action URLs for the current sheet request and its mount path."""
+    return {
+        f"{action}_url": url_for(f"character_spell_{action}", _external=False,
+                                 campaign_slug=campaign_slug, character_slug=character_slug)
+        for action in ("search", "add", "update", "remove")
+    }
 
 
 @dataclass(frozen=True)

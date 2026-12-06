@@ -178,7 +178,8 @@ class SourceHealthSnapshotService:
     def __init__(self, *, signing_key: bytes, authorize: Callable,
                  build_report: Callable, validate_continuation: Callable,
                  query_count: Callable[[], int],
-                 character_epoch_reader: Callable[[str], str] | None = None) -> None:
+                 character_epoch_reader: Callable[[str], str] | None = None,
+                 read_collection: Callable | None = None) -> None:
         if len(signing_key) < 16:
             raise ValueError("Source Health snapshot key is unavailable.")
         self._key = bytes(signing_key)
@@ -189,6 +190,7 @@ class SourceHealthSnapshotService:
         if character_epoch_reader is not None and not callable(character_epoch_reader):
             raise ValueError("Invalid Character inventory epoch reader.")
         self._character_epoch_reader = character_epoch_reader
+        self._read_collection = read_collection
         self._lock = Lock()
         self._snapshots: dict[str, _Snapshot] = {}
         self._reservations: set[SourceHealthSnapshotContext] = set()
@@ -306,16 +308,7 @@ class SourceHealthSnapshotService:
             with self._lock:
                 self._reservations.discard(context)
 
-    def _collect(self, campaign_slug: str, context: SourceHealthSnapshotContext,
-                 start: float, initial_queries: int) -> dict[str, object]:
-        initial_character_epoch = (
-            self._character_epoch_reader(campaign_slug)
-            if self._character_epoch_reader is not None else None
-        )
-        if initial_character_epoch is not None and (
-                type(initial_character_epoch) is not str
-                or _HEX.fullmatch(initial_character_epoch) is None):
-            raise SourceHealthSnapshotUnavailable()
+    def _read_pages(self, campaign_slug, start, initial_queries, build_report):
         rows: list[dict[str, object]] = []
         row_bytes = 0
         seen_cursors: set[str] = set()
@@ -325,7 +318,7 @@ class SourceHealthSnapshotService:
         definition_count = definition_bytes = 0
         for _call in range(BUILD_CALL_LIMIT):
             self._check_budget(start, initial_queries)
-            report = self._build_report(campaign_slug, continuation=continuation)
+            report = build_report(campaign_slug, continuation=continuation)
             self._check_budget(start, initial_queries)
             if (not isinstance(report, SourceHealthReport) or report.campaign_slug != campaign_slug
                     or type(report.complete) is not bool
@@ -366,6 +359,29 @@ class SourceHealthSnapshotService:
             continuation = next_cursor
         else:
             raise SourceHealthSnapshotUnavailable()
+        return rows, final_state
+
+    def _collect(self, campaign_slug: str, context: SourceHealthSnapshotContext,
+                 start: float, initial_queries: int) -> dict[str, object]:
+        initial_character_epoch = (
+            self._character_epoch_reader(campaign_slug)
+            if self._character_epoch_reader is not None else None
+        )
+        if initial_character_epoch is not None and (
+                type(initial_character_epoch) is not str
+                or _HEX.fullmatch(initial_character_epoch) is None):
+            raise SourceHealthSnapshotUnavailable()
+
+        def read_pages(build_report):
+            return self._read_pages(campaign_slug, start, initial_queries, build_report)
+
+        source_current = None
+        if self._read_collection is None:
+            rows, final_state = read_pages(self._build_report)
+        else:
+            (rows, final_state), source_current = self._read_collection(
+                campaign_slug, self._build_report, read_pages,
+            )
         healthy_count = sum(row["classification"] == "healthy" for row in rows)
         expected_state = "empty" if not rows else "healthy" if healthy_count == len(rows) else "findings"
         if final_state != expected_state:
@@ -400,6 +416,8 @@ class SourceHealthSnapshotService:
             self._check_budget(start, initial_queries)
             if (initial_character_epoch is not None
                     and self._character_epoch_reader(campaign_slug) != initial_character_epoch):
+                raise SourceHealthSnapshotUnavailable()
+            if source_current is not None and not source_current():
                 raise SourceHealthSnapshotUnavailable()
             self._check_budget(start, initial_queries)
             now = time.monotonic()

@@ -1,13 +1,19 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from flask import current_app
 
 from .character_builder import CharacterBuildError
-from .character_mechanics_projection import build_character_mechanics_projection
+from .character_mechanics_projection import (
+    build_character_mechanics_projection,
+    build_checked_dnd_passive_scores,
+    build_dnd_passive_score_projection,
+)
+from .character_request_context import selected_character_read_context
+from .character_source_reads import SourceReadConflict, phase_of
 from .models import Campaign
 from .auth import get_auth_store
 from .repository import build_alias_index, normalize_campaign_markdown_hrefs, wiki_markdown_renderer
@@ -212,28 +218,72 @@ def _coerce_nonnegative_int(value: object) -> int:
         return 0
 
 
+def _passive_score_inputs_supported(record) -> bool:
+    from .character_spell_slots import spell_slot_lanes_from_spellcasting
+
+    try:
+        spell_slot_lanes_from_spellcasting(record.definition.spellcasting)
+    except (TypeError, ValueError, OverflowError):
+        # The ordinary recipe owns repair for malformed retained slot data.
+        return False
+    return True
+
+
+def _project_session_passive_scores(
+    campaign, record, *, systems_service, load_campaign_page_records, page_store, checked_passive_scores,
+):
+    if page_store is not None:
+        try:
+            with selected_character_read_context(
+                record, campaign=campaign, systems_service=systems_service, page_store=page_store, enabled=True,
+            ) as (read_systems, _read_pages):
+                phase = phase_of(read_systems)
+                if phase is not None:
+                    project = (build_checked_dnd_passive_scores
+                               if checked_passive_scores and _passive_score_inputs_supported(record)
+                               else build_dnd_passive_score_projection)
+                    return project(
+                        campaign, record, systems_service=read_systems,
+                        campaign_page_records=phase.character_pages(sections={"Mechanics", "Items", "Spells"}),
+                    )
+        except SourceReadConflict as exc:
+            raise CharacterBuildError("Current passive scores could not be verified.") from exc
+    return build_character_mechanics_projection(
+        campaign=campaign, definition=record.definition, state=record.state_record.state,
+        state_revision=record.state_record.revision, systems_service=systems_service,
+        campaign_page_records=load_campaign_page_records(),
+    )
+
+
 def present_session_dm_passive_score_rows(
     campaign: Campaign,
     records: list[Any],
     *,
     systems_service: object,
-    campaign_page_records: list[object],
-) -> list[dict[str, str]]:
+    load_campaign_page_records: Callable[[], list[object]],
+    page_store: object | None = None,
+    checked_passive_scores: bool = False,
+) -> list[dict[str, object]]:
     if not is_dnd_5e_system(campaign.system):
         return []
 
-    rows: list[dict[str, str]] = []
+    campaign_page_records = None
+
+    def fallback_pages():
+        nonlocal campaign_page_records
+        if campaign_page_records is None:
+            campaign_page_records = load_campaign_page_records()
+        return campaign_page_records
+
+    rows: list[dict[str, object]] = []
     for record in records:
         if not is_dnd_5e_system(record.definition.system):
             continue
         try:
-            projection = build_character_mechanics_projection(
-                campaign=campaign,
-                definition=record.definition,
-                state=record.state_record.state,
-                state_revision=record.state_record.revision,
-                systems_service=systems_service,
-                campaign_page_records=campaign_page_records,
+            projection = _project_session_passive_scores(
+                campaign, record, systems_service=systems_service,
+                load_campaign_page_records=fallback_pages, page_store=page_store,
+                checked_passive_scores=checked_passive_scores,
             )
         except (CharacterBuildError, TypeError, ValueError):
             rows.append({
@@ -268,7 +318,8 @@ def present_session_dm_passive_score_rows(
                 "passive_perception": passive_label("passive_perception"),
                 "passive_insight": passive_label("passive_insight"),
                 "passive_investigation": passive_label("passive_investigation"),
-                "source_authority_identity": authority.identity if authority is not None else "",
+                "source_authority_identity": (authority.identity
+                                              if authority is not None and not checked_passive_scores else ""),
                 "projection_warnings": [dict(warning) for warning in projection.get("projection_warnings") or []
                                         if isinstance(warning, dict)],
             }

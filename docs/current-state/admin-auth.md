@@ -205,7 +205,8 @@ Last updated: 2026-10-02
   visible name display their saved Character slug.
 - The two Admin activity exports stream rows from one ordered SQLite query
   using the same filters and metadata redaction as paged activity. Each CSV
-  keeps its existing columns, filename, and encoding. The server omits
+  keeps its existing columns, filename, and encoding. Export filters and row
+  titles use the verified campaign catalog. The server omits
   Content-Length. The export opens its read-only SQLite cursor before sending
   response headers. If WSGI accepts the response, the download owns the cursor,
   its connection, and the original request's capture lease until response

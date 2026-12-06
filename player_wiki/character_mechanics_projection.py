@@ -940,6 +940,152 @@ def build_character_mechanics_projection(
     )
 
 
+def build_checked_dnd_passive_scores(campaign, record, *, systems_service, campaign_page_records):
+    """Project Session's three passive scores from the selected source snapshot."""
+    from dataclasses import replace
+    from .campaign_rules_settings import bind
+    from .character_adjustments import apply_manual_stat_adjustments, strip_manual_stat_adjustments
+    from .character_builder_derivation import (
+        PASSIVE_CHECK_ABILITIES, _derive_ability_input_frame, _derive_definition_skills,
+        _derive_passive_score_values, _extract_character_effect_keys, _normalize_feature_payloads,
+        _proficiency_bonus_for_level, _resolve_native_character_level,
+    )
+    from .character_source_authority import _qualified_spell_capacity_scores_from_context
+    from .character_source_repair import load_verified_manual_actions, load_verified_numeric_actions
+
+    phase = phase_of(systems_service)
+    if phase is None:
+        raise ValueError("Passive scores require a checked Character source.")
+    definition, state = record.definition, record.state_record.state
+    with bind(campaign.slug):
+        source_definition, warnings = effective_definition(definition, state)
+        pages = _normalization_page_records(campaign_page_records, campaign=campaign)
+        authority = build_source_authority(definition=source_definition, state=state,
+            systems_service=systems_service, campaign_page_records=pages,
+            verified_manual_actions=load_verified_manual_actions(campaign.slug, definition.character_slug,
+                                                               connection=phase.connection),
+            verified_numeric_actions=load_verified_numeric_actions(campaign.slug, definition.character_slug,
+                                                                 connection=phase.connection),
+            state_revision=record.state_record.revision, _canonical_phase_pages=True, _passive_read=True)
+        context = authority._numeric_context(source_definition, state)
+        recipe_scores = _qualified_spell_capacity_scores_from_context(authority, source_definition, context)
+        projected = authority.effective_definition(source_definition, _passive_read=True)
+        ability_scores, durable_scores, _, working_authority = _derive_ability_input_frame(
+            source_definition, projected, item_effect_entries=authority.active_item_effect_entries(source_definition),
+            complete_ability_layers=True, source_authority=authority, transient_payload=context["effects"],
+        )
+        level = _resolve_native_character_level(projected)
+        proficiency = _proficiency_bonus_for_level(level) if level > 0 else int(projected.stats.get("proficiency_bonus") or 2)
+        projected.features = _normalize_feature_payloads(projected.features)
+        skills = _derive_definition_skills(projected, ability_scores=ability_scores, proficiency_bonus=proficiency,
+            proficiency_ability_scores=durable_scores, source_authority=working_authority,
+            selected_skills=frozenset(PASSIVE_CHECK_ABILITIES))
+        selected = {skill for skill, ability in PASSIVE_CHECK_ABILITIES.items()
+                    if working_authority.field_status(f"skills.{skill}").is_effective
+                    and working_authority.field_status(f"stats.ability_scores.{ability}.score").is_effective
+                    and working_authority.field_status("stats.proficiency_bonus").is_effective}
+        stats, adjustments = strip_manual_stat_adjustments(projected.stats)
+        stats.update(_derive_passive_score_values(ability_scores, skills,
+            _extract_character_effect_keys(projected.features), selected=selected))
+        projected.stats = apply_manual_stat_adjustments(stats, adjustments)
+        authority = replace(authority, field_statuses=authority._projected_numeric_field_rows(
+            projected, context=context, recipe_scores=recipe_scores, systems_service=systems_service,
+            campaign_page_records=pages, _passive_read=True,
+        ))
+        fields = [authority.field_status(f"stats.passive_{skill}") for skill in PASSIVE_CHECK_ABILITIES]
+        projected.stats = {row.path.removeprefix("stats."): row.effective for row in fields if row.is_effective}
+        warnings = list(warnings) + [{"code": code, "message": message} for code, message in authority.warnings]
+        if any(not row.is_effective for row in fields):
+            warnings.append({"code": "numeric_authority_unknown",
+                "message": "Some character totals need manager verification; raw values remain for table reference."})
+        return {"definition": projected, "source_authority": authority, "projection_warnings": warnings}
+
+
+def build_dnd_passive_score_projection(campaign, record, *, systems_service, campaign_page_records):
+    """Keep numeric authority and warnings without building a Character workspace."""
+    definition = record.definition
+    state = record.state_record.state
+    effective = build_effective_character_values(
+        campaign=campaign, definition=definition, state=state, state_revision=record.state_record.revision,
+        systems_service=systems_service, campaign_page_records=campaign_page_records,
+        selected_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+        selected_catalogs=FULL_CHARACTER_MECHANICS_CATALOGS,
+        selected_derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+    )
+    projected = effective["definition"]
+    authority = effective["source_authority"]
+    warnings = effective["projection_warnings"]
+    if (authority is None or any(warning.get("code") in {
+            "read_time_projection_failed", "transient_mechanics_projection_failed",
+    } for warning in warnings)):
+        # Retained data following failed normalization still needs the ordinary error checks.
+        return _finish_character_mechanics_projection(
+            campaign=campaign, definition=definition, state=state, systems_service=systems_service,
+            selected_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+            selected_derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+            include_assignment_observations=False, effective_values=effective,
+        )
+    _apply_spellcasting_projection(definition, effective, include_avatar=True)
+
+    inventory = build_inventory_lookup(effective["state"])
+    equipment = build_equipment_catalog_lookup(projected)
+    armor = present_arcane_armor_state(
+        definition, state, inventory_lookup=inventory, equipment_catalog_lookup=equipment,
+        source_authority=authority, systems_service=systems_service, item_catalog=effective["item_catalog"],
+    )
+    attacks = _attack_visibility_with_arcane_armor(projected, effective["item_catalog"], inventory, equipment, armor)
+    # Keep the original rejection of malformed retained slot lanes.
+    from .character_spell_slots import spell_slot_contributions
+    spell_slot_contributions(projected.spellcasting, effective["state"], authority)
+    _mark_unavailable_attack_numbers(definition, authority, attacks, warnings)
+    return {"definition": projected, "source_authority": authority, "projection_warnings": warnings}
+
+
+def _apply_spellcasting_projection(definition, effective_values, *, include_avatar):
+    projected = effective_values["definition"]
+    authority = effective_values["source_authority"]
+    warnings = effective_values["projection_warnings"]
+    entries = authority.active_item_effect_entries(projected) if authority is not None else []
+    transient = dict(effective_values["transient_effects"].get("spellcasting_adjustments") or {}) if include_avatar else {}
+    projected.spellcasting, item_warnings = project_spellcasting_item_effects(
+        dict(projected.spellcasting or {}), entries, transient_adjustments=transient,
+    )
+    warnings.extend(item_warnings)
+    if authority is not None:
+        projected.spellcasting, property_warnings = authority.project_spell_properties(definition, projected.spellcasting)
+        warnings.extend(property_warnings)
+
+
+def _attack_visibility_with_arcane_armor(definition, item_catalog, inventory, equipment, armor):
+    visibility = project_attack_visibility(
+        definition, inventory_lookup=inventory, equipment_catalog_lookup=equipment,
+        arcane_armor_state=armor, item_catalog=item_catalog,
+    )
+    visibility.extend(armor.get("attacks", []))
+    return visibility
+
+
+def _mark_unavailable_attack_numbers(definition, authority, visibility, warnings):
+    if authority is None:
+        return
+    suppressed = False
+    for projected_attack in visibility:
+        attack = projected_attack.get("attack") if isinstance(projected_attack, dict) else None
+        if isinstance(attack, dict) and not authority.attack_inputs_effective(attack, definition):
+            suppressed = True
+            attack["authority_status"] = "NEEDS REPAIR"
+            attack["mechanics_suppressed"] = True
+            for key in ("attack_bonus", "attack_roll_bonus", "to_hit_bonus",
+                        "damage_bonus", "save_dc", "damage_formula", "damage"):
+                if key in attack:
+                    attack[key] = None
+    if suppressed:
+        warnings.append({
+            "code": "numeric_authority_unknown",
+            "message": "Some character totals need manager verification; raw values remain for table reference.",
+        })
+
+
 def _finish_character_mechanics_projection(
     *, campaign, definition, state, systems_service, selected_components,
     selected_derivation_components, include_assignment_observations, effective_values,
@@ -983,22 +1129,7 @@ def _finish_character_mechanics_projection(
         not is_xianxia_system(projected_definition.system)
         and selected_derivation_components & {"spellcasting", "spellcasting_math"}
     ):
-        spell_item_entries = (
-            source_authority.active_item_effect_entries(projected_definition)
-            if source_authority is not None else []
-        )
-        transient_spell_adjustments = dict(
-            effective_values["transient_effects"].get("spellcasting_adjustments") or {}
-        ) if "divine_avatar" in selected_components else {}
-        projected_definition.spellcasting, spell_item_warnings = project_spellcasting_item_effects(
-            dict(projected_definition.spellcasting or {}), spell_item_entries,
-            transient_adjustments=transient_spell_adjustments,
-        )
-        projection_warnings.extend(spell_item_warnings)
-        if source_authority is not None:
-            projected_definition.spellcasting, property_warnings = source_authority.project_spell_properties(
-                definition, projected_definition.spellcasting)
-            projection_warnings.extend(property_warnings)
+        _apply_spellcasting_projection(definition, effective_values, include_avatar="divine_avatar" in selected_components)
     spell_metric_presentations = {}
     if source_authority is not None and selected_derivation_components & {"spellcasting", "spellcasting_math"}:
         from .character_spell_metrics import build_spell_metric_presentations
@@ -1056,18 +1187,13 @@ def _finish_character_mechanics_projection(
         else {}
     )
     attack_visibility = (
-        project_attack_visibility(
-            projected_definition,
-            inventory_lookup=inventory_lookup,
-            equipment_catalog_lookup=equipment_catalog_lookup,
-            arcane_armor_state=arcane_armor_state,
-            item_catalog=effective_values.get("item_catalog"),
+        _attack_visibility_with_arcane_armor(
+            projected_definition, effective_values.get("item_catalog"),
+            inventory_lookup, equipment_catalog_lookup, arcane_armor_state,
         )
         if "attacks" in selected_components
         else []
     )
-    if "attacks" in selected_components:
-        attack_visibility.extend(arcane_armor_state.get("attacks", []))
     parent_facet_presentations.update(arcane_armor_state.get("summary_presentations", {}))
     visible_attacks = (
         project_visible_attacks(
@@ -1110,25 +1236,9 @@ def _finish_character_mechanics_projection(
         else []
     )
 
-    if source_authority is not None:
-        suppressed_attacks = []
-        for projected_attack in attack_visibility:
-            attack = projected_attack.get("attack") if isinstance(projected_attack, dict) else None
-            if isinstance(attack, dict) and not source_authority.attack_inputs_effective(attack, definition):
-                suppressed_attacks.append(attack)
-                attack["authority_status"] = "NEEDS REPAIR"
-                attack["mechanics_suppressed"] = True
-                for key in ("attack_bonus", "attack_roll_bonus", "to_hit_bonus",
-                            "damage_bonus", "save_dc", "damage_formula", "damage"):
-                    if key in attack:
-                        attack[key] = None
-        if suppressed_attacks:
-            projection_warnings.append({
-                "code": "numeric_authority_unknown",
-                "message": "Some character totals need manager verification; raw values remain for table reference.",
-            })
-        if not source_authority.field_status("stats.armor_class").is_effective:
-            defensive_rules = []
+    _mark_unavailable_attack_numbers(definition, source_authority, attack_visibility, projection_warnings)
+    if source_authority is not None and not source_authority.field_status("stats.armor_class").is_effective:
+        defensive_rules = []
 
     return {
         "definition": projected_definition,

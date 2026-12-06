@@ -60,6 +60,12 @@ Last updated: 2026-11-03
   use indexed `book` and `rule` metadata. Links to source-only search carry
   the rule or chapter query into that source's search form.
 - Source and category pages count entries from a shared visibility-aware identity projection. Category pages hydrate the selected type once, and plain source indexes hydrate only displayed book chapters. Source-page Rules search uses eligible book and rule metadata from that same view. The browser and API resolve the current actor, campaign visibility, effective ruleset, source enablement, entry overrides, and license inside that snapshot. API browse responses keep the enabled inventory count in `source.entry_count` and report viewer-visible counts in the outer response. Selection and hydration share a SQLite read snapshot.
+- Stock browser Systems reads share verified campaign page and settings facts.
+  Landing, search, source, and category pages use the selected campaign for
+  navigation and loading images without building its Wiki links and backlinks.
+  The catalog read still resolves its current audience, library and source
+  policy. Entry detail retains its linked-content reader. Configured providers
+  and reads without an exact campaign witness use the ordinary path.
 - Browser categories show up to 200 entries per page. Filtering and ordering
   apply to all viewer-accessible matches before pages are selected. The
   selected page alone loads full entry records. Title lists use columns
@@ -79,6 +85,11 @@ Last updated: 2026-11-03
   Both use the existing
   section anchors and include the available page references and related
   entry links.
+- Stock browser chapter outlines resolve enabled entries by the source, type,
+  and title references in the selected chapter. They load matching records in
+  the current read snapshot and preserve source priority, tied title order,
+  and ambiguity rules. Related links still pass their individual access
+  checks. Configured catalogs retain the ordinary lookup.
 - Wide book tables show a horizontal scroll hint and can receive keyboard
   focus. A caption names the scroll region when available. Tables that fit
   use the ordinary table layout.
@@ -90,7 +101,20 @@ Last updated: 2026-11-03
   path. Entry detail pages
   can surface related rules references and campaign overlays. The API entry
   detail retains its structured record and rendered content.
-- Class, subclass, and optional-feature browsing folds features into parent pages while keeping standalone feature entries searchable/direct-linkable. Campaign Systems search filters effective source and entry eligibility before applying its result cap and hydration, including manager and View As policy, while retaining the established result order.
+- Stock browser entry detail selects published Mechanics overlays from
+  committed page metadata and the current Systems catalog in one read-only
+  snapshot. It reuses one campaign view for overlay links and renders a
+  body once when one or more cards match that entry or chapter section.
+  Configured providers and catalogs that still need preparation use the
+  ordinary overlay reader.
+- Class, subclass, and optional-feature browsing folds features into parent
+  pages while keeping standalone feature entries searchable and directly
+  linkable. Stock campaign Systems entry search selects result labels in
+  the same snapshot as the source cards and current audience. Source and
+  entry policy apply before the 250-result cap and results keep their
+  established order. Configured providers and legacy identities that
+  require separate link qualification use the ordinary result path.
+  Direct entry access still performs its own authorization.
 
 ## Registered Source Replacement Contract
 
@@ -132,6 +156,11 @@ Last updated: 2026-11-03
   loading it. Mechanics Review describes how entries are used by game
   mechanics and scopes the results to the current page, including an empty
   page with a continuation.
+- Stock Systems Settings and the Systems view in DM Content share a
+  read-only campaign and catalog snapshot for the document and its entry
+  links. Each link keeps its own entry visibility and enablement checks
+  under the current effective viewer. Configured providers and catalogs
+  that still need preparation use the ordinary management path.
 - The campaign entry form starts with title, entry type, visibility, and
   Markdown rules text. URL name, source or attribution, and other search terms
   follow. Selecting Spell reveals the spell profile and higher-level rules in

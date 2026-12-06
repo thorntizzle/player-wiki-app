@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 import re
 import time
@@ -22,6 +22,7 @@ from flask import (
 )
 from markupsafe import Markup
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth import (
     can_access_campaign_scope,
     can_access_campaign_systems_entry,
@@ -29,6 +30,7 @@ from .auth import (
     can_manage_campaign_session,
     can_manage_campaign_combat,
     can_post_campaign_session_messages,
+    campaign_integrity_unavailable_response,
     campaign_scope_access_required,
     campaign_systems_search_visibilities,
     clear_campaign_visibility_cache,
@@ -36,11 +38,15 @@ from .auth import (
     get_current_user,
     get_current_user_preferences,
     get_auth_store,
+    get_repository_store,
     has_current_request_read_identity,
+    native_current_read_authority,
 )
 from .live_presenter import (
     build_unchanged_live_payload,
     normalize_session_subpage,
+    parse_live_revision_header,
+    parse_live_view_token_header,
     should_short_circuit_live_response,
 )
 from .campaign_session_service import (
@@ -48,17 +54,31 @@ from .campaign_session_service import (
     SessionArticleEditConflictError,
     SessionMessageConflictError,
 )
-from .committed_publication import read_snapshot
+from .committed_publication import (
+    CommittedSourceConflict,
+    _snapshot_connection_supported,
+    active,
+    read_snapshot,
+    session_article_read_request,
+)
+from .db import get_db
+from .repository_store import manager_campaign_read, reuse_committed_campaign_facts
 from .session_article_publisher import SessionArticlePublishError
 from .session_source_presenter import (
     LEGACY_WIKI_IMAGE_OMISSION_NOTICE,
     build_session_article_source_search_results,
 )
 from .session_closeout_presenter import present_session_log_closeout_action
-from .session_chat_read import is_session_chat_history_request, read_chat_state
-from .session_manager_poll import MANAGER_STATE_HEADER, bind_manager_poll_dependencies, read_manager_poll
+from .session_chat_read import is_session_chat_history_request, prepare_retained_player_chat, read_chat_state
+from .session_manager_poll import (
+    MANAGER_STATE_HEADER,
+    _manager_readers as stock_session_poll_readers,
+    bind_manager_poll_dependencies,
+    read_manager_poll,
+)
 from .session_presenter import present_session_record, retain_session_article_draft
 from .session_projection import present_session_chat_page
+from .session_staged_read import native_session_article_connection, read_authorized_article_image
 from .play_navigation import play_workspace_views
 
 
@@ -77,6 +97,7 @@ SESSION_DM_VIEW_KEYS = (
 @dataclass(frozen=True)
 class SessionRouteDependencies:
     build_campaign_session_shell_context: Callable[..., dict[str, object]]
+    read_session_passive_score_card: Callable[[str, str], dict[str, object] | None]
     build_play_combat_character_context: Callable[..., dict[str, object]]
     build_committed_play_combat_character_context: Callable[..., dict[str, object]]
     build_session_live_metadata: Callable[[str, str], dict[str, object]]
@@ -255,6 +276,13 @@ def render_active_session_chat_history(campaign_slug: str):
     # page. Stored anchors can never change the message audience.
     if not has_current_request_read_identity():
         abort(404)
+    from .repository_store import reuse_committed_campaign_facts
+
+    with reuse_committed_campaign_facts(get_repository_store(), campaign_slug):
+        return _render_active_session_chat_history(campaign_slug)
+
+
+def _render_active_session_chat_history(campaign_slug: str):
     clear_campaign_visibility_cache(campaign_slug)
     if not can_access_campaign_scope(campaign_slug, "session"):
         abort(404)
@@ -313,6 +341,16 @@ def campaign_session_dm_view(campaign_slug: str):
         )
 
     is_xhr = request.headers.get("X-Requested-With") == "XMLHttpRequest"
+    if is_xhr and requested_dm_view == "tools" and "passive_score_character" in request.args:
+        character_slugs = request.args.getlist("passive_score_character")
+        if len(character_slugs) != 1 or not character_slugs[0]:
+            abort(404)
+        character = _dependencies().read_session_passive_score_card(campaign_slug, character_slugs[0])
+        if character is None:
+            abort(404)
+        response = make_response(render_template("_session_passive_score_card.html", character=character))
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
     context = _dependencies().build_campaign_session_shell_context(
         campaign_slug,
         active_pane="dm",
@@ -335,8 +373,60 @@ def campaign_session_dm_view(campaign_slug: str):
     return render_template("session_dm.html", **context)
 
 
-@campaign_scope_access_required("session")
+@dataclass(frozen=True)
+class _SessionPollMetadata:
+    revision: int
+    view_token: str
+    elapsed_ms: float
+    player_chat: dict[str, object] | None = None
+
+
 def campaign_session_live_state(campaign_slug: str):
+    if (request.method == "GET" and request.args.get("view", "session") == "session"
+            and get_current_auth_source() == "browser_session" and native_current_read_authority()
+            and stock_session_poll_readers(_dependencies()) is not None):
+        connection = get_db()
+        if not connection.in_transaction and _snapshot_connection_supported(connection):
+            try:
+                observed = _read_player_poll_metadata(campaign_slug, connection=connection)
+            except CommittedSourceConflict:
+                return campaign_integrity_unavailable_response()
+            if isinstance(observed, _SessionPollMetadata):
+                return _present_session_poll(campaign_slug, "session", observed, negotiated=False)
+            if observed is not None:
+                return observed
+    return _read_session_live_state(campaign_slug=campaign_slug)
+
+
+@read_snapshot
+def _read_player_poll_metadata(campaign_slug, *, connection):
+    if not active(connection):
+        return None
+    with reuse_committed_campaign_facts(get_repository_store(), campaign_slug) as admitted:
+        if admitted:
+            clear_campaign_visibility_cache(campaign_slug)
+            observed = _read_session_live_state(campaign_slug=campaign_slug, metadata_only=True)
+            if isinstance(observed, _SessionPollMetadata):
+                return _retain_player_poll_composer(campaign_slug, observed)
+            return observed
+    return None
+
+
+def _retain_player_poll_composer(campaign_slug, observed):
+    mounted = request.headers.get("X-Session-Mounted-Composer", "")
+    revision = parse_live_revision_header(request.headers)
+    if (not re.fullmatch(r"[1-9][0-9]{0,18}", mounted) or revision is None or revision >= observed.revision
+            or not observed.view_token or parse_live_view_token_header(request.headers) != observed.view_token):
+        return observed
+    started = time.perf_counter()
+    chat = prepare_retained_player_chat(
+        campaign_slug, dependencies=_dependencies(), mounted_session=mounted, view_token=observed.view_token,
+    )
+    return replace(observed, player_chat=chat, elapsed_ms=observed.elapsed_ms + (time.perf_counter() - started) * 1000)
+
+
+@campaign_scope_access_required("session")
+def _read_session_live_state(campaign_slug: str, *, metadata_only=False):
     dependencies = _dependencies()
     session_subpage = normalize_session_subpage(request.args.get("view", "session"))
     if session_subpage == "dm" and not can_manage_campaign_session(campaign_slug):
@@ -352,31 +442,45 @@ def campaign_session_live_state(campaign_slug: str):
                 state_check_ms=state_check_ms, render_ms=render_ms,
             )
     state_check_started_at = time.perf_counter()
+    if metadata_only and not has_current_request_read_identity():
+        abort(403)
     live_metadata = dependencies.build_session_live_metadata(campaign_slug, session_subpage)
-    state_check_ms = (time.perf_counter() - state_check_started_at) * 1000
+    observed = _SessionPollMetadata(
+        int(live_metadata["live_revision"] or 0), str(live_metadata["live_view_token"] or ""),
+        (time.perf_counter() - state_check_started_at) * 1000,
+    )
+    if metadata_only:
+        return observed
+    return _present_session_poll(campaign_slug, session_subpage, observed, negotiated=negotiated)
+
+
+def _present_session_poll(campaign_slug, session_subpage, observed, *, negotiated):
+    dependencies = _dependencies()
     if not negotiated and should_short_circuit_live_response(
         request.headers,
-        live_revision=int(live_metadata["live_revision"] or 0),
-        live_view_token=str(live_metadata["live_view_token"] or ""),
+        live_revision=observed.revision,
+        live_view_token=observed.view_token,
     ):
         return dependencies.build_live_json_response(
             build_unchanged_live_payload(
-                live_revision=int(live_metadata["live_revision"] or 0),
-                live_view_token=str(live_metadata["live_view_token"] or ""),
+                live_revision=observed.revision,
+                live_view_token=observed.view_token,
             ),
             view_name="session",
             changed=False,
-            live_revision=int(live_metadata["live_revision"] or 0),
-            state_check_ms=state_check_ms,
+            live_revision=observed.revision,
+            state_check_ms=observed.elapsed_ms,
             render_ms=0.0,
         )
 
     render_started_at = time.perf_counter()
+    projection_options = {"prepared_player_chat": observed.player_chat} if observed.player_chat is not None else {}
     payload = dependencies.build_campaign_session_live_state(
         campaign_slug,
         session_subpage=session_subpage,
-        live_revision=int(live_metadata["live_revision"] or 0),
-        live_view_token=str(live_metadata["live_view_token"] or ""),
+        live_revision=observed.revision,
+        live_view_token=observed.view_token,
+        **projection_options,
     )
     if negotiated:
         payload["manager_projection_token"] = ""
@@ -385,8 +489,8 @@ def campaign_session_live_state(campaign_slug: str):
         payload,
         view_name=f"session-{session_subpage}",
         changed=True,
-        live_revision=int(live_metadata["live_revision"] or 0),
-        state_check_ms=state_check_ms,
+        live_revision=observed.revision,
+        state_check_ms=observed.elapsed_ms,
         render_ms=render_ms,
     )
 
@@ -782,9 +886,22 @@ def render_campaign_session_log_detail(
     )
 
 
+@manager_campaign_read
 @campaign_scope_access_required("session")
 def campaign_session_log_view(campaign_slug: str, session_id: int):
     return render_campaign_session_log_detail(campaign_slug, session_id)
+
+
+_ARTICLE_IMAGE_ACCESS = tuple((name, _capture_function_recipe(globals()[name])) for name in (
+    "has_current_request_read_identity", "can_access_campaign_scope", "can_manage_campaign_session",
+    "native_current_read_authority",
+))
+
+
+def _current_session_image_manager(campaign_slug):
+    if not has_current_request_read_identity() or not can_access_campaign_scope(campaign_slug, "session"):
+        return None
+    return can_manage_campaign_session(campaign_slug)
 
 
 @campaign_scope_access_required("session")
@@ -792,19 +909,31 @@ def campaign_session_article_image(campaign_slug: str, article_id: int):
     dependencies = _dependencies()
     dependencies.load_campaign_context(campaign_slug)
     session_service = dependencies.get_campaign_session_service()
-    article = session_service.get_article(campaign_slug, article_id)
-    image = session_service.get_article_image(campaign_slug, article_id)
-    if article is None or image is None:
+    if not 0 < article_id <= (1 << 63) - 1:
         abort(404)
-
-    if not can_manage_campaign_session(campaign_slug):
-        active_session = session_service.get_active_session(campaign_slug)
-        if (
-            active_session is None
-            or not article.is_revealed
-            or article.revealed_in_session_id != active_session.id
-        ):
+    connection = (
+        native_session_article_connection(session_service)
+        if session_article_read_request(campaign_slug)
+        and all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _ARTICLE_IMAGE_ACCESS)
+        and native_current_read_authority()
+        else None
+    )
+    if connection is not None:
+        image = read_authorized_article_image(
+            session_service, campaign_slug, article_id, _current_session_image_manager, connection=connection,
+        )
+    else:
+        article = session_service.get_article(campaign_slug, article_id)
+        image = session_service.get_article_image(campaign_slug, article_id)
+        if article is None or image is None:
             abort(404)
+        if not can_manage_campaign_session(campaign_slug):
+            active_session = session_service.get_active_session(campaign_slug)
+            if (active_session is None or not article.is_revealed
+                    or article.revealed_in_session_id != active_session.id):
+                abort(404)
+    if image is None:
+        abort(404)
 
     return send_file(
         BytesIO(image.data_blob),
@@ -1207,6 +1336,7 @@ def register_session_routes(
     app: Any,
     *,
     build_campaign_session_shell_context: Callable[..., dict[str, object]],
+    read_session_passive_score_card: Callable[[str, str], dict[str, object] | None],
     build_play_combat_character_context: Callable[..., dict[str, object]],
     build_committed_play_combat_character_context: Callable[..., dict[str, object]],
     build_session_live_metadata: Callable[[str, str], dict[str, object]],
@@ -1234,6 +1364,7 @@ def register_session_routes(
 ) -> None:
     app.extensions["session_route_dependencies"] = SessionRouteDependencies(
         build_campaign_session_shell_context=build_campaign_session_shell_context,
+        read_session_passive_score_card=read_session_passive_score_card,
         build_play_combat_character_context=build_play_combat_character_context,
         build_committed_play_combat_character_context=build_committed_play_combat_character_context,
         build_session_live_metadata=build_session_live_metadata,

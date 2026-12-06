@@ -763,6 +763,12 @@
             if (liveViewName === "dm") {
               headers["X-Session-Manager-State"] = conditional && !forceManager && managerProjectionToken
                 ? managerProjectionToken : "refresh";
+            } else if (conditional && !forceComposer && activeSessionId && liveViewToken) {
+              const form = composerRoot?.querySelector("[data-session-composer-form]");
+              if (form?.dataset.sessionComposerViewToken === liveViewToken
+                && form.elements.namedItem("expected_session_id")?.value === activeSessionId) {
+                headers["X-Session-Mounted-Composer"] = activeSessionId;
+              }
             }
             return fetch(pollUrl, { ...options, headers });
           };

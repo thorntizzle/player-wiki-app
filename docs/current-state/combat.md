@@ -98,6 +98,13 @@ Last updated: 2026-11-29
 - The Status live-state poll is manager-only: campaign DM/admin authorization is checked before
   live metadata, Combat roster observation, payload rendering, or unchanged-response
   short-circuit evaluation.
+- The player Combat, manager Status, and owned Combat Character compatibility
+  polls and the owned Character document can share verified campaign facts.
+  With stock providers, the roster read can reuse numeric Character projections
+  from the same observed SQLite version. Every poll still reads its current
+  tracker, roster, Character inputs, and viewer scope before comparing the
+  delivered revision and token. Changed responses can still render the full
+  selected workspace.
 - Encounter Setup at `/combat/dm?view=controls` owns setup, seeding, and cleanup.
   Its browser polling keeps the saved encounter selection, mode, page, and
   fragment in the URL. The Setup controller updates its own controls. Retired
@@ -217,6 +224,13 @@ Last updated: 2026-11-29
   scoped inputs match. The board receipt and newly calculated projections require
   database-version proof before they can enter the cache.
   The committed Advance response and its player polls share this cache.
+  When the compact board needs a fresh Character projection, its verified
+  read view can share checked historical origins and detached visible page
+  records within that snapshot. When the current page and configuration
+  witness matches the page memo, stock compact Advance checks the selected
+  campaign's ruleset and redirects without rebuilding the Wiki graph.
+  Otherwise it uses the ordinary ruleset callback. The reserved writer
+  checks the current ruleset and Character inputs before changing the turn.
   For Play Advance, the reserved writer can reuse a completed projection
   after proving the same current inputs. A cache miss recomputes the
   Character values under the reservation.
@@ -278,6 +292,14 @@ Last updated: 2026-11-29
 - NPC movement edits accept whole numbers from zero through the current stored total. The browser shows that range. The shared service refuses an out-of-range edit before changing resources or advancing the tracker revision. An action-only edit retains the saved movement, including historical over-limit values that the manager can correct through the movement control. Committed DND PC movement uses the current verified Character speed.
 - Native and API Combat reads observe an empty tracker as round 1 at revision 0. Populated reads project current Character values with their source proof and keep the saved encounter revision. A missing or unresolved source leaves the last saved encounter snapshot visible as historical. An assigned player can still open a readable Character's Combat panel when its numeric source proof is unavailable.
 - Native conditional polls pair the durable tracker revision with a token for the observed Character values. A changed response uses that same roster observation. Prepared polling falls back to the native read when saved order or movement differs from current verified Character facts. Turn commands resolve current Character tie-breakers inside the write and refresh the selected combatant's verified encounter snapshot with the normal row revision check.
+- The versioned Combat and Combat live-state API reads can skip the selected
+  Character workspace after a matching revision and view token. The read
+  still verifies the current roster, viewer, credential, and any manager
+  sidebar choices and their portrait paths.
+  The fast response requires a completed ordinary projection for that viewer
+  and request at the same verified committed database version. A missing or
+  invalidated receipt uses the full projection and its ordinary error handling
+  before the response is chosen. The receipt contains revision metadata only.
 - Prepared linked-Character Combat facts use native campaign Rules. An active
   Rules Settings override makes those prepared facts unavailable to DM status.
   Deactivation keeps the Rules selection history and restores eligibility for

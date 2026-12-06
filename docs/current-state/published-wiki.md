@@ -19,7 +19,7 @@ Last updated: 2026-10-05
   can browse the campaign Wiki and Campaign Home can return there with Browse
   this campaign’s Wiki. Back to campaigns is also available.
 - Campaign Home section cards, wiki section navigation, page cards, backlinks, and rendered internal article-body links use ordinary Flask `href` values. Internal links resolve an exact visible canonical path first, then a unique visible normalized fallback. Published Wiki pages show the label of an unavailable or ambiguous reference as ordinary text. Rendered links and backlinks use the same visible target resolution. Authorized saved previews highlight unavailable references, and removal checks include references from unpublished pages.
-- With committed sources, the stock Campaign Home and Wiki section, article, and API reads build the requested campaign once inside a checked read snapshot. Access, redirects, links, and navigation use that campaign view. Wiki search filters the same proved page collection while retaining the unfiltered visible navigation. Configured repository providers and legacy databases retain their existing read path.
+- With committed sources, stock Campaign Home and Wiki section, article, and API reads verify the requested campaign's page and settings inputs inside a checked snapshot. When those inputs match, the request gets its own copy of the prepared graph and its proved search text. The request still checks access and reads the selected article body. Page edits, publication, reveal changes, and new redirect inputs are reflected in the next read. Search retains the unfiltered visible navigation. Configured repository providers and legacy databases retain their existing read path.
 - Wiki, Session and Character Markdown share Obsidian link parsing. Code examples and escaped brackets stay literal. Text in raw HTML comments, attributes and existing anchors adds no Wiki reference. Page links and public backlinks use the same parsed target, including escaped delimiters in an alias. Removal checks still consider genuine references from hidden pages and every candidate for an ambiguous alias. Existing page generations keep their saved projection proof, and readers derive link targets from the proved Markdown.
 - The shared global search row is the ordinary ad hoc lookup path for visible wiki pages and accessible Systems entries. Eligibility is applied before the existing result cap and hydration, so hidden early matches cannot crowd out visible later matches. Wiki precedence and ordering, Systems ordering, source/entry overrides, and View As rules remain in force; the assigned Character option has its own separate scope. Campaign Home retains old `?q=` URLs. When a query has no matches, **Browse all sections** returns to unfiltered Campaign Home through a native link.
 - Wiki section pages link to Campaign Home above the title. Published article
@@ -44,10 +44,16 @@ Last updated: 2026-10-05
 - Config/page primary mirror replay observes the final safe path after file publication and image checks before recording its hash. A final primary mismatch is a conflict; successful creation/replacement or tombstoned absence records the current observation, preserving no-replace publication and retained prior files. This does not replay already completed outbox entries or alter committed page authority.
 - Previously published `wiki-pages/`, `session-articles/`, and generic asset refs retain their established access behavior. Their image bytes may remain reachable after a page becomes a draft, is archived, or is deleted; this accepted legacy privacy residual is not retroactively migrated by the managed namespace.
 - The publishing transport owns the protected asset, section, and page reads. Their bare Flask endpoint identifiers (`campaign_asset`, `section_view`, and `page_view`) are supported compatibility surfaces, with exactly one registered rule per path.
-- Native retained asset reads resolve the configured directory and evaluate
-  Wiki access in one committed read snapshot when the campaign proof can be
-  reused. Other requests refresh the directory after the Wiki access check.
-  Managed image reads also prove the selected page and its image bytes.
+- Stock manager asset detail reads verify the current authenticated account,
+  campaign access, and selected asset root in one committed read snapshot.
+  The file opens after the snapshot ends. GET streams the existing JSON
+  representation, and HEAD returns the same declared length with an empty body.
+- Stock browser asset reads use the selected campaign's current settings and
+  verified catalog in one committed read snapshot. Scoped permission checks
+  still run in that snapshot. Managed image reads select references to the
+  requested asset before proving the current page generation and validating
+  its image bytes. Configured readers retain the ordinary repository and
+  page selection paths.
 - Pushed `main` commit
   `b18bc6e9b85946844487b060309f4a834b10c2ea` adds legacy page-route
   redirects through `redirect_from` frontmatter: when the legacy slug no

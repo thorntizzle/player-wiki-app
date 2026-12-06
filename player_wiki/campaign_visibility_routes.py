@@ -187,6 +187,7 @@ def register_campaign_visibility_browser_routes(
     app: Flask,
     *,
     dependencies: CampaignVisibilityBrowserDependencies,
+    read_campaign: Callable = lambda view: view,
 ) -> None:
     def visibility_serializer():
         return URLSafeSerializer(current_app.secret_key, salt="campaign-visibility-form-v1")
@@ -271,7 +272,7 @@ def register_campaign_visibility_browser_routes(
     app.add_url_rule(
         "/campaigns/<campaign_slug>/control-panel",
         endpoint="campaign_control_panel_view",
-        view_func=dependencies.login_required(campaign_control_panel_view),
+        view_func=dependencies.login_required(read_campaign(campaign_control_panel_view)),
         methods=("GET",),
     )
     app.add_url_rule(

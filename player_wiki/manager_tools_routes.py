@@ -55,6 +55,7 @@ def register_manager_tools_routes(
     app: Flask,
     *,
     dependencies: ManagerToolsRouteDependencies,
+    read_campaign: Callable = lambda view: view,
 ) -> None:
     def campaign_manager_tools_view(campaign_slug: str):
         campaign = dependencies.load_campaign_context(campaign_slug)
@@ -367,12 +368,12 @@ def register_manager_tools_routes(
     app.add_url_rule(
         "/campaigns/<campaign_slug>/manager-tools",
         endpoint="campaign_manager_tools_view",
-        view_func=dependencies.login_required(campaign_manager_tools_view),
+        view_func=dependencies.login_required(read_campaign(campaign_manager_tools_view)),
         methods=("GET",),
     )
     app.add_url_rule(
         "/campaigns/<campaign_slug>/manager-tools/session-readiness",
         endpoint="campaign_session_readiness_view",
-        view_func=dependencies.login_required(campaign_session_readiness_view),
+        view_func=dependencies.login_required(read_campaign(campaign_session_readiness_view)),
         methods=("GET",),
     )

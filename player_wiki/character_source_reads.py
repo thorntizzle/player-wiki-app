@@ -6,6 +6,7 @@ positive issuances are deliberately outside the immutable source cache.
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import fields, is_dataclass
 from datetime import datetime, date, time, timedelta, timezone
 from pathlib import PurePath
@@ -24,8 +25,14 @@ class SourceReadUnavailable(SourceReadConflict):
     """Predispatch missing-library fallback; never retry completed work."""
 
 
+class SourceReadBasisChanged(SourceReadConflict):
+    """An independent observation differs from the facts used by a source reader."""
+
+
 _OWNED_READ = object()
 _RESERVED_READ = object()
+_HISTORY_READ_PHASE = ContextVar("character_history_read_phase", default=None)
+_HISTORY_POINT_READ_MIN_GENERATIONS = 128
 
 
 def _measure_source_read_component(purpose, component):
@@ -97,6 +104,8 @@ def thaw(value):
     tag = value[0]
     if tag == "scalar":
         return value[2]
+    if tag == "ordered-history":
+        return value[1]
     if tag == "float":
         return float.fromhex(value[1])
     if tag == "path":
@@ -220,7 +229,11 @@ class SourceReadOwner:
                 phase = SourceReadPhase(self, purpose, systems_service, campaign, record)
                 self._phase = phase
                 self.counts["phases"] += 1
-            yield phase
+            history_token = _HISTORY_READ_PHASE.set(phase)
+            try:
+                yield phase
+            finally:
+                _HISTORY_READ_PHASE.reset(history_token)
             with _measure_source_read_component(purpose, "phase-finish"):
                 phase.finish()
         except BaseException as exc:
@@ -313,6 +326,52 @@ def _history_basis(rows):
     return mappings
 
 
+def _freeze_ordered_history(history):
+    # Plain SQLite integers, text, blobs and NULL compare exactly by value.
+    # Floats, bools and custom rows need the ordinary typed representation.
+    if type(history) is tuple and len(history) == 2:
+        columns, rows = history
+        if (type(columns) is tuple and columns and all(type(name) is str for name in columns)
+                and type(rows) is tuple and all(
+                    type(row) is tuple and len(row) == len(columns)
+                    and all(value is None or (kind := type(value)) is int or kind is str or kind is bytes
+                            for value in row)
+                    for row in rows)):
+            return ("ordered-history", history)
+    return freeze(history)
+
+
+def _freeze_character_source_basis(basis):
+    if (type(basis) is not dict or "character_history" not in basis
+            or not all(type(key) is str for key in basis)):
+        return freeze(basis)
+    return ("dict", tuple(
+        (freeze(key), _freeze_ordered_history(value) if key == "character_history" else freeze(value))
+        for key, value in basis.items()
+    ))
+
+
+def _can_use_history_point_reads(connection, campaign, character):
+    from .character_reconstruction_authority import ordinary_reconstruction_verifier
+    from .committed_character_publication import _can_reuse_verified_pair
+    from .committed_publication import character_api_campaign_request, character_browser_campaign_request
+    from .committed_source_store import _ordinary_history_yaml
+    from .db import get_db
+
+    phase = _HISTORY_READ_PHASE.get()
+    return (type(phase) is _NATIVE_SOURCE_READ_PHASE and phase._open and not phase.owner._reserved
+            and phase.owner._phase is phase and phase.owner.connection is connection
+            and phase.owner.campaign_slug == campaign and phase.owner.character_slug == character
+            and phase.purpose in {"selected-character-read", "roster-card-read"}
+            and any(key == ("scalar", str, "character_history") and value[0] == "ordered-history"
+                    and len(value[1][1]) >= _HISTORY_POINT_READ_MIN_GENERATIONS
+                    for key, value in phase._basis[1])
+            and (character_browser_campaign_request(campaign) or character_api_campaign_request(campaign))
+            and get_db() is connection and connection.in_transaction and connection.total_changes == phase._initial_changes
+            and _can_reuse_verified_pair(connection) and _ordinary_history_yaml()
+            and ordinary_reconstruction_verifier())
+
+
 class SourceReadPhase:
     def __init__(self, owner, purpose, service, campaign, record):
         self.owner = owner
@@ -333,7 +392,7 @@ class SourceReadPhase:
             from pathlib import Path
             # The path supplies existing hydration roots only, never file content.
             self._campaign_path = Path(service.repository_store.campaigns_dir) / owner.campaign_slug / "campaign.yaml"
-            self._basis = freeze(self._observe_basis())
+            self._basis = _freeze_character_source_basis(self._observe_basis())
             self._page_index = {row["page_ref"]: freeze((row, source))
                                 for row, source in self.fact("pages")}
             from .systems_store import ConnectionReadSystemsStore
@@ -341,7 +400,7 @@ class SourceReadPhase:
             previous = owner._last_guard
             if previous is not None:
                 if self._basis != previous[1]:
-                    raise SourceReadConflict("Source facts changed between native read phases.")
+                    raise SourceReadBasisChanged("Source facts changed between native read phases.")
                 # Comparison material is never reused as a cache value. Repeat
                 # actual reads in the new snapshot before consuming prior
                 # issued model facts, even if the revision token is unchanged.
@@ -451,7 +510,7 @@ class SourceReadPhase:
                 "state": dict(state), "pages": pages,
                 "identity": source_identity(connection, campaign, character),
                 "audit": _audit_prefix(connection, campaign, character)}
-        if self.purpose in {"selected-character-read", "ordinary-state-action", "state-normalization"}:
+        if self.purpose in {"selected-character-read", "roster-card-read", "ordinary-state-action", "state-normalization"}:
             # Numeric witnesses read history outside the Systems readset.
             # Capture the column names once and retain every value in revision order.
             history = connection.execute(
@@ -473,6 +532,8 @@ class SourceReadPhase:
         self.require_open()
         for key, value in self._basis[1]:
             if thaw(key) == name:
+                if path and value[0] == "ordered-history":
+                    value = freeze(value[1])
                 for part in path:
                     if value[0] == "sequence":
                         value = value[2][part]
@@ -514,15 +575,14 @@ class SourceReadPhase:
                 or freeze(record.state_record.state) != freeze(json.loads(state["state_json"]))):
             raise SourceReadConflict("Supplied native record differs from the captured generation.")
 
-    def character_pages(self):
-        return [record for record in self.page_records(include_body=True)
+    def character_pages(self, *, sections=None):
+        return [record for record in self.page_records(include_body=True, sections=sections)
                 if str(record.page.section or "").strip() != "Sessions"]
 
     def bind_pages(self, supplied, *, sections=None):
         selected = [record for record in supplied or []
                     if sections is None or str(record.page.section or "").strip() in sections]
-        actual = [record for record in self.character_pages()
-                  if sections is None or str(record.page.section or "").strip() in sections]
+        actual = self.character_pages(sections=sections)
         if [record.page_ref for record in selected] != [record.page_ref for record in actual]:
             raise SourceReadConflict("Supplied source page membership differs from captured inputs.")
         for record in selected:
@@ -574,18 +634,21 @@ class SourceReadPhase:
         from .campaign_page_store import PhaseCampaignPageStore
         return PhaseCampaignPageStore(self, self._service.repository_store.page_store)
 
-    def page_records(self, *, include_body=True):
+    def page_records(self, *, include_body=True, sections=None):
         with _measure_source_phase_component(self, "pages"):
             self.require_open()
             from .models import page_sort_key
-            settings_source, settings = self.fact("config")
+            _, settings = self.fact("config")
+            sections = frozenset(sections) if sections is not None else None
             def load():
-                records = self.page_store().list_page_records(self.owner.campaign_slug, include_body=include_body)
+                page_store = self.page_store()
+                scope = {"sections": sections} if sections is not None else {}
+                records = page_store.list_page_records(self.owner.campaign_slug, include_body=include_body, **scope)
                 return sorted((record for record in records
                                if record.page.published and not record.page.is_deprecated_wiki_overview
                                and record.page.reveal_after_session <= int(settings.get("current_session", 0))),
                               key=lambda record: (*page_sort_key(record.page), record.page_ref))
-            return self.resolve("visible-character-pages", (include_body,), load)
+            return self.resolve("visible-character-pages", (include_body, sections), load)
 
     def finish(self):
         if self._finished:
@@ -619,8 +682,8 @@ class SourceReadPhase:
             elif not connection.in_transaction:
                 raise SourceReadConflict("Native guard lost publication reservation.")
             self.owner.require_live()
-            if freeze(self._observe_basis()) != expected:
-                raise SourceReadConflict("Native source facts changed after the read phase.")
+            if _freeze_character_source_basis(self._observe_basis()) != expected:
+                raise SourceReadBasisChanged("Native source facts changed after the read phase.")
             from .systems_store import ConnectionReadSystemsStore, _fresh_guard_observation
             reader = ConnectionReadSystemsStore(self._service.store, connection, None)
             for method, args, kwargs, observation in reads:

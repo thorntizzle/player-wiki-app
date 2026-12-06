@@ -13,6 +13,7 @@
     const playViewLinks = shellRoot.querySelector("[data-play-view-navigation]")
       ?.querySelectorAll("[data-session-switch-target]");
     const sessionOpeningStatus = shellRoot.querySelector("[data-play-session-opening]");
+    const paneLoadRecovery = shellRoot.querySelector("[data-session-pane-recovery]");
     const panes = new Map(
       Array.from(shellRoot.querySelectorAll("[data-session-shell-pane]"))
         .map((pane) => [pane.dataset.sessionShellPane || "", pane])
@@ -86,7 +87,7 @@
       }
     };
 
-    const updatePaneHtml = (target, html, { lifecycleGeneration = null } = {}) => {
+    const updatePaneHtml = (target, html, { lifecycleGeneration = null, liveRoot = null } = {}) => {
       const pane = panes.get(target);
       if (!pane) {
         return false;
@@ -129,7 +130,8 @@
           return false;
         }
       }
-      pane.innerHTML = html;
+      if (liveRoot) pane.replaceChildren(liveRoot);
+      else pane.innerHTML = html;
       pane.dataset.sessionShellPaneLoaded = "1";
       delete pane.dataset.sessionShellPaneStale;
       initPane(pane);
@@ -1682,10 +1684,18 @@
           if (!current()) {
             return true;
           }
-          if (!response.ok) {
+          if (!response.ok || (paneLoadRecovery && target !== "character" && response.redirected)) {
             return false;
           }
           const html = await response.text();
+          let liveRoot = null;
+          if (paneLoadRecovery && target !== "character") {
+            const fragment = document.createElement("template");
+            fragment.innerHTML = html;
+            liveRoot = fragment.content.firstElementChild;
+            if (fragment.content.childElementCount !== 1
+                || !liveRoot?.matches(`div[data-session-live-root][data-session-live-view="${target}"]`)) return false;
+          }
           if (target === "character" && shellRoot.hasAttribute("data-play-shell")) {
             const expected = new URL(fragmentUrl, window.location.origin);
             const parsed = parseCharacterFragment(html);
@@ -1695,7 +1705,7 @@
                 || (parsed.root.dataset.sessionCharacterConfirmRest || "") !== restConfirmationFromUrl(expected)
                 || (expected.searchParams.get("closed") === "1" && actual !== "")) return false;
           }
-          return current() ? updatePaneHtml(target, html, { lifecycleGeneration }) : true;
+          return current() ? updatePaneHtml(target, html, { lifecycleGeneration, liveRoot }) : true;
         } catch (error) {
           if (read.controller.signal.aborted) {
             return true;
@@ -2202,9 +2212,14 @@
         detail: { target: nextTarget },
       }));
       updateSessionOpening(nextTarget === "session" && !isPaneLoaded(nextTarget));
+      if (paneLoadRecovery) paneLoadRecovery.hidden = true;
+      const recoverPaneRead = paneLoadRecovery && nextTarget !== "character" && !isPaneLoaded(nextTarget);
       let loaded;
       try {
         loaded = await loadPane(nextTarget);
+      } catch (error) {
+        if (!recoverPaneRead) throw error;
+        loaded = false;
       } finally {
         if (viewIntentId === shellViewIntentId) updateSessionOpening(false);
       }
@@ -2218,6 +2233,13 @@
         return false;
       }
       if (!loaded) {
+        if (recoverPaneRead) {
+          const link = paneLoadRecovery.querySelector("[data-session-pane-native-link]");
+          link.hidden = !url;
+          if (url) link.href = url;
+          paneLoadRecovery.hidden = false;
+          return false;
+        }
         if (url) {
           window.location.assign(url);
         }
@@ -2491,6 +2513,80 @@
       clearVisitedCharacterFragments("active-session-lifecycle");
       characterPane.dataset.sessionShellPaneLoaded = "0";
       characterPane.dataset.sessionShellPaneStale = "1";
+    });
+  })();
+
+  (() => {
+    const loadPassiveScores = async (link, bar) => {
+      const status = bar.querySelector("[data-session-passive-scores-status]");
+      const slots = Array.from(bar.querySelectorAll("[data-session-passive-score-url]"));
+      const clearSlots = () => {
+        for (const slot of slots) {
+          slot.replaceChildren();
+          slot.hidden = true;
+        }
+      };
+      const visible = () => bar.isConnected && !bar.closest("[hidden]") && bar.open;
+      link.setAttribute("aria-disabled", "true");
+      clearSlots();
+      status.textContent = "Loading passive scores…";
+      let failed = false;
+      try {
+        for (const slot of slots) {
+          if (!visible()) return;
+          const controller = new AbortController();
+          const timeout = window.setTimeout(() => controller.abort(), 30000);
+          let card = null;
+          try {
+            const response = await fetch(slot.dataset.sessionPassiveScoreUrl, {
+              headers: { "X-Requested-With": "XMLHttpRequest" },
+              cache: "no-store",
+              credentials: "same-origin",
+              signal: controller.signal,
+            });
+            if (response.status === 401 || response.status === 403 || response.redirected) {
+              clearSlots();
+              throw new Error("Passive scores access changed");
+            }
+            if (response.ok) {
+              const fragment = document.createElement("template");
+              fragment.innerHTML = await response.text();
+              if (fragment.content.childElementCount === 1
+                  && fragment.content.firstElementChild.matches("article.session-passive-score-card")) {
+                card = fragment.content.firstElementChild;
+              }
+            }
+          } finally {
+            window.clearTimeout(timeout);
+          }
+          if (!visible()) return;
+          if (card) {
+            slot.replaceChildren(card);
+            slot.hidden = false;
+          } else {
+            failed = true;
+          }
+        }
+        link.textContent = "Refresh passive scores";
+      } catch {
+        failed = true;
+      } finally {
+        link.removeAttribute("aria-disabled");
+        status.textContent = failed ? "Some passive scores could not be loaded. Try again." : "";
+      }
+    };
+
+    // The outer Session shell can mount DM Tools after this script runs.
+    document.addEventListener("click", (event) => {
+      const link = event.target instanceof Element
+        ? event.target.closest("[data-session-passive-scores-load]")
+        : null;
+      if (!(link instanceof HTMLAnchorElement) || event.defaultPrevented || event.button !== 0
+          || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      const bar = link.closest("[data-session-passive-scores-bar]");
+      if (!(bar instanceof HTMLDetailsElement)) return;
+      event.preventDefault();
+      if (link.getAttribute("aria-disabled") !== "true") void loadPassiveScores(link, bar);
     });
   })();
 

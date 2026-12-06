@@ -6,6 +6,18 @@ from hashlib import sha256
 import json
 
 
+@dataclass(frozen=True, slots=True)
+class CampaignDMStatblockLibraryEntry:
+    id: int
+    title: str
+    source_filename: str
+    subsection: str
+    armor_class: int | None
+    max_hp: int
+    speed_text: str
+    initiative_bonus: int
+
+
 @dataclass(slots=True)
 class CampaignDMStatblockRecord:
     id: int

@@ -10,7 +10,7 @@ from datetime import datetime, date, time, timedelta, timezone
 from pathlib import PurePosixPath, PureWindowsPath, PosixPath, WindowsPath
 from types import FunctionType, ModuleType
 
-from .character_source_reads import SourceReadConflict, freeze, thaw
+from .character_source_reads import SourceReadBasisChanged, SourceReadConflict, freeze, thaw
 
 
 def _stock_provider(service, *, page_store=None):
@@ -27,28 +27,44 @@ def _stock_provider(service, *, page_store=None):
 
 @contextmanager
 def selected_character_read_context(record, *, campaign, systems_service, page_store,
-                                    enabled, can_open=None):
+                                    enabled, can_open=None, require_seeded_catalog=False,
+                                    retry_on_basis_change=False):
     """Choose fallback before entry; never replay a completed producer."""
-    from .committed_publication import active
+    from .committed_publication import CommittedSourceConflict, active
     from .db import get_db
     from .character_source_reads import SourceReadOwner, native_source_phase
     if (not enabled or get_db().in_transaction
-            or not _stock_provider(systems_service, page_store=page_store)
-            or not active()
-            or (can_open is not None and not can_open())):
+            or not _stock_provider(systems_service, page_store=page_store)):
         yield systems_service, page_store
         return
-    owner = SourceReadOwner.owned(get_db(), campaign.slug, record.definition.character_slug)
+    owner = None
     try:
-        with native_source_phase(owner, systems_service=systems_service, campaign=campaign,
-                                 record=record, purpose="selected-character-read") as phase:
-            if phase is None:
-                yield systems_service, page_store
-            else:
-                phase._qualified_context = QualifiedCharacterContext(phase)
-                yield phase.systems_view(), phase.page_store()
+        if active() and (can_open is None or can_open()):
+            owner = SourceReadOwner.owned(get_db(), campaign.slug, record.definition.character_slug)
+            with native_source_phase(owner, systems_service=systems_service, campaign=campaign,
+                                     record=record, purpose="selected-character-read") as phase:
+                if phase is not None and (not require_seeded_catalog or _selected_catalog_ready(phase, campaign)):
+                    phase._qualified_context = QualifiedCharacterContext(phase)
+                    yield phase.systems_view(), phase.page_store()
+                    return
+    except (CommittedSourceConflict, SourceReadConflict) as error:
+        if not require_seeded_catalog and not (retry_on_basis_change and isinstance(error, SourceReadBasisChanged)):
+            raise
+        from flask import abort
+        from .auth import campaign_integrity_unavailable_response
+
+        abort(campaign_integrity_unavailable_response())
     finally:
-        owner.close()
+        if owner is not None:
+            owner.close()
+    yield systems_service, page_store
+
+
+def _selected_catalog_ready(phase, campaign):
+    from .campaign_rules_settings import catalog_ready
+
+    library = phase.systems_view().get_campaign_library_slug(campaign.slug)
+    return catalog_ready(phase.connection, library, system=campaign.system)
 
 
 # These declarations are captured during ordinary app import, before extension

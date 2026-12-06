@@ -111,6 +111,13 @@ class SessionArticleProvenance:
     status: str
 
 
+@dataclass(frozen=True, slots=True)
+class StagedArticleHeader:
+    id: int
+    title: str
+    created_at: datetime
+
+
 @dataclass(slots=True)
 class SessionArticleRecord:
     id: int

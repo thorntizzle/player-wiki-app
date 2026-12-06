@@ -18,6 +18,12 @@
       {% endif %}
     </section>
 
+    {% if session_panes_deferred %}
+      <p class="meta" data-session-pane-recovery role="status" hidden>
+        This view couldn’t load. Choose it again to retry or <a data-session-pane-native-link>open the full page</a>.
+      </p>
+    {% endif %}
+
     <div
       class="session-shell-pane"
       data-session-shell-pane="session"

@@ -28,11 +28,12 @@ from contextvars import ContextVar
 from types import FunctionType, ModuleType
 
 import yaml
-from flask import has_app_context, has_request_context, request
+from flask import current_app, has_app_context, has_request_context, request
 from PIL import Image, ImageFile, ImageSequence
 
 from .db import get_db, _InstrumentedConnection, _InstrumentedCursor
 from . import campaign_content_service as _image_content_service
+from . import combat_observation_cache as _page_observer
 from . import db as _page_mapper_db
 from . import input_limits as _image_input_limits
 from . import raster_media as _image_raster_media
@@ -53,12 +54,33 @@ from ._native_read_policy import (
 _SQLITE_READER_MODULE = _sqlite_reader
 _SQLITE_DB_MODULE = _page_mapper_db
 
+COMBAT_COMPATIBILITY_ROSTER_READS = frozenset({
+    "campaign_combat_live_state",
+    "campaign_combat_status_live_state",
+    "campaign_combat_character_view",
+    "campaign_combat_character_live_state",
+})
+DM_CONTENT_FORM_ENDPOINTS = frozenset({
+    "campaign_dm_content_upload_statblock", "campaign_dm_content_update_statblock",
+    "campaign_dm_content_update_condition_definition", "campaign_dm_content_update_staged_article",
+})
+
 
 _projection_payload = ContextVar("committed_page_projection", default=None)
 _read_snapshot_owner = ContextVar("committed_read_snapshot_owner", default=None)
+_play_page_basis_observation = ContextVar("committed_play_page_basis_observation", default=None)
+_dm_content_form_read = ContextVar("committed_dm_content_form_read", default=None)
 _combat_read_proof = ContextVar("committed_combat_read_proof", default=None)
 _source_health_activation_owner = ContextVar("source_health_activation_owner", default=None)
 _reconstruction_read_snapshot = ContextVar("reconstruction_read_snapshot", default=None)
+
+_PLAY_PAGE_BASIS_REUSE_ROWS = 64
+_PLAY_PAGE_BASIS_REUSE_BYTES = 512 * 1024
+_PLAY_PAGE_BASIS_CONNECT = sqlite3.connect
+_PLAY_PAGE_OBSERVER_BINDINGS = tuple(
+    (name, _capture_function_recipe(vars(_page_observer)[name]))
+    for name in ("before_snapshot_read", "native_snapshot_observer")
+)
 
 
 class _ReadSnapshotOwner:
@@ -93,7 +115,7 @@ class _ReconstructionSourceSnapshot(_ReadSnapshotOwner):
 class _CombatReadProof(_ReadSnapshotOwner):
     __slots__ = (
         "verified", "settings", "systems_revisions", "systems_entries", "observation", "snapshot",
-        "page_basis", "reserved",
+        "page_basis", "reserved", "character_pages",
     )
 
     def __init__(self, connection, snapshot, *, reserved):
@@ -106,6 +128,7 @@ class _CombatReadProof(_ReadSnapshotOwner):
         self.systems_revisions = {}
         self.systems_entries = {}
         self.page_basis = None
+        self.character_pages = None
 
 
 @contextmanager
@@ -160,6 +183,25 @@ def combat_snapshot_systems_cache():
     return proof.systems_revisions, proof.systems_entries
 
 
+def compact_combat_source_snapshot(connection):
+    """Recognize the compact board's owned, verified read view."""
+    proof = _combat_read_proof.get()
+    if (proof is None or not proof.verified or proof.reserved or not proof.current(connection)
+            or not has_request_context() or get_db() is not connection
+            or request.endpoint not in {"campaign_play_view", "campaign_play_combat_reference",
+                                        "campaign_combat_advance_turn"}
+            or not _combat_source_request((request.view_args or {}).get("campaign_slug"))):
+        return None
+    if request.endpoint == "campaign_combat_advance_turn":
+        from .play_combat_read import is_play_combat_board_action
+
+        if not is_play_combat_board_action():
+            return None
+    if connection.execute("PRAGMA query_only").fetchone()[0] != 1:
+        return None
+    return proof
+
+
 def proved_play_poll_version(connection):
     """Return the version of this poll or post-Advance query-only snapshot."""
     proof = _combat_read_proof.get()
@@ -203,7 +245,13 @@ def reuse_combat_character_projection(record, build, *, source_is_native):
     character_slug = record.definition.character_slug
     key = (campaign_slug, character_slug, record.committed_revision, record.state_record.revision)
     input_version = None
-    if request.endpoint in {
+    if request.endpoint in COMBAT_COMPATIBILITY_ROSTER_READS:
+        if not source_is_native(proof.connection):
+            return build()
+        # Compatibility uses an exact database-version hit from stock sources.
+        # Other Combat readers can populate their own cache using other providers.
+        key = ("compatibility", *key)
+    elif request.endpoint in {
         "campaign_play_view", "campaign_play_combat_reference", "campaign_combat_advance_turn",
     }:
         from .character_combat_facts import has_native_rules_basis
@@ -302,7 +350,7 @@ def reuse_source_health_activation(campaign_slug):
             or (request.view_args or {}).get("campaign_slug") != campaign_slug
             or _source_health_activation_owner.get() is not None
             or not _snapshot_owner_current(owner, connection)):
-        yield
+        yield False
         return
     was_query_only = connection.execute("PRAGMA query_only").fetchone()[0] == 1
     marker = "source_health_" + uuid4().hex
@@ -315,7 +363,7 @@ def reuse_source_health_activation(campaign_slug):
             raise CommittedSourceConflict("Source Health activation changed during its read.")
         token = _source_health_activation_owner.set(owner)
         try:
-            yield
+            yield True
         finally:
             if (get_db() is not connection or _read_snapshot_owner.get() is not owner
                     or not _snapshot_owner_current(owner, connection)
@@ -805,9 +853,10 @@ def _combat_source_request(campaign_slug):
     if endpoint == "campaign_play_view":
         if request.args.get("view") != "combat":
             return False
-    elif endpoint not in {
+    elif endpoint not in COMBAT_COMPATIBILITY_ROSTER_READS and endpoint not in {
         "campaign_play_combat_reference", "campaign_combat_dm_view",
         "campaign_combat_dm_live_state", "campaign_combat_advance_turn",
+        "api.combat_state", "api.combat_live_state",
     }:
         return False
     return ((request.view_args or {}).get("campaign_slug") == campaign_slug
@@ -815,9 +864,282 @@ def _combat_source_request(campaign_slug):
                  or (request.method == "POST" and endpoint == "campaign_combat_advance_turn")))
 
 
-def combat_page_basis(campaign_slug, connection):
+def campaign_catalog_request():
+    return (has_request_context() and request.method in {"GET", "HEAD"}
+            and request.endpoint in {
+                "home", "campaign_picker", "api.campaigns", "admin_dashboard", "admin_user_detail",
+                "admin_activity_export", "admin_user_activity_export",
+            })
+
+
+def manager_campaign_read_request(campaign_slug):
+    from .systems_access import native_systems_management_request
+
+    return (has_request_context() and type(campaign_slug) is str
+            and request.method in {"GET", "HEAD"}
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug
+            and (request.endpoint in {
+                "campaign_manager_tools_view", "campaign_session_readiness_view",
+                "campaign_control_panel_view", "campaign_rules_settings",
+                "campaign_dm_content_preview_player_wiki_page",
+            } or (request.endpoint == "campaign_session_log_view"
+                  and not (request.method == "HEAD"
+                           and (request.content_length or request.environ.get("wsgi.input_terminated"))))
+                or native_systems_management_request(campaign_slug)))
+
+
+def systems_browser_campaign_request(campaign_slug, *, browse_only=False):
+    if (not has_request_context() or type(campaign_slug) is not str
+            or request.method not in {"GET", "HEAD"}
+            or (request.view_args or {}).get("campaign_slug") != campaign_slug):
+        return False
+    if request.endpoint not in {
+        "campaign_systems_index", "campaign_systems_search",
+        "campaign_systems_source_detail", "campaign_systems_source_type_detail",
+    } and (browse_only or request.endpoint != "campaign_systems_entry_detail"):
+        return False
+
+    from .systems_access import _uses_native_index_providers
+
+    service = current_app.extensions.get("systems_service")
+    return (_uses_native_index_providers(service)
+            and service.repository_store is current_app.extensions.get("repository_store"))
+
+
+def character_browser_campaign_request(campaign_slug):
+    if (not has_request_context() or type(campaign_slug) is not str
+            or request.method not in {"GET", "HEAD"}
+            or (request.view_args or {}).get("campaign_slug") != campaign_slug):
+        return False
+    # Preserve the ordinary access and form-validation order for HEAD bodies.
+    if request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated")):
+        return False
+    if request.endpoint in {"character_roster_view", "character_create_view"}:
+        return True
+    if request.endpoint not in {"character_read_view", "campaign_play_view"}:
+        return False
+    if request.endpoint == "campaign_play_view" and (
+            request.args.get("view") != "character" or "combatant" in request.args
+            or "refresh_after_rest" in request.args):
+        return False
+    return request.args.get("manage") != "1" and not request.args.get("confirm_rest")
+
+
+def character_api_campaign_request(campaign_slug):
+    return (has_request_context() and type(campaign_slug) is str
+            and request.method in {"GET", "HEAD"}
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug
+            and request.endpoint in {"api.character_list", "api.character_detail",
+                                     "api.content_character_list", "api.content_character_detail"})
+
+
+def encounter_setup_read_request(campaign_slug):
+    return (has_request_context() and type(campaign_slug) is str
+            and request.endpoint in {"campaign_combat_dm_view", "campaign_combat_dm_live_state"}
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug
+            and request.method in {"GET", "HEAD"}
+            and not (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated")))
+            and request.args.get("view", "").strip().lower() == "controls")
+
+
+def dm_content_campaign_read_request(campaign_slug):
+    if (not has_request_context() or type(campaign_slug) is not str
+            or request.method not in {"GET", "HEAD"}
+            or (request.view_args or {}).get("campaign_slug") != campaign_slug
+            or (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated")))):
+        return False
+    if request.endpoint in {
+        "campaign_dm_content_view", "campaign_dm_content_edit_player_wiki_page",
+        "campaign_dm_content_new_player_wiki_page_from_session_article",
+    }:
+        return True
+    if request.endpoint != "campaign_dm_content_subpage_view":
+        return False
+
+    from .dm_content_routes import stock_dm_content_subpage
+
+    return stock_dm_content_subpage(request.view_args.get("dm_content_subpage", "")) in {
+        "statblocks", "conditions", "staged-articles", "player-wiki",
+    }
+
+
+@contextmanager
+def dm_content_form_read(campaign_slug, *, recovery=False):
+    """Reuse verified campaign facts across a form's read-only checks or recovery."""
+    if (not has_request_context() or request.method != "POST"
+            or type(campaign_slug) is not str or (request.view_args or {}).get("campaign_slug") != campaign_slug
+            or request.endpoint not in DM_CONTENT_FORM_ENDPOINTS):
+        yield
+        return
+    token = _dm_content_form_read.set((request._get_current_object(), campaign_slug, recovery))
+    try:
+        yield
+    finally:
+        _dm_content_form_read.reset(token)
+
+
+def dm_content_form_read_request(campaign_slug, *, recovery=False):
+    observed = _dm_content_form_read.get()
+    return (observed is not None and type(campaign_slug) is str and has_request_context()
+            and observed[0] is request._get_current_object() and observed[1] == campaign_slug
+            and (not recovery or observed[2]))
+
+
+def dm_content_recovery_read_request(campaign_slug):
+    return dm_content_form_read_request(campaign_slug, recovery=True)
+
+
+def document_campaign_request(campaign_slug):
+    if (not has_request_context() or type(campaign_slug) is not str
+            or request.method not in {"GET", "HEAD"}
+            or (request.view_args or {}).get("campaign_slug") != campaign_slug
+            or (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated")))):
+        return False
+    if request.endpoint == "campaign_help_view":
+        return True
+    if request.endpoint == "campaign_session_view":
+        return True
+    if request.endpoint == "campaign_session_dm_view":
+        from .session_routes import SESSION_DM_VIEW_KEYS
+
+        return (request.args.get("dm_view") or "").strip() in SESSION_DM_VIEW_KEYS
+    if encounter_setup_read_request(campaign_slug):
+        return True
+    if request.endpoint != "campaign_play_view":
+        return False
+    pane = request.args.get("view")
+    if pane in {None, ""}:
+        return "combatant" not in request.args
+    return pane in {"session", "combat", "npcs"}
+
+
+def session_article_read_request(campaign_slug):
+    return (has_request_context() and type(campaign_slug) is str
+            and request.endpoint in {"campaign_session_article_image", "campaign_session_search_article_sources"}
+            and request.method in {"GET", "HEAD"}
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug
+            and not (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated"))))
+
+
+def session_passive_score_read_request(campaign_slug):
+    return (has_request_context() and type(campaign_slug) is str
+            and request.method in {"GET", "HEAD"}
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug
+            and not (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated")))
+            and (request.endpoint == "api.session_state"
+                 or (request.endpoint == "campaign_session_dm_view" and request.args.get("dm_view") == "tools")))
+
+
+def session_message_post_request(campaign_slug):
+    return (has_request_context() and type(campaign_slug) is str
+            and request.endpoint == "campaign_session_post_message" and request.method == "POST"
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug)
+
+
+def campaign_asset_read_request(campaign_slug):
+    return (has_request_context() and type(campaign_slug) is str
+            and request.endpoint in {"campaign_asset", "api.content_asset_detail"}
+            and request.method in {"GET", "HEAD"}
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug
+            and not (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated"))))
+
+
+def _campaign_page_basis_request(campaign_slug):
+    if (_combat_source_request(campaign_slug) or dm_content_form_read_request(campaign_slug)
+            or session_message_post_request(campaign_slug)):
+        return True
+    if (not has_request_context() or type(campaign_slug) is not str
+            or request.method not in {"GET", "HEAD"}):
+        return False
+    if (campaign_catalog_request() or manager_campaign_read_request(campaign_slug)
+            or systems_browser_campaign_request(campaign_slug) or character_browser_campaign_request(campaign_slug)
+            or character_api_campaign_request(campaign_slug) or campaign_asset_read_request(campaign_slug)
+            or document_campaign_request(campaign_slug) or dm_content_campaign_read_request(campaign_slug)
+            or session_article_read_request(campaign_slug)):
+        return True
+    if (request.view_args or {}).get("campaign_slug") != campaign_slug:
+        return False
+    if request.endpoint == "campaign_play_view":
+        view = request.args.get("view")
+        if view in {"session", "npcs"}:
+            return True
+        return not view and "combatant" not in request.args
+    return request.endpoint in {
+        "campaign_session_live_state", "campaign_session_chat_state", "api.session_state",
+        "campaign_global_search", "campaign_global_search_preview",
+        "api.campaign_detail", "campaign_source_health_view",
+    }
+
+
+@contextmanager
+def observe_play_campaign_page_basis(campaign_slug):
+    """Observe before an owned read so Play can reuse a request's exact witness."""
+    if (not has_request_context() or getattr(request, "_cpw_large_campaign_basis", None) != campaign_slug
+            or (request.view_args or {}).get("campaign_slug") != campaign_slug
+            or (request.method not in {"GET", "HEAD"} and not dm_content_form_read_request(campaign_slug))
+            or (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated")))):
+        yield
+        return
+    endpoint = request.endpoint
+    if not ((endpoint == "campaign_play_view" and (document_campaign_request(campaign_slug)
+                                                   or character_browser_campaign_request(campaign_slug)))
+            or (endpoint == "character_read_view" and character_browser_campaign_request(campaign_slug))
+            or (endpoint in {"campaign_session_view", "campaign_session_dm_view"}
+                and document_campaign_request(campaign_slug))
+            or encounter_setup_read_request(campaign_slug)
+            or dm_content_campaign_read_request(campaign_slug)
+            or dm_content_form_read_request(campaign_slug)
+            or session_article_read_request(campaign_slug)):
+        yield
+        return
+    if not _native_play_page_basis_observer():
+        yield
+        return
+    connection = get_db()
+    observation = None if connection.in_transaction else _page_observer.before_snapshot_read(connection, campaign_pages=True)
+    if observation is None:
+        yield
+        return
+    cache, version = observation
+    token = _play_page_basis_observation.set(
+        (request._get_current_object(), campaign_slug, connection, connection.total_changes, cache, version)
+    )
+    try:
+        yield
+    finally:
+        _play_page_basis_observation.reset(token)
+
+
+def _native_play_page_basis_observer():
+    return (_page_observer.sqlite3 is sqlite3 and sqlite3.connect is _PLAY_PAGE_BASIS_CONNECT
+            and _function_recipe_matches(_PLAY_PAGE_BASIS_HASH, _hash_campaign_page_basis)
+            and all(_function_recipe_matches(recipe, vars(_page_observer).get(name))
+                    for name, recipe in _PLAY_PAGE_OBSERVER_BINDINGS))
+
+
+def _proved_play_page_basis_version(campaign_slug, connection):
+    observation = _play_page_basis_observation.get()
+    if observation is None:
+        return None
+    owner_request, slug, observed_connection, changes, cache, version = observation
+    if (has_request_context() and owner_request is request._get_current_object() and slug == campaign_slug
+            and observed_connection is connection is get_db() and changes == connection.total_changes
+            and _snapshot_owner_current(_read_snapshot_owner.get(), connection)
+            and _native_play_page_basis_observer() and _page_observer.native_snapshot_observer(cache)
+            and cache.observe() is version):
+        return observation
+    return None
+
+
+def committed_campaign_page_basis(campaign_slug, connection):
     """Take a bounded exact observation of the current page and config inputs."""
-    if (not _combat_source_request(campaign_slug) or not connection.in_transaction
+    if not _campaign_page_basis_request(campaign_slug):
+        return None
+    return _committed_campaign_page_basis(campaign_slug, connection)
+
+
+def _committed_campaign_page_basis(campaign_slug, connection):
+    if (not connection.in_transaction
             or not _snapshot_connection_supported(connection)
             or not _native_page_proof(campaign_slug)
             or any(globals()[name] is not provider
@@ -830,9 +1152,38 @@ def combat_page_basis(campaign_slug, connection):
     try:
         if connection.execute("SELECT 1 FROM sqlite_temp_schema LIMIT 1").fetchone():
             return None
+        # Pin main before comparing its observer version with the pre-BEGIN
+        # version. A commit in that interval requires the ordinary exact hash.
         schema = connection.execute("PRAGMA main.schema_version").fetchone()[0]
-        cursor = connection.execute(
-            """SELECT c.object_kind,c.object_ref,c.revision,
+        version = _proved_play_page_basis_version(campaign_slug, connection)
+        if version is not None:
+            saved = getattr(request, "_cpw_play_page_basis", None)
+            _, _, _, changes, cache, database_version = version
+            if (saved is not None and saved[0] is connection and saved[1] == changes
+                    and saved[2] is cache and saved[3] is database_version and saved[4][:2] == (campaign_slug, schema)):
+                return saved[4]
+        hashed = _hash_campaign_page_basis(campaign_slug, connection, schema)
+        if hashed is None:
+            return None
+        basis, rows, size = hashed
+        if rows >= _PLAY_PAGE_BASIS_REUSE_ROWS or size >= _PLAY_PAGE_BASIS_REUSE_BYTES:
+            request._cpw_large_campaign_basis = campaign_slug
+            if version is not None:
+                request._cpw_play_page_basis = connection, changes, cache, database_version, basis
+        elif getattr(request, "_cpw_large_campaign_basis", None) == campaign_slug:
+            request._cpw_large_campaign_basis = None
+            request._cpw_play_page_basis = None
+        if proof is not None and proof.verified and proof.current(connection):
+            proof.page_basis = basis
+        return basis
+    except (sqlite3.Error, UnicodeError):
+        # The ordinary reader owns errors and per-page omission semantics.
+        return None
+
+
+def _hash_campaign_page_basis(campaign_slug, connection, schema):
+    cursor = connection.execute(
+        """SELECT c.object_kind,c.object_ref,c.revision,
                       a.revision,a.status,g.primary_bytes,g.primary_sha256,g.system_code,g.tombstone,
                       p.*
                FROM main.committed_source_current c
@@ -845,27 +1196,24 @@ def combat_page_basis(campaign_slug, connection):
                  ON c.object_kind='page' AND p.campaign_slug=c.campaign_slug AND p.page_ref=c.object_ref
                WHERE c.campaign_slug=? AND c.object_kind IN ('config','page')
                ORDER BY c.object_kind,c.object_ref LIMIT 1025""",
-            (campaign_slug,),
-        )
-        signature = hashlib.sha256()
-        count = size = 0
-        while chunk := cursor.fetchmany(16):
-            for row in chunk:
-                # Native SQLite values only. Format 2 encodes types and values
-                # without object-reference sharing between equal inputs.
-                encoded = dumps(tuple(row), 2)
-                count += 1
-                size += len(encoded)
-                if count > 1024 or size > 32 * 1024 * 1024:
-                    return None
-                signature.update(encoded)
-        basis = (campaign_slug, schema, signature.digest())
-        if proof is not None and proof.verified and proof.current(connection):
-            proof.page_basis = basis
-        return basis
-    except (sqlite3.Error, UnicodeError):
-        # The ordinary reader owns errors and per-page omission semantics.
-        return None
+        (campaign_slug,),
+    )
+    signature = hashlib.sha256()
+    count = size = 0
+    while chunk := cursor.fetchmany(16):
+        for row in chunk:
+            # Native SQLite values only. Format 2 encodes types and values
+            # without object-reference sharing between equal inputs.
+            encoded = dumps(tuple(row), 2)
+            count += 1
+            size += len(encoded)
+            if count > 1024 or size > 32 * 1024 * 1024:
+                return None
+            signature.update(encoded)
+    return (campaign_slug, schema, signature.digest()), count, size
+
+
+_PLAY_PAGE_BASIS_HASH = _capture_function_recipe(_hash_campaign_page_basis)
 
 
 def _sqlite_reader_binding_current(name, function, recipe):
@@ -1085,6 +1433,21 @@ _MAPPER_STAMP_PROVIDERS = tuple((name, globals()[name]) for name in (
     "current", "config", "digest", "_prove_current_row", "active", "read_snapshot", "_snapshot_connection_supported",
     "_snapshot_owner_supported", "_snapshot_owner_current",
 ))
+_STOCK_PAGE_ROW_RECIPES = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("_batch_page_facts", "_singular_page_rows")
+)
+
+
+def _stock_page_row_providers():
+    return all(_function_recipe_matches(recipe, globals().get(name))
+               for name, recipe in _STOCK_PAGE_ROW_RECIPES)
+
+
+def _stock_page_rows_supported(campaign_slug, connection):
+    return _page_batch_supported(campaign_slug, connection) and _stock_page_row_providers()
+
+
 _MAPPER_OWNER_TYPE = _ReadSnapshotOwner
 _MAPPER_OWNER_RECIPE = _capture_class_recipe(
     _ReadSnapshotOwner, functions=("__init__", "current"),
@@ -2054,6 +2417,33 @@ def reobserve_config_mirror(campaign_slug, *, expected_revision,
         raise
 
 
+def _browser_asset_image_rows(campaign_slug, asset_ref):
+    from .auth import get_repository_store
+    from .repository_store import has_reusable_committed_campaign_facts
+
+    if (not campaign_asset_read_request(campaign_slug) or request.endpoint != "campaign_asset"
+            or (request.view_args or {}).get("asset_path") != asset_ref
+            or not has_reusable_committed_campaign_facts(get_repository_store(), campaign_slug)):
+        return None
+    connection = get_db()
+    if (not _stock_page_rows_supported(campaign_slug, connection)
+            or connection.execute("SELECT 1 FROM sqlite_temp_schema LIMIT 1").fetchone() is not None):
+        return None
+    matching = {row[0] for row in connection.execute(
+        "SELECT page_ref FROM campaign_pages WHERE campaign_slug=? AND image_path=? COLLATE BINARY",
+        (campaign_slug, asset_ref),
+    ).fetchall()}
+    if not matching:
+        return []
+    # Match page_rows' pointer order, then independently prove each candidate.
+    # An out-of-date projection does not qualify an image or a visible page.
+    refs = connection.execute(
+        "SELECT object_ref FROM committed_source_current WHERE campaign_slug=? AND object_kind='page'",
+        (campaign_slug,),
+    ).fetchall()
+    return _batch_page_facts(campaign_slug, connection, [row for row in refs if row[0] in matching], include_sources=False)
+
+
 @read_snapshot
 def image_payload(campaign_slug, asset_ref, *, manager=False):
     from .managed_wiki_images import is_canonical_managed_wiki_image_ref
@@ -2062,7 +2452,10 @@ def image_payload(campaign_slug, asset_ref, *, manager=False):
     if not is_canonical_managed_wiki_image_ref(asset_ref):
         return None
     _,settings=config(campaign_slug)
-    for page in page_rows(campaign_slug):
+    rows = _browser_asset_image_rows(campaign_slug, asset_ref)
+    if rows is None:
+        rows = page_rows(campaign_slug)
+    for page in rows:
         if page["image_path"] != asset_ref:
             continue
         if not manager and (not page["published"] or page["reveal_after_session"]>int(settings.get("current_session", 0))

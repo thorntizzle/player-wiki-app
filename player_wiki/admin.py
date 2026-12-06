@@ -46,6 +46,7 @@ from .auth import (
     get_auth_store,
     get_current_user,
     get_repository,
+    get_campaign_catalog,
     has_current_admin_authority,
 )
 from .auth_store import (
@@ -194,7 +195,7 @@ def register_admin(app: Flask) -> None:
 
     def build_dashboard_context() -> dict[str, Any]:
         store = get_auth_store()
-        repository = get_repository()
+        repository = get_campaign_catalog(get_repository)
         users = store.list_users()
         account_query = request.args.get("account_q", "").strip()[:_ACCOUNT_SEARCH_LIMIT]
         term = account_query.casefold()
@@ -260,7 +261,7 @@ def register_admin(app: Flask) -> None:
 
     def build_user_detail_context(user: UserAccount) -> dict[str, Any]:
         store = get_auth_store()
-        repository = get_repository()
+        repository = get_campaign_catalog(get_repository)
         campaigns = list_campaign_choices(repository)
         campaign_lookup = build_campaign_lookup(repository)
         dashboard_url = url_for("admin_dashboard")
@@ -386,7 +387,7 @@ def register_admin(app: Flask) -> None:
     @admin_required
     def admin_activity_export():
         store = get_auth_store()
-        repository = get_repository()
+        repository = get_campaign_catalog(get_repository)
         campaign_choices = list_campaign_choices(repository)
         campaign_lookup = build_campaign_lookup(repository)
         activity_filters = get_activity_filters(request.args, campaign_choices)
@@ -497,7 +498,7 @@ def register_admin(app: Flask) -> None:
     def admin_user_activity_export(user_id: int):
         user = require_user(user_id)
         store = get_auth_store()
-        repository = get_repository()
+        repository = get_campaign_catalog(get_repository)
         campaign_choices = list_campaign_choices(repository)
         campaign_lookup = build_campaign_lookup(repository)
         activity_filters = get_activity_filters(request.args, campaign_choices)

@@ -232,6 +232,12 @@ lifecycle contract.
   retraining action. Publication retains its independent source, access, and
   revision checks. Each transport applies its own form, response, and recovery
   contract.
+- Browser Create and its live preview use the selected campaign's current
+  committed context. The stock builder only maps proved Mechanics and Items
+  page records into options and applies the usual publication and reveal checks.
+  Systems and page changes still refresh the builder options. Create submits
+  with its signed intent and rechecks the choices against current sources before
+  publishing.
 - Native base-class boundary is explicit: PHB base classes plus the TCE Artificer lane.
 - Supported subordinate non-PHB rows include current accepted SCAG, XGE, EGW, and DMG rows when attached to supported base classes.
 - Native level-up is one level at a time through level 20 and can advance an existing class row or add a class row when the support matrix allows it.

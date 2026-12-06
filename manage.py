@@ -471,11 +471,6 @@ def main() -> None:
         lease.close()
         raise
 
-    if args.command in {"prepare-character-reads", "prepared-character-worker"} and not app.config.get("SERVER_NAME"):
-        # A real worker application context needs an explicit URL adapter; it
-        # does not fabricate an HTTP request/actor to render stable references.
-        from urllib.parse import urlsplit
-        app.config["SERVER_NAME"] = urlsplit(app.config["BASE_URL"]).netloc
     with lease, app.app_context():
         store: AuthStore = app.extensions["auth_store"]
 

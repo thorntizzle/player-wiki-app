@@ -33,6 +33,11 @@ QUICK_FRAGMENT_HEADER = "X-Character-Read-Fragment"
 QUICK_FRAGMENT_VERSION = "quick-v1"
 
 
+def character_portrait_url(campaign_slug: str, character_slug: str) -> str:
+    return url_for("character_portrait_asset", _external=False,
+                   campaign_slug=campaign_slug, character_slug=character_slug)
+
+
 def canonical_quick_read():
     return (request.endpoint == "character_read_view"
             and tuple(request.args.items(multi=True)) == (("page", "quick"),))
@@ -66,6 +71,7 @@ class CharacterRosterRouteDependencies:
     get_character_repository: Callable[..., object]
     present_character_roster: Callable[..., list[dict[str, object]]]
     can_manage_campaign_session: Callable[..., bool]
+    get_campaign: Callable[[str, Callable[..., object]], object] | None = None
 
 
 def _read_dependencies() -> CharacterReadRouteDependencies:
@@ -81,9 +87,14 @@ def _roster_dependencies() -> CharacterRosterRouteDependencies:
 
 
 def _require_session_character_access(campaign_slug: str):
+    from .auth import _native_catalog_repository, get_campaign_access_facts, get_repository_store
+    from .committed_publication import character_browser_campaign_request
     from .prepared_character_runtime import participating_request
-    if participating_request(campaign_slug):
-        from .auth import get_campaign_access_facts
+    from .repository_store import _ordinary_wiki_store
+
+    if participating_request(campaign_slug) or (get_repository is _native_catalog_repository
+            and character_browser_campaign_request(campaign_slug)
+            and _ordinary_wiki_store(get_repository_store())):
         if get_campaign_access_facts(campaign_slug) is None:
             abort(404)
     elif get_repository().get_campaign(campaign_slug) is None:
@@ -187,8 +198,10 @@ def character_portrait_asset(campaign_slug: str, character_slug: str):
 @campaign_scope_access_required("characters")
 def character_roster_view(campaign_slug: str):
     dependencies = _roster_dependencies()
-    repository = dependencies.get_repository()
-    campaign = repository.get_campaign(campaign_slug)
+    if dependencies.get_campaign is None:
+        campaign = dependencies.get_repository().get_campaign(campaign_slug)
+    else:
+        campaign = dependencies.get_campaign(campaign_slug, dependencies.get_repository)
     if not campaign:
         abort(404)
     from .system_policy import character_mechanics_paused
@@ -310,6 +323,7 @@ def register_character_roster_route(
     get_character_repository: Callable[..., object],
     present_character_roster: Callable[..., list[dict[str, object]]],
     can_manage_campaign_session: Callable[..., bool],
+    get_campaign: Callable[[str, Callable[..., object]], object] | None = None,
 ) -> None:
     app.extensions["character_roster_route_dependencies"] = CharacterRosterRouteDependencies(
         get_repository=get_repository,
@@ -319,6 +333,7 @@ def register_character_roster_route(
         get_character_repository=get_character_repository,
         present_character_roster=present_character_roster,
         can_manage_campaign_session=can_manage_campaign_session,
+        get_campaign=get_campaign,
     )
     app.add_url_rule(
         "/campaigns/<campaign_slug>/characters",

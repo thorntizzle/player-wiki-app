@@ -709,9 +709,11 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
         # committed portrait-byte proof. Missing portraits retain its ordinary
         # early-return behavior; configured portraits require the real helper.
         from .character_assets import character_portrait_profile
-        portrait_builder = app.extensions.get("character_portrait_context_builder")
+        portrait_builder = app.extensions.get("prepared_character_portrait_builder")
         if callable(portrait_builder):
-            portrait = _json_value(portrait_builder(campaign, record.definition), allow_markup=True)
+            display = portrait_builder(campaign, record.definition)
+            portrait = _json_value({field: display[field] for field in ("asset_ref", "alt", "caption")},
+                                   allow_markup=True) if display is not None else None
         elif not character_portrait_profile(record.definition)["asset_ref"]:
             portrait = None
         else:
@@ -748,8 +750,6 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
                 "unavailable_message", "counts",
             )
             manager = {
-                **{field: manager[field] for field in
-                   ("search_url", "add_url", "update_url", "remove_url")},
                 "sections": [{field: section[field] for field in display_fields}
                              for section in manager["sections"]],
             }

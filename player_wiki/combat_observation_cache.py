@@ -23,6 +23,7 @@ class CombatObservationCache:
         self._values = {}
         self._flights = {}
         self._play_poll_receipts = {}
+        self._api_poll_receipts = {}
         self._wiki_image_media_types = {}
 
     def _identity(self):
@@ -48,6 +49,7 @@ class CombatObservationCache:
                 observed = self._observer.execute("PRAGMA main.data_version").fetchone()[0]
                 if self._version is None or self._version[1] != observed:
                     self._version = (self._observer, observed)
+                    self._api_poll_receipts.clear()
                     self._wiki_image_media_types.clear()
                 return self._version
             except (OSError, sqlite3.Error):
@@ -57,6 +59,7 @@ class CombatObservationCache:
     def _clear(self):
         self._values.clear()
         self._play_poll_receipts.clear()
+        self._api_poll_receipts.clear()
         self._wiki_image_media_types.clear()
         self._version = None
         observer, self._observer = self._observer, None
@@ -82,6 +85,20 @@ class CombatObservationCache:
             if viewer not in self._play_poll_receipts and len(self._play_poll_receipts) >= 24:
                 self._play_poll_receipts.pop(next(iter(self._play_poll_receipts)))
             self._play_poll_receipts[viewer] = (version, receipt)
+
+    def api_poll_receipt(self, version, viewer):
+        with self._lock:
+            if version is self._version:
+                return self._api_poll_receipts.get(viewer)
+        return None
+
+    def remember_api_poll(self, version, viewer, receipt):
+        with self._lock:
+            if version is not self._version:
+                return
+            if viewer not in self._api_poll_receipts and len(self._api_poll_receipts) >= 24:
+                self._api_poll_receipts.pop(next(iter(self._api_poll_receipts)))
+            self._api_poll_receipts[viewer] = receipt
 
     def wiki_image_media_type(self, version, source):
         with self._lock:
@@ -161,22 +178,43 @@ def native_play_poll_cache(cache):
                     for name, recipe in _PLAY_POLL_CACHE_RECIPES))
 
 
-_WIKI_IMAGE_CACHE_METHODS = (
-    "observe", "_identity", "_clear", "wiki_image_media_type", "remember_wiki_image_media_types",
+_API_POLL_CACHE_RECIPES = tuple(
+    (name, _capture_function_recipe(vars(CombatObservationCache)[name]))
+    for name in ("api_poll_receipt", "remember_api_poll")
+)
+
+
+def native_api_poll_cache(cache):
+    return (native_play_poll_cache(cache)
+            and all(name not in vars(cache)
+                    and _function_recipe_matches(recipe, vars(CombatObservationCache).get(name))
+                    for name, recipe in _API_POLL_CACHE_RECIPES))
+
+
+_SNAPSHOT_OBSERVER_RECIPES = tuple(
+    (name, _capture_function_recipe(vars(CombatObservationCache)[name]))
+    for name in ("observe", "_identity", "_clear")
 )
 _WIKI_IMAGE_CACHE_RECIPES = tuple(
     (name, _capture_function_recipe(vars(CombatObservationCache)[name]))
-    for name in _WIKI_IMAGE_CACHE_METHODS
+    for name in ("wiki_image_media_type", "remember_wiki_image_media_types")
 )
 
 
-def native_wiki_image_cache(cache):
-    """Avoid invoking a configured Combat observer during Wiki reads."""
+def native_snapshot_observer(cache):
     cache_class = vars(CombatObservationCache)
     return (type(cache) is CombatObservationCache
             and not {"__getattribute__", "__getattr__", "path"} & cache_class.keys()
             and all(name not in vars(cache)
                     and _function_recipe_matches(recipe, cache_class.get(name))
+                    for name, recipe in _SNAPSHOT_OBSERVER_RECIPES))
+
+
+def native_wiki_image_cache(cache):
+    """Avoid invoking a configured Combat observer during Wiki reads."""
+    return (native_snapshot_observer(cache)
+            and all(name not in vars(cache)
+                    and _function_recipe_matches(recipe, vars(CombatObservationCache).get(name))
                     for name, recipe in _WIKI_IMAGE_CACHE_RECIPES))
 
 
@@ -236,7 +274,8 @@ def combat_character_input_version(connection, campaign_slug, character_slug):
         return None
     return tuple(row)
 
-def before_snapshot_read(connection, *, wiki_images=False):
+def before_snapshot_read(connection, *, wiki_images=False, api_poll=False, compatibility=False,
+                         campaign_pages=False):
     """Observe before BEGIN; callers must confirm the version after pinning."""
     from .committed_publication import _snapshot_connection_supported
     from .db import _InstrumentedConnection
@@ -264,6 +303,12 @@ def before_snapshot_read(connection, *, wiki_images=False):
     if cache is None:
         cache = extensions.setdefault("combat_observation_cache", CombatObservationCache(path))
     if wiki_images and not native_wiki_image_cache(cache):
+        return None
+    if api_poll and not native_api_poll_cache(cache):
+        return None
+    if compatibility and not native_play_poll_cache(cache):
+        return None
+    if campaign_pages and not native_snapshot_observer(cache):
         return None
     if cache.path != path:
         return None

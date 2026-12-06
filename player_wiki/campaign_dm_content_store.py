@@ -8,6 +8,7 @@ from .auth_store import isoformat, parse_timestamp, utcnow
 from .db import get_db
 from .dm_content_models import (
     CampaignDMConditionDefinitionRecord,
+    CampaignDMStatblockLibraryEntry,
     CampaignDMStatblockRecord,
 )
 from .source_health import (
@@ -51,6 +52,34 @@ class CampaignDMContentStore:
             (campaign_slug, query, query),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    def list_statblock_library(self, campaign_slug: str) -> list[CampaignDMStatblockLibraryEntry]:
+        # Validate the ordinary row metadata without retrieving stored Markdown.
+        rows = get_db().execute(
+            """
+            SELECT id, campaign_slug, title, NULL AS body_markdown, source_filename, subsection,
+                   armor_class, max_hp, speed_text, movement_total, initiative_bonus,
+                   created_at, updated_at, created_by_user_id, updated_by_user_id
+            FROM campaign_dm_statblocks
+            WHERE campaign_slug = ?
+            ORDER BY updated_at DESC, title COLLATE NOCASE ASC, id DESC
+            """,
+            (campaign_slug,),
+        ).fetchall()
+        entries = []
+        for row in rows:
+            statblock = self._map_statblock(row)
+            entries.append(CampaignDMStatblockLibraryEntry(
+                id=statblock.id,
+                title=statblock.title,
+                source_filename=statblock.source_filename,
+                subsection=statblock.subsection,
+                armor_class=statblock.armor_class,
+                max_hp=statblock.max_hp,
+                speed_text=statblock.speed_text,
+                initiative_bonus=statblock.initiative_bonus,
+            ))
+        return entries
 
 
     def get_statblock(self, campaign_slug: str, statblock_id: int) -> CampaignDMStatblockRecord | None:

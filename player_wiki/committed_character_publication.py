@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import yaml
 
+from .character_operation_holds import has_character_operation_hold as _content_pair_hold_provider
 from . import committed_source_store as _pair_source_store, pure_observations as _pair_observations
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth_store import serialize_audit_metadata
@@ -1147,17 +1148,45 @@ def load_for_write(repository, campaign_slug: str, character_slug: str) -> Chara
             raise CommittedSourceConflict("Character system and committed campaign settings differ.")
         if not reuse_pair:
             imported = _load_committed_yaml(source["secondary_bytes"], character_import=True)
-        state = repository.state_store.get_state(campaign_slug, character_slug)
-        if state is None:
-            raise CharacterStateUnavailableError("Committed Character has no mutable state; manager repair required.")
-        return CharacterRecord(
-            CharacterDefinition.from_dict(definition_payload),
-            CharacterImportMetadata.from_dict(imported), state,
-            committed_revision=int(source["revision"]),
+        return _committed_character_record(
+            repository, campaign_slug, character_slug, source, definition_payload, imported,
         )
     finally:
         if owned:
             connection.rollback()
+
+
+def _committed_character_record(repository, campaign_slug, character_slug, source, definition, imported):
+    state = repository.state_store.get_state(campaign_slug, character_slug)
+    if state is None:
+        raise CharacterStateUnavailableError("Committed Character has no mutable state; manager repair required.")
+    return CharacterRecord(
+        CharacterDefinition.from_dict(definition),
+        CharacterImportMetadata.from_dict(imported), state,
+        committed_revision=int(source["revision"]),
+    )
+
+
+def read_encounter_setup_character(repository, connection, campaign_slug, slug, revision, settings):
+    """Read one independently admitted roster member in the Setup snapshot."""
+    try:
+        source, definition, imported = _verified_character_pair(connection, campaign_slug, slug, allow_tombstone=True)
+    except (CharacterImportOwnershipConflict, CharacterOperationHeld):
+        return None
+    if source is None or source["revision"] != revision:
+        raise CommittedSourceConflict("Committed Character proof needs repair.")
+    if source["tombstone"]:
+        return None
+    if _character_system_code(definition) != normalize_system_code(settings.get("system")):
+        raise CommittedSourceConflict("Committed Character proof needs repair.")
+    _verify_character_portrait(connection, campaign_slug, slug, source, definition)
+    return _committed_character_record(repository, campaign_slug, slug, source, definition, imported)
+
+
+def can_read_encounter_setup_characters(connection):
+    return (get_db() is connection and _can_reuse_verified_pair(connection)
+            and _pair_source_store._character_system_code is _character_system_code
+            and all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _SETUP_STOCK_SOURCE_READS))
 
 
 def _pair(definition, import_metadata):
@@ -1256,6 +1285,23 @@ def _reject_journals(connection, campaign_slug, character_slug):
         (campaign_slug, character_slug),
     ).fetchone():
         raise CommittedSourceConflict("Character has an unresolved publication; manager repair required.")
+
+
+_CONTENT_PAIR_HOLD_RECIPE = _capture_function_recipe(_content_pair_hold_provider)
+_CONTENT_CHARACTER_PAIR_RECIPES = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("exact_character", "portrait_bytes", "_portrait_bytes_in_snapshot",
+                 "_verified_character_pair", "_reject_journals", "_verify_character_portrait", "current")
+)
+
+
+def _can_share_content_character_pair(connection):
+    from .character_operation_holds import has_character_operation_hold
+
+    return (_can_reuse_verified_pair(connection)
+            and _function_recipe_matches(_CONTENT_PAIR_HOLD_RECIPE, has_character_operation_hold)
+            and all(_function_recipe_matches(recipe, globals().get(name))
+                    for name, recipe in _CONTENT_CHARACTER_PAIR_RECIPES))
 
 
 def _append(connection, *, campaign_slug, character_slug, previous, primary, secondary,
@@ -3985,7 +4031,7 @@ def character_mirror_comparison(campaign_slug: str, character_slug: str, *,
 
 
 @read_snapshot
-def character_repairs(campaign_slug: str):
+def character_repairs(campaign_slug: str, *, character_slug=None):
     """Manager-only actionable non-payload inventory for committed Characters."""
     connection = get_db()
     refs = {row[0] for row in connection.execute(
@@ -3999,7 +4045,8 @@ def character_repairs(campaign_slug: str):
     journal_repairs = character_journal_repairs(campaign_slug, connection=connection)
     refs.update(row["character_slug"] for row in journal_repairs)
     journal_refs = {row["character_slug"] for row in journal_repairs}
-    repairs = list(journal_repairs)
+    repairs = [row for row in journal_repairs
+               if character_slug is None or row["character_slug"] == character_slug]
     from flask import current_app
     from .committed_publication import _mirror_bytes, _safe_mirror_path
     from .character_assets import resolve_character_portrait_asset_path
@@ -4023,6 +4070,8 @@ def character_repairs(campaign_slug: str):
             except ValueError:
                 continue
             refs.add(draft.parent.name)
+    if character_slug is not None:
+        refs.intersection_update((character_slug,))
     for ref in sorted(refs):
         if ref in journal_refs:
             # A journal blocks exact_character. Report each journal first and
@@ -4133,3 +4182,10 @@ def character_repairs(campaign_slug: str):
         if reason is not None:
             repairs.append({"character_slug": ref, "reason": reason, **comparison})
     return repairs
+
+
+_NATIVE_CHARACTER_REPAIRS = character_repairs
+_SETUP_STOCK_SOURCE_READS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("exact_character", "load_for_write", "_verified_character_pair", "_prove_character_pair")
+)

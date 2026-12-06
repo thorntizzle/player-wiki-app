@@ -10,7 +10,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .character_models import CharacterDefinition
+from .character_models import CharacterDefinition, CharacterImportMetadata
 from .character_source_repair import SourceRepairError
 
 
@@ -1121,7 +1121,8 @@ def confirmed_metadata(proof, *, definition, prior_record, state, actor_id, gene
             **({"tracker_association_state": deepcopy(state)} if proof.tracker_associations else {})}
 
 
-def verified_reconstruction_batch(connection, campaign, character, audit_row, metadata, *, prior_witnesses=()):
+def verified_reconstruction_batch(connection, campaign, character, audit_row, metadata, *, prior_witnesses=(),
+                                  read_mapping=None):
     """Independently join a confirmed origin to exact target generations."""
     from .character_native_requalification import _generation
     from .character_hp_recipe import recipe_for_source
@@ -1192,8 +1193,9 @@ def verified_reconstruction_batch(connection, campaign, character, audit_row, me
             or type(metadata.get("published_revision")) is not int):
         return ()
     try:
+        mapping_args = {"read_mapping": read_mapping} if read_mapping is not None else {}
         payload, generation = _generation(connection, campaign, character,
-            metadata["definition_digest"], actor, metadata["published_revision"])
+            metadata["definition_digest"], actor, metadata["published_revision"], **mapping_args)
         definition = CharacterDefinition.from_dict(payload)
         reconstruction_source_links(definition)
         if (definition.source.get("native_reconstruction") != origin
@@ -1210,10 +1212,11 @@ def verified_reconstruction_batch(connection, campaign, character, audit_row, me
             (campaign, character, origin["prior_generation"])).fetchone()
         if prior is None:
             return ()
-        if digest(CharacterImportMetadata.from_dict(_decode_mapping(prior["secondary_bytes"])).to_dict()) != origin["prior_import_digest"]:
+        decode = read_mapping if read_mapping is not None else _decode_mapping
+        if digest(CharacterImportMetadata.from_dict(decode(prior["secondary_bytes"])).to_dict()) != origin["prior_import_digest"]:
             return ()
         prior_payload, _ = _generation(connection, campaign, character, origin["prior_definition_digest"],
-                    prior["actor_user_id"], origin["prior_generation"])
+                    prior["actor_user_id"], origin["prior_generation"], **mapping_args)
         from .character_reconstruction_items import validate_mappings
         mappings = validate_mappings(CharacterDefinition.from_dict(prior_payload), definition)
         if (mappings and digest(list(mappings)) != origin.get("item_mapping_digest")
@@ -1318,8 +1321,86 @@ def verified_reconstruction_batch(connection, campaign, character, audit_row, me
         return ()
 
 
+_NATIVE_RECONSTRUCTION_BATCH = verified_reconstruction_batch
+
+
+def _reconstruction_verifier_modules():
+    from . import (
+        character_armor_models, character_feature_history, character_feature_proficiency_grants,
+        character_hp_recipe, character_infusion_recipes, character_models,
+        character_native_requalification, character_parent_facets, character_reconstruction_features,
+        character_reconstruction_items, character_skill_adoptions, character_source_authority,
+        character_source_repair, character_tracker_associations, character_update_apply,
+    )
+    import sys
+
+    return (
+        sys.modules[__name__], character_armor_models, character_feature_history,
+        character_feature_proficiency_grants, character_hp_recipe, character_infusion_recipes,
+        character_models, character_native_requalification, character_parent_facets,
+        character_reconstruction_features, character_reconstruction_items, character_skill_adoptions,
+        character_source_authority, character_source_repair, character_tracker_associations,
+        character_update_apply,
+    )
+
+
+def _reconstruction_verifier_functions(owner):
+    from types import FunctionType
+
+    return tuple((name, function, function.__code__, function.__defaults__, function.__kwdefaults__,
+                  tuple((function.__kwdefaults__ or {}).items()))
+                 for name, function in vars(owner).items() if type(function) is FunctionType)
+
+
+def ordinary_reconstruction_verifier():
+    """Check the stock historical batch before sharing its numeric evidence."""
+    import sys
+    from . import character_models
+
+    for module, name, functions in _RECONSTRUCTION_VERIFIER_RECIPES:
+        if sys.modules.get(name) is not module:
+            return False
+        bindings = vars(module)
+        for name, provider, code, defaults, keywords, values in functions:
+            if (bindings.get(name) is not provider or provider.__code__ is not code
+                    or provider.__defaults__ is not defaults or provider.__kwdefaults__ is not keywords):
+                return False
+            if keywords is not None and (len(keywords) != len(values)
+                    or any(key is not old_key or value is not old_value
+                           for (key, value), (old_key, old_value) in zip(keywords.items(), values))):
+                return False
+    if CharacterDefinition is not _RECONSTRUCTION_MODEL_RECIPES[0][0]:
+        return False
+    for model, bindings, methods in _RECONSTRUCTION_MODEL_RECIPES:
+        current = vars(model)
+        if (getattr(character_models, model.__name__, None) is not model or len(current) != len(bindings)
+                or any(current.get(name) is not value for name, value in bindings)):
+            return False
+        for function, code, defaults in methods:
+            if function.__code__ is not code or function.__defaults__ is not defaults or function.__kwdefaults__ is not None:
+                return False
+    return True
+
+
 # Finite ordinary callback surface omitted by invocation-owned current inputs.
 _CURRENT_INPUT_RECIPE = tuple((name, globals()[name]) for name in (
     'deepcopy',
     'reconstructed_input_bases',
 ))
+
+_RECONSTRUCTION_VERIFIER_RECIPES = tuple(
+    (module, module.__name__, _reconstruction_verifier_functions(module))
+    for module in _reconstruction_verifier_modules()
+)
+
+
+def _reconstruction_model_recipe(model):
+    methods = (model.from_dict.__func__, model.to_dict, model.__init__)
+    return model, tuple(vars(model).items()), tuple(
+        (method, method.__code__, method.__defaults__) for method in methods
+    )
+
+
+_RECONSTRUCTION_MODEL_RECIPES = tuple(
+    _reconstruction_model_recipe(model) for model in (CharacterDefinition, CharacterImportMetadata)
+)

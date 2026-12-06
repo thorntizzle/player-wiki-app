@@ -177,22 +177,27 @@ def source_identity(connection: Any, campaign_slug: str, character_slug: str) ->
     return {key: deepcopy(identity[key]) for key in ("config", "systems", "pages", "page_current")}
 
 
+_HISTORY_GENERATIONS = (
+    "SELECT revision,primary_bytes,primary_sha256,actor_user_id,tombstone "
+    "FROM committed_source_generations WHERE campaign_slug=? "
+    "AND object_kind='character' AND object_ref=?"
+)
+
+
 def _generation(connection: Any, campaign: str, character: str, digest: str,
                 actor: int, revision: int | None = None,
                 index: list[dict[str, Any]] | None = None, *,
-                cached_mappings: dict[bytes, dict] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+                cached_mappings: dict[bytes, dict] | None = None,
+                read_mapping=None) -> tuple[dict[str, Any], dict[str, Any]]:
     from .committed_source_store import _decode_mapping
     rows = index
     if rows is None:
-        query = ("SELECT revision,primary_bytes,primary_sha256,actor_user_id,tombstone "
-                 "FROM committed_source_generations WHERE campaign_slug=? "
-                 "AND object_kind='character' AND object_ref=?")
         if type(revision) is int and 1 <= revision <= 2**63 - 1:
             rows = [dict(row) for row in connection.execute(
-                query + " AND revision=?", (campaign, character, revision)).fetchall()]
+                _HISTORY_GENERATIONS + " AND revision=?", (campaign, character, revision)).fetchall()]
         else:
             rows = [dict(row) for row in connection.execute(
-                query + " ORDER BY revision", (campaign, character)).fetchall()]
+                _HISTORY_GENERATIONS + " ORDER BY revision", (campaign, character)).fetchall()]
     found = []
     for row in rows:
         if revision is not None and row["revision"] != revision:
@@ -204,7 +209,7 @@ def _generation(connection: Any, campaign: str, character: str, digest: str,
             continue
         if "decoded" not in row:
             cached = cached_mappings.get(raw) if cached_mappings is not None else None
-            row["decoded"] = cached if cached is not None else _decode_mapping(raw)
+            row["decoded"] = cached if cached is not None else (read_mapping or _decode_mapping)(raw)
             row["canonical_digest"] = (_digest(CharacterDefinition.from_dict(row["decoded"]).to_dict())
                                        if isinstance(row["decoded"], dict) else None)
         payload = row["decoded"]
@@ -217,10 +222,13 @@ def _generation(connection: Any, campaign: str, character: str, digest: str,
     return found[0]
 
 
+_NATIVE_HISTORY_GENERATION = _generation
 
 
 def _confirmed_history(connection: Any, campaign: str, character: str) -> list[dict[str, Any]]:
     """Audit/generation joins are evidence; a current YAML marker is not."""
+    from .character_source_reads import _can_use_history_point_reads
+
     rows = connection.execute(
         "SELECT id,actor_user_id,event_type,metadata_json FROM auth_audit_log "
         "WHERE campaign_slug=? AND character_slug=? AND event_type IN "
@@ -228,11 +236,24 @@ def _confirmed_history(connection: Any, campaign: str, character: str) -> list[d
         (campaign, character),
     ).fetchall()
     result = []
-    generations = [dict(row) for row in connection.execute(
-        "SELECT revision,primary_bytes,primary_sha256,actor_user_id,tombstone "
-        "FROM committed_source_generations WHERE campaign_slug=? "
-        "AND object_kind='character' AND object_ref=? ORDER BY revision", (campaign, character)).fetchall()]
-    if len(generations) > 512 or len(rows) > 2048:
+    scope = campaign, character
+
+    def all_generations():
+        return [dict(row) for row in connection.execute(
+            _HISTORY_GENERATIONS + " ORDER BY revision", scope).fetchall()]
+
+    generations = None
+    by_revision = {}
+    if _generation is _NATIVE_HISTORY_GENERATION and _can_use_history_point_reads(connection, campaign, character):
+        # Apply the existing bound to every generation, including generations
+        # that no audit row names. The enclosing snapshot still proves all bytes.
+        generation_count = connection.execute(
+            "SELECT COUNT(*) FROM committed_source_generations WHERE campaign_slug=? "
+            "AND object_kind='character' AND object_ref=?", scope).fetchone()[0]
+    else:
+        generations = all_generations()
+        generation_count = len(generations)
+    if generation_count > 512 or len(rows) > 2048:
         raise SourceRepairError("Native history needs a separately bounded review.")
     for row in rows:
         actor = row["actor_user_id"]
@@ -306,7 +327,16 @@ def _confirmed_history(connection: Any, campaign: str, character: str) -> list[d
                 valid = valid and type(revision) is int and revision > 0 and digest == expected_digest
             if not valid or not isinstance(digest, str) or len(digest) != 64:
                 continue
-            payload, generation = _generation(connection, campaign, character, digest, actor, revision, generations)
+            if generations is None and type(revision) is int and 1 <= revision <= 2**63 - 1:
+                if revision not in by_revision:
+                    by_revision[revision] = [dict(candidate) for candidate in connection.execute(
+                        _HISTORY_GENERATIONS + " AND revision=?", (*scope, revision)).fetchall()]
+                candidates = by_revision[revision]
+            else:
+                if generations is None:
+                    generations = all_generations()
+                candidates = generations
+            payload, generation = _generation(connection, campaign, character, digest, actor, revision, candidates)
             if creation_receipt is not None:
                 from .character_spell_grants import grant_model_digest, validate_acquisition_context
                 definition = CharacterDefinition.from_dict(payload)
@@ -2469,9 +2499,20 @@ def _verified_requalification_batch(connection: Any, campaign: str, character: s
         if historical_capacity_keys:
             values = {key: value for key, value in values.items() if key not in historical_capacity_keys}
         retained_keys = []
-        # Re-evaluate the full origin batch per retained field. Public raw-handle
-        # access marks the native facade, and a snapshot alone does not prove
-        # that configured historical reconstruction callbacks may be skipped.
+        from .committed_source_store import selected_history_mapping_reader
+        from .character_reconstruction_authority import (
+            _NATIVE_RECONSTRUCTION_BATCH, ordinary_reconstruction_verifier, verified_reconstruction_batch,
+        )
+        from .db import get_db_query_metrics
+
+        read_mapping = (selected_history_mapping_reader(connection)
+                        if verified_reconstruction_batch is _NATIVE_RECONSTRUCTION_BATCH
+                        and _generation is _NATIVE_HISTORY_GENERATION else None)
+        reconstruct_origins = {}
+        metrics = (get_db_query_metrics() if read_mapping is not None
+                   and type(history_cache) is _RequalificationBatchCache else None)
+        transaction = ((connection.total_changes, metrics["commit_count"], metrics["rollback_count"])
+                       if metrics is not None else None)
         for item in retained:
             old = by_audit.get(item.get("audit_id")) if isinstance(item, dict) else None
             if old is None or any(item.get(key) != old[key] for key in (
@@ -2496,9 +2537,27 @@ def _verified_requalification_batch(connection: Any, campaign: str, character: s
                     if type(w) is ExternalProficiencyCustody and w.origin[1] == old["audit_id"])
             if old["metadata"].get("manager_action") == "native_reconstruct":
                 from .character_reconstruction_authority import verified_reconstruction_batch
-                accepted = verified_reconstruction_batch(connection, campaign, character,
-                    {"actor_user_id": old["actor_user_id"]}, old["metadata"],
-                    prior_witnesses=tuple(dict(history_cache or {}).get("prior_numeric_witnesses", ())))
+
+                if transaction is not None:
+                    metrics = get_db_query_metrics()
+                    if (not connection.in_transaction or not ordinary_reconstruction_verifier()
+                            or (connection.total_changes, metrics["commit_count"], metrics["rollback_count"]) != transaction):
+                        transaction = None
+                        reconstruct_origins.clear()
+                origin_id = old["audit_id"]
+                if origin_id in reconstruct_origins:
+                    accepted = reconstruct_origins[origin_id]
+                else:
+                    mapping_args = ({"read_mapping": read_mapping} if read_mapping is not None
+                        and verified_reconstruction_batch is _NATIVE_RECONSTRUCTION_BATCH
+                        and _generation is _NATIVE_HISTORY_GENERATION else {})
+                    accepted = verified_reconstruction_batch(connection, campaign, character,
+                        {"actor_user_id": old["actor_user_id"]}, old["metadata"],
+                        prior_witnesses=tuple((history_cache or {}).get("prior_numeric_witnesses", ())),
+                        **mapping_args)
+                    if transaction is not None:
+                        # Only this loop's marker reader consumes the numeric rows.
+                        reconstruct_origins[origin_id] = tuple(row for row in accepted if type(row) is dict)
             if old["metadata"].get("manager_action") == "native_language_elective_decision":
                 from .character_language_electives import confirmed_batch_for_audit
                 accepted = confirmed_batch_for_audit(tuple(dict(history_cache or {}).get("prior_numeric_witnesses", ())),

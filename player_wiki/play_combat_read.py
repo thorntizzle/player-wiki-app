@@ -25,7 +25,7 @@ from .character_models import CharacterRecord
 from .character_store import CharacterStateConflictError
 from .combat_models import CampaignCombatantRecord, CampaignCombatTrackerRecord, combat_turn_order_key
 from .committed_publication import (
-    active, combat_page_basis, combat_read_proof, CommittedSourceConflict, proved_play_poll_version,
+    active, combat_read_proof, committed_campaign_page_basis, CommittedSourceConflict, proved_play_poll_version,
 )
 from .db import (get_db, rollback_source_read_connection, quarantine_source_read_connection)
 from .system_policy import supports_combat_tracker
@@ -192,7 +192,7 @@ def _player_poll_basis(connection, campaign_slug, board_inputs, owned):
     try:
         if not has_native_rules_basis(connection, campaign_slug):
             return None
-        pages = combat_page_basis(campaign_slug, connection)
+        pages = committed_campaign_page_basis(campaign_slug, connection)
         if pages is None:
             return None
         sources = tuple(combat_character_input_version(connection, campaign_slug, slug) for slug in owned)
@@ -232,11 +232,18 @@ def _combat_read_view(connection):
     if connection.in_transaction:
         abort(409, description="Combat read requires a fresh read view.")
     from .combat_observation_cache import before_combat_read
-    from .committed_publication import _combat_source_request
+    from .committed_publication import COMBAT_COMPATIBILITY_ROSTER_READS, _combat_source_request
     from flask import has_request_context, request
 
     campaign = (request.view_args or {}).get("campaign_slug") if has_request_context() else None
-    snapshot = before_combat_read(connection) if _combat_source_request(campaign) else None
+    snapshot = None
+    if _combat_source_request(campaign):
+        if request.endpoint in {"api.combat_state", "api.combat_live_state"}:
+            snapshot = before_combat_read(connection, api_poll=True)
+        elif request.endpoint in COMBAT_COMPATIBILITY_ROSTER_READS:
+            snapshot = before_combat_read(connection, compatibility=True)
+        else:
+            snapshot = before_combat_read(connection)
     prior = int(connection.execute("PRAGMA query_only").fetchone()[0])
     primary = None
     opened = False

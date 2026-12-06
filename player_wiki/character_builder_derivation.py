@@ -994,6 +994,26 @@ def _effect_passive_bonus(effect_keys: list[str], *, skill_name: str) -> int:
             continue
     return bonus
 
+
+PASSIVE_CHECK_ABILITIES = {
+    "perception": "wis",
+    "insight": "wis",
+    "investigation": "int",
+}
+
+
+def _derive_passive_score_values(ability_scores, skills, effect_keys, *, selected):
+    skill_lookup = {normalize_lookup(skill.get("name")): dict(skill) for skill in skills or []}
+    if not skill_lookup:
+        return {}
+    return {
+        f"passive_{skill}": 10 + score_value(
+            skill_lookup.get(skill, {}).get("bonus"), _ability_modifier(ability_scores[ability]),
+        ) + _effect_passive_bonus(effect_keys, skill_name=skill)
+        for skill, ability in PASSIVE_CHECK_ABILITIES.items() if skill in selected
+    }
+
+
 def _effect_initiative_bonus(
     effect_keys: list[str],
     *,
@@ -1120,6 +1140,7 @@ def _derive_definition_skills(
     proficiency_bonus: int,
     proficiency_ability_scores: dict[str, int] | None = None,
     source_authority: Any | None = None,
+    selected_skills: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     existing_rows = [dict(row or {}) for row in list(definition.skills or [])]
     if not existing_rows:
@@ -1179,6 +1200,7 @@ def _derive_definition_skills(
         proficiency_levels,
         proficiency_bonus,
         skill_bonus_map=_effect_skill_bonus_map(effect_keys),
+        selected_skills=selected_skills,
     )
 
 def _derive_definition_stats(
@@ -1259,19 +1281,9 @@ def _derive_definition_stats(
         list(reconstruction_feat_selections or []), dict(reconstruction_feat_choices or {})))
     effect_keys = _extract_character_effect_keys(features)
     save_bonus_map = _effect_save_bonus_map(effect_keys)
-    skill_lookup = {normalize_lookup(skill.get("name")): dict(skill) for skill in list(skills or [])}
-    if skill_lookup and aggregate_allowed("passive_perception"):
-        stats["passive_perception"] = 10 + score_value(
-            (skill_lookup.get("perception") or {}).get("bonus"), _ability_modifier(ability_scores["wis"])
-        ) + _effect_passive_bonus(effect_keys, skill_name="Perception")
-    if skill_lookup and aggregate_allowed("passive_insight"):
-        stats["passive_insight"] = 10 + score_value(
-            (skill_lookup.get("insight") or {}).get("bonus"), _ability_modifier(ability_scores["wis"])
-        ) + _effect_passive_bonus(effect_keys, skill_name="Insight")
-    if skill_lookup and aggregate_allowed("passive_investigation"):
-        stats["passive_investigation"] = 10 + score_value(
-            (skill_lookup.get("investigation") or {}).get("bonus"), _ability_modifier(ability_scores["int"])
-        ) + _effect_passive_bonus(effect_keys, skill_name="Investigation")
+    if skills:
+        stats.update(_derive_passive_score_values(ability_scores, skills, effect_keys,
+            selected={skill for skill in PASSIVE_CHECK_ABILITIES if aggregate_allowed(f"passive_{skill}")}))
     stats["proficiency_bonus"] = proficiency_bonus
     if aggregate_allowed("initiative_bonus"):
         stats["initiative_bonus"] = _ability_modifier(ability_scores["dex"]) + _effect_initiative_bonus(
@@ -3035,10 +3047,13 @@ def _build_skills_payload_from_levels(
     proficiency_bonus: int,
     *,
     skill_bonus_map: dict[str, int] | None = None,
+    selected_skills: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     resolved_skill_bonus_map = dict(skill_bonus_map or {})
     for normalized_skill, label in SKILL_LABELS.items():
+        if selected_skills is not None and normalized_skill not in selected_skills:
+            continue
         ability_key = SKILL_ABILITY_KEYS[normalized_skill]
         modifier = _ability_modifier(ability_scores.get(ability_key, DEFAULT_ABILITY_SCORE))
         proficiency_level = _normalize_skill_proficiency_level(proficiency_levels.get(normalized_skill))

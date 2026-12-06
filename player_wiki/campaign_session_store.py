@@ -18,6 +18,7 @@ from .session_models import (
     SessionArticleImageLabel,
     SessionArticleImageRecord,
     SessionMessageRecord,
+    StagedArticleHeader,
     SESSION_CHAT_PAGE_SIZE,
     SESSION_CLOSEOUT_ITEM_KEYS,
     SESSION_CLOSEOUT_ITEM_STATUS_PENDING,
@@ -738,6 +739,31 @@ class CampaignSessionStore:
         rows = get_db().execute(query, parameters).fetchall()
         return [self._map_article(row) for row in rows]
 
+    def list_staged_article_headers(self, campaign_slug: str) -> list[StagedArticleHeader]:
+        rows = get_db().execute(
+            """
+            SELECT id, title, created_at
+            FROM campaign_session_articles
+            WHERE campaign_slug = ? AND status = 'staged'
+            ORDER BY created_at DESC, id DESC
+            """,
+            (campaign_slug,),
+        ).fetchall()
+        return [
+            StagedArticleHeader(int(row["id"]), str(row["title"]), parse_timestamp(row["created_at"]) or utcnow())
+            for row in rows
+        ]
+
+    def get_article_image_audience(self, campaign_slug: str, article_id: int) -> sqlite3.Row | None:
+        return get_db().execute(
+            """
+            SELECT status, revealed_in_session_id
+            FROM campaign_session_articles
+            WHERE campaign_slug = ? AND id = ?
+            """,
+            (campaign_slug, article_id),
+        ).fetchone()
+
     def create_article(
         self,
         campaign_slug: str,
@@ -1072,7 +1098,7 @@ class CampaignSessionStore:
                 FROM campaign_session_messages m
                 LEFT JOIN users u ON m.recipient_scope = 'player' AND u.id = m.recipient_user_id
                 WHERE m.session_id = ? {predicate}
-                ORDER BY m.created_at ASC, m.id ASC LIMIT ?""",
+                ORDER BY m.created_at DESC, m.id DESC LIMIT ?""",
             (session_id, *actors, limit),
         ).fetchall()
 

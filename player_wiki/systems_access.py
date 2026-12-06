@@ -2,15 +2,20 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from functools import cache
+import json
 from types import FunctionType, ModuleType
 from typing import TYPE_CHECKING
 
 from . import auth as auth_module
 from . import systems_service as service_module
 from . import systems_store as store_module
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from .auth_store import AuthStore
 from .systems_feature_semantics import enabled_source_ids
-from .systems_models import RulesReferenceEntry, SystemsEntryRecord
+from .systems_models import RulesReferenceEntry, SystemsEntryRecord, SystemsSearchEntry
 from .systems_service import SystemsService
 from .systems_store import SystemsStore
 
@@ -34,6 +39,123 @@ _INDEX_PROVIDER_DECLARATIONS = (
     *_SERVICE_DECLARATIONS, *_STORE_DECLARATIONS,
     *((owner, _provider_declarations(owner)) for owner in (service_module, store_module, auth_module)),
 )
+_SEARCH_AUTH_STORE_RECIPES = tuple(
+    (name, _capture_function_recipe(vars(AuthStore)[name]))
+    for name in (
+        "get_user_by_id", "_map_user", "get_active_session", "_map_session",
+        "get_api_token_by_id", "_map_api_token", "_map_membership",
+        "list_campaign_visibility_settings", "_map_visibility_setting",
+    )
+)
+_SEARCH_MEMBERSHIP_PROVIDER = AuthStore.get_membership
+_SEARCH_MEMBERSHIP_CODE = _SEARCH_MEMBERSHIP_PROVIDER.__code__
+_SEARCH_MEMBERSHIP_KEYWORDS = _SEARCH_MEMBERSHIP_PROVIDER.__kwdefaults__
+_SEARCH_MEMBERSHIP_STATUSES = _SEARCH_MEMBERSHIP_KEYWORDS["statuses"]
+_SYSTEMS_MANAGER_MEMBERSHIPS = AuthStore.list_memberships_for_user
+_SYSTEMS_MANAGER_MEMBERSHIPS_CODE = _SYSTEMS_MANAGER_MEMBERSHIPS.__code__
+_SYSTEMS_MANAGER_MEMBERSHIPS_KEYWORDS = _SYSTEMS_MANAGER_MEMBERSHIPS.__kwdefaults__
+_SYSTEMS_MANAGER_MEMBERSHIPS_STATUSES = _SYSTEMS_MANAGER_MEMBERSHIPS_KEYWORDS["statuses"]
+
+
+def _uses_native_systems_audience():
+    store = auth_module.get_auth_store()
+    declarations = vars(AuthStore)
+    return (type(store) is AuthStore
+            and not {"__getattr__", "__getattribute__"} & declarations.keys()
+            and "get_membership" not in vars(store)
+            and declarations.get("get_membership") is _SEARCH_MEMBERSHIP_PROVIDER
+            and _SEARCH_MEMBERSHIP_PROVIDER.__code__ is _SEARCH_MEMBERSHIP_CODE
+            and _SEARCH_MEMBERSHIP_PROVIDER.__kwdefaults__ is _SEARCH_MEMBERSHIP_KEYWORDS
+            and len(_SEARCH_MEMBERSHIP_KEYWORDS) == 1
+            and _SEARCH_MEMBERSHIP_KEYWORDS.get("statuses") is _SEARCH_MEMBERSHIP_STATUSES
+            and all(name not in vars(store) and _function_recipe_matches(recipe, declarations.get(name))
+                    for name, recipe in _SEARCH_AUTH_STORE_RECIPES))
+
+
+def native_systems_management_request(campaign_slug):
+    from flask import current_app, has_request_context, request
+    from .systems_service import ordinary_reconstruction_systems_service
+
+    if not has_request_context() or request.method not in {"GET", "HEAD"}:
+        return False
+    route = request.view_args or {}
+    if route.get("campaign_slug") != campaign_slug:
+        return False
+    endpoint = request.endpoint
+    if endpoint not in {"campaign_systems_control_panel_view", "campaign_dm_content_subpage_view"}:
+        return False
+    service = current_app.extensions.get("systems_service")
+    store = current_app.extensions.get("repository_store")
+    native = current_app.extensions.get("_systems_management_native_sources")
+    if (type(native) is not tuple or len(native) != 3 or native[0] is not service or native[1] is not store
+            or not native[2](endpoint)):
+        return False
+    if endpoint == "campaign_dm_content_subpage_view":
+        from .dm_content_routes import normalize_dm_content_subpage
+
+        if normalize_dm_content_subpage(route.get("dm_content_subpage", "")) != "systems":
+            return False
+    if (not _uses_native_index_providers(service) or service.repository_store is not store
+            or not ordinary_reconstruction_systems_service(service) or not _uses_native_systems_audience()):
+        return False
+    auth_store = auth_module.get_auth_store()
+    return (auth_module.get_campaign_role(campaign_slug) in {"dm", "admin"}
+            and "list_memberships_for_user" not in vars(auth_store)
+            and vars(AuthStore).get("list_memberships_for_user") is _SYSTEMS_MANAGER_MEMBERSHIPS
+            and _SYSTEMS_MANAGER_MEMBERSHIPS.__code__ is _SYSTEMS_MANAGER_MEMBERSHIPS_CODE
+            and _SYSTEMS_MANAGER_MEMBERSHIPS.__kwdefaults__ is _SYSTEMS_MANAGER_MEMBERSHIPS_KEYWORDS
+            and len(_SYSTEMS_MANAGER_MEMBERSHIPS_KEYWORDS) == 1
+            and _SYSTEMS_MANAGER_MEMBERSHIPS_KEYWORDS.get("statuses") is _SYSTEMS_MANAGER_MEMBERSHIPS_STATUSES)
+
+
+@contextmanager
+def systems_management_visibility():
+    """Keep the candidate audience cache within its owning read."""
+    from flask import g
+
+    original = g.pop("campaign_visibility_cache", None)
+    try:
+        yield
+    finally:
+        g.pop("campaign_visibility_cache", None)
+        if original is not None:
+            g.campaign_visibility_cache = original
+
+
+def systems_management_scope_allowed(campaign_slug):
+    from flask import request
+
+    return (auth_module.can_manage_campaign_systems(campaign_slug)
+            and (request.endpoint != "campaign_dm_content_subpage_view"
+                 or auth_module.can_access_campaign_scope(campaign_slug, "dm_content")))
+
+
+def systems_management_catalog_prepared(campaign_slug, connection):
+    """Keep catalog provisioning in the ordinary path."""
+    from .campaign_rules_settings import catalog_ready
+    from .system_policy import character_mechanics_paused
+
+    service = auth_module.get_systems_service()
+    library_slug = service.get_campaign_library_slug(campaign_slug)
+    if not library_slug:
+        return False
+    library = service.store.get_library(library_slug)
+    return library is not None and (
+        character_mechanics_paused(library.system_code)
+        or catalog_ready(connection, library_slug, system=library.system_code)
+    )
+
+
+def management_entry_link_access(campaign, can_access_entry):
+    """Use the owning manager snapshot to share the entry visibility floor."""
+    from .repository_store import has_reusable_committed_campaign_facts
+
+    campaign_slug = campaign.slug
+    if (can_access_entry is auth_module.can_access_campaign_systems_entry
+            and native_systems_management_request(campaign_slug)
+            and has_reusable_committed_campaign_facts(auth_module.get_repository_store(), campaign_slug)):
+        return cache(auth_module.prepare_campaign_systems_entry_access(campaign_slug, campaign))
+    return lambda entry_slug: can_access_entry(campaign_slug, entry_slug)
 
 
 if TYPE_CHECKING:
@@ -180,6 +302,7 @@ class CampaignIndexBrowse:
     sources: list[CampaignIndexSource]
     can_manage: bool
     reference_results: list[RulesReferenceEntry | SystemsEntryRecord] | None = None
+    search_results: list[SystemsSearchEntry] | None = None
 
 
 def _reference_terms(query: str, normalize_lookup: Callable[[str], str]) -> list[str]:
@@ -276,13 +399,14 @@ def _read_configured_index_cards(campaign_slug, service, sources, *, api_source_
 
 def read_campaign_index_sources(
     campaign_slug: str, *, systems_service: SystemsService, api_source_cards: bool,
-    reference_query: str = "",
+    reference_query: str = "", search_query: str = "",
 ) -> CampaignIndexBrowse:
     """Build the landing source cards from one audience and catalog snapshot."""
     from .auth import campaign_systems_browse_access
     from .campaign_visibility import VISIBILITY_PRIVATE
-    from .committed_publication import read_snapshot
-    from .systems_service import RULES_REFERENCE_ENTRY_TYPES
+    from .committed_publication import read_snapshot, systems_browser_campaign_request
+    from .repository_store import has_reusable_committed_campaign_facts, reuse_committed_campaign_facts
+    from .systems_service import RULES_REFERENCE_ENTRY_TYPES, ordinary_reconstruction_systems_service
 
     # Observe configured providers before dispatch as they can change their
     # bindings while supplying the source list.
@@ -299,9 +423,22 @@ def read_campaign_index_sources(
 
     @read_snapshot
     def read():
+        if native_providers and systems_browser_campaign_request(campaign_slug):
+            with reuse_committed_campaign_facts(systems_service.repository_store, campaign_slug) as native:
+                return select_cards(allow_search_cards=native)
+        return select_cards()
+
+    def select_cards(*, allow_search_cards=False):
         visible_to, can_manage = campaign_systems_browse_access(campaign_slug)
+        native_search = (
+            allow_search_cards and search_query.strip() and not api_source_cards
+            and auth_module.get_systems_service() is systems_service
+            and ordinary_reconstruction_systems_service(systems_service)
+            and _uses_native_systems_audience()
+            and has_reusable_committed_campaign_facts(systems_service.repository_store, campaign_slug)
+        )
         if not visible_to:
-            return CampaignIndexBrowse([], can_manage)
+            return CampaignIndexBrowse([], can_manage, search_results=[] if native_search else None)
         if not native_providers:
             cards = _read_configured_index_cards(
                 campaign_slug, systems_service, provided_sources, api_source_cards=api_source_cards,
@@ -402,9 +539,197 @@ def read_campaign_index_sources(
                         )
 
                 reference_results = _matching_reference_entries(systems_service, search_candidates(), terms)
-        return CampaignIndexBrowse(cards, can_manage, reference_results)
+        search_results = None
+        if native_search:
+            if not cards:
+                search_results = []
+            else:
+                library = cards[0].state.source.library_slug
+                source_ids = [card.state.source.source_id for card in cards]
+                # A library replacement between provisioning and this snapshot
+                # belongs to the ordinary search and its setup checks.
+                if all(provided_by_id[source_id].source.library_slug == library
+                       and states[source_id].source.library_slug == library for source_id in source_ids):
+                    search_results = systems_service._search_entries_for_source_states(
+                        campaign_slug, library, list(states.values()), query=search_query,
+                        include_source_ids=source_ids, entry_type=None, limit=250, visible_to=visible_to,
+                        search_cards=True,
+                    )
+                    if search_results and not is_admin:
+                        # Direct entry checks read the library's override map.
+                        # Validate those retained records once in this snapshot.
+                        systems_service.store.list_campaign_entry_overrides(campaign_slug, library)
+            if not has_reusable_committed_campaign_facts(systems_service.repository_store, campaign_slug):
+                search_results = None
+        return CampaignIndexBrowse(cards, can_manage, reference_results, search_results)
 
     return read()
+
+
+def _read_stock_systems_entry(systems_service, campaign_slug, entry, select, *, empty, with_pages=False):
+    """Run a stock browser detail selection against current entry and audience."""
+    from flask import request
+
+    from .campaign_rules_settings import catalog_ready
+    from .campaign_visibility import VISIBILITY_PRIVATE, VISIBILITY_PUBLIC
+    from .character_page_records import (
+        list_character_source_page_records, native_character_page_source_reader,
+    )
+    from .committed_publication import (
+        CommittedSourceConflict, _snapshot_connection_supported, active, read_snapshot,
+        systems_browser_campaign_request,
+    )
+    from .db import get_db
+    from .repository_store import has_reusable_committed_campaign_facts, reuse_committed_campaign_facts
+    from .system_policy import character_mechanics_paused
+    from .systems_service import ordinary_reconstruction_systems_service
+
+    if (not systems_browser_campaign_request(campaign_slug)
+            or request.endpoint != "campaign_systems_entry_detail"
+            or type(entry) is not SystemsEntryRecord
+            or entry.slug != (request.view_args or {}).get("entry_slug", "").strip()
+            or auth_module.get_systems_service() is not systems_service
+            or not ordinary_reconstruction_systems_service(systems_service)
+            or not _uses_native_systems_audience()):
+        return None
+    connection = get_db()
+    if connection.in_transaction or not _snapshot_connection_supported(connection):
+        return None
+    store = systems_service.repository_store
+    if with_pages and not native_character_page_source_reader(
+        store.page_store, source_reader=list_character_source_page_records,
+        visible_reader=service_module.list_visible_character_page_records,
+    ):
+        return None
+
+    @read_snapshot
+    def read():
+        if not active():
+            return None
+        with reuse_committed_campaign_facts(store, campaign_slug) as admitted:
+            if not admitted:
+                return None
+            visible_to, _can_manage = auth_module.campaign_systems_browse_access(campaign_slug)
+            if not has_reusable_committed_campaign_facts(store, campaign_slug):
+                return None
+            if not visible_to:
+                return empty
+            library_slug = systems_service.get_campaign_library_slug(campaign_slug)
+            if library_slug != entry.library_slug:
+                return empty
+            library = systems_service.store.get_library(library_slug)
+            if library is None:
+                return empty
+            # The existing resolver may provision a built-in catalog. It can
+            # run in this snapshot only when its stock calls will be read-only.
+            if (not character_mechanics_paused(library.system_code)
+                    and not catalog_ready(get_db(), library_slug, system=library.system_code)):
+                return None
+            if systems_service.store.get_entry_by_slug(library_slug, entry.slug) != entry:
+                return empty
+            if VISIBILITY_PRIVATE not in visible_to:
+                entry_visibility = auth_module.get_effective_campaign_systems_entry_visibility(
+                    campaign_slug, entry.slug, campaign_visibility=VISIBILITY_PUBLIC,
+                )
+                if entry_visibility not in visible_to:
+                    return empty
+            result = select(library_slug)
+            if (not has_reusable_committed_campaign_facts(store, campaign_slug)
+                    or connection.execute("PRAGMA query_only").fetchone()[0] != 1):
+                raise CommittedSourceConflict("Systems detail lost its committed campaign snapshot.")
+            return result
+
+    was_query_only = connection.execute("PRAGMA query_only").fetchone()[0] == 1
+    try:
+        if not was_query_only:
+            connection.execute("PRAGMA query_only=ON")
+        return read()
+    finally:
+        if not was_query_only:
+            connection.execute("PRAGMA query_only=OFF")
+
+
+def read_systems_entry_overlays(systems_service, campaign_slug, entry):
+    """Produce selected overlay cards from one committed browser read."""
+    from .campaign_page_store import CampaignPageRecord
+    from .committed_publication import CommittedSourceConflict, page_rows
+    from .models import page_sort_key
+
+    def select(_library_slug):
+        campaign = systems_service._get_campaign(campaign_slug)
+        if campaign is None:
+            return []
+        page_store = systems_service.repository_store.page_store
+        records = []
+        for row in page_rows(campaign_slug):
+            if str(row["section"]).strip() != "Mechanics":
+                continue
+            page = campaign.pages.get(row["route_slug"])
+            ref = row["page_ref"]
+            if page is None or page.source_path != f"db://{campaign_slug}/{ref}":
+                raise CommittedSourceConflict("Mechanics page lost its committed campaign identity.")
+            if campaign.is_page_visible(page):
+                records.append(CampaignPageRecord(
+                    campaign_slug, ref, f"{ref}.md", json.loads(row["metadata_json"]),
+                    "", page, row["updated_at"],
+                ))
+        cards = []
+        seen_markers = set()
+        for record in sorted(records, key=lambda record: (*page_sort_key(record.page), record.page_ref)):
+            page_title = record.page.title.strip() or record.page_ref
+            candidate_markers = seen_markers.copy()
+            matches = systems_service._collect_active_campaign_overlay_cards(
+                campaign_slug, entry, record, page_ref=record.page_ref, page_title=page_title,
+                body_html="", seen_markers=candidate_markers,
+            )
+            if matches:
+                try:
+                    rendered = service_module.render_page_content(campaign, replace(record.page), page_store)
+                except CommittedSourceConflict:
+                    continue
+                html = str(rendered or "").strip()
+                cards.extend({**card, "body_html": html} for card in matches)
+                seen_markers = candidate_markers
+        return cards
+
+    return _read_stock_systems_entry(systems_service, campaign_slug, entry, select, empty=[], with_pages=True)
+
+
+def read_book_section_entry_lookups(systems_service, campaign_slug, chapter, refs_by_anchor, current_source_id):
+    """Load only the enabled source/type/title matches named in this chapter."""
+    type_order = service_module.BOOK_SECTION_ENTITY_TYPE_ORDER
+
+    def select(library_slug):
+        states = systems_service.list_existing_campaign_source_states(campaign_slug)
+        resolved_sources = {state.source.source_id: state for state in states if state.source.source_id}
+        # The ordinary loop visits each enabled row, then resolves its
+        # uppercased source ID. Retained aliases can repeat a lookup.
+        source_visits = Counter()
+        for state in states:
+            source_id = state.source.source_id.strip().upper()
+            resolved = resolved_sources.get(source_id)
+            if state.is_enabled and resolved is not None and resolved.is_enabled:
+                source_visits[source_id] += 1
+        lookups = set()
+        for refs in refs_by_anchor.values():
+            for ref in refs:
+                entry_type = ref["entry_type"]
+                entry_types = (entry_type,) if entry_type else type_order
+                for source_id in systems_service._book_section_entity_ref_sources(
+                    ref, current_source_id=current_source_id, entry_type=entry_type,
+                ):
+                    if source_id in source_visits:
+                        lookups.update((source_id, kind, ref["title"]) for kind in entry_types)
+
+        by_identity = {}
+        by_title = defaultdict(list)
+        for candidate in systems_service.store.list_book_section_entry_candidates(campaign_slug, library_slug, lookups):
+            title = service_module.normalize_lookup(candidate.title)
+            by_identity.setdefault((candidate.source_id, candidate.entry_type, title), candidate)
+            by_title[(candidate.source_id, title)].extend([candidate] * source_visits[candidate.source_id])
+        return by_identity, dict(by_title)
+
+    return _read_stock_systems_entry(systems_service, campaign_slug, chapter, select, empty=({}, {}))
 
 
 def read_campaign_source_browse(
@@ -424,8 +749,9 @@ def read_campaign_source_browse(
 ) -> CampaignSourceBrowse | None:
     """Select visible identities once, then load only the entries being shown."""
     from .auth import campaign_systems_browse_access
-    from .committed_publication import read_snapshot
+    from .committed_publication import read_snapshot, systems_browser_campaign_request
     from .repository import normalize_lookup
+    from .repository_store import reuse_committed_campaign_facts
     from .systems_service import RULES_REFERENCE_ENTRY_TYPES
 
     # Preserve ordinary catalog initialization before the projection. The
@@ -439,6 +765,15 @@ def read_campaign_source_browse(
 
     @read_snapshot
     def read():
+        from flask import current_app
+
+        if (systems_browser_campaign_request(campaign_slug)
+                and systems_service is current_app.extensions.get("systems_service")):
+            with reuse_committed_campaign_facts(systems_service.repository_store, campaign_slug) as native:
+                return select_entries(use_browser_campaign=native)
+        return select_entries()
+
+    def select_entries(*, use_browser_campaign=False):
         states = {
             state.source.source_id: state
             for state in systems_service.list_existing_campaign_source_states(campaign_slug)
@@ -449,7 +784,13 @@ def read_campaign_source_browse(
         visible_to, can_manage = campaign_systems_browse_access(campaign_slug)
         if state.default_visibility not in visible_to:
             return None
-        campaign = systems_service.repository_store.get().get_campaign(campaign_slug) if include_campaign else None
+        campaign = None
+        if include_campaign:
+            repository = systems_service.repository_store
+            campaign = (
+                repository.get_systems_browser_campaign(campaign_slug) if use_browser_campaign
+                else repository.get().get_campaign(campaign_slug)
+            )
         if include_campaign and campaign is None:
             return None
         entry_ids, enabled_counts = select_source_browse_entry_ids(

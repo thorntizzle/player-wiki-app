@@ -25,6 +25,7 @@ class CharacterListApiDependencies:
     serialize_character_roster_tools: Callable[..., dict[str, Any]]
     serialize_character_roster_links: Callable[..., dict[str, Any]]
     native_definition_search: bool = False
+    get_campaign: Callable[[str, Callable[[], Any]], Any] | None = None
 
 
 def register_character_list_api_route(
@@ -33,7 +34,10 @@ def register_character_list_api_route(
     dependencies: CharacterListApiDependencies,
 ) -> None:
     def character_list(campaign_slug: str):
-        campaign = dependencies.get_repository().get_campaign(campaign_slug)
+        if dependencies.get_campaign is None:
+            campaign = dependencies.get_repository().get_campaign(campaign_slug)
+        else:
+            campaign = dependencies.get_campaign(campaign_slug, dependencies.get_repository)
         if campaign is None:
             abort(404)
 

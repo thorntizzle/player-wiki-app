@@ -27,6 +27,7 @@ from .campaign_combat_preset_service import (
     CampaignCombatPresetApplyOutcomeUnconfirmedError,
     CampaignCombatPresetAuthorizationError,
     CampaignCombatPresetValidationError,
+    require_encounter_setup_preset_access,
 )
 from .campaign_combat_preset_sources import CampaignCombatPresetSourceValidationError
 from .campaign_combat_preset_store import (
@@ -854,6 +855,8 @@ def campaign_combat_dm_view(campaign_slug: str):
     dependencies = _dependencies()
     combat_dm_view = dependencies.normalize_combat_dm_view(request.values.get("view", ""))
     if combat_dm_view == "controls":
+        from .committed_publication import encounter_setup_read_request
+
         if dependencies.require_supported_combat_system(campaign_slug) is None:
             context = dependencies.build_campaign_combat_page_context(
                 campaign_slug,
@@ -863,7 +866,15 @@ def campaign_combat_dm_view(campaign_slug: str):
             )
             return render_template("combat_dm.html", **context)
         try:
-            _preset_service().list_presets(campaign_slug, limit=1, offset=0)
+            service = _preset_service()
+            stock_setup = current_app.extensions.get("_native_encounter_setup_consumer")
+            if (encounter_setup_read_request(campaign_slug)
+                    and request.args.get("preset_page", "1") == "1"
+                    and "preset" not in request.args and not request.args.get("preset_mode")
+                    and stock_setup is not None and stock_setup()):
+                require_encounter_setup_preset_access(service, campaign_slug)
+            else:
+                service.list_presets(campaign_slug, limit=1, offset=0)
         except CampaignCombatPresetAuthorizationError:
             abort(403)
         context = dependencies.build_campaign_combat_page_context(
@@ -1596,7 +1607,9 @@ def campaign_combat_advance_turn(campaign_slug: str):
     if not can_manage_campaign_combat(campaign_slug):
         abort(403)
     dependencies = _dependencies()
-    if dependencies.require_supported_combat_system(campaign_slug) is None:
+    check_ruleset = dependencies.require_supported_combat_system
+    compact_check = current_app.extensions.get("_supports_compact_play_advance")
+    if not (compact_check and compact_check(campaign_slug, check_ruleset)) and check_ruleset(campaign_slug) is None:
         return dependencies.respond_to_campaign_combat_mutation(
             campaign_slug,
             mutation_succeeded=False,

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from copy import deepcopy
 from functools import wraps
 import stat
 import time
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Lock
 
-from flask import current_app, g, has_request_context, request
+from flask import abort, current_app, g, has_request_context, request
 
 from .campaign_page_refresh import (
     CampaignRefreshTransactionError, StaleCampaignRefreshPlan, ancestor_witnesses, discover_source_snapshot,
@@ -25,8 +26,10 @@ from .db import get_db, get_db_query_metrics
 from .repository import (Repository, load_campaign, load_campaign_config, resolve_campaign_links,
                          build_page_redirect_index, hydrate_campaign)
 from .models import Campaign
-from . import models as _models_module, repository as _repository_module
-from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from . import models as _models_module, repository as _repository_module, system_policy as _system_policy_module
+from ._native_read_policy import (
+    _capture_class_recipe, _capture_function_recipe, _class_recipe_matches, _function_recipe_matches,
+)
 
 # Only the linked Play route admits this request-local, single-campaign graph.
 _play_linked_repository = ContextVar("play_linked_repository", default=None)
@@ -57,6 +60,7 @@ class CampaignAccessFacts:
     slug: str
     system: str
     systems_library_slug: str = ""
+    link_fields_valid: bool = False
 
 
 _campaign_facts_reader = ContextVar("campaign_facts_reader", default=None)
@@ -70,11 +74,21 @@ _native_page_list = CampaignPageStore.list_pages
 _native_page_mapping = campaign_page_store._native_page_mapping
 _native_access_config = load_campaign_config
 _native_access_redirects = build_page_redirect_index
+_CAMPAIGN_ACCESS_MEMO_LIMIT = 32
 
 
 def _campaign_read_transaction_ends():
     metrics = get_db_query_metrics()
     return metrics["commit_count"], metrics["rollback_count"]
+
+
+@dataclass(frozen=True, slots=True)
+class _PublicWikiGraph:
+    page_store: CampaignPageStore
+    campaigns_dir: Path
+    basis: tuple
+    campaign: Campaign
+    search_text: dict[str, str]
 
 
 @dataclass(slots=True)
@@ -89,9 +103,13 @@ class _CampaignFactsReader:
     transaction_ends: tuple[int, int]
     marker: str | None = None
     facts: CampaignAccessFacts | None = None
+    facts_basis: tuple | None = None
+    manager_read: bool = False
+    manager_repository: Repository | None = None
     wiki_repository: Repository | None = None
     wiki_pages: tuple = ()
     wiki_text: dict[str, str] | None = None
+    wiki_graph_update: _PublicWikiGraph | None = None
     wiki_image_snapshot: tuple | None = None
     wiki_proved_image_types: dict = field(default_factory=dict)
 
@@ -116,6 +134,15 @@ class _CampaignFactsReader:
 
         return (self.marker is not None and self.current(store, campaign_slug)
                 and _page_batch_supported(campaign_slug, self.connection))
+
+    def can_reuse_access_facts(self, store, campaign_slug):
+        if request.endpoint == "campaign_session_live_state":
+            from .committed_publication import _native_page_proof
+
+            return (self.marker is not None and self.facts_basis is not None
+                    and self.current(store, campaign_slug) and _stock_campaign_access_facts(store)
+                    and _native_page_proof(campaign_slug))
+        return self.can_reuse(store, campaign_slug)
 
     def fence_committed_read(self, store, campaign_slug):
         if self.marker is not None or not self.current(store, campaign_slug):
@@ -142,12 +169,22 @@ def _native_campaign_access_mapper(page_store):
 @contextmanager
 def reuse_committed_campaign_facts(store, campaign_slug):
     """Share positive native facts under a checked owner and transaction."""
-    from .committed_publication import CommittedSourceConflict, _read_snapshot_owner, _snapshot_owner_current
+    from .committed_publication import (
+        CommittedSourceConflict, _read_snapshot_owner, _snapshot_owner_current, campaign_asset_read_request,
+        document_campaign_request, manager_campaign_read_request,
+        systems_browser_campaign_request,
+    )
 
     owner = _read_snapshot_owner.get()
     if (owner is None or type(store) is not RepositoryStore or not has_request_context()
-            or (request.endpoint not in {"campaign_session_chat_state", "campaign_source_health_view", "campaign_asset"}
-                and request.endpoint not in _PUBLIC_WIKI_READ_ENDPOINTS)
+            or (request.endpoint not in {"campaign_session_chat_state", "campaign_session_live_state",
+                                         "campaign_source_health_view", "campaign_asset"}
+                and request.endpoint not in _PUBLIC_WIKI_READ_ENDPOINTS
+                and not campaign_asset_read_request(campaign_slug)
+                and not manager_campaign_read_request(campaign_slug)
+                and not (request.endpoint == "campaign_session_view" and "history" in request.args
+                         and document_campaign_request(campaign_slug) and _ordinary_wiki_store(store))
+                and not (systems_browser_campaign_request(campaign_slug) and _ordinary_wiki_store(store)))
             or request.method not in {"GET", "HEAD"}
             or not _native_campaign_access_mapper(store.page_store)):
         yield False
@@ -181,6 +218,18 @@ def has_reusable_committed_campaign_facts(store, campaign_slug: str) -> bool:
     return reader is not None and reader.facts is not None and reader.can_reuse(store, campaign_slug)
 
 
+def session_chat_campaign_basis(store, campaign_slug):
+    """Return the page and settings identity established by this chat snapshot."""
+    reader = _campaign_facts_reader.get()
+    if (request.endpoint in {"campaign_session_chat_state", "campaign_session_live_state"}
+            and reader is not None and reader.marker is not None and reader.current(store, campaign_slug)
+            and _stock_campaign_access_facts(store)):
+        if request.endpoint == "campaign_session_live_state" and not reader.can_reuse_access_facts(store, campaign_slug):
+            return None
+        return reader.facts_basis
+    return None
+
+
 @dataclass(slots=True)
 class _CampaignAccessPages:
     """Reuse visibility/redirect validation without an alias or backlink graph."""
@@ -207,7 +256,8 @@ class RepositoryStore:
         self._source_tokens: dict[Path, tuple | None] = {}
         self._last_check_monotonic = 0.0
         self._last_loaded_unix = 0.0
-        self._combat_access_memo = None
+        self._campaign_access_memo = {}
+        self._public_wiki_graph_memo: _PublicWikiGraph | None = None
 
     @staticmethod
     def _require_refresh_admission() -> None:
@@ -221,6 +271,11 @@ class RepositoryStore:
         wiki = _active_public_wiki_reader(self)
         if wiki is not None:
             return wiki.wiki_repository
+        manager = _active_manager_reader(self)
+        if manager is not None:
+            if manager.manager_repository is None:
+                manager.manager_repository = self.refresh_from_database()
+            return manager.manager_repository
         from .committed_publication import active
         if active():
             return self.refresh_from_database()
@@ -330,7 +385,11 @@ class RepositoryStore:
 
     def get_campaign_access_facts(self, campaign_slug: str) -> CampaignAccessFacts | None:
         """Prove the target's settings/pages without building its link graph."""
-        from .committed_publication import active, combat_page_basis, read_snapshot
+        from .committed_publication import (
+            active, committed_campaign_page_basis, dm_content_campaign_read_request,
+            dm_content_form_read_request, observe_play_campaign_page_basis, read_snapshot,
+            session_article_read_request, session_message_post_request,
+        )
         from .character_reconstruction_inputs import current_input_scope
         from .system_policy import default_systems_library_slug, normalize_system_code
 
@@ -354,63 +413,256 @@ class RepositoryStore:
             return legacy_facts()
 
         reader = _campaign_facts_reader.get()
-        if reader is not None and reader.facts is not None and reader.can_reuse(self, campaign_slug):
+        if reader is not None and reader.facts is not None and reader.can_reuse_access_facts(self, campaign_slug):
             return reader.facts
+
+        request_only = (dm_content_campaign_read_request(campaign_slug) or session_article_read_request(campaign_slug)
+                        or dm_content_form_read_request(campaign_slug) or session_message_post_request(campaign_slug))
+        request_memo = "_cpw_request_only_access_facts" if request_only else "_cpw_campaign_access_facts"
 
         @read_snapshot
         def observe():
             if not active():
-                return False, None
+                return False, None, None
             if reader is not None:
                 reader.fence_committed_read(self, campaign_slug)
             witness = None
-            if (reader is None and type(self) is RepositoryStore
+            if (type(self) is RepositoryStore
                     and _native_campaign_access_mapper(self.page_store)
                     and load_campaign_config is _native_access_config
-                    and build_page_redirect_index is _native_access_redirects):
-                witness = combat_page_basis(campaign_slug, get_db())
+                    and build_page_redirect_index is _native_access_redirects
+                    and (not request_only or _stock_campaign_access_facts(self))):
+                witness = committed_campaign_page_basis(campaign_slug, get_db())
                 if witness is not None:
-                    saved = getattr(request, "_cpw_combat_access_facts", None) or self._combat_access_memo
+                    saved = getattr(request, request_memo, None)
+                    if not request_only and (saved is None or saved[3] != witness):
+                        saved = self._campaign_access_memo.get(campaign_slug)
                     if (saved is not None and saved[0] is self and saved[1] is self.page_store
                             and saved[2] == self.campaigns_dir and saved[3] == witness):
-                        request._cpw_combat_access_facts = saved
-                        return True, saved[4]
+                        setattr(request, request_memo, saved)
+                        return True, saved[4], witness
             exists = get_db().execute(
                 "SELECT 1 FROM committed_source_current "
                 "WHERE campaign_slug=? AND object_kind='config' LIMIT 1",
                 (campaign_slug,),
             ).fetchone()
             if exists is None:
-                return True, None
+                return True, None, None
             try:
                 spec = load_campaign_config(self.campaigns_dir / campaign_slug / "campaign.yaml")
                 if spec.slug != campaign_slug:
-                    return True, None
+                    return True, None, None
                 pages = self.page_store.list_pages(spec.slug)
                 by_route = {}
                 for page in pages:
                     if page.route_slug in by_route:
                         raise ValueError("Duplicate page slug in campaign access facts")
                     by_route[page.route_slug] = page
-                facts = CampaignAccessFacts(
-                    spec.slug, normalize_system_code(spec.config.get("system", "")),
-                    default_systems_library_slug(spec.config.get("systems_library", "")),
-                )
+                system = normalize_system_code(spec.config.get("system", ""))
+                library_slug = default_systems_library_slug(spec.config.get("systems_library", ""))
             except ValueError:
                 # Match committed repository omission for an invalid campaign.
-                return True, None
+                return True, None, None
             # Redirect conflicts were outside the repository's omission catch.
-            build_page_redirect_index(_CampaignAccessPages(
-                spec.slug, int(spec.config.get("current_session", 0)), by_route))
+            access_pages = _CampaignAccessPages(spec.slug, int(spec.config.get("current_session", 0)), by_route)
+            build_page_redirect_index(access_pages)
+            # Ordinary graph construction accepts string aliases and titles.
+            # Let it own errors from other retained input shapes.
+            link_fields_valid = witness is not None and all(
+                type(page.title) is str and all(type(alias) is str for alias in page.aliases)
+                for page in by_route.values() if access_pages.is_page_visible(page)
+            )
+            facts = CampaignAccessFacts(spec.slug, system, library_slug, link_fields_valid)
             if witness is not None:
                 saved = (self, self.page_store, self.campaigns_dir, witness, facts)
-                self._combat_access_memo = request._cpw_combat_access_facts = saved
-            return True, facts
+                # These reads establish their own current redirect/visibility
+                # proof. Other documents share the bounded process memo.
+                if not request_only:
+                    memo = self._campaign_access_memo.copy()
+                    memo.pop(campaign_slug, None)
+                    if len(memo) >= _CAMPAIGN_ACCESS_MEMO_LIMIT:
+                        memo.pop(next(iter(memo)))
+                    memo[campaign_slug] = saved
+                    self._campaign_access_memo = memo
+                setattr(request, request_memo, saved)
+            return True, facts, witness
 
-        activated, facts = observe()
-        if activated and facts is not None and reader is not None and reader.can_reuse(self, campaign_slug):
-            reader.facts = facts
+        with observe_play_campaign_page_basis(campaign_slug):
+            activated, facts, witness = observe()
+        if reader is not None and activated and facts is not None:
+            if request.endpoint in {"campaign_session_chat_state", "campaign_session_live_state"} and facts.link_fields_valid:
+                # A matching facts memo can prove the basis without decoding
+                # config again. It does not admit the separate page batch.
+                reader.facts_basis = witness
+            if reader.can_reuse_access_facts(self, campaign_slug):
+                reader.facts = facts
         return facts if activated else legacy_facts()
+
+    def get_systems_browser_campaign(self, campaign_slug: str) -> Campaign | None:
+        """Read the campaign shell and loading-image candidates without resolving Wiki links."""
+        from .committed_publication import systems_browser_campaign_request
+
+        if not systems_browser_campaign_request(campaign_slug, browse_only=True):
+            return self.get().get_campaign(campaign_slug)
+        return self._read_campaign_browser_context(campaign_slug)
+
+    def get_character_browser_campaign(self, campaign_slug: str, *, linked: bool = True) -> Campaign | None:
+        """Read the selected campaign for a Character read or its navigation."""
+        from .committed_publication import character_api_campaign_request, character_browser_campaign_request
+
+        if not (character_browser_campaign_request(campaign_slug) or character_api_campaign_request(campaign_slug)):
+            return self.get().get_campaign(campaign_slug)
+        return self._read_campaign_browser_context(campaign_slug, character=True, linked=linked)
+
+    def get_document_campaign(self, campaign_slug: str, *, with_pages=False, linked=False) -> Campaign | None:
+        from .committed_publication import document_campaign_request
+
+        if not document_campaign_request(campaign_slug):
+            return self.get().get_campaign(campaign_slug)
+        return self._read_campaign_browser_context(
+            campaign_slug, document=True, with_pages=with_pages or linked, linked=linked,
+        )
+
+    def get_compact_advance_campaign(self, campaign_slug: str) -> Campaign | None:
+        """Check the selected settings and redirects using an exact page memo hit."""
+        from .play_combat_read import is_play_combat_board_action
+
+        if (not has_request_context() or request.endpoint != "campaign_combat_advance_turn"
+                or (request.view_args or {}).get("campaign_slug") != campaign_slug
+                or not is_play_combat_board_action() or get_db().in_transaction):
+            return None
+        return self._read_campaign_browser_context(
+            campaign_slug, document=True, with_pages=False, require_page_memo=True,
+        )
+
+    def _read_campaign_browser_context(self, campaign_slug, *, character=False, document=False,
+                                       with_pages=True, linked=False, require_page_memo=False):
+        from .character_reconstruction_inputs import current_input_scope
+        from .committed_publication import (
+            CommittedSourceConflict, _read_snapshot_owner, _snapshot_owner_current, _stock_page_rows_supported,
+            active, committed_campaign_page_basis, observe_play_campaign_page_basis, read_snapshot,
+        )
+
+        if (get_db is not _WIKI_GET_DB or not _ordinary_wiki_store(self)
+                or current_input_scope() is not None or (document and (
+                    not _stock_wiki_graph_providers() or not _function_recipe_matches(_DOCUMENT_CAMPAIGN_COPY, replace)
+                ))):
+            return None if require_page_memo else self.get().get_campaign(campaign_slug)
+
+        borrowed = character and get_db().in_transaction
+
+        def selected(campaign):
+            if document and not with_pages:
+                return replace(campaign, pages={})
+            return deepcopy(campaign) if character and linked else campaign
+
+        @read_snapshot
+        def read():
+            connection = get_db()
+            owned = not borrowed and _snapshot_owner_current(_read_snapshot_owner.get(), connection)
+            saved = None if require_page_memo else getattr(request, "_cpw_browser_campaign", None)
+            # A sheet can render its loading cover inside the independent
+            # Character source phase. Exact input equality permits reuse there
+            # without creating or extending the surrounding transaction.
+            if (not owned and not (character and not linked and saved is not None)) or not active(connection):
+                return None
+            spec = None
+            if document:
+                try:
+                    spec = load_campaign_config(self.campaigns_dir / campaign_slug / "campaign.yaml")
+                except (CommittedSourceConflict, TypeError, ValueError):
+                    return None
+                if (spec.slug != campaign_slug
+                        or (not require_page_memo and not _stock_page_rows_supported(campaign_slug, connection))):
+                    return None
+            if not character and not document:
+                facts = self.get_campaign_access_facts(campaign_slug)
+                if facts is None or not facts.link_fields_valid:
+                    return None
+            witness = committed_campaign_page_basis(campaign_slug, connection)
+            if witness is None:
+                return None
+            key = (self, self.page_store, self.campaigns_dir, witness, character, document)
+            if saved is not None and saved[0] == key and (not linked or saved[2]):
+                return selected(saved[1])
+            if not owned:
+                return None
+            if character:
+                facts = self.get_campaign_access_facts(campaign_slug)
+                if facts is None or not facts.link_fields_valid:
+                    return None
+            if spec is None:
+                spec = load_campaign_config(self.campaigns_dir / campaign_slug / "campaign.yaml")
+            try:
+                pages = None
+                if document:
+                    pages = campaign_page_store._copy_memoized_committed_pages(self.page_store, witness, connection)
+                if pages is None and require_page_memo:
+                    return None
+                if pages is None:
+                    pages = self.page_store.list_pages(campaign_slug)
+                campaign = hydrate_campaign(spec.config_path, spec, pages)
+            except ValueError:
+                if document:
+                    return None
+                raise
+            visible = campaign.visible_pages()
+            if any(type(target) is not str for page in visible for target in page.raw_link_targets):
+                return None
+            if document and any(type(page.title) is not str or any(type(alias) is not str for alias in page.aliases)
+                                for page in visible):
+                return None
+            if linked:
+                resolve_campaign_links(campaign)
+            elif document:
+                build_page_redirect_index(campaign)
+            if not require_page_memo:
+                request._cpw_browser_campaign = key, campaign, linked
+            return selected(campaign)
+
+        with observe_play_campaign_page_basis(campaign_slug):
+            campaign = read()
+        if campaign is None and not require_page_memo:
+            return self.get().get_campaign(campaign_slug)
+        return campaign
+
+    def get_campaign_catalog(self) -> Repository:
+        """Read campaign choices without building the Wiki link graphs."""
+        from .character_reconstruction_inputs import current_input_scope
+        from .committed_publication import (
+            _native_page_proof, _read_snapshot_owner, _snapshot_owner_current, active,
+            campaign_catalog_request, read_snapshot,
+        )
+
+        if (not campaign_catalog_request() or not _ordinary_wiki_store(self)
+                or build_page_redirect_index is not _native_access_redirects
+                or current_input_scope() is not None):
+            return self.get()
+
+        @read_snapshot
+        def read():
+            connection = get_db()
+            if not _snapshot_owner_current(_read_snapshot_owner.get(), connection) or not active(connection):
+                return None
+            rows = connection.execute(
+                "SELECT campaign_slug FROM committed_source_current WHERE object_kind='config' ORDER BY campaign_slug"
+            ).fetchall()
+            campaigns = {}
+            for slug, in rows:
+                if not _native_page_proof(slug):
+                    return None
+                facts = self.get_campaign_access_facts(slug)
+                if facts is None:
+                    continue
+                if not facts.link_fields_valid:
+                    return None
+                spec = load_campaign_config(self.campaigns_dir / slug / "campaign.yaml")
+                campaign = hydrate_campaign(spec.config_path, spec, [])
+                campaigns[campaign.slug] = campaign
+            return Repository(campaigns, self.page_store)
+
+        catalog = read()
+        return catalog if catalog is not None else self.get()
 
     def refresh_from_database(self) -> Repository:
         """Build from committed rows only; filesystem source evidence is not consumed."""
@@ -591,7 +843,8 @@ class RepositoryStore:
 
 _WIKI_STORE_METHODS = tuple((name, getattr(RepositoryStore, name)) for name in (
     "get", "get_campaign_access_facts", "refresh_from_database",
-    "_reload_repository", "_reload_committed_repository",
+    "_reload_repository", "_reload_committed_repository", "get_compact_advance_campaign",
+    "_read_campaign_browser_context",
 ))
 _WIKI_REPOSITORY_METHODS = tuple((name, getattr(Repository, name)) for name in (
     "get_campaign", "search_pages", "visible_pages",
@@ -602,6 +855,32 @@ _WIKI_PAGE_ORDER = _models_module.page_sort_key
 _WIKI_SOURCE_FUNCTIONS = tuple((name, _capture_function_recipe(vars(_repository_module)[name]))
     for name in ("load_campaign_config", "load_campaign", "hydrate_campaign", "resolve_campaign_links",
                  "build_page_redirect_index", "build_alias_index", "resolve_link_targets"))
+_WIKI_GRAPH_FUNCTIONS = tuple((module, name, _capture_function_recipe(vars(module)[name]))
+    for module, names in (
+        (_repository_module, ("resolve_link_target", "normalize_lookup", "slugify",
+                              "extract_obsidian_targets", "_classify_obsidian_targets")),
+        (_models_module, ("page_sort_key", "section_sort_key", "subsection_sort_key", "is_deprecated_wiki_identity")),
+        (campaign_page_store, ("_copy_memoized_committed_pages", "_copy_page", "_stock_wiki_page_order")),
+    ) for name in names)
+_WIKI_GRAPH_PAGE_PROVIDERS = tuple((name, _capture_function_recipe(vars(CampaignPageStore)[name]))
+    for name in ("list_pages", "_map_page", "_map_page_from_decoded_metadata"))
+_WIKI_GRAPH_TYPES = tuple(_capture_class_recipe(
+    kind, functions=methods, slots=True,
+    inherited=("__new__", "__getattribute__", "__reduce__", "__reduce_ex__") + inherited,
+    absent=("__getattr__", "__deepcopy__", "__getnewargs__", "__getnewargs_ex__", "__dict__") + absent,
+) for kind, methods, inherited, absent in (
+    (Campaign, ("__init__",), ("__setattr__", "__getstate__"), ("__setstate__",)),
+    (_models_module.Page, ("__init__",), ("__setattr__", "__getstate__"), ("__setstate__",)),
+    (_models_module.WikiLinkIndex, ("__init__", "__getstate__", "__setstate__"), (), ()),
+))
+_WIKI_GRAPH_DEPRECATION = vars(_models_module.Page)["is_deprecated_wiki_overview"]
+_WIKI_GRAPH_DEPRECATION_RECIPE = _capture_function_recipe(_WIKI_GRAPH_DEPRECATION.fget)
+_WIKI_GRAPH_DEPRECATION_VALUES = tuple((name, frozenset(vars(_models_module)[name]))
+    for name in ("DEPRECATED_WIKI_SECTIONS", "DEPRECATED_WIKI_PAGE_TYPES"))
+_WIKI_GRAPH_COPY = deepcopy
+_WIKI_GRAPH_COPY_CODE = deepcopy.__code__
+_WIKI_GRAPH_COPY_DEFAULTS = deepcopy.__defaults__
+_DOCUMENT_CAMPAIGN_COPY = _capture_function_recipe(replace)
 _WIKI_GET_DB = get_db
 _WIKI_NOT_ADMITTED = object()
 
@@ -628,6 +907,27 @@ def _ordinary_wiki_store(store):
                     for name, recipe in _WIKI_SOURCE_FUNCTIONS))
 
 
+def committed_asset_campaign(store, campaign_slug):
+    """Read the asset root within the caller's owned campaign observation."""
+    from .committed_publication import CommittedSourceConflict, campaign_asset_read_request
+
+    if not campaign_asset_read_request(campaign_slug) or not _ordinary_wiki_store(store):
+        return None
+    try:
+        config_path = store.campaigns_dir / campaign_slug / "campaign.yaml"
+        spec = load_campaign_config(config_path)
+        if spec.slug != campaign_slug:
+            return None
+        facts = store.get_campaign_access_facts(campaign_slug)
+        if (facts is None or not facts.link_fields_valid
+                or not has_reusable_committed_campaign_facts(store, campaign_slug)):
+            return None
+        return hydrate_campaign(config_path, spec, [])
+    except (CommittedSourceConflict, TypeError, ValueError):
+        # The ordinary path owns errors and unsupported provider behavior.
+        return None
+
+
 def _active_public_wiki_reader(store):
     from .committed_publication import CommittedSourceConflict, _native_page_proof
 
@@ -638,6 +938,89 @@ def _active_public_wiki_reader(store):
             or not _native_page_proof(reader.campaign_slug)):
         raise CommittedSourceConflict("The public Wiki read no longer owns its source snapshot.")
     return reader
+
+
+def _active_manager_reader(store):
+    from .committed_publication import CommittedSourceConflict, _native_page_proof
+
+    reader = _campaign_facts_reader.get()
+    if reader is None or not reader.manager_read or reader.store is not store:
+        return None
+    if (not reader.current(store, reader.campaign_slug) or not _ordinary_wiki_store(store)
+            or not _native_page_proof(reader.campaign_slug)):
+        raise CommittedSourceConflict("The manager read no longer owns its source snapshot.")
+    return reader
+
+
+def manager_campaign_read(view):
+    """Let manager documents share a committed repository during one read."""
+    not_admitted = object()
+
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        from .auth import clear_campaign_visibility_cache, has_current_request_read_identity
+        from .committed_publication import (
+            CommittedSourceConflict, _native_page_proof, _snapshot_connection_supported, active,
+            manager_campaign_read_request, read_snapshot,
+        )
+        from .systems_access import (
+            native_systems_management_request, systems_management_catalog_prepared,
+            systems_management_scope_allowed, systems_management_visibility,
+        )
+
+        slug = kwargs.get("campaign_slug")
+        store = current_app.extensions.get("repository_store")
+        if (not manager_campaign_read_request(slug) or get_db is not _WIKI_GET_DB
+                or not _ordinary_wiki_store(store)):
+            return view(*args, **kwargs)
+        connection = get_db()
+        if connection.in_transaction or not _snapshot_connection_supported(connection):
+            return view(*args, **kwargs)
+        systems_management = native_systems_management_request(slug)
+
+        @read_snapshot
+        def render():
+            try:
+                activated = active()
+            except CommittedSourceConflict:
+                # The view has not run. Its ordinary guard owns the integrity response.
+                return not_admitted
+            if not activated or not _native_page_proof(slug):
+                return not_admitted
+            with reuse_committed_campaign_facts(store, slug) as admitted:
+                if not admitted:
+                    return not_admitted
+                reader = _campaign_facts_reader.get()
+                reader.fence_committed_read(store, slug)
+                if not has_current_request_read_identity():
+                    abort(403)
+                with systems_management_visibility() if systems_management else nullcontext():
+                    if systems_management and (not systems_management_scope_allowed(slug)
+                                               or not systems_management_catalog_prepared(slug, connection)):
+                        return not_admitted
+                    reader.manager_read = True
+                    if not systems_management:
+                        clear_campaign_visibility_cache(slug)
+                    response = view(*args, **kwargs)
+                    _active_manager_reader(store)
+                if systems_management and connection.execute("PRAGMA query_only").fetchone()[0] != 1:
+                    raise CommittedSourceConflict("Systems management lost its read-only snapshot.")
+                return response
+
+        if systems_management:
+            was_query_only = connection.execute("PRAGMA query_only").fetchone()[0] == 1
+            try:
+                if not was_query_only:
+                    connection.execute("PRAGMA query_only=ON")
+                result = render()
+            finally:
+                if not was_query_only:
+                    connection.execute("PRAGMA query_only=OFF")
+        else:
+            result = render()
+        return view(*args, **kwargs) if result is not_admitted else result
+
+    return wrapped
 
 
 def public_wiki_read(ordinary_repository_provider):
@@ -703,6 +1086,8 @@ def _run_public_wiki_read(store, slug, view, args, kwargs):
             _active_public_wiki_reader(store)
         # The savepoint must survive before a proof can be shared across reads.
         # Publish no metadata from an interrupted or replaced transaction.
+        if reader.wiki_graph_update is not None and _stock_wiki_graph_policy():
+            store._public_wiki_graph_memo = reader.wiki_graph_update
         if reader.wiki_image_snapshot is not None and reader.wiki_proved_image_types:
             cache, version = reader.wiki_image_snapshot
             if native_wiki_image_cache(cache):
@@ -731,12 +1116,76 @@ def reuse_public_wiki_image_media_type(campaign_slug, page_ref, revision, asset_
     return media_type
 
 
+def _stock_wiki_graph_policy():
+    for name, expected in _WIKI_GRAPH_DEPRECATION_VALUES:
+        current = vars(_models_module).get(name)
+        if type(current) is not set:
+            return False
+        current = current.copy()
+        if not all(type(value) is str for value in current) or current != expected:
+            return False
+    return campaign_page_store._stock_wiki_page_order()
+
+
+def _stock_wiki_graph_providers():
+    return (all(_function_recipe_matches(recipe, vars(CampaignPageStore).get(name))
+                for name, recipe in _WIKI_GRAPH_PAGE_PROVIDERS)
+            and _repository_module.WikiLinkIndex is _models_module.WikiLinkIndex
+            and vars(_models_module.Page).get("is_deprecated_wiki_overview") is _WIKI_GRAPH_DEPRECATION
+            and _function_recipe_matches(_WIKI_GRAPH_DEPRECATION_RECIPE, _WIKI_GRAPH_DEPRECATION.fget)
+            and _stock_wiki_graph_policy()
+            and deepcopy is _WIKI_GRAPH_COPY and deepcopy.__code__ is _WIKI_GRAPH_COPY_CODE
+            and deepcopy.__defaults__ is _WIKI_GRAPH_COPY_DEFAULTS
+            and all(_class_recipe_matches(recipe) for recipe in _WIKI_GRAPH_TYPES)
+            and all(_function_recipe_matches(recipe, vars(module).get(name))
+                    for module, name, recipe in _WIKI_GRAPH_FUNCTIONS))
+
+
+_DM_CONTENT_SYSTEM_READS = tuple(
+    (name, _capture_function_recipe(vars(_system_policy_module)[name]))
+    for name in ("normalize_system_code", "_normalize_system_key", "system_policy_for_code", "default_systems_library_slug")
+)
+_DM_CONTENT_SYSTEM_CODES = _system_policy_module._SYSTEM_CODE_BY_KEY.copy()
+_DM_CONTENT_SYSTEM_LIBRARIES = tuple(
+    (code, policy, policy.default_systems_library_slug)
+    for code, policy in _system_policy_module._SYSTEM_POLICIES.items()
+)
+
+
+def _stock_campaign_access_facts(store):
+    policies = _system_policy_module._SYSTEM_POLICIES
+    return (_ordinary_wiki_store(store) and _stock_wiki_graph_providers()
+            and all(_function_recipe_matches(recipe, vars(_system_policy_module).get(name))
+                    for name, recipe in _DM_CONTENT_SYSTEM_READS)
+            and type(_system_policy_module._SYSTEM_CODE_BY_KEY) is dict
+            and _system_policy_module._SYSTEM_CODE_BY_KEY == _DM_CONTENT_SYSTEM_CODES
+            and type(policies) is dict and len(policies) == len(_DM_CONTENT_SYSTEM_LIBRARIES)
+            and all(policies.get(code) is policy and policy.default_systems_library_slug == library
+                    for code, policy, library in _DM_CONTENT_SYSTEM_LIBRARIES))
+
+
+def _public_wiki_graph_basis(reader):
+    from .committed_publication import _committed_campaign_page_basis, _stock_page_rows_supported
+
+    if (request.endpoint not in _PUBLIC_WIKI_READ_ENDPOINTS
+            or (request.view_args or {}).get("campaign_slug") != reader.campaign_slug
+            or (request.method == "HEAD" and (request.content_length or request.environ.get("wsgi.input_terminated")))
+            or not reader.can_reuse(reader.store, reader.campaign_slug)
+            or not _stock_page_rows_supported(reader.campaign_slug, reader.connection)
+            or not _stock_wiki_graph_providers()):
+        return None
+    return _committed_campaign_page_basis(reader.campaign_slug, reader.connection)
+
+
 def _materialize_public_wiki(reader):
     store, slug = reader.store, reader.campaign_slug
     capture_query = (request.endpoint in _PUBLIC_WIKI_QUERY_ENDPOINTS
                      and bool(request.args.get("q", "").strip()))
     text_by_route = {} if capture_query else None
     campaign = None
+    basis = None
+    reused = False
+    collected = text_by_route
     if reader.connection.execute(
         "SELECT 1 FROM committed_source_current WHERE campaign_slug=? AND object_kind='config' LIMIT 1",
         (slug,),
@@ -744,13 +1193,32 @@ def _materialize_public_wiki(reader):
         try:
             spec = load_campaign_config(store.campaigns_dir / slug / "campaign.yaml")
             if spec.slug == slug:
-                pages = store.page_store.list_pages(slug, _wiki_search_text=text_by_route)
-                campaign = hydrate_campaign(spec.config_path, spec, pages)
+                basis = _public_wiki_graph_basis(reader)
+                saved = store._public_wiki_graph_memo
+                if (basis is not None and type(saved) is _PublicWikiGraph and saved.page_store is reader.page_store
+                        and saved.campaigns_dir == reader.campaigns_dir and saved.basis == basis):
+                    # The selected article can populate body and rendered HTML on its page.
+                    campaign = _WIKI_GRAPH_COPY(saved.campaign)
+                    if capture_query:
+                        text_by_route = saved.search_text.copy()
+                    reused = True
+                else:
+                    collected = {} if basis is not None else text_by_route
+                    pages = store.page_store.list_pages(slug, _wiki_search_text=collected)
+                    campaign = hydrate_campaign(spec.config_path, spec, pages)
+                    if capture_query:
+                        text_by_route = collected
         except ValueError:
             # Invalid selected campaigns are omitted by the ordinary repository.
             campaign = None
     if campaign is not None:
-        resolve_campaign_links(campaign)
+        if not reused:
+            resolve_campaign_links(campaign)
+            if basis is not None and collected.keys() == campaign.pages.keys():
+                # Keep this private copy body-free and detached from request rendering.
+                reader.wiki_graph_update = _PublicWikiGraph(
+                    reader.page_store, reader.campaigns_dir, basis, _WIKI_GRAPH_COPY(campaign), collected.copy(),
+                )
         reader.facts = CampaignAccessFacts(campaign.slug, campaign.system, campaign.systems_library_slug)
         reader.wiki_pages = tuple(campaign.visible_pages())
     reader.wiki_repository = Repository({slug: campaign} if campaign is not None else {}, store.page_store)

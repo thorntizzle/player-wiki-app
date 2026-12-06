@@ -51,7 +51,9 @@ Last updated: 2026-10-02
   without a closeout retains ordinary confirmed deletion on its detail page;
   a closeout-bearing log instead uses the distinct acknowledged confirmation
   that atomically deletes the closeout and its stored Session history through
-  the accepted service operation.
+  the accepted service operation. Closed-log detail reads reuse campaign facts
+  and navigation under one checked manager read where committed sources support
+  it. Access, transcript, and closeout state are checked in that read.
 - Qualifying managers may read the closeout hub and detail under View As, with
   a persistent read-only notice and no mutation or deletion controls. Every
   mutation requires the real actor, Campaign Content plus Session-management
@@ -138,9 +140,11 @@ Last updated: 2026-10-02
 - The Session message composer is the representative asynchronous adopter of the shared feedback primitive. Successful enhanced posts use one global transient, polite success path, replace and clear the composer, and restore usable textarea focus. A controller-exposed validation response with `ok: false` instead uses one form-local persistent, assertive path with stable form description and form-level invalid state; it does not infer field errors. The mounted composer preserves draft, focus, selection, and visual viewport anchor, including across a Session identity change, and suppresses the final anchor scroll. Success and validation transitions do not leave both feedback roots populated.
 - The browser composer submits the Session identity it opened against. The
   writer checks it under the existing reservation before creating the message
-  or bumping the revision. Closed and replaced Sessions return 409. The
-  enhanced composer preserves the original text and audience and pauses
-  posting when a conflict or live update makes its Session stale. Native
+  or bumping the revision. Campaign facts can be reused within that browser
+  request when a current committed page and settings proof matches. Session,
+  permission, and audience checks still run. Closed and replaced Sessions
+  return 409. The enhanced composer preserves the original text and audience
+  and pauses posting when a conflict or live update makes its Session stale. Native
   recovery shows the submitted text and audience together in a private
   recovery page. Return to Play opens a fresh view in a new tab so the
   original stays available while the sender copies the text and reviews its
@@ -150,9 +154,18 @@ Last updated: 2026-10-02
   bare or unknown `dm_view` receives a temporary `302` normalization to
   `dm_view=tools`; generated links use only those five keys. Session controls
   (`tools`) puts chat status and the Begin or Close action first. DND-5E
-  passive-score cards follow in a disclosure backed by a lightweight mechanics
-  projection. Each task uses the full Session workspace, with columns within
-  the task where its content fits.
+  managers can load or refresh the passive-score cards in the disclosure below
+  the controls. The browser requests one card at a time, and the same link
+  opens Tools with all scores when JavaScript is disabled. Each card checks
+  current manager access and the selected Character's visibility. The stock
+  Tools reader checks the effective Perception, Insight, and Investigation
+  bonuses and passive adjustments in an owned Character source phase. It uses
+  the Character rules for each score and accepts fixed values only when their
+  authority is verified. A source conflict leaves the row marked for repair.
+  These cards show score and source warnings. Malformed retained spell slots
+  use the established repair path. The versioned Session response retains
+  its complete authority identity and warning projection. Each task uses
+  the full Session workspace, with columns within the task where its content fits.
 - One nested DM shell navigation controller owns switching among those five
   views inside exactly one enclosing `data-session-live-root`; a separate
   single Session DM polling controller owns live updates for that root.
@@ -551,6 +564,16 @@ Last updated: 2026-10-02
 ## Live Update Contract
 
 - Session pages use lightweight polling and server-rendered or JSON-backed partial refreshes rather than websockets.
+- Ordinary signed-in player polls use one checked campaign access observation
+  for route admission and the revision and view-token checks. The short read
+  snapshot also checks the current credential and membership. It closes before
+  any changed-response rendering. The active player interval is three seconds.
+- A stock browser can identify its mounted composer on a conditional player
+  poll. When the active Session and view token still match and the visible
+  window contains plain chat, the same snapshot prepares the authorized chat
+  window and status. The response keeps the mounted composer and its draft.
+  Rich handouts, a replaced Session, different permissions or preferences, and
+  forced refreshes use the complete response.
 - Changed DM live responses use a manager-only context scope for polling and
   asynchronous manager mutations. They obtain the active chat-entry count from
   the authorized aggregate query without listing or presenting message bodies
@@ -570,9 +593,22 @@ Last updated: 2026-10-02
   the existing image route.
 - The player Session view and changed responses show the latest 24
   visible entries in the viewer's selected order. Their status displays the
-  size of the live window when older entries exist. The optional chat poll
-  reconciles to this same view when history extends beyond the window or a
-  rich reveal needs the ordinary renderer.
+  size of the live window when older entries exist. The optional browser
+  chat poll reads the same window in one snapshot, including its history
+  link and revealed handouts. Its cursor covers the current viewer, posting
+  permission, chat order, active Session, visible rows, handout text and image
+  labels, and visible Wiki links used to render the handouts. It does not
+  fetch the image files. A matching cursor skips rendering. Unsupported
+  sources, a replaced Session, or unavailable proof use the ordinary native
+  refresh, and the browser still makes a periodic native read.
+- The stock standalone Session document starts with its selected pane.
+  Live chat prepares its visible entries and composer. The DM document
+  prepares its selected task. The existing fragment links load the other
+  pane on first use, and mounted panes retain their local drafts. Native
+  links open the selected document when scripting is unavailable. If an
+  initial fragment fails, the current pane stays open and offers a link to
+  the full document. The complete manager poll still covers all of its
+  negotiated regions.
 - Play and standalone Session put the composer beside the scrollable chat feed
   when both panels fit. Where they stack, the feed uses a shorter scrollable
   region ahead of the composer. Posting users can
@@ -584,10 +620,13 @@ Last updated: 2026-10-02
   Session.
   Each older-page anchor must belong to that Session and be visible to the
   effective viewer. History rechecks the current sign-in and reads campaign
-  data without running mirror recovery. An unavailable history request
-  returns a private 404. Once the viewer's current Session access is verified,
-  the 404 offers Return to Session. Closing the Session ends player history
-  access, and DMs retain their stored Session logs.
+  data without running mirror recovery. The owned history snapshot can
+  share its verified campaign facts across scope checks and use the current
+  selected campaign graph for article links and the document shell. An
+  unavailable history request returns a private 404. Once the viewer's
+  current Session access is verified, the 404 offers Return to Session.
+  Closing the Session ends player history access, and DMs retain their
+  stored Session logs.
 - The shared root-scoped async-read policy in
   `player_wiki/templates/_live_ui_helper.html` owns one in-flight safe read per
   live root, a 30-second read timeout, hidden/offline/pane-hidden cancellation,

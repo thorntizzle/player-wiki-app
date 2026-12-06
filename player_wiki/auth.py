@@ -10,6 +10,7 @@ from flask import Flask, abort, current_app, g, jsonify, make_response, redirect
 from werkzeug.security import check_password_hash, generate_password_hash
 from .incident_diagnostics import access_decision
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth_store import (
     ApiTokenRecord,
     AuthStore,
@@ -420,10 +421,11 @@ def register_auth(app: Flask) -> None:
     @app.get("/campaigns")
     def campaign_picker() -> str:
         user = get_current_user()
+        catalog = get_campaign_catalog()
         if user is None:
-            entries = get_public_campaign_entries()
+            entries = get_public_campaign_entries(catalog)
         else:
-            entries = get_accessible_campaign_entries()
+            entries = get_accessible_campaign_entries(catalog)
         return render_template(
             "campaign_picker.html",
             campaign_entries=entries,
@@ -475,6 +477,17 @@ def get_repository_store() -> RepositoryStore:
 
 def get_repository() -> Repository:
     return get_repository_store().get()
+
+
+_native_catalog_repository = get_repository
+
+
+def get_campaign_catalog(repository_provider: Callable[[], Repository] | None = None) -> Repository:
+    provider = get_repository if repository_provider is None else repository_provider
+    if provider is not _native_catalog_repository:
+        return provider()
+    store = get_repository_store()
+    return store.get_campaign_catalog() if type(store) is RepositoryStore else provider()
 
 
 def get_campaign_access_facts(campaign_slug: str) -> CampaignAccessFacts | None:
@@ -1296,3 +1309,47 @@ def resolve_next_url(next_url: str) -> str:
     if is_safe_next_url(next_url):
         return next_url
     return url_for("home")
+
+
+_CURRENT_READ_AUTH_PROVIDERS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in (
+        "has_current_request_read_identity", "_current_request_credential_active", "get_auth_store",
+        "get_current_user", "get_authenticated_user", "get_view_as_user", "get_current_auth_source",
+        "get_current_session_record", "get_current_memberships", "clear_campaign_visibility_cache",
+        "_can_manage_campaign", "_can_manage_campaign_scope", "get_campaign_role", "can_access_campaign_scope",
+        "get_campaign_access_facts",
+        "get_effective_campaign_visibility", "get_campaign_scope_visibility", "get_campaign_visibility_settings",
+        "get_campaign_default_scope_visibility", "get_campaign_default_visibility_settings",
+        "build_default_campaign_visibility_by_scope", "role_satisfies_visibility", "most_private_visibility",
+    )
+)
+_CURRENT_READ_AUTH_METHODS = tuple(
+    (name, _capture_function_recipe(vars(AuthStore)[name]))
+    for name in ("get_user_by_id", "get_active_session", "get_api_token_by_id", "list_campaign_visibility_settings",
+                 "_map_user", "_map_session", "_map_api_token", "_map_membership", "_map_visibility_setting")
+)
+_CURRENT_READ_MEMBERSHIPS = AuthStore.list_memberships_for_user
+_CURRENT_READ_MEMBERSHIP_CODE = _CURRENT_READ_MEMBERSHIPS.__code__
+_CURRENT_READ_MEMBERSHIP_DEFAULTS = _CURRENT_READ_MEMBERSHIPS.__kwdefaults__
+_CURRENT_READ_MEMBERSHIP_STATUSES = _CURRENT_READ_MEMBERSHIP_DEFAULTS["statuses"]
+
+
+def native_current_read_authority() -> bool:
+    """Require stock credential and membership readers before a second authorization check."""
+    if not all(_function_recipe_matches(recipe, globals().get(name))
+               for name, recipe in _CURRENT_READ_AUTH_PROVIDERS):
+        return False
+    store = get_auth_store()
+    declarations = vars(AuthStore)
+    membership_defaults = _CURRENT_READ_MEMBERSHIPS.__kwdefaults__
+    return (type(store) is AuthStore
+            and not {"__getattr__", "__getattribute__"} & declarations.keys()
+            and "list_memberships_for_user" not in vars(store)
+            and declarations.get("list_memberships_for_user") is _CURRENT_READ_MEMBERSHIPS
+            and _CURRENT_READ_MEMBERSHIPS.__code__ is _CURRENT_READ_MEMBERSHIP_CODE
+            and membership_defaults is _CURRENT_READ_MEMBERSHIP_DEFAULTS
+            and len(membership_defaults) == 1
+            and membership_defaults.get("statuses") is _CURRENT_READ_MEMBERSHIP_STATUSES
+            and all(name not in vars(store) and _function_recipe_matches(recipe, declarations.get(name))
+                    for name, recipe in _CURRENT_READ_AUTH_METHODS))

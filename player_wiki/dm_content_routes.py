@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import wraps
 import re
 from typing import Any, Callable
 
-from flask import Blueprint, abort, current_app, flash, make_response, redirect, render_template, request, url_for
+from flask import Blueprint, abort, current_app, flash, redirect, render_template, request, url_for
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth import (
     can_manage_campaign_content,
     can_manage_campaign_dm_content,
@@ -17,14 +19,22 @@ from .auth import (
     get_current_user,
 )
 from .campaign_dm_content_service import (
+    CampaignDMContentService,
     CampaignDMContentValidationError,
     ConditionEditConflictError,
     StatblockEditConflictError,
     build_statblock_parser_feedback,
 )
+from .campaign_dm_content_store import CampaignDMContentStore
 from .campaign_session_service import CampaignSessionValidationError, SessionArticleEditConflictError
+from .committed_publication import (
+    _snapshot_connection_supported, dm_content_form_read, dm_content_recovery_read_request, read_snapshot,
+)
+from .db import _InstrumentedConnection, get_db
 from .session_models import SESSION_ARTICLE_SOURCE_KIND_SYSTEMS
-from .campaign_wiki_safety import build_dm_player_wiki_page_summary, build_dm_player_wiki_removal_safety_index
+from .campaign_wiki_safety import (
+    build_dm_player_wiki_page_summary, build_dm_player_wiki_removal_safety_index, dm_player_wiki_search_text,
+)
 from .campaign_content_service import list_campaign_page_files
 from .models import subsection_sort_key
 from .publishing_mutations import build_dm_player_wiki_form
@@ -50,11 +60,30 @@ def _dependencies() -> DMContentRouteDependencies:
     return current_app.extensions["dm_content_route_dependencies"]
 
 
-@campaign_scope_access_required("dm_content")
-def campaign_dm_content_upload_statblock(campaign_slug: str):
-    if not can_manage_campaign_dm_content(campaign_slug):
-        abort(403)
+def _dm_content_edit_required(*, manage_session=False):
+    @campaign_scope_access_required("dm_content")
+    def authorize(campaign_slug):
+        can_manage = can_manage_campaign_session if manage_session else can_manage_campaign_dm_content
+        if not can_manage(campaign_slug):
+            abort(403)
+        return None
 
+    def decorate(view):
+        @wraps(view)
+        def edit(campaign_slug, **kwargs):
+            with dm_content_form_read(campaign_slug):
+                refused = authorize(campaign_slug=campaign_slug)
+            if refused is not None:
+                return refused
+            return view(campaign_slug, **kwargs)
+
+        return edit
+
+    return decorate
+
+
+@_dm_content_edit_required()
+def campaign_dm_content_upload_statblock(campaign_slug: str):
     dependencies = _dependencies()
     campaign = dependencies.load_campaign(campaign_slug)
     if not supports_dnd5e_statblock_upload(campaign.system):
@@ -93,14 +122,15 @@ def campaign_dm_content_upload_statblock(campaign_slug: str):
             created_by_user_id=user.id,
         )
     except (IngressLimitError, CampaignDMContentValidationError) as exc:
-        context = dependencies.build_page_context(campaign_slug, dm_content_subpage="statblocks")
-        return render_template(
-            "dm_content.html",
-            **context,
-            statblock_upload_error=str(exc),
-            statblock_upload_group=subsection,
-            statblock_upload_reselect=bool(filename),
-        ), 400
+        with dm_content_form_read(campaign_slug, recovery=True):
+            context = dependencies.build_page_context(campaign_slug, dm_content_subpage="statblocks")
+            return render_template(
+                "dm_content.html",
+                **context,
+                statblock_upload_error=str(exc),
+                statblock_upload_group=subsection,
+                statblock_upload_reselect=bool(filename),
+            ), 400
 
     parser_feedback = build_statblock_parser_feedback(statblock)
     flash(f"Statblock saved to DM Content. {parser_feedback['summary']}", "success")
@@ -111,11 +141,8 @@ def campaign_dm_content_upload_statblock(campaign_slug: str):
     )
 
 
-@campaign_scope_access_required("dm_content")
+@_dm_content_edit_required()
 def campaign_dm_content_update_statblock(campaign_slug: str, statblock_id: int):
-    if not can_manage_campaign_dm_content(campaign_slug):
-        abort(403)
-
     user = get_current_user()
     if user is None:
         abort(403)
@@ -137,38 +164,41 @@ def campaign_dm_content_update_statblock(campaign_slug: str, statblock_id: int):
             updated_by_user_id=user.id,
         )
     except CampaignDMContentValidationError as exc:
-        current = service.get_statblock(campaign_slug, statblock_id)
-        if (
-            isinstance(exc, StatblockEditConflictError)
-            or current is None
-            or (edit_token and edit_token != current.edit_token)
-        ):
-            response = make_response(
-                render_template(
+        with dm_content_form_read(campaign_slug, recovery=True):
+            current = service.get_statblock(campaign_slug, statblock_id)
+            def recover(saved):
+                return render_template(
                     "dm_statblock_recovery.html",
                     campaign=dependencies.load_campaign(campaign_slug),
                     active_nav="dm_content",
-                    current_statblock=current,
+                    current_statblock=saved,
                     draft_subsection=subsection,
                     draft_markdown=body_markdown,
-                ),
-                409,
+                ), 409
+
+            if (
+                isinstance(exc, StatblockEditConflictError)
+                or current is None
+                or (edit_token and edit_token != current.edit_token)
+            ):
+                return recover(current)
+            context = dependencies.build_page_context(
+                campaign_slug,
+                dm_content_subpage="statblocks",
+                dm_statblock_form_overrides={
+                    statblock_id: {
+                        "subsection": subsection,
+                        "body_markdown": body_markdown,
+                        "expected_edit_token": edit_token,
+                    }
+                },
             )
-            response.headers["Cache-Control"] = "private, no-store"
-            return response
-        flash(str(exc), "error")
-        context = dependencies.build_page_context(
-            campaign_slug,
-            dm_content_subpage="statblocks",
-            dm_statblock_form_overrides={
-                statblock_id: {
-                    "subsection": subsection,
-                    "body_markdown": body_markdown,
-                    "expected_edit_token": edit_token,
-                }
-            },
-        )
-        return render_template("dm_content.html", **context), 400
+            if context.get("dm_content_focused_recovery"):
+                selected = context["dm_statblock_detail"]
+                if selected is None or (edit_token and edit_token != selected.edit_token):
+                    return recover(selected)
+            flash(str(exc), "error")
+            return render_template("dm_content.html", **context), 400
 
     parser_feedback = build_statblock_parser_feedback(statblock)
     get_auth_store().write_audit_event(
@@ -261,11 +291,8 @@ def campaign_dm_content_add_condition_definition(campaign_slug: str):
     )
 
 
-@campaign_scope_access_required("dm_content")
+@_dm_content_edit_required()
 def campaign_dm_content_update_condition_definition(campaign_slug: str, condition_definition_id: int):
-    if not can_manage_campaign_dm_content(campaign_slug):
-        abort(403)
-
     user = get_current_user()
     if user is None:
         abort(403)
@@ -287,27 +314,26 @@ def campaign_dm_content_update_condition_definition(campaign_slug: str, conditio
             updated_by_user_id=user.id,
         )
     except CampaignDMContentValidationError as exc:
-        context = dependencies.build_page_context(campaign_slug, dm_content_subpage="conditions")
-        draft = {"name": name, "description_markdown": description_markdown}
-        if not isinstance(exc, ConditionEditConflictError):
-            current = next((condition for condition in context["custom_condition_definitions"]
-                            if condition.id == condition_definition_id), None)
-            if current is not None and current.edit_token == edit_token:
-                flash(str(exc), "error")
-                context["dm_condition_form_overrides"] = {
-                    condition_definition_id: {**draft, "expected_edit_token": edit_token},
-                }
-                return render_template("dm_content.html", **context), 400
-            exc = ConditionEditConflictError(
-                "That custom Condition is no longer available." if current is None
-                else "The saved Condition changed after you opened this editor."
-            )
-        context["dm_condition_conflict"] = {
-            **draft, "id": condition_definition_id, "message": str(exc),
-        }
-        response = make_response(render_template("dm_content.html", **context), 409)
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
+        with dm_content_form_read(campaign_slug, recovery=True):
+            context = dependencies.build_page_context(campaign_slug, dm_content_subpage="conditions")
+            draft = {"name": name, "description_markdown": description_markdown}
+            if not isinstance(exc, ConditionEditConflictError):
+                current = next((condition for condition in context["custom_condition_definitions"]
+                                if condition.id == condition_definition_id), None)
+                if current is not None and current.edit_token == edit_token:
+                    flash(str(exc), "error")
+                    context["dm_condition_form_overrides"] = {
+                        condition_definition_id: {**draft, "expected_edit_token": edit_token},
+                    }
+                    return render_template("dm_content.html", **context), 400
+                exc = ConditionEditConflictError(
+                    "That custom Condition is no longer available." if current is None
+                    else "The saved Condition changed after you opened this editor."
+                )
+            context["dm_condition_conflict"] = {
+                **draft, "id": condition_definition_id, "message": str(exc),
+            }
+            return render_template("dm_content.html", **context), 409
 
     get_auth_store().write_audit_event(
         event_type="campaign_dm_condition_updated",
@@ -418,6 +444,7 @@ DM_CONTENT_SUBPAGE_LABELS = {
     "staged-articles": "Staged Articles",
     "conditions": "Conditions",
 }
+_PLAYER_WIKI_PAGE_SIZE = 30
 
 def normalize_dm_content_subpage(value: str, *, allow_default: bool = False) -> str:
     normalized = (value or "").strip().lower().replace("_", "-")
@@ -445,6 +472,15 @@ def normalize_dm_content_subpage(value: str, *, allow_default: bool = False) -> 
         "conditions": "conditions",
     }
     return aliases.get(normalized, "")
+
+_DM_CONTENT_SUBPAGE_NORMALIZER = _capture_function_recipe(normalize_dm_content_subpage)
+
+
+def stock_dm_content_subpage(value: str) -> str:
+    if not _function_recipe_matches(_DM_CONTENT_SUBPAGE_NORMALIZER, normalize_dm_content_subpage):
+        return ""
+    return normalize_dm_content_subpage(value)
+
 
 def build_dm_statblock_subsection_groups(statblocks) -> tuple[list[object], list[dict[str, object]]]:
     top_level_statblocks = []
@@ -474,6 +510,76 @@ def build_dm_statblock_subsection_groups(statblocks) -> tuple[list[object], list
     return top_level_statblocks, subsection_groups
 
 
+_DM_CONTENT_READERS = tuple(
+    (kind, {name: _capture_function_recipe(vars(kind)[name]) for name in names})
+    for kind, names in (
+        (CampaignDMContentService, (
+            "list_statblocks", "list_statblock_library", "get_statblock", "count_statblocks",
+            "list_condition_definitions", "get_condition_definition", "count_condition_definitions",
+        )),
+        (CampaignDMContentStore, (
+            "list_statblocks", "list_statblock_library", "get_statblock", "count_statblocks", "_map_statblock",
+            "list_condition_definitions", "get_condition_definition", "count_condition_definitions", "_map_condition_definition",
+        )),
+    )
+)
+
+
+def _uses_native_dm_content_readers(service, methods, store_mapper):
+    return (type(service) is CampaignDMContentService and "store" not in vars(CampaignDMContentService) and all(
+        type(receiver) is kind
+        and not {"__getattr__", "__getattribute__"} & vars(kind).keys()
+        and all(name not in vars(receiver) and _function_recipe_matches(recipes[name], vars(kind).get(name))
+                for name in (methods if kind is CampaignDMContentService else (*methods, store_mapper)))
+        for receiver, (kind, recipes) in zip((service, vars(service).get("store")), _DM_CONTENT_READERS)
+    ))
+
+
+def _can_focus_dm_content_recovery(service, methods, mapper):
+    if not _uses_native_dm_content_readers(service, methods, mapper):
+        return False
+    connection = get_db()
+    return (type(connection) is _InstrumentedConnection and not connection.in_transaction
+            and _snapshot_connection_supported(connection))
+
+
+@read_snapshot
+def _read_native_statblock_library(service, campaign_slug, selected_id, *, connection):
+    entries = service.list_statblock_library(campaign_slug)
+    selected = (
+        service.get_statblock(campaign_slug, selected_id)
+        if selected_id is not None and any(entry.id == selected_id for entry in entries)
+        else None
+    )
+    return entries, selected
+
+
+def _read_dm_statblock_library(service, campaign_slug, selected_id):
+    if _uses_native_dm_content_readers(
+        service, ("list_statblocks", "list_statblock_library", "get_statblock"), "_map_statblock",
+    ):
+        connection = get_db()
+        if type(connection) is _InstrumentedConnection and _snapshot_connection_supported(connection):
+            return _read_native_statblock_library(service, campaign_slug, selected_id, connection=connection)
+    entries = service.list_statblocks(campaign_slug)
+    return entries, next((entry for entry in entries if entry.id == selected_id), None)
+
+
+def _requested_statblock_detail(can_manage_dm_content):
+    if "edit_statblock" in request.args:
+        if not can_manage_dm_content:
+            abort(403)
+        argument = "edit_statblock"
+    elif "view_statblock" in request.args:
+        argument = "view_statblock"
+    else:
+        return None, None
+    statblock_id = request.args.get(argument, type=int)
+    if statblock_id is None:
+        abort(404)
+    return statblock_id, argument
+
+
 def build_dm_content_page_context(
     campaign_slug: str,
     *,
@@ -486,6 +592,7 @@ def build_dm_content_page_context(
     get_character_repository: Callable[..., Any],
     build_campaign_session_page_context: Callable[..., Any],
     normalize_session_article_form_mode: Callable[..., Any],
+    read_staged_article_document: Callable[..., Any] | None = None,
     dm_content_subpage: str = "statblocks",
     dm_statblock_form_overrides=None,
     dm_condition_form_overrides=None,
@@ -504,15 +611,50 @@ def build_dm_content_page_context(
     can_manage_session = can_manage_campaign_session(campaign_slug)
     can_manage_systems = can_manage_campaign_systems(campaign_slug)
     normalized_subpage = normalize_dm_content_subpage(dm_content_subpage, allow_default=True)
+    recovery = dm_content_recovery_read_request(campaign_slug)
+    focused_recovery = False
     statblocks = []
+    statblock_detail = None
+    statblock_edit_id = None
+    statblock_preview_id = None
     if normalized_subpage == "statblocks":
-        statblocks = dm_content_service.list_statblocks(campaign_slug)
-        statblock_count = len(statblocks)
+        selection, mode = None, None
+        if request.endpoint == "campaign_dm_content_subpage_view" and request.method in {"GET", "HEAD"}:
+            selection, mode = _requested_statblock_detail(can_manage_dm_content)
+        elif dm_statblock_form_overrides:
+            selection = next(iter(dm_statblock_form_overrides))
+        if recovery and _can_focus_dm_content_recovery(
+            dm_content_service, ("list_statblocks", "list_statblock_library", "get_statblock", "count_statblocks"),
+            "_map_statblock",
+        ):
+            focused_recovery = True
+            statblock_detail = dm_content_service.get_statblock(campaign_slug, selection) if selection is not None else None
+            statblocks = [statblock_detail] if statblock_detail is not None else []
+            statblock_count = dm_content_service.count_statblocks(campaign_slug)
+        else:
+            statblocks, statblock_detail = _read_dm_statblock_library(dm_content_service, campaign_slug, selection)
+            statblock_count = len(statblocks)
+        if mode is not None and statblock_detail is None:
+            abort(404)
+        if mode == "view_statblock":
+            statblock_preview_id = selection
+        else:
+            statblock_edit_id = selection
     else:
         statblock_count = dm_content_service.count_statblocks(campaign_slug)
     top_level_statblocks, statblock_subsection_groups = build_dm_statblock_subsection_groups(statblocks)
     custom_conditions = []
-    if normalized_subpage == "conditions":
+    if normalized_subpage == "conditions" and recovery and _can_focus_dm_content_recovery(
+        dm_content_service, ("list_condition_definitions", "get_condition_definition", "count_condition_definitions"),
+        "_map_condition_definition",
+    ):
+        focused_recovery = True
+        condition_id = request.view_args["condition_definition_id"]
+        condition = (dm_content_service.get_condition_definition(campaign_slug, condition_id)
+                     if 0 <= condition_id <= (1 << 63) - 1 else None)
+        custom_conditions = [condition] if condition is not None else []
+        condition_count = dm_content_service.count_condition_definitions(campaign_slug)
+    elif normalized_subpage == "conditions":
         custom_conditions = dm_content_service.list_condition_definitions(campaign_slug)
         condition_count = len(custom_conditions)
     else:
@@ -538,52 +680,64 @@ def build_dm_content_page_context(
             systems_management_count = int(systems_management_context.get("systems_management_count") or 0)
         else:
             systems_management_count = get_systems_service().count_management_sources(campaign_slug)
-    player_wiki_records = []
     player_wiki_pages = []
+    player_wiki_pagination = {"page": 1, "total_pages": 1, "match_count": 0}
     player_wiki_form = None
     player_wiki_editor_open = False
     player_wiki_advanced_open = False
     player_wiki_image_reselection_required = False
     player_wiki_page_count = len(campaign.pages) if can_manage_content else 0
     player_wiki_query = request.args.get("q", "").strip()
-    if can_manage_content and normalized_subpage == "player-wiki":
+    from .committed_publication import dm_content_campaign_read_request
+
+    player_wiki_catalog = not (
+        player_wiki_form_data is not None
+        and request.endpoint == "campaign_dm_content_new_player_wiki_page_from_session_article"
+        and dm_content_campaign_read_request(campaign_slug)
+    )
+    if not player_wiki_catalog:
+        player_wiki_pagination["page"] = max(1, request.args.get("page", 1, type=int))
+    if can_manage_content and normalized_subpage == "player-wiki" and player_wiki_catalog:
         player_wiki_records = list_campaign_page_files(
             campaign,
             page_store=get_campaign_page_store(),
         )
         player_wiki_page_count = len(player_wiki_records)
-        player_wiki_removal_safety = build_dm_player_wiki_removal_safety_index(
-            campaign_slug,
-            campaign,
-            player_wiki_records,
-            session_articles=get_campaign_session_service().list_article_provenance(campaign_slug),
-            character_records=get_character_repository().list_character_page_reference_records(campaign_slug),
+        query = player_wiki_query.lower()
+        matching_records = sorted(
+            (record for record in player_wiki_records if not query or query in dm_player_wiki_search_text(record)),
+            key=lambda record: (str(record.page.title).casefold(), str(record.page_ref).casefold()),
         )
-        for record in player_wiki_records:
-            page_summary = build_dm_player_wiki_page_summary(
+        matching_records.sort(key=lambda record: str(record.updated_at), reverse=True)
+        match_count = len(matching_records)
+        total_pages = max(1, (match_count + _PLAYER_WIKI_PAGE_SIZE - 1) // _PLAYER_WIKI_PAGE_SIZE)
+        requested_page = request.args.get("page", type=int)
+        if requested_page is None and player_wiki_edit_record is not None:
+            requested_page = next(
+                (index // _PLAYER_WIKI_PAGE_SIZE + 1 for index, record in enumerate(matching_records)
+                 if record.page_ref == player_wiki_edit_record.page_ref),
+                1,
+            )
+        page_number = min(total_pages, max(1, requested_page or 1))
+        start = (page_number - 1) * _PLAYER_WIKI_PAGE_SIZE
+        selected_records = matching_records[start:start + _PLAYER_WIKI_PAGE_SIZE]
+        player_wiki_pagination = {"page": page_number, "total_pages": total_pages, "match_count": match_count}
+        if selected_records:
+            player_wiki_removal_safety = build_dm_player_wiki_removal_safety_index(
+                campaign_slug,
                 campaign,
-                record,
-                removal_safety=player_wiki_removal_safety.get(record.page_ref),
+                player_wiki_records,
+                session_articles=get_campaign_session_service().list_article_provenance(campaign_slug),
+                character_records=get_character_repository().list_character_page_reference_records(campaign_slug),
+                target_page_refs={record.page_ref for record in selected_records},
             )
-            page_summary["updated_at"] = record.updated_at
-            player_wiki_pages.append(page_summary)
-        player_wiki_pages.sort(
-            key=lambda page: (
-                str(page["title"]).casefold(),
-                str(page["page_ref"]).casefold(),
-            )
-        )
-        player_wiki_pages.sort(
-            key=lambda page: str(page["updated_at"]),
-            reverse=True,
-        )
-        if player_wiki_query:
-            lowered_query = player_wiki_query.lower()
-            player_wiki_pages = [
-                page
-                for page in player_wiki_pages
-                if lowered_query in str(page["search_text"])
-            ]
+            for record in selected_records:
+                page_summary = build_dm_player_wiki_page_summary(
+                    campaign, record, removal_safety=player_wiki_removal_safety.get(record.page_ref),
+                )
+                page_summary["updated_at"] = record.updated_at
+                player_wiki_pages.append(page_summary)
+    if can_manage_content and normalized_subpage == "player-wiki":
         player_wiki_form = build_dm_player_wiki_form(
             campaign,
             record=player_wiki_edit_record,
@@ -601,6 +755,7 @@ def build_dm_content_page_context(
         )
     staged_article_count = 0
     staged_articles = []
+    staged_selected_article_id = None
     session_article_form_mode = normalize_session_article_form_mode(
         request.args.get("article_mode", "manual")
     )
@@ -608,12 +763,16 @@ def build_dm_content_page_context(
     chat_is_open = False
     if can_manage_session:
         if normalized_subpage == "staged-articles":
-            session_context = build_campaign_session_page_context(
-                campaign_slug, session_subpage="dm", panel_scope="dm:staged",
-                include_character_navigation=False,
-            )
+            session_context = read_staged_article_document(campaign_slug) if read_staged_article_document is not None else None
+            if session_context is None:
+                session_context = build_campaign_session_page_context(
+                    campaign_slug, session_subpage="dm", panel_scope="dm:staged",
+                    include_character_navigation=False,
+                )
             staged_articles = list(session_context["staged_articles"] or [])
-            staged_article_count = len(staged_articles)
+            staged_selected_article_id = session_context.get("staged_selected_article_id")
+            focused_recovery = "staged_recovery_count" in session_context
+            staged_article_count = session_context.get("staged_recovery_count", len(staged_articles))
             session_article_form_mode = str(session_context["session_article_form_mode"] or "manual")
             active_session = session_context["active_session"]
             chat_is_open = bool(session_context["chat_is_open"])
@@ -660,6 +819,10 @@ def build_dm_content_page_context(
         "dm_statblock_top_level": top_level_statblocks,
         "dm_statblock_subsection_groups": statblock_subsection_groups,
         "dm_statblock_show_subsections": bool(statblock_subsection_groups),
+        "dm_statblock_detail": statblock_detail,
+        "dm_statblock_edit_id": statblock_edit_id,
+        "dm_statblock_preview_id": statblock_preview_id,
+        "dm_statblock_query": request.args.get("statblock_q", ""),
         "dm_statblock_form_overrides": dm_statblock_form_overrides or {},
         "custom_condition_definitions": custom_conditions,
         "dm_condition_form_overrides": dm_condition_form_overrides or {},
@@ -669,9 +832,12 @@ def build_dm_content_page_context(
         "can_manage_systems": can_manage_systems,
         "dm_content_subpage": normalized_subpage,
         "dm_content_subpage_label": DM_CONTENT_SUBPAGE_LABELS[normalized_subpage],
+        "dm_content_focused_recovery": focused_recovery,
         "dm_content_subpages": dm_content_subpages,
         "player_wiki_pages": player_wiki_pages,
         "player_wiki_page_count": player_wiki_page_count,
+        "player_wiki_catalog": player_wiki_catalog,
+        "player_wiki_pagination": player_wiki_pagination,
         "player_wiki_query": player_wiki_query,
         "player_wiki_section_choices": list_section_choices(),
         "player_wiki_form": player_wiki_form
@@ -684,6 +850,7 @@ def build_dm_content_page_context(
             player_wiki_image_reselection_required
         ),
         "staged_articles": staged_articles,
+        "staged_selected_article_id": staged_selected_article_id,
         "staged_article_count": staged_article_count,
         "session_article_form_mode": session_article_form_mode,
         "active_session": active_session,
@@ -702,6 +869,7 @@ def register_dm_content_page_routes(
     get_campaign_session_service: Callable[..., Any],
     redirect_to_campaign_dm_content: Callable[..., Any],
     normalize_session_article_form_mode: Callable[..., Any],
+    read_campaign: Callable = lambda view: view,
 ) -> None:
     @app.get("/campaigns/<campaign_slug>/dm-content")
     @campaign_scope_access_required("dm_content")
@@ -710,6 +878,7 @@ def register_dm_content_page_routes(
         return render_template("dm_content.html", **context)
 
     @app.get("/campaigns/<campaign_slug>/dm-content/<dm_content_subpage>")
+    @read_campaign
     @campaign_scope_access_required("dm_content")
     def campaign_dm_content_subpage_view(campaign_slug: str, dm_content_subpage: str):
         normalized_subpage = normalize_dm_content_subpage(dm_content_subpage)
@@ -721,13 +890,14 @@ def register_dm_content_page_routes(
             campaign_slug,
             dm_content_subpage=normalized_subpage,
         )
-        if normalized_subpage == "statblocks" and "edit_statblock" in request.args:
-            if not context["can_manage_dm_content"]:
-                abort(403)
-            statblock_id = request.args.get("edit_statblock", type=int)
-            if not any(statblock.id == statblock_id for statblock in context["dm_statblocks"]):
-                abort(404)
-            context["dm_statblock_edit_id"] = statblock_id
+        if normalized_subpage == "statblocks" and "dm_statblock_detail" not in context:
+            selection, mode = _requested_statblock_detail(context["can_manage_dm_content"])
+            if mode is not None:
+                detail = next((item for item in context["dm_statblocks"] if item.id == selection), None)
+                if detail is None:
+                    abort(404)
+                context["dm_statblock_detail"] = detail
+                context["dm_statblock_edit_id" if mode == "edit_statblock" else "dm_statblock_preview_id"] = selection
         return render_template("dm_content.html", **context)
 
     @app.post("/campaigns/<campaign_slug>/dm-content/staged-articles")
@@ -771,11 +941,8 @@ def register_dm_content_page_routes(
         )
 
     @app.post("/campaigns/<campaign_slug>/dm-content/staged-articles/<int:article_id>")
-    @campaign_scope_access_required("dm_content")
+    @_dm_content_edit_required(manage_session=True)
     def campaign_dm_content_update_staged_article(campaign_slug: str, article_id: int):
-        if not can_manage_campaign_session(campaign_slug):
-            abort(403)
-
         user = get_current_user()
         if user is None:
             abort(403)
@@ -787,10 +954,14 @@ def register_dm_content_page_routes(
                 updated_by_user_id=user.id,
             )
         except CampaignSessionValidationError as exc:
-            flash(str(exc), "error")
-            context = build_campaign_dm_content_page_context(campaign_slug, dm_content_subpage="staged-articles")
-            retain_session_article_draft(context, article_id, request.form, str(exc))
-            return render_template("dm_content.html", **context), (409 if isinstance(exc, SessionArticleEditConflictError) else 400)
+            with dm_content_form_read(campaign_slug, recovery=True):
+                flash(str(exc), "error")
+                context = build_campaign_dm_content_page_context(campaign_slug, dm_content_subpage="staged-articles")
+                if context.get("dm_content_focused_recovery") and context["staged_articles"]:
+                    context["dm_content_staged_saved_article"] = context["staged_articles"][0].copy()
+                retain_session_article_draft(context, article_id, request.form, str(exc))
+                status = 409 if isinstance(exc, SessionArticleEditConflictError) else 400
+                return render_template("dm_content.html", **context), status
         else:
             flash("Staged article updated.", "success")
 

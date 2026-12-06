@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="{{ current_theme.key }}">
+<html lang="en" data-theme="{{ current_theme.key }}"{% if request.endpoint == 'campaign_play_view' %} data-play-document{% endif %}>
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -163,6 +163,7 @@
     <script id="app-loading-inline-script" nonce="{{ csp_nonce() }}">
       (function () {
         var root = document.documentElement;
+        var playDocument = root.hasAttribute("data-play-document");
         var loadingClass = "app-loading";
         var closingClass = "app-loading-closing";
         var mediaReadyClass = "app-loading-media-ready";
@@ -177,6 +178,7 @@
         var dismissTimer = null;
         var navigationStart = 0;
         var loadingMediaScheduled = false;
+        var documentReady = false;
         var asyncInteractionSelector = "[data-combat-live-root], "
           + "[data-combat-character-live-root], [data-session-live-root], [data-session-shell-root], "
           + "[data-character-read-shell-root], [data-combat-async], [data-session-async], "
@@ -323,7 +325,7 @@
 
         function removeLoadingState() {
           requestFrame(function () {
-            var dismissMs = getDismissDurationMs();
+            var dismissMs = playDocument ? 0 : getDismissDurationMs();
             if (dismissMs <= 0) {
               root.classList.remove(loadingClass);
               root.classList.remove(closingClass);
@@ -357,10 +359,14 @@
         }
 
         function onLoad() {
+          if (documentReady) {
+            return;
+          }
+          documentReady = true;
           if (!root.classList.contains(loadingClass)) {
             return;
           }
-          var holdMs = computeMinimumHoldMs();
+          var holdMs = playDocument ? 0 : computeMinimumHoldMs();
           clearNavigationStartFromStorage();
           clearFailOpenTimer();
           if (holdMs <= 0) {
@@ -371,6 +377,18 @@
           dismissTimer = window.setTimeout(function () {
             removeLoadingState();
           }, holdMs);
+        }
+
+        function onPlayDocumentParsed() {
+          var stylesheet = document.getElementById("app-stylesheet");
+          if (!stylesheet) {
+            return;
+          }
+          if (stylesheet.sheet) {
+            onLoad();
+          } else {
+            stylesheet.addEventListener("load", onLoad, { once: true });
+          }
         }
 
         function recoverStylesheetFailure(stylesheet) {
@@ -672,7 +690,7 @@
         }
 
         function scheduleLoadingMedia() {
-          if (loadingMediaScheduled) {
+          if (playDocument || loadingMediaScheduled) {
             return;
           }
           loadingMediaScheduled = true;
@@ -857,7 +875,10 @@
           return;
         }
 
-        // Window load follows both successful and failed stylesheet requests.
+        if (playDocument) {
+          document.addEventListener("DOMContentLoaded", onPlayDocumentParsed, { once: true });
+        }
+        // Window load retains the ordinary fallback when styled readiness cannot be established.
         window.addEventListener("load", onLoad, { once: true });
       }());
     </script>

@@ -15,7 +15,9 @@ from .systems_labels import (
     SYSTEMS_ENTRY_TYPE_LABELS, SYSTEMS_SOURCE_INDEX_HIDDEN_ENTRY_TYPES,
     systems_entry_type_label, systems_entry_type_sort_key,
 )
-from .systems_models import CampaignEntryOverrideRecord, RulesReferenceEntry, SystemsEntryRecord, SystemsImportRunRecord
+from .systems_models import (
+    CampaignEntryOverrideRecord, RulesReferenceEntry, SystemsEntryRecord, SystemsImportRunRecord, SystemsSearchEntry,
+)
 
 if TYPE_CHECKING:
     from .systems_service import CampaignSourceState, SystemsService
@@ -251,7 +253,7 @@ def present_rules_reference_result(entry: SystemsEntryRecord | RulesReferenceEnt
 class SystemsIndexPresentation:
     cards: list[CampaignIndexSource]
     query: str
-    search_results: list[SystemsEntryRecord]
+    search_results: list[SystemsSearchEntry] | list[SystemsEntryRecord]
     reference_query: str
     reference_results: list[dict[str, object]]
     has_global_reference_search: bool
@@ -265,14 +267,15 @@ def present_systems_index(
 ) -> SystemsIndexPresentation:
     from .auth import campaign_systems_search_visibilities, can_access_campaign_systems_entry
 
+    search_query = query.strip()
     browse = read_campaign_index_sources(
         campaign_slug, systems_service=systems_service, api_source_cards=api_source_cards,
-        reference_query=reference_query,
+        reference_query=reference_query, search_query=search_query,
     )
     cards = browse.sources
-    search_query = query.strip()
-    general_results = (
-        filter_accessible_systems_entries(
+    general_results = browse.search_results
+    if general_results is None:
+        general_results = filter_accessible_systems_entries(
             campaign_slug,
             systems_service.search_entries_for_campaign(
                 campaign_slug, query=search_query, limit=250,
@@ -280,9 +283,7 @@ def present_systems_index(
                 visible_to=campaign_systems_search_visibilities(campaign_slug),
             ),
             can_access_campaign_systems_entry=can_access_campaign_systems_entry, limit=250,
-        )
-        if search_query else []
-    )
+        ) if search_query else []
     global_ids = [
         card.state.source.source_id
         for card in cards if card.has_reference_entries and card.reference_scope == "global"

@@ -31,6 +31,7 @@ from .systems_models import (
     SystemsEntryRecord,
     SystemsImportRunRecord,
     SystemsLibraryRecord,
+    SystemsSearchEntry,
     SystemsSharedEntryEditEventRecord,
     SystemsSourceRecord,
 )
@@ -1618,6 +1619,46 @@ class SystemsStore:
 
         return load()
 
+    def list_book_section_entry_candidates(
+        self, campaign_slug: str, library_slug: str, identities: set[tuple[str, str, str]],
+    ) -> list[SystemsEntryRecord]:
+        """Hydrate only requested source, type and normalized title matches."""
+        if not identities:
+            return []
+        connection = get_db()
+        _source_read_function_registrar(connection, "cpw_normalize_lookup", 1, deterministic=True)(
+            "cpw_normalize_lookup", 1, lambda value: normalize_lookup(str(value)), deterministic=True,
+        )
+        rows = connection.execute(
+            """
+            WITH requested AS MATERIALIZED (
+                SELECT json_extract(value, '$[0]') AS source_id,
+                       json_extract(value, '$[1]') AS entry_type,
+                       json_extract(value, '$[2]') AS title
+                FROM json_each(?)
+            ),
+            requested_groups AS (
+                SELECT DISTINCT source_id, entry_type FROM requested
+            )
+            SELECT entry.*
+            FROM requested_groups AS scope
+            JOIN systems_entries AS entry
+              ON entry.library_slug = ? AND entry.source_id = scope.source_id
+             AND entry.entry_type = scope.entry_type
+            LEFT JOIN campaign_entry_overrides AS overrides
+              ON overrides.campaign_slug = ? AND overrides.library_slug = entry.library_slug
+             AND overrides.entry_key = entry.entry_key
+            WHERE COALESCE(overrides.is_enabled_override, 1) != 0
+              AND cpw_normalize_lookup(entry.title) IN (
+                  SELECT requested.title FROM requested
+                  WHERE requested.source_id = scope.source_id AND requested.entry_type = scope.entry_type
+              )
+            ORDER BY entry.title ASC, entry.id ASC
+            """,
+            (json.dumps(sorted(identities)), library_slug, campaign_slug),
+        ).fetchall()
+        return [self._map_entry(row) for row in rows]
+
     def _feature_catalog_facts(self, *args, **kwargs):
         """Exact interpreted record signature, without an intermediate record list."""
         from .character_source_reads import freeze
@@ -1904,7 +1945,10 @@ class SystemsStore:
         entry_type: str | None,
         limit: int | None,
         offset: int,
-        source_visibility: dict[str, dict[str, bool]] | None, connection=None,) -> list[SystemsEntryRecord]:
+        source_visibility: dict[str, dict[str, bool]] | None,
+        connection=None,
+        search_cards: bool = False,
+    ) -> list[SystemsEntryRecord] | list[SystemsSearchEntry] | None:
         if not source_ids or source_visibility == {}:
             return []
         parameters: list[Any] = [campaign_slug, library_slug, *source_ids]
@@ -1937,6 +1981,32 @@ class SystemsStore:
         if limit is not None:
             limit_clause = " LIMIT ? OFFSET ?"
             parameters.extend([limit, offset])
+        fields = "e.*"
+        direct_override_join = ""
+        if search_cards:
+            fields = """
+                e.source_id, e.library_slug, e.entry_key, e.entry_type, e.slug, e.title, e.created_at, e.updated_at,
+                direct_override.library_slug AS override_library,
+                direct_override.is_enabled_override, direct_override.visibility_override,
+                direct_override.updated_at AS override_updated_at, direct_override.updated_by_user_id,
+                CASE
+                    WHEN typeof(e.metadata_json) <> 'text' OR typeof(e.body_json) <> 'text'
+                      OR typeof(e.rendered_html) <> 'text' THEN 0
+                    WHEN NOT json_valid(e.metadata_json) OR NOT json_valid(e.body_json) THEN 0
+                    ELSE NOT EXISTS (
+                        SELECT 1 FROM json_tree(e.metadata_json)
+                        WHERE length(path) > 512 OR (type = 'integer' AND typeof(atom) <> 'integer')
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM json_tree(e.body_json)
+                        WHERE length(path) > 512 OR (type = 'integer' AND typeof(atom) <> 'integer')
+                    )
+                END AS ordinary_content_shape
+            """
+            direct_override_join = """
+                LEFT JOIN campaign_entry_overrides AS direct_override
+                  ON direct_override.campaign_slug = ? AND direct_override.entry_key = e.entry_key
+            """
+            parameters.append(campaign_slug)
         connection = (connection if connection is not None else get_db())
         _source_read_function_registrar(connection, "cpw_visibility_choice", 1, deterministic=True)(
             "cpw_visibility_choice", 1, normalize_visibility_choice, deterministic=True
@@ -1951,12 +2021,43 @@ class SystemsStore:
                 WHERE {' AND '.join(clauses)}{query_clause}{visibility_clause}
                 ORDER BY e.title ASC, e.id ASC{limit_clause}
             )
-            SELECT e.* FROM eligible
+            SELECT {fields} FROM eligible
             JOIN systems_entries e ON e.id = eligible.id
+            {direct_override_join}
             ORDER BY eligible.title ASC, eligible.id ASC
             """,
             tuple(parameters),
         ).fetchall()
+        if search_cards:
+            results = []
+            for row in rows:
+                # Leave unusual JSON types, integer widths and nesting to the
+                # existing mapper without hydrating ordinary bodies.
+                if not row["ordinary_content_shape"]:
+                    return None
+                # The ordinary link check resolves a stripped slug and uses a
+                # library-independent visibility override. Decline if those
+                # lookups could describe different inputs from this selection.
+                if any(
+                    type(value) is not str or not value or value != value.strip()
+                    for value in (row["source_id"], row["slug"], row["entry_key"])
+                ):
+                    return None
+                if row["override_library"] is not None:
+                    if (row["override_library"] != row["library_slug"]
+                            or type(row["is_enabled_override"]) not in {int, type(None)}
+                            or type(row["visibility_override"]) not in {str, type(None)}
+                            or type(row["updated_by_user_id"]) not in {int, type(None)}):
+                        return None
+                    try:
+                        parse_timestamp(row["override_updated_at"])
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+                parse_timestamp(row["created_at"])
+                parse_timestamp(row["updated_at"])
+                results.append(SystemsSearchEntry(row["source_id"], str(row["entry_type"]),
+                                                  row["slug"], str(row["title"])))
+            return results
         return [self._map_entry(row) for row in rows]
 
     def get_reference_catalog_identity(self, library_slug: str, source_id: str, *, connection) -> str:

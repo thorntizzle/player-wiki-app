@@ -14,8 +14,7 @@ from .campaign_combat_service import (
 @dataclass(frozen=True)
 class CombatApiReadDependencies:
     combat_scope_access_required: Callable[[Callable[..., Any]], Callable[..., Any]]
-    build_combat_payload: Callable[..., dict[str, Any]]
-    should_short_circuit_live_response: Callable[..., bool]
+    read_combat_response: Callable[..., Any]
 
 
 @dataclass(frozen=True)
@@ -87,41 +86,13 @@ def register_combat_api_read_routes(
     dependencies: CombatApiReadDependencies,
 ) -> None:
     def combat_state(campaign_slug: str):
-        payload = dependencies.build_combat_payload(campaign_slug)
-        if dependencies.should_short_circuit_live_response(
-            request.headers,
-            live_revision=int(payload["live_revision"] or 0),
-            live_view_token=str(payload["live_view_token"] or ""),
-        ):
-            return jsonify(
-                {
-                    "ok": True,
-                    "changed": False,
-                    "live_revision": payload["live_revision"],
-                    "live_view_token": payload["live_view_token"],
-                }
-            )
-        return jsonify({"ok": True, **payload})
+        return dependencies.read_combat_response(campaign_slug)
 
     def combat_live_state(campaign_slug: str):
-        payload = dependencies.build_combat_payload(
+        return dependencies.read_combat_response(
             campaign_slug,
             include_sidebar_choices=False,
         )
-        if dependencies.should_short_circuit_live_response(
-            request.headers,
-            live_revision=int(payload["live_revision"] or 0),
-            live_view_token=str(payload["live_view_token"] or ""),
-        ):
-            return jsonify(
-                {
-                    "ok": True,
-                    "changed": False,
-                    "live_revision": payload["live_revision"],
-                    "live_view_token": payload["live_view_token"],
-                }
-            )
-        return jsonify({"ok": True, **payload})
 
     combat_state_view = dependencies.combat_scope_access_required(combat_state)
     combat_live_state_view = dependencies.combat_scope_access_required(

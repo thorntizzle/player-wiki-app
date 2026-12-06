@@ -8,6 +8,7 @@ import json
 import sqlite3
 from typing import Any
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth_store import AuthStore, serialize_audit_metadata
 from .campaign_combat_preset_store import (
     CampaignCombatPresetConflictError,
@@ -780,6 +781,21 @@ class CampaignCombatPresetService:
             )
 
 
+def require_encounter_setup_preset_access(service, campaign_slug):
+    """Check access before building Setup. Its page read still authorizes again."""
+    if (type(service) is CampaignCombatPresetService
+            and "list_presets" not in vars(service) and "_authorize" not in vars(service)
+            and _function_recipe_matches(_SETUP_PRESET_LIST, CampaignCombatPresetService.list_presets)
+            and _function_recipe_matches(_SETUP_PRESET_AUTHORIZE, CampaignCombatPresetService._authorize)
+            and type(service.store) is CampaignCombatPresetStore
+            and "list_presets" not in vars(service.store) and "_map_preset" not in vars(service.store)
+            and _function_recipe_matches(_SETUP_PRESET_STORE_LIST, CampaignCombatPresetStore.list_presets)
+            and _function_recipe_matches(_SETUP_PRESET_MAP, CampaignCombatPresetStore._map_preset)):
+        service._authorize(campaign_slug, mutation=False)
+    else:
+        service.list_presets(campaign_slug, limit=1, offset=0)
+
+
 def _parse_bounded_int(
     field_name: str,
     value: Any,
@@ -938,3 +954,9 @@ def _apply_confirmation_digest(
         sort_keys=True,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+_SETUP_PRESET_LIST = _capture_function_recipe(CampaignCombatPresetService.list_presets)
+_SETUP_PRESET_AUTHORIZE = _capture_function_recipe(CampaignCombatPresetService._authorize)
+_SETUP_PRESET_STORE_LIST = _capture_function_recipe(CampaignCombatPresetStore.list_presets)
+_SETUP_PRESET_MAP = _capture_function_recipe(CampaignCombatPresetStore._map_preset)

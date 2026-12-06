@@ -1,5 +1,6 @@
 {% if show_session_dm_passive_scores %}
   <details
+    id="session-passive-scores"
     class="section-block section-block--collapsible session-passive-scores-bar"
     data-session-passive-scores-bar
     open
@@ -7,34 +8,27 @@
     <summary class="section-toggle-summary">
       <span class="section-toggle-summary__content">
         <span class="section-title">DM Passive Scores</span>
-        <span class="meta">{{ session_dm_passive_scores|length }} character{% if session_dm_passive_scores|length != 1 %}s{% endif %}</span>
+        <span class="meta">{{ session_dm_passive_score_records|length }} character{% if session_dm_passive_score_records|length != 1 %}s{% endif %}</span>
       </span>
       <span class="section-toggle-chevron" aria-hidden="true"></span>
     </summary>
     <div class="section-block__body">
-      {% if session_dm_passive_scores %}
+      {% if session_dm_passive_score_records %}
+        <a class="ghost-button" data-session-passive-scores-load
+           href="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='tools', passive_scores='1', _anchor='session-passive-scores') }}">
+          {{ 'Refresh passive scores' if session_dm_passive_scores_loaded else 'Load passive scores' }}
+        </a>
+        <p class="meta" data-session-passive-scores-status role="status"></p>
         <div class="session-passive-score-list">
-          {% for character in session_dm_passive_scores %}
-            <article class="session-passive-score-card">
-              <h3 class="session-passive-score-card__name">{{ character.name }}</h3>
-              {% for warning in character.projection_warnings or [] %}
-                <p class="meta">{{ warning.message }}</p>
-              {% endfor %}
-              <div class="session-passive-score-grid">
-                <p>
-                  <span class="session-passive-score-label">Passive Perception</span>
-                  <span class="session-passive-score-value">{{ character.passive_perception }}</span>
-                </p>
-                <p>
-                  <span class="session-passive-score-label">Passive Insight</span>
-                  <span class="session-passive-score-value">{{ character.passive_insight }}</span>
-                </p>
-                <p>
-                  <span class="session-passive-score-label">Passive Investigation</span>
-                  <span class="session-passive-score-value">{{ character.passive_investigation }}</span>
-                </p>
-              </div>
-            </article>
+          {% for record in session_dm_passive_score_records %}
+            <div data-session-passive-score-url="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='tools', passive_score_character=record.definition.character_slug) }}"
+                 {% if not session_dm_passive_scores_loaded %}hidden{% endif %}>
+              {% if session_dm_passive_scores_loaded %}
+                {% with character = session_dm_passive_scores[loop.index0] %}
+                  {% include '_session_passive_score_card.html' %}
+                {% endwith %}
+              {% endif %}
+            </div>
           {% endfor %}
         </div>
       {% else %}

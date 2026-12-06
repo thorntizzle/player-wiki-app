@@ -517,16 +517,71 @@ _HISTORY_YAML_BINDINGS = tuple((function, function.__code__) for function in (
 ))
 
 
-def cached_history_yaml_mappings(values: tuple[bytes, ...]) -> dict[bytes, dict]:
+def _ordinary_history_yaml():
     current = (
         _decode_mapping, _load_committed_yaml, _parse_yaml_bytes_uncached,
         _pure_history_yaml.load_yaml_text, _pure_history_yaml.cached_stock_yaml_mappings,
         _pure_history_yaml.stock_yaml_parser_unchanged,
     )
-    if any(observed is not saved or observed.__code__ is not code
-           for observed, (saved, code) in zip(current, _HISTORY_YAML_BINDINGS, strict=True)):
+    return all(observed is saved and observed.__code__ is code
+               for observed, (saved, code) in zip(current, _HISTORY_YAML_BINDINGS, strict=True))
+
+
+def cached_history_yaml_mappings(values: tuple[bytes, ...]) -> dict[bytes, dict]:
+    if not _ordinary_history_yaml():
         return {}
     return _pure_history_yaml.cached_stock_yaml_mappings(values, parse=yaml.safe_load)
+
+
+_HISTORY_MAPPING_COPY = deepcopy
+_HISTORY_MAPPING_CHARGE = _yaml_mapping_cache_charge
+
+
+def selected_history_mapping_reader(connection):
+    """Share only detached parsing within one selected Character observation."""
+    from flask import has_request_context, request
+    from .committed_character_publication import _can_reuse_verified_pair
+    from .committed_publication import (
+        character_browser_campaign_request, compact_combat_source_snapshot, session_passive_score_read_request,
+    )
+
+    if not has_request_context():
+        return None
+    campaign = (request.view_args or {}).get("campaign_slug")
+    selected_character = request.method in {"GET", "HEAD"} and (
+        request.endpoint in {"api.character_list", "api.character_detail", "api.content_character_detail"}
+        or (request.endpoint == "campaign_play_view" and character_browser_campaign_request(campaign))
+        or session_passive_score_read_request(campaign)
+    )
+    combat_snapshot = None if selected_character else compact_combat_source_snapshot(connection)
+    if ((not selected_character and combat_snapshot is None)
+            or not _can_reuse_verified_pair(connection) or not connection.in_transaction
+            or not _ordinary_history_yaml() or deepcopy is not _HISTORY_MAPPING_COPY
+            or _yaml_mapping_cache_charge is not _HISTORY_MAPPING_CHARGE):
+        return None
+
+    mappings = {}
+    charge = 0
+
+    def decode(raw):
+        nonlocal charge
+        if (type(raw) is not bytes or len(raw) > _YAML_CACHE_MAX_INPUT
+                or not _can_reuse_verified_pair(connection) or not connection.in_transaction
+                or not _ordinary_history_yaml() or deepcopy is not _HISTORY_MAPPING_COPY
+                or _yaml_mapping_cache_charge is not _HISTORY_MAPPING_CHARGE
+                or (combat_snapshot is not None and compact_combat_source_snapshot(connection) is not combat_snapshot)):
+            return _decode_mapping(raw)
+        if raw in mappings:
+            return deepcopy(mappings[raw])
+        mapping = _decode_mapping(raw)
+        if mapping is not None and len(mappings) < _YAML_CACHE_MAX_ENTRIES:
+            size = _yaml_mapping_cache_charge(raw, mapping)
+            if size is not None and charge + size <= _YAML_CACHE_MAX_BYTES:
+                mappings[raw] = deepcopy(mapping)
+                charge += size
+        return mapping
+
+    return decode
 
 
 def _legacy_enum_values_valid(connection: sqlite3.Connection) -> bool:

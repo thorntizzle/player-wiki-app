@@ -183,7 +183,7 @@ class CampaignPageStore:
         reload_enabled: bool = True,
         scan_interval_seconds: int = 0,
     ) -> None:
-        self._combat_page_memo = None
+        self._committed_page_memo = None
         self.reload_enabled = reload_enabled
         self.scan_interval_seconds = max(scan_interval_seconds, 0)
         self._lock = Lock()
@@ -226,17 +226,20 @@ class CampaignPageStore:
         _wiki_search_text: dict[str, str] | None = None,
     ) -> list[Page]:
         from flask import request
-        from .committed_publication import active, combat_page_basis, current, page_rows, read_snapshot, _mapper_page_rows
+        from .committed_publication import (
+            _mapper_page_rows, active, committed_campaign_page_basis, current, page_rows, read_snapshot,
+        )
         if active():
             connection = get_db()
             @read_snapshot
             def committed_pages(*, connection):
-                witness = combat_page_basis(campaign_slug, connection) if _native_page_mapping(self) else None
+                witness = None
+                if _wiki_search_text is None and _stock_page_memo_providers(self):
+                    witness = committed_campaign_page_basis(campaign_slug, connection)
                 if witness is not None:
-                    saved = getattr(request, "_cpw_combat_pages", None) or self._combat_page_memo
-                    if saved is not None and saved[0] is self and saved[1] == witness and active(connection):
-                        request._cpw_combat_pages = saved
-                        return [_copy_page(page) for page in saved[2]]
+                    saved_pages = _copy_memoized_committed_pages(self, witness, connection)
+                    if saved_pages is not None:
+                        return saved_pages
                 captured = (_mapper_page_rows(campaign_slug, connection=connection)
                             if _native_page_mapping(self) else None)
                 rows, mapper = (captured if captured is not None else
@@ -282,9 +285,9 @@ class CampaignPageStore:
                     _wiki_search_text.update((page.route_slug, row["searchable_text"])
                                              for page, row in zip(pages, rows))
                 pages.sort(key=page_sort_key)
-                if witness is not None:
+                if witness is not None and _stock_page_memo_providers(self):
                     saved = (self, witness, tuple(_copy_page(page) for page in pages))
-                    self._combat_page_memo = request._cpw_combat_pages = saved
+                    self._committed_page_memo = request._cpw_committed_pages = saved
                 return pages
             return committed_pages(connection=connection)
         if content_dir is not None:
@@ -1184,6 +1187,20 @@ def _copy_page(page: Page) -> Page:
                    backlinks=page.backlinks.copy())
 
 
+def _copy_memoized_committed_pages(store, witness, connection):
+    """Copy the page projection after the caller observes the exact current inputs."""
+    from flask import request
+    from .committed_publication import active
+
+    if not _stock_page_memo_providers(store):
+        return None
+    saved = getattr(request, "_cpw_committed_pages", None) or store._committed_page_memo
+    if saved is None or saved[0] is not store or saved[1] != witness or not active(connection):
+        return None
+    request._cpw_committed_pages = saved
+    return [_copy_page(page) for page in saved[2]]
+
+
 def _native_page_mapping(store):
     """Finite pure default construction only; custom consumers keep point reads."""
     if (CampaignPageStore is not _NATIVE_PAGE_STORE_TYPE
@@ -1208,6 +1225,58 @@ def _native_page_mapping(store):
     return (type(state) is dict and all(type(name) is str for name in state)
             and len(state) == len(_NATIVE_JSON_DECODER)
             and all(state.get(name) is value for name, value in _NATIVE_JSON_DECODER))
+
+
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+
+_PAGE_MEMO_SECTION_ORDER = _page_mapping_models.SECTION_ORDER.copy()
+_PAGE_MEMO_SUBSECTION_ORDER = {name: order.copy() for name, order in _page_mapping_models.SUBSECTION_ORDER.items()}
+
+
+def _same_wiki_rank_order(current, expected):
+    if type(current) is not dict:
+        return False
+    current = current.copy()
+    return (len(current) == len(expected)
+            and all(type(name) is str and type(rank) is int and expected.get(name) == rank
+                    for name, rank in current.items()))
+
+
+def _stock_wiki_page_order():
+    subsections = _page_mapping_models.SUBSECTION_ORDER
+    if type(subsections) is not dict:
+        return False
+    subsections = subsections.copy()
+    return (_same_wiki_rank_order(_page_mapping_models.SECTION_ORDER, _PAGE_MEMO_SECTION_ORDER)
+            and len(subsections) == len(_PAGE_MEMO_SUBSECTION_ORDER)
+            and all(type(name) is str and name in _PAGE_MEMO_SUBSECTION_ORDER
+                    and _same_wiki_rank_order(order, _PAGE_MEMO_SUBSECTION_ORDER[name])
+                    for name, order in subsections.items()))
+
+
+def _stock_page_memo_providers(store):
+    from .committed_publication import _stock_page_row_providers
+
+    return (_native_page_mapping(store) and _stock_page_row_providers() and _stock_wiki_page_order()
+            and all(_function_recipe_matches(recipe, namespace.get(name))
+                    for namespace, name, recipe in _STOCK_PAGE_MEMO_RECIPES))
+
+
+_STOCK_PAGE_MEMO_RECIPES = tuple((namespace, name, _capture_function_recipe(namespace[name]))
+    for namespace, names in (
+        (globals(), ("_copy_page", "_copy_memoized_committed_pages", "_stock_wiki_page_order", "_same_wiki_rank_order")),
+        (vars(CampaignPageStore), ("_map_page", "_map_page_from_decoded_metadata")),
+        (vars(_page_mapping_repository), ("extract_obsidian_targets", "_classify_obsidian_targets")),
+        (vars(_page_mapping_models), ("page_sort_key", "section_sort_key", "subsection_sort_key")),
+    ) for name in names)
+
+
+_NATIVE_PAGE_RECORD_MAPPER = _capture_function_recipe(CampaignPageStore._map_record)
+
+
+def _native_page_record_mapping(store):
+    return (_native_page_mapping(store) and "_map_record" not in vars(store)
+            and _function_recipe_matches(_NATIVE_PAGE_RECORD_MAPPER, vars(CampaignPageStore).get("_map_record")))
 
 
 class PhaseCampaignPageStore:
@@ -1237,9 +1306,14 @@ class PhaseCampaignPageStore:
         record.page.committed_config_revision = int(phase.fact_value("config", 0, "revision"))
         return record
 
-    def list_page_records(self, campaign_slug, *, include_body=False, content_dir=None):
-        return sorted((self._map_record(row, include_body=include_body) for row, _ in self._rows(campaign_slug)),
-                      key=lambda record: (*page_sort_key(record.page), record.page_ref))
+    def list_page_records(self, campaign_slug, *, include_body=False, content_dir=None, sections=None):
+        # Only the stock mapper takes its section from these proved projections.
+        preselect = sections if sections is not None and _native_page_record_mapping(self._mapper) else None
+        records = (self._map_record(row, include_body=include_body) for row, _ in self._rows(campaign_slug)
+                   if preselect is None or str(row["section"] or "").strip() in preselect)
+        ordered = sorted(records, key=lambda record: (*page_sort_key(record.page), record.page_ref))
+        return (ordered if sections is None else
+                [record for record in ordered if str(record.page.section or "").strip() in sections])
 
     def list_pages(self, campaign_slug, *, content_dir=None):
         return sorted([record.page for record in self.list_page_records(campaign_slug)], key=page_sort_key)

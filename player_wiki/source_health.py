@@ -920,6 +920,14 @@ class _CompositeCursorState:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _FindingWindow:
+    findings: tuple[SourceHealthFinding, ...]
+    digest: str
+    finished_state: _CompositeCursorState
+    measurements: SourceHealthMeasurements
+
+
 def _require_exact_keys(value: object, expected: set[str]) -> dict[str, object]:
     if not isinstance(value, dict) or set(value) != expected:
         raise SourceHealthCursorError("Invalid cursor schema.")
@@ -1268,11 +1276,36 @@ class SourceHealthService:
         context = self._authorize(_text(campaign_slug))
         if context is None:
             raise SourceHealthDenied()
+        return self._build_report(context, continuation)[0]
+
+    def collect_in_snapshot(self, campaign_slug: str, collect: Callable):
+        """Drain the internally issued sequence while the caller owns one read snapshot."""
+        context = self._authorize(_text(campaign_slug))
+        if context is None:
+            raise SourceHealthDenied()
+        expected = ""
+        window = None
+
+        def read(slug: str, *, continuation: str) -> SourceHealthReport:
+            nonlocal expected, window
+            if expected is None or type(continuation) is not str or slug != context.campaign_slug or continuation != expected:
+                raise SourceHealthCursorError("Invalid Source Health collection sequence.")
+            report, window = self._build_report(context, continuation, saved_window=window)
+            expected = report.continuations[0] if report.continuations else None
+            return report
 
         try:
+            return collect(read)
+        finally:
+            expected = window = None
+
+    def _build_report(self, context, continuation, *, saved_window=None):
+        try:
             state = self._load_cursor_state(context, _text(continuation))
+            if saved_window is not None:
+                return self._report_window(state, saved_window, reused=True)
         except Exception:
-            return self._error_report(context)
+            return self._error_report(context), None
 
         try:
             state_by_id = {adapter.adapter_id: adapter for adapter in state.adapters}
@@ -1543,17 +1576,6 @@ class SourceHealthService:
                     item.consumer.consumer_key,
                 )
             )
-            window_digest = _finding_window_digest(findings)
-            window_count = len(findings)
-            report_offset = state.window.offset if state.window is not None else 0
-            if state.window is not None and (
-                state.window.digest != window_digest
-                or state.window.count != window_count
-            ):
-                raise ValueError("Source Health finding window changed.")
-            next_report_offset = report_offset + SOURCE_HEALTH_FINDING_LIMIT
-            visible_findings = findings[report_offset:next_report_offset]
-            window_remaining = next_report_offset < window_count
             saw_nonhealthy = state.saw_nonhealthy or any(
                 finding.classification != "healthy" for finding in findings
             )
@@ -1600,69 +1622,55 @@ class SourceHealthService:
                     )
                 )
 
-            if window_remaining:
-                next_state = replace(
-                    state,
-                    window=_CursorWindowState(
-                        digest=window_digest,
-                        count=window_count,
-                        offset=next_report_offset,
-                    ),
-                    saw_any_consumer=saw_any_consumer,
-                    saw_nonhealthy=saw_nonhealthy,
-                )
-            else:
-                next_state = _CompositeCursorState(
-                    campaign_slug=context.campaign_slug,
-                    roster=self._adapter_ids,
-                    adapters=tuple(transitioned_adapters),
-                    saw_any_consumer=saw_any_consumer,
-                    saw_nonhealthy=saw_nonhealthy,
-                    character_epoch=character_epoch,
-                )
             if character_epoch is not None:
                 if self._read_character_epoch(context.campaign_slug) != character_epoch:
                     raise ValueError("Character inventory changed.")
-            complete = not window_remaining and all(
-                adapter.exhausted for adapter in transitioned_adapters
-            )
-            continuations = (
-                ()
-                if complete
-                else (self._cursor_codec.encode(next_state.to_payload()),)
-            )
-            if not complete:
-                state = "partial"
-                message = "More in-scope consumers remain. Refresh or continue before treating the campaign as healthy or empty."
-            elif not saw_any_consumer:
-                state = "empty"
-                message = "No in-scope durable consumers were found."
-            elif not saw_nonhealthy:
-                state = "healthy"
-                message = "Every in-scope durable reference in this complete report is healthy."
-            else:
-                state = "findings"
-                message = "Source Health found durable references that need attention."
-            return SourceHealthReport(
-                campaign_slug=context.campaign_slug,
-                state=state,
-                findings=tuple(visible_findings),
-                complete=complete,
-                continuations=continuations,
-                message=message,
+            window = _FindingWindow(
+                findings=tuple(findings),
+                digest=_finding_window_digest(findings),
+                finished_state=replace(state, adapters=tuple(transitioned_adapters), window=None,
+                    saw_any_consumer=saw_any_consumer, saw_nonhealthy=saw_nonhealthy, character_epoch=character_epoch),
                 measurements=SourceHealthMeasurements(
-                    definition_file_count=(
-                        inventory_definition_file_count
-                        + exact_batch.definition_file_count
-                    ),
-                    definition_bytes=(
-                        inventory_definition_bytes
-                        + exact_batch.definition_bytes
-                    ),
+                    definition_file_count=inventory_definition_file_count + exact_batch.definition_file_count,
+                    definition_bytes=inventory_definition_bytes + exact_batch.definition_bytes,
                 ),
             )
+            return self._report_window(state, window)
         except Exception:
-            return self._error_report(context)
+            return self._error_report(context), None
+
+    def _report_window(self, state, window, *, reused=False):
+        offset = state.window.offset if state.window is not None else 0
+        count = len(window.findings)
+        if state.window is not None and (state.window.digest != window.digest or state.window.count != count):
+            raise ValueError("Source Health finding window changed.")
+        next_offset = offset + SOURCE_HEALTH_FINDING_LIMIT
+        remaining = next_offset < count
+        finished = window.finished_state
+        next_state = finished
+        if remaining:
+            next_state = replace(state, window=_CursorWindowState(window.digest, count, next_offset),
+                                 saw_any_consumer=finished.saw_any_consumer, saw_nonhealthy=finished.saw_nonhealthy)
+        complete = not remaining and all(adapter.exhausted for adapter in finished.adapters)
+        continuations = () if complete else (self._cursor_codec.encode(next_state.to_payload()),)
+        if not complete:
+            label = "partial"
+            message = "More in-scope consumers remain. Refresh or continue before treating the campaign as healthy or empty."
+        elif not finished.saw_any_consumer:
+            label = "empty"
+            message = "No in-scope durable consumers were found."
+        elif not finished.saw_nonhealthy:
+            label = "healthy"
+            message = "Every in-scope durable reference in this complete report is healthy."
+        else:
+            label = "findings"
+            message = "Source Health found durable references that need attention."
+        report = SourceHealthReport(
+            campaign_slug=state.campaign_slug, state=label, findings=window.findings[offset:next_offset],
+            complete=complete, continuations=continuations, message=message,
+            measurements=SourceHealthMeasurements() if reused else window.measurements,
+        )
+        return report, window if remaining else None
 
 
 def serialize_source_health_report(report: SourceHealthReport) -> bytes:

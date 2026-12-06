@@ -10,6 +10,7 @@ from .session_models import (
     parse_session_article_source_ref,
 )
 from .session_presenter import present_session_messages
+from .session_staged_read import native_session_article_connection, read_selected_staged_articles
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +39,7 @@ def present_session_chat_page(
 def build_session_projection(
     campaign_slug: str, campaign: Any, *, current_user: Any, can_manage_session: bool,
     panel_scope: str, dependencies: SessionProjectionDependencies,
+    staged_article_ids: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Read and present authorized Session data without constructing Flask.
 
@@ -76,14 +78,20 @@ def build_session_projection(
         can_manage_session and (build_all_manager_panels or scoped_dm_view in {"staged", "revealed"})
     )
     all_articles = []
+    article_images = {}
     if build_manager_article_panels:
         statuses = (scoped_dm_view,) if scoped_dm_view else None
-        all_articles = session_service.list_articles(campaign_slug, statuses=statuses)
-    article_images = (
-        session_service.list_article_images([article.id for article in all_articles])
-        if build_manager_article_panels
-        else {}
-    )
+        selection_requested = scoped_dm_view == "staged" and staged_article_ids is not None
+        connection = native_session_article_connection(session_service) if selection_requested else None
+        if connection is not None:
+            all_articles, article_images = read_selected_staged_articles(
+                session_service, campaign_slug, staged_article_ids, connection=connection,
+            )
+        else:
+            all_articles = session_service.list_articles(campaign_slug, statuses=statuses)
+            if selection_requested:
+                all_articles = [article for article in all_articles if article.id in staged_article_ids]
+            article_images = session_service.list_article_images([article.id for article in all_articles])
     converted_pages = (
         dependencies.list_published_pages_for_session_articles(
             campaign,

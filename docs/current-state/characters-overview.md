@@ -53,6 +53,11 @@ Last updated: 2026-10-19
   facts. Preparation status, source, grants, and casting restrictions follow.
   Slot availability appears with each pool's counter or read-only row, and the
   combined summary reports overlapping pools or unresolved totals.
+- The preparation worker verifies portrait sources and builds signed portrait
+  and spell manager display data in an application context. Standalone
+  Character and Play generate portrait, spell search, and form URLs from the
+  current request, including its mount path. The sheet's current access check
+  determines which controls are editable.
 - Normal DND-5E Character read-shell item, prepared-spell, and current-spell detail dialogs use the shared presentation lifecycle for trigger, open, Close/Escape/backdrop dismissal, initial Close focus, and focus return. Character still owns their sheet content and real links, page/mode query and History state, panel cache, draft and submitted values, focus and viewport restoration, access, and scoped initialization after every initial, cached, subpage, or mutation-response panel insertion. Every dialog has a unique resolved heading label, and the legacy Character dialog hooks remain available to existing selectors.
 - If the shared controller or its `init` function is absent, Character leaves enhancement trigger templates inert without creating ancestor gates or setting an unavailable state; native spell disclosures and item noscript content remain visible, `spell-modal-js` is not activated, and real reference links and direct subpage navigation remain available. When `init` is present, Character clones triggers into hidden ancestor gates until scoped initialization enables every trigger. A present `init` that returns without enabling them or throws leaves those gates hidden, marks the scope unavailable, keeps the native fallback visible, and does not activate `spell-modal-js`; later Character initialization continues. This Slice 5.6a adoption did not extend to Session Character or Combat dialog surfaces.
 - DND-5E Session Character item and spell detail dialogs adopt the same shared lifecycle. Session retains content, real links and native fallbacks, scoped initialization after initial, lazy, or mutation-response fragment insertion, query and History state, draft, focus, viewport, mounted Session, polling, and access behavior. Dialogs retain unique resolved labels. Absent shared initialization leaves inert templates without gates or unavailable state; a present no-op or throwing initializer leaves gates hidden and the scope unavailable while preserving fallbacks and later Session initialization. Success exposes every trigger atomically and idempotently. Combat dialogs were adopted separately in the later Phase 5 Combat slice.
@@ -188,6 +193,19 @@ Last updated: 2026-10-19
   detached result leaves the phase after the fresh guard. Other sections,
   noneligible reads and writes retain their existing paths. Activated shell
   projection caching remains disabled.
+- Stock Character documents, the roster, and ordinary Play Character GET/HEAD
+  requests use the current campaign page and settings proof for access and
+  navigation. Character sheets still resolve the selected campaign's Wiki
+  links. The roster and loading cover only need page metadata. The loading
+  cover can reuse the same campaign within the request after checking that its
+  committed inputs still match. Character source phases retain their own
+  ownership and closing freshness checks.
+- Stock native DND-5E Spellcasting reads use one owned Character source phase
+  for the shell, selected section, and spell manager. Each retains its own
+  presentation recipe. They share current spell and class-owner qualification
+  only for matching inputs, and the closing guard checks the saved Character,
+  campaign pages, and Systems observations before the response leaves.
+  Catalogs that require provisioning use the ordinary read.
 - Ordinary Session Character Equipment and Inventory GET/HEAD reads can derive
   the shell and section counts from one native counts projection under the same
   exact stock recipe, actor and source-phase guards. The counts projection
@@ -685,6 +703,25 @@ detached. Custom providers, unsupported inputs and language-outcome HP tails
 keep their existing fallback. Phase closing guards still run before a card
 leaves its snapshot. This does not retain a prepared character base or reuse
 authority across cards or requests.
+
+An ordinary native Character read may verify a historical reconstruction once
+per origin in a numeric requalification batch. Each retained field still checks
+its own marker and value. Roster-card opening and closing guards include the
+Character's ordered source history. The versioned roster and selected Character
+routes can use the same current campaign proof as their browser counterparts.
+The protected source inventory retains campaign-wide repair checks. A selected
+source response checks repair and mirror status for that Character and can
+project its current mechanics from the same read snapshot. Configured readers
+retain their existing fallback.
+
+The opening and closing guards read all columns and bytes of the ordered history
+again at each observation. Plain immutable SQLite values use an exact tuple
+comparison. Other value shapes use the general typed comparison. Within a
+qualified native read with a large history, a numeric audit entry naming an
+exact generation can load that generation directly. The history limit still
+counts every generation, and older receipts without an exact generation use
+the complete ordered lookup. A selected browser sheet whose source basis
+changes while rendering returns the private retry response.
 
 ### Native grant digest validation
 

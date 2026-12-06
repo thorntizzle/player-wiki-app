@@ -12,6 +12,7 @@ from flask import Blueprint, abort, current_app, flash, g, make_response, redire
 
 from werkzeug.security import safe_join
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .asset_delivery import (
     open_selected_asset, resolve_campaign_asset_file, send_legacy_campaign_asset, verify_selected_asset,
 )
@@ -26,7 +27,7 @@ from .auth import (
 )
 from .campaign_content_service import CampaignContentError, get_campaign_page_file, validated_campaign_asset_media_type
 from .campaign_wiki_safety import build_dm_player_wiki_page_summary
-from .committed_publication import active as committed_publication_active, read_snapshot
+from .committed_publication import active as committed_publication_active, dm_content_campaign_read_request, read_snapshot
 from .committed_publication import revision as committed_source_revision
 from .input_limits import MAX_INGRESS_FILE_BYTES
 from .incident_diagnostics import access_decision
@@ -53,10 +54,12 @@ from .publishing_mutations import (
 )
 from .repository import Repository, render_campaign_page_markdown
 from .repository_store import (
-    RepositoryStore, has_reusable_committed_campaign_facts, public_wiki_read, reuse_committed_campaign_facts,
+    RepositoryStore, committed_asset_campaign, has_reusable_committed_campaign_facts, manager_campaign_read,
+    public_wiki_read, reuse_committed_campaign_facts,
 )
 from .request_lifecycle import WikiPageUnavailable
 from .session_article_publisher import find_published_page_for_session_article
+from .session_staged_read import native_session_article_connection, read_article_prefill
 
 
 publishing = Blueprint("publishing", __name__)
@@ -260,14 +263,19 @@ def _parse_player_wiki_delete_form() -> PlayerWikiDeleteInput:
     )
 
 
-def _redirect_to_player_wiki(campaign_slug: str, *, anchor: str | None = None, query: str | None = None):
+def _player_wiki_result_args() -> dict[str, str | int | None]:
+    page = request.args.get("page", type=int)
+    return {"q": request.args.get("q", "").strip() or None, "page": max(1, page) if page is not None else None}
+
+
+def _redirect_to_player_wiki(campaign_slug: str, *, anchor: str | None = None, **result_args):
     return redirect(
         url_for(
             "campaign_dm_content_subpage_view",
             campaign_slug=campaign_slug,
             dm_content_subpage="player-wiki",
-            q=query,
             _anchor=anchor,
+            **result_args,
         )
     )
 
@@ -283,16 +291,32 @@ def campaign_asset(campaign_slug: str, asset_path: str):
 @read_snapshot
 def _read_committed_campaign_asset(campaign_slug: str, asset_path: str):
     # The configured root and the access checks must see the same committed campaign.
-    with reuse_committed_campaign_facts(get_repository_store(), campaign_slug) as admitted:
+    store = get_repository_store()
+    with reuse_committed_campaign_facts(store, campaign_slug) as admitted:
         if admitted:
+            campaign = _committed_asset_campaign(store, campaign_slug)
+            if campaign is not None:
+                return _serve_campaign_asset(campaign_slug, asset_path, campaign=campaign)
             return _serve_campaign_asset(campaign_slug, asset_path)
     return None
 
 
-def _serve_campaign_asset(campaign_slug: str, asset_path: str):
-    repository = _get_repository()
-    get_campaign = repository.get_campaign
-    campaign = get_campaign(campaign_slug)
+def _committed_asset_campaign(store, campaign_slug):
+    if (_legacy_campaign_asset is not _NATIVE_LEGACY_CAMPAIGN_ASSET
+            or not all(_function_recipe_matches(recipe, globals().get(name))
+                       for name, recipe in _ASSET_CONTEXT_PROVIDERS)):
+        return None
+    return committed_asset_campaign(store, campaign_slug)
+
+
+def _serve_campaign_asset(campaign_slug: str, asset_path: str, *, campaign: Campaign | None = None):
+    selected = campaign
+    if campaign is None:
+        repository = _get_repository()
+        get_campaign = repository.get_campaign
+        campaign = get_campaign(campaign_slug)
+        if type(repository) is Repository and _native_bound_method(get_campaign, repository, _NATIVE_REPOSITORY_CAMPAIGN):
+            selected = campaign
     if asset_path.strip().replace("\\", "/").strip("/").split("/", 1)[0].casefold() == "wiki-managed":
         g.managed_wiki_asset_request = True
     if campaign is None:
@@ -330,9 +354,6 @@ def _serve_campaign_asset(campaign_slug: str, asset_path: str):
             abort(404)
         return _send_managed_campaign_asset(campaign, asset_path, asset_file)
 
-    selected = campaign if (
-        type(repository) is Repository and _native_bound_method(get_campaign, repository, _NATIVE_REPOSITORY_CAMPAIGN)
-    ) else None
     return _legacy_campaign_asset(campaign_slug=campaign_slug, asset_path=asset_path, campaign=selected)
 
 
@@ -398,6 +419,14 @@ def _send_managed_campaign_asset(campaign: Any, asset_ref: str, selected_path: P
     return response
 
 
+_NATIVE_LEGACY_CAMPAIGN_ASSET = _legacy_campaign_asset
+_ASSET_CONTEXT_PROVIDERS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("_get_repository", "get_repository_store", "_serve_campaign_asset", "_send_managed_campaign_asset",
+                 "resolve_campaign_asset_file", "is_managed_wiki_asset_target")
+)
+
+
 def _abort_unavailable_wiki(campaign_slug: str) -> NoReturn:
     # Called after Wiki admission. The campaign home has its own scope check.
     if can_access_campaign_scope(campaign_slug, "campaign"):
@@ -458,6 +487,7 @@ def campaign_dm_content_edit_player_wiki_page(campaign_slug: str, page_ref: str)
     return render_template("dm_content.html", **context)
 
 
+@manager_campaign_read
 @read_snapshot
 @campaign_scope_access_required("dm_content")
 def campaign_dm_content_preview_player_wiki_page(campaign_slug: str, page_ref: str):
@@ -478,6 +508,7 @@ def campaign_dm_content_preview_player_wiki_page(campaign_slug: str, page_ref: s
         if has_image:
             image_url = url_for("campaign_asset", campaign_slug=campaign.slug, asset_path=page.image_path)
 
+    result_args = _player_wiki_result_args()
     return render_template(
         "wiki_page_preview.html",
         campaign=campaign,
@@ -485,9 +516,13 @@ def campaign_dm_content_preview_player_wiki_page(campaign_slug: str, page_ref: s
         page_image_url=image_url,
         body_html=render_campaign_page_markdown(campaign, record.body_markdown),
         page_ref=record.page_ref,
-        player_wiki_query=request.args.get("q", "").strip(),
+        player_wiki_query=result_args["q"] or "",
+        player_wiki_result_page=result_args["page"],
         active_nav="dm_content",
     )
+
+
+_ARTICLE_PREFILL_FORM = _capture_function_recipe(build_dm_player_wiki_session_article_form_data)
 
 
 @campaign_scope_access_required("dm_content")
@@ -496,7 +531,16 @@ def campaign_dm_content_new_player_wiki_page_from_session_article(campaign_slug:
         abort(403)
     campaign = _load_campaign(campaign_slug)
     session_service = current_app.extensions["campaign_session_service"]
-    article = session_service.get_article(campaign_slug, article_id)
+    connection = (
+        native_session_article_connection(session_service)
+        if dm_content_campaign_read_request(campaign_slug)
+        and _function_recipe_matches(_ARTICLE_PREFILL_FORM, build_dm_player_wiki_session_article_form_data)
+        else None
+    )
+    if connection is None:
+        article = session_service.get_article(campaign_slug, article_id)
+    else:
+        article, article_image = read_article_prefill(session_service, campaign_slug, article_id, connection=connection)
     if article is None:
         abort(404)
     existing_page = find_published_page_for_session_article(campaign, article_id)
@@ -508,9 +552,11 @@ def campaign_dm_content_new_player_wiki_page_from_session_article(campaign_slug:
                 campaign_slug=campaign_slug,
                 page_ref=existing_page.route_slug,
                 _anchor="dm-content-player-wiki-editor",
+                **_player_wiki_result_args(),
             )
         )
-    article_image = session_service.get_article_image(campaign_slug, article_id)
+    if connection is None:
+        article_image = session_service.get_article_image(campaign_slug, article_id)
     context = _build_dm_content_context(
         campaign_slug,
         dm_content_subpage="player-wiki",
@@ -561,6 +607,7 @@ def campaign_dm_content_create_player_wiki_page(campaign_slug: str):
             campaign_slug=campaign_slug,
             page_ref=result.record.page_ref,
             _anchor="dm-content-player-wiki-editor",
+            **_player_wiki_result_args(),
         )
     )
 
@@ -610,8 +657,8 @@ def campaign_dm_content_update_player_wiki_page(campaign_slug: str, page_ref: st
             "campaign_dm_content_edit_player_wiki_page",
             campaign_slug=campaign_slug,
             page_ref=result.record.page_ref,
-            q=request.args.get("q", "").strip() or None,
             _anchor="dm-content-player-wiki-editor",
+            **_player_wiki_result_args(),
         )
     )
 
@@ -632,15 +679,14 @@ def campaign_dm_content_unpublish_player_wiki_page(campaign_slug: str, page_ref:
         _mutation_dependencies(),
     )
     summary = build_dm_player_wiki_page_summary(campaign, record)
-    query = request.args.get("q", "").strip()
+    result_args = _player_wiki_result_args()
+    query = result_args["q"]
     if query and query.lower() not in summary["search_text"]:
-        query = ""
+        result_args["q"] = None
     flash("Page archived.", "success")
-    return _redirect_to_player_wiki(
-        campaign_slug,
-        anchor=f"wiki-page-{summary['dom_id']}",
-        query=query or None,
-    )
+    # Archiving updates the order and can move the card off the return page.
+    anchor = f"wiki-page-{summary['dom_id']}" if result_args["page"] in (None, 1) else "dm-content-player-wiki-results"
+    return _redirect_to_player_wiki(campaign_slug, anchor=anchor, **result_args)
 
 
 @campaign_scope_access_required("dm_content")
@@ -668,6 +714,7 @@ def campaign_dm_content_delete_player_wiki_page(campaign_slug: str, page_ref: st
                 campaign_slug=campaign_slug,
                 page_ref=page_ref,
                 _anchor="dm-content-player-wiki-editor",
+                **_player_wiki_result_args(),
             )
         )
     if result.status == "blocked":
@@ -678,14 +725,15 @@ def campaign_dm_content_delete_player_wiki_page(campaign_slug: str, page_ref: st
         return _redirect_to_player_wiki(
             campaign_slug,
             anchor=f"wiki-page-{build_dm_player_wiki_page_summary(campaign, existing_record)['dom_id']}",
+            **_player_wiki_result_args(),
         )
     if result.status == "error":
         flash(result.error, "error")
-        return _redirect_to_player_wiki(campaign_slug)
+        return _redirect_to_player_wiki(campaign_slug, **_player_wiki_result_args())
     if result.status == "not-found":
         abort(404)
     flash(f"Deleted wiki page {result.record.page.title}.", "success")
-    return _redirect_to_player_wiki(campaign_slug)
+    return _redirect_to_player_wiki(campaign_slug, anchor="dm-content-player-wiki-results", **_player_wiki_result_args())
 
 
 @publishing.record_once

@@ -7,19 +7,10 @@ from .character_skill_adoptions import digest
 NATIVE_REPLACEMENT_TOOL_REASON = "derived_from_confirmed_native_tool_replacement"
 
 
-def qualify_class_and_background(definition, systems_service, field_statuses, verified_class_rows):
-    """Qualify level-derived PB and exact class and background grants."""
-    from .character_builder import (
-        _extract_class_weapon_proficiencies,
-        _extract_multiclass_gained_weapon_proficiencies,
-        validated_background_instrument_names,
-    )
-    from .character_source_authority import (
-        CONFLICT, MANUAL, UNKNOWN, VERIFIED, EffectiveStatus,
-        _current_systems_entry, _source_identity, _text,
-    )
+def qualify_class_proficiency_bonus(definition, class_rows, field_statuses, verified_class_rows):
+    """Bind proficiency bonus to the current verified class levels."""
+    from .character_source_authority import CONFLICT, MANUAL, UNKNOWN, VERIFIED, EffectiveStatus, _text
 
-    class_rows = profile_class_rows(definition.profile)
     class_ids = [_text(row.get("row_id")) for row in class_rows]
     pb_derivation_valid = (class_ids and all(class_ids) and len(class_ids) == len(set(class_ids))
             and set(class_ids) == verified_class_rows
@@ -43,6 +34,22 @@ def qualify_class_and_background(definition, systems_service, field_statuses, ve
             if row.path == "stats.proficiency_bonus" and row.status not in {MANUAL, CONFLICT} else row
             for row in field_statuses
         )
+    return field_statuses
+
+
+def qualify_class_and_background(definition, systems_service, field_statuses, verified_class_rows):
+    """Qualify level-derived PB and exact class and background grants."""
+    from .character_builder import (
+        _extract_class_weapon_proficiencies,
+        _extract_multiclass_gained_weapon_proficiencies,
+        validated_background_instrument_names,
+    )
+    from .character_source_authority import (
+        UNKNOWN, VERIFIED, EffectiveStatus, _current_systems_entry, _source_identity, _text,
+    )
+
+    class_rows = profile_class_rows(definition.profile)
+    field_statuses = qualify_class_proficiency_bonus(definition, class_rows, field_statuses, verified_class_rows)
     native_weapon_grants: set[str] = set()
     for index, class_row in enumerate(class_rows):
         row_id = _text(class_row.get("row_id"))

@@ -189,9 +189,12 @@ path. Eligibility is rechecked rather than cached as a positive verdict.
   identifiers. Fresh real/effective actor, View As, membership, manager,
   visibility, campaign/system/library, access-context, and durable Systems
   revision binding precede parsing/lookup and are rechecked before publication.
-  A mismatch fails closed; subsequent content changes do not rewrite a report.
-  The exact count describes its bounded generation interval, not a globally
-  atomic campaign snapshot.
+  The stock committed path collects inventory and targets in one read-only
+  SQLite snapshot. It classifies each result window once and serves its
+  internal pages from that window within the same read. After the snapshot
+  closes, a current credential, matching authorization policy and unchanged
+  database observation are required before the browser report is published.
+  Retained links replay the completed report as it appeared at generation.
 - Snapshot retention is process memory only: a fixed 600-second publication
   TTL (monotonic expiry plus signed expiry), at most 16 completed reports,
   two per real/effective actor plus View As identity, four per campaign, and
@@ -1026,6 +1029,48 @@ connections and unknown ambient/write contexts retain ordinary behavior.
 Entered ownership or mapper drift refuses instead of replaying callbacks.
 Public page lists and phase row/generation APIs keep their existing return
 types, omission rules, error ordering and detached mutable Page objects.
+
+Play entry, NPC navigation, Play's Session fragment, browser and versioned
+Session polls, and global search and result previews can reuse committed
+campaign facts and page projections after a fresh exact observation of the
+current page and configuration inputs.
+The versioned campaign summary can use the same observation. It serializes
+the campaign loaded by its scope gate and evaluates the current viewer's
+capabilities before returning the response.
+The observation checks the mapped SQLite rows, committed generations, and
+admission records. It supplies data to the existing permission checks, which
+still run for the current viewer and scope. Reads that need Wiki search text
+still collect it from the verified page rows. Other reads retain their owning
+path when the observation is unavailable. Compact Combat keeps its own
+transaction and roster receipt rules.
+
+On Play, selected Character, and Session fragment reads, later short reads in
+the same request can reuse a large campaign's exact page/configuration witness.
+Each eligible read checks the original connection and native providers and
+matches the SQLite observer version before and after pinning its snapshot.
+Small catalogs, borrowed transactions, and changed observations use the
+ordinary proof. Activation, membership, scope, visibility, and Character
+assignment checks retain their own read paths.
+
+The campaign picker, home redirect, versioned campaign list, and Admin
+dashboard and member editor read verified campaign choices without building
+alias or backlink graphs. The metadata read validates the committed catalog,
+including duplicate page routes and visible redirects, before consuming
+settings in the same snapshot. Unsupported readers and input shapes retain
+the ordinary repository path. Current membership, visibility, and View As
+still determine which choices each viewer can see.
+
+Manager Tools, Session Readiness, Visibility, Rules Settings, and saved draft
+Wiki previews can reuse the ordinary campaign graph during one checked SQLite
+read. The same observation supplies campaign facts to permission checks and the graph to
+the document shell and its loading-media selection. The read rechecks the
+credential and effective actor and memberships before evaluating the route's
+scopes. Visibility saves and Rules Settings
+mutations continue through their own authority and revision checks.
+
+The management page-list API calculates each row's visibility from the
+campaign loaded for the list when the row has no committed visibility value.
+The list still includes current removal guidance and source repair results.
 
 Canonical point page reads use a private system-only config projection. Its
 shared validation core freshly reads current config and runs the existing
