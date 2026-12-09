@@ -10,6 +10,7 @@
   data-session-character-character="{{ session_character_identity.character | default('') }}"
   data-session-character-page="{{ session_character_identity.page | default('') }}"
   data-session-character-confirm-rest="{{ session_character_confirm_rest if session_character_confirm_rest in ('short', 'long') else '' }}"
+  data-session-character-comparison="{{ '1' if session_character_compare_open | default(false) else '' }}"
   data-session-character-revision="{{ session_character_identity.state_revision | default(0) }}"
   data-session-character-active-session="{{ session_character_identity.active_session_id | default(0) }}"
   data-session-character-projection="{{ session_character_identity.projection | default('') }}"
@@ -351,7 +352,13 @@
       </article>
       {% endif %}
 
-      {% if character and can_manage_session and session_character_cards %}
+      {% if character and can_manage_session and session_character_cards|length > 1 %}
+        {% set comparison_open = session_character_compare_open | default(false) %}
+        {% set comparison_href = url_for('campaign_play_view', campaign_slug=campaign.slug, view='character', character=session_character_identity.character, page=character_subpage, compare=none if comparison_open else '1', confirm_rest=session_character_confirm_rest or none) %}
+        <a class="ghost-button" href="{{ comparison_href }}">{{ 'Hide comparison' if comparison_open else 'Compare characters' }}</a>
+      {% endif %}
+
+      {% if character and can_manage_session and session_character_compare_open | default(false) %}
         <article class="card session-sidebar-card">
           <h2>Character previews</h2>
           <div class="session-sidebar">

@@ -18,7 +18,11 @@ from .campaign_combat_service import (
 from .campaign_combat_store import CampaignCombatStore
 from .campaign_dm_content_service import CampaignDMContentService
 from .campaign_dm_content_store import CampaignDMContentStore
-from .character_presenter import present_character_detail
+from .character_presenter import (
+    ordinary_character_detail_formatter,
+    present_combat_character_summary,
+    present_combat_serializer_context,
+)
 from .character_profile import profile_class_level_text
 from .character_repository import CharacterRepository
 from .character_service import CharacterStateValidationError
@@ -52,14 +56,24 @@ from .live_presenter import (
     should_short_circuit_live_response,
 )
 from .play_combat_read import native_play_combat_poll_scope, observe_combat_roster
-from .system_policy import supports_combat_tracker
+from .repository_store import combat_table_campaign_facts
+from .system_policy import is_dnd_5e_system, supports_combat_tracker
 from .systems_service import ordinary_reconstruction_systems_service
 
 
+_COMBAT_SERIALIZER_RECIPE = _capture_function_recipe(build_combat_character_workspace_sections_payload)
 _API_POLL_PROVIDERS = tuple(
     (name, _capture_function_recipe(globals()[name]))
-    for name in ("get_repository", "present_character_detail", "build_combat_character_workspace_sections_payload")
+    for name in ("get_repository", "present_combat_character_summary",
+                 "build_combat_character_workspace_sections_payload")
 )
+
+
+def _ordinary_response_providers():
+    return (ordinary_character_detail_formatter()
+            and all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _API_POLL_PROVIDERS))
+
+
 _API_POLL_JSON_METHODS = tuple(
     (name, _capture_function_recipe(vars(DefaultJSONProvider)[name])) for name in ("dumps", "response")
 )
@@ -152,7 +166,7 @@ def _observe_versioned_poll(campaign_slug):
     if (not ordinary_reconstruction_systems_service(systems)
             or systems.repository_store is not extensions["repository_store"]):
         return None
-    if not all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _API_POLL_PROVIDERS):
+    if not _ordinary_response_providers():
         return None
     serializer = current_app.json
     if (type(serializer) is not DefaultJSONProvider
@@ -195,7 +209,11 @@ def register_combat_api(
     can_reuse_poll_page_reader=None,
 ) -> None:
     def require_supported_combat_campaign(campaign_slug: str):
-        campaign = get_repository().get_campaign(campaign_slug)
+        campaign = None
+        if request.endpoint == "api.combat_advance_turn" and _ordinary_response_providers():
+            campaign = combat_table_campaign_facts(current_app.extensions.get("repository_store"), campaign_slug)
+        if campaign is None:
+            campaign = get_repository().get_campaign(campaign_slug)
         if campaign is None:
             abort(404)
         if not supports_combat_tracker(campaign.system):
@@ -367,17 +385,59 @@ def register_combat_api(
             unchanged_token = poll.unchanged_token(live_revision, build_view_token)
         if combat_system_supported:
             if unchanged_token is None and selected_player_record is not None:
-                campaign_page_records = list_visible_character_page_records(campaign_slug, campaign)
-                selected_player_detail = present_character_detail(
-                    campaign,
-                    selected_player_record,
-                    include_player_notes_section=False,
-                    systems_service=current_app.extensions["systems_service"],
-                    campaign_page_records=campaign_page_records,
+                from .character_page_records import (
+                    list_character_source_page_records, list_visible_character_page_records as read_page_records,
                 )
-                selected_player_combat_sections = build_combat_character_workspace_sections_payload(
-                    selected_player_detail
+                from .character_request_context import selected_character_read_context
+
+                from .character_source_reads import SourceReadConflict
+
+                extensions = current_app.extensions
+                systems_service = extensions["systems_service"]
+                workspace_serializer = build_combat_character_workspace_sections_payload
+                present_selection = (
+                    present_combat_character_summary
+                    if _function_recipe_matches(_COMBAT_SERIALIZER_RECIPE, workspace_serializer)
+                    else present_combat_serializer_context
                 )
+                dnd_character = (is_dnd_5e_system(campaign.system)
+                                 and is_dnd_5e_system(selected_player_record.definition.system))
+                checked_advance = (
+                    request.endpoint == "api.combat_advance_turn" and request.method == "POST"
+                    and (request.view_args or {}).get("campaign_slug") == campaign_slug
+                    and can_reuse_poll_page_reader is not None and can_reuse_poll_page_reader()
+                    and ordinary_reconstruction_systems_service(systems_service)
+                    and systems_service.repository_store is extensions["repository_store"]
+                    and _ordinary_response_providers()
+                    and combat_table_campaign_facts(extensions["repository_store"], campaign_slug) is not None
+                )
+
+                def present_selected(*, checked):
+                    page_store = extensions["campaign_page_store"] if checked else None
+                    with selected_character_read_context(
+                        selected_player_record, campaign=campaign, systems_service=systems_service, page_store=page_store,
+                        enabled=checked and dnd_character,
+                        retry_on_basis_change=poll is not None,
+                    ) as (read_systems, read_pages):
+                        campaign_page_records = (
+                            list_visible_character_page_records(campaign_slug, campaign) if read_pages is page_store
+                            else list_character_source_page_records(
+                                read_pages, campaign_slug, campaign, visible_page_reader=read_page_records,
+                            )
+                        )
+                        return present_selection(
+                            campaign, selected_player_record,
+                            systems_service=read_systems, campaign_page_records=campaign_page_records,
+                        )
+
+                try:
+                    selected_player_detail = present_selected(checked=poll is not None or checked_advance)
+                except (CommittedSourceConflict, SourceReadConflict):
+                    if not checked_advance:
+                        raise
+                    # The write is already complete. Rebuild only its legacy response.
+                    selected_player_detail = present_selected(checked=False)
+                selected_player_combat_sections = workspace_serializer(selected_player_detail)
 
             # Manager choices can check portrait paths outside SQLite.
             if can_manage_combat and include_sidebar_choices:

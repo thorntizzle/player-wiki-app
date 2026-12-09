@@ -4,6 +4,8 @@ import json
 import copy
 import re
 from collections import Counter, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 from itertools import batched
 import sqlite3
@@ -1663,6 +1665,12 @@ class SystemsStore:
         """Exact interpreted record signature, without an intermediate record list."""
         from .character_source_reads import freeze
         rows = self._entry_rows_for_campaign(*args, **kwargs)
+        sharing = _roster_catalog_inputs(self, rows, args, kwargs)
+        if sharing is not None:
+            memo, kind, key, charge = sharing
+            saved = memo.get(kind)
+            if saved is not None and saved[0] == key:
+                return saved[1]
         # Legacy mapping interprets every row before freezing the list. Retain
         # that error precedence, then release each interpreted graph as it is
         # converted instead of retaining both complete catalog representations.
@@ -1670,7 +1678,11 @@ class SystemsStore:
         for index, fields in enumerate(values):
             values[index] = ("record", SystemsEntryRecord, tuple(
                 (name, True, freeze(value)) for name, value in fields.items()))
-        return ("sequence", list, tuple(values))
+        observation = ("sequence", list, tuple(values))
+        if (sharing is not None and _roster_catalog_policy(self) == key[0]
+                and charge + sum(value[2] for name, value in memo.items() if name != kind) <= 32 * 1024 * 1024):
+            memo[kind] = key, observation, charge
+        return observation
 
     def _entry_rows_for_campaign(
         self,
@@ -1948,6 +1960,7 @@ class SystemsStore:
         source_visibility: dict[str, dict[str, bool]] | None,
         connection=None,
         search_cards: bool = False,
+        check_direct_access: bool = False,
     ) -> list[SystemsEntryRecord] | list[SystemsSearchEntry] | None:
         if not source_ids or source_visibility == {}:
             return []
@@ -1986,9 +1999,6 @@ class SystemsStore:
         if search_cards:
             fields = """
                 e.source_id, e.library_slug, e.entry_key, e.entry_type, e.slug, e.title, e.created_at, e.updated_at,
-                direct_override.library_slug AS override_library,
-                direct_override.is_enabled_override, direct_override.visibility_override,
-                direct_override.updated_at AS override_updated_at, direct_override.updated_by_user_id,
                 CASE
                     WHEN typeof(e.metadata_json) <> 'text' OR typeof(e.body_json) <> 'text'
                       OR typeof(e.rendered_html) <> 'text' THEN 0
@@ -2001,6 +2011,11 @@ class SystemsStore:
                         WHERE length(path) > 512 OR (type = 'integer' AND typeof(atom) <> 'integer')
                     )
                 END AS ordinary_content_shape
+            """
+        if search_cards or check_direct_access:
+            fields += """, direct_override.library_slug AS override_library,
+                direct_override.is_enabled_override, direct_override.visibility_override,
+                direct_override.updated_at AS override_updated_at, direct_override.updated_by_user_id
             """
             direct_override_join = """
                 LEFT JOIN campaign_entry_overrides AS direct_override
@@ -2028,12 +2043,11 @@ class SystemsStore:
             """,
             tuple(parameters),
         ).fetchall()
-        if search_cards:
-            results = []
+        if search_cards or check_direct_access:
             for row in rows:
                 # Leave unusual JSON types, integer widths and nesting to the
                 # existing mapper without hydrating ordinary bodies.
-                if not row["ordinary_content_shape"]:
+                if search_cards and not row["ordinary_content_shape"]:
                     return None
                 # The ordinary link check resolves a stripped slug and uses a
                 # library-independent visibility override. Decline if those
@@ -2053,11 +2067,12 @@ class SystemsStore:
                         parse_timestamp(row["override_updated_at"])
                     except (TypeError, ValueError, OverflowError):
                         return None
-                parse_timestamp(row["created_at"])
-                parse_timestamp(row["updated_at"])
-                results.append(SystemsSearchEntry(row["source_id"], str(row["entry_type"]),
-                                                  row["slug"], str(row["title"])))
-            return results
+                if search_cards:
+                    parse_timestamp(row["created_at"])
+                    parse_timestamp(row["updated_at"])
+        if search_cards:
+            return [SystemsSearchEntry(row["source_id"], str(row["entry_type"]),
+                                       row["slug"], str(row["title"])) for row in rows]
         return [self._map_entry(row) for row in rows]
 
     def get_reference_catalog_identity(self, library_slug: str, source_id: str, *, connection) -> str:
@@ -3325,6 +3340,112 @@ def ordinary_current_input_store(store):
 # may omit an intermediate record list. Unknown hooks retain ordinary reads.
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from . import character_source_reads as _source_observations
+from . import rich_text as _roster_rich_text
+
+_ROSTER_CATALOG_TEXT_RECIPES = tuple((name, _capture_function_recipe(vars(_roster_rich_text)[name]))
+    for name in ("sanitize_rich_html", "sanitize_nested_html_fields", "_rich_html_shared_key",
+                 "_allow_rich_text_attribute", "_is_allowed_url", "_decode_url_for_policy",
+                 "_build_rich_html_cleaner", "_sanitize_rich_html_uncached"))
+_ROSTER_CATALOG_TIMESTAMP = _capture_function_recipe(parse_timestamp)
+_ROSTER_CATALOG_JSON_LOADS = _capture_function_recipe(json.loads)
+_PREPARATION_CATALOG_CONTENT = ContextVar("preparation_catalog_content", default=None)
+
+
+@contextmanager
+def preparation_catalog_content(app, connection):
+    """Retain bounded interpreted content while the worker compiles a batch."""
+    from flask import current_app, has_request_context
+
+    if has_request_context() or current_app._get_current_object() is not app or get_db() is not connection:
+        raise RuntimeError("Catalog preparation requires the worker connection.")
+    token = _PREPARATION_CATALOG_CONTENT.set((app, connection, {}))
+    try:
+        yield
+    finally:
+        _PREPARATION_CATALOG_CONTENT.reset(token)
+
+
+def _roster_catalog_policy(store):
+    rich_text = _roster_rich_text
+    if (not _ordinary_feature_store(store)
+            or not _function_recipe_matches(_ROSTER_CATALOG_JSON_LOADS, json.loads)
+            or not _function_recipe_matches(_ROSTER_CATALOG_TIMESTAMP, parse_timestamp)
+            or not all(_function_recipe_matches(recipe, vars(SystemsStore).get(name))
+                       for name, _original, recipe in _GUARD_STORE_FUNCTIONS)
+            or not all(_function_recipe_matches(recipe, function)
+                       for function, recipe in _GUARD_INTERPRETATION_FUNCTIONS)
+            or not all(_function_recipe_matches(recipe, vars(rich_text).get(name))
+                       for name, recipe in _ROSTER_CATALOG_TEXT_RECIPES)):
+        return None
+    clean = rich_text.qualified_cleaner_method(rich_text.bleach.sanitizer.Cleaner)
+    if clean is None:
+        return None
+    return rich_text._rich_html_shared_key("", clean), frozenset(rich_text._HTML_FIELD_NAMES)
+
+
+def _roster_catalog_inputs(store, rows, args, kwargs):
+    from flask import current_app, has_app_context, has_request_context, request
+    from .committed_publication import (
+        _snapshot_connection_supported, character_api_campaign_request, character_browser_campaign_request,
+        session_passive_score_roster_request,
+    )
+
+    if not args:
+        return None
+    worker = None
+    if has_request_context():
+        if not ((request.endpoint == "api.character_list" and character_api_campaign_request(args[0]))
+                or (request.endpoint == "campaign_play_view" and request.args.get("compare") == "1"
+                    and character_browser_campaign_request(args[0]))
+                or (request.endpoint == "character_read_view"
+                    and request.args.get("page", "").strip().lower() in {"", "quick"}
+                    and character_browser_campaign_request(args[0]))
+                or (request.endpoint == "character_session_notes" and request.method == "POST"
+                    and (request.view_args or {}).get("campaign_slug") == args[0])
+                or session_passive_score_roster_request(args[0])):
+            return None
+    else:
+        worker = _PREPARATION_CATALOG_CONTENT.get()
+        if (worker is None or not has_app_context() or worker[0] is not current_app._get_current_object()
+                or worker[1] is not kwargs.get("connection")):
+            return None
+    if (type(rows) is not list or not 0 < len(rows) <= 1536
+            or kwargs.get("entry_type") not in {"classfeature", "subclassfeature", "item", "spell"}
+            or kwargs.get("connection") is not get_db() or not get_db().in_transaction
+            or not _snapshot_connection_supported(get_db())):
+        return None
+    policy = _roster_catalog_policy(store)
+    if policy is None or any(type(row) is not sqlite3.Row for row in rows):
+        return None
+    columns = tuple(rows[0].keys())
+    if "created_at" not in columns or "updated_at" not in columns:
+        return None
+    values = tuple(tuple(row) for row in rows)
+    if any(type(value) not in {str, bytes, int, type(None)} for row in values for value in row):
+        return None
+    # Missing/invalid timestamps use utcnow in the ordinary interpreter.
+    # Such rows must be interpreted again, even with identical SQLite bytes.
+    created, updated = columns.index("created_at"), columns.index("updated_at")
+    try:
+        deterministic = all(type(row[created]) is str and type(row[updated]) is str
+                            and parse_timestamp(row[created]) and parse_timestamp(row[updated]) for row in values)
+    except (ValueError, OverflowError):
+        return None
+    if not deterministic:
+        return None
+    charge = sum(len(value) * (4 if type(value) is str else 1)
+                 for row in values for value in row if type(value) is str or type(value) is bytes)
+    if charge > 12 * 1024 * 1024:
+        return None
+    if worker is not None:
+        memo = worker[2]
+    else:
+        memo = getattr(request, "_cpw_roster_catalog_observations", None)
+        if memo is None:
+            memo = request._cpw_roster_catalog_observations = {}
+    return memo, kwargs["entry_type"], (policy, store, args[0], columns, values), charge
+
+
 _GUARD_CONNECTION_CLASS = ConnectionReadSystemsStore
 _GUARD_CONNECTION_DECLARATIONS = tuple((name, vars(ConnectionReadSystemsStore).get(name, _NATIVE_SLOT_CACHE_ABSENT))
     for name in ("__new__", "__init__", "__getattribute__", "__getattr__", "__setattr__", "__delattr__",

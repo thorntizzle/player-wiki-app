@@ -379,7 +379,6 @@ def _configuration(campaign, character):
     campaigns, characters = (config.get("PREPARED_CHARACTER_CAMPAIGNS", ()),
                              config.get("PREPARED_CHARACTER_SLUGS", ()))
     if (config.get("PREPARED_CHARACTER_WRITES") is not True
-            or config.get("PREPARED_CHARACTER_READS") is not True
             or type(campaigns) not in (list, tuple) or type(characters) not in (list, tuple)
             or not campaigns or not characters
             or any(type(value) is not str for value in (*campaigns, *characters))

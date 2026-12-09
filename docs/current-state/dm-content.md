@@ -21,6 +21,14 @@ Last updated: 2026-09-28
 - DM Content library and Wiki editor reads can share a verified campaign page
   and configuration observation within the request. Each lane still checks
   its own permissions. The Systems lane retains its separate catalog read.
+  Stock Player Wiki reads filter and order verified page metadata before
+  loading the displayed cards. Removal guidance checks campaign-wide links,
+  Character references, and Session provenance for the displayed targets.
+- The versioned DM Content summary, page list and selected-page read reuse
+  checked campaign access in a read snapshot. The list still returns every
+  eligible management record and current repair warning. Selected-page reads
+  load that record and check its removal guidance against the full reference
+  inventory. Configured providers retain ordinary rendering.
 - Statblock upload and the Statblock, Condition, and Staged Article edit forms
   share verified campaign facts during access checks and error recovery.
   Failed forms retain the submitted values and return privately. On stock
@@ -93,7 +101,13 @@ Last updated: 2026-09-28
   Session handoff remain intact.
 - Opening a saved page from Wiki search keeps the query through editor
   saves, recovery, and saved previews. **Back to search results** returns to
-  the selected page while it still matches, or to the results heading.
+  the selected page when the editor lists a matching card, or to the results
+  heading. The recovery page opens the submitted form directly and keeps the
+  search and page link. A stale edit returns a private
+  409 with a copy of the draft and a link to the current saved editor when the
+  page still exists. A validation error retains the submitted generation for
+  a corrected retry. Opening the library or saved editor restores the normal
+  publication and removal guidance.
 - The Wiki editor opens saved unpublished or scheduled pages in a separate
   read-only preview tab. The preview uses the manager's DM Content access,
   normal Wiki formatting, player-visible link resolution, and the existing

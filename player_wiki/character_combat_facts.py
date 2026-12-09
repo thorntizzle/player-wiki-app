@@ -39,6 +39,13 @@ class LinkedCombatQuick:
     state_revision: int
 
 
+@dataclass(frozen=True)
+class LinkedCombatDisplay:
+    order: LinkedCombatOrder
+    quick: LinkedCombatQuick
+    warnings: tuple[tuple[str, str], ...]
+
+
 def has_native_rules_basis(connection, campaign_slug):
     """Admit native facts only when the observed selection has no active override."""
     return (
@@ -104,6 +111,7 @@ def build_sections(connection, record, numeric, constraints):
             "max_hp": values["max_hp"],
             "speed": str(speed).strip(),
             "hit_dice": hit_dice,
+            "warnings": list(authority.warnings),
         },
     }
 
@@ -141,10 +149,35 @@ def observe(connection, campaign_slug, ordered_slugs, *, selected_slug=None):
         return None
     quick = None
     if selected_slug is not None:
-        quick = _read_quick(connection, campaign_slug, selected_slug)
-        if quick is None:
+        selected = _read_quick(connection, campaign_slug, selected_slug)
+        if selected is None:
             return None
+        quick, _warnings = selected
     return order, quick
+
+
+def read_linked_display(connection, record):
+    """Reuse signed, effective display values after the committed target is admitted."""
+    from .campaign_combat_service import MOVEMENT_VALUE_PATTERN
+
+    definition = record.definition
+    campaign_slug, slug = definition.campaign_slug, definition.character_slug
+    if (definition.system != "DND-5E" or definition.status != "active"
+            or get_db() is not connection or not connection.in_transaction
+            or connection.execute("PRAGMA query_only").fetchone()[0] != 1
+            or not has_native_rules_basis(connection, campaign_slug)):
+        return None
+    order = _read_order(connection, campaign_slug, slug)
+    if (order is None or order.committed_revision != record.committed_revision
+            or order.name != definition.name):
+        return None
+    selected = _read_quick(connection, campaign_slug, slug)
+    if selected is None:
+        return None
+    quick, warnings = selected
+    if quick.state_revision != record.state_record.revision or MOVEMENT_VALUE_PATTERN.search(quick.speed) is None:
+        return None
+    return LinkedCombatDisplay(order, quick, warnings)
 
 
 def order_for_native_advance(connection, campaign_slug, ordered_slugs):
@@ -170,12 +203,15 @@ def _read_order(connection, campaign_slug, character_slug):
 def _read_quick(connection, campaign_slug, character_slug):
     """Consume selected display facts and scalar HP from canonical Character state."""
     facts = store.read_section(connection, campaign_slug, character_slug, QUICK_SECTION)
-    if (type(facts) is not dict or facts.keys() != {"schema", "initiative_bonus", "max_hp", "speed", "hit_dice"}
+    if (type(facts) is not dict or facts.keys() != {
+            "schema", "initiative_bonus", "max_hp", "speed", "hit_dice", "warnings"}
             or type(facts["schema"]) is not int or facts["schema"] != _VERSION
             or type(facts["initiative_bonus"]) is not int
             or type(facts["max_hp"]) is not int or facts["max_hp"] < 1
             or type(facts["speed"]) is not str or not 1 <= len(facts["speed"]) <= 128
-            or type(facts["hit_dice"]) is not dict):
+            or type(facts["hit_dice"]) is not dict or type(facts["warnings"]) is not list
+            or any(type(row) is not list or len(row) != 2 or any(type(value) is not str for value in row)
+                   for row in facts["warnings"])):
         return None
     health = store.current_live_hp(connection, campaign_slug, character_slug)
     if health is None:
@@ -183,5 +219,6 @@ def _read_quick(connection, campaign_slug, character_slug):
     hp, temp, state_revision = health
     if hp > facts["max_hp"]:
         return None
-    return LinkedCombatQuick(facts["initiative_bonus"], facts["max_hp"], hp, temp,
-                             facts["speed"], facts["hit_dice"], state_revision)
+    return (LinkedCombatQuick(facts["initiative_bonus"], facts["max_hp"], hp, temp,
+                              facts["speed"], facts["hit_dice"], state_revision),
+            tuple(tuple(row) for row in facts["warnings"]))

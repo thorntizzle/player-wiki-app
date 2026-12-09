@@ -5,6 +5,8 @@ observations, never authorization or reusable qualification decisions.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
@@ -171,8 +173,12 @@ def ordinary_reconstruction_catalog(service, legacy_reader=None, *, normalizer=N
                     for recipe in _RECONSTRUCTION_CATALOG_READERS))
             and (normalizer is None or _function_recipe_matches(_RECONSTRUCTION_NORMALIZER, normalizer))
             and (read_facade is None or _function_recipe_matches(_RECONSTRUCTION_READ_FACADE, read_facade))
-            and all(_function_recipe_matches(recipe, vars(owner).get(name))
-                    for owner, name, recipe in _RECONSTRUCTION_CATALOG_PROVIDERS)
+            and _ordinary_reconstruction_catalog_producers())
+
+
+def _ordinary_reconstruction_catalog_producers():
+    return (all(_function_recipe_matches(recipe, vars(owner).get(name))
+                for owner, name, recipe in _RECONSTRUCTION_CATALOG_PROVIDERS)
             and vars(_reconstruction_builder).get("_item_type_code") is _RECONSTRUCTION_ITEM_TYPE
             and _RECONSTRUCTION_ITEM_TYPE.__code__ is _RECONSTRUCTION_ITEM_TYPE_CODE)
 
@@ -216,9 +222,39 @@ def reconstruction_instrument_catalog(definition, service, pages, legacy_reader)
     return legacy_reader(definition, systems_service=service, campaign_page_records=pages)
 
 
+_CHECKED_SESSION_CATALOG_PHASE = ContextVar("checked_session_catalog_phase", default=None)
+
+
+@contextmanager
+def checked_session_score_catalogs(phase):
+    from flask import request
+    from .committed_publication import session_passive_score_read_request
+
+    if (not session_passive_score_read_request(phase.owner.campaign_slug)
+            or request.endpoint != "campaign_session_dm_view"):
+        yield
+        return
+    scope = _CHECKED_SESSION_CATALOG_PHASE.set(phase)
+    try:
+        yield
+    finally:
+        _CHECKED_SESSION_CATALOG_PHASE.reset(scope)
+
+
 def reconstruction_artisan_arguments(definition, service, pages, legacy_reader):
-    if not ordinary_reconstruction_catalog(service, legacy_reader):
-        return {"item_catalog": legacy_reader(definition, systems_service=service, campaign_page_records=pages)}
+    targeted = ordinary_reconstruction_catalog(service, legacy_reader)
+    source = None
+    if not targeted:
+        phase = _CHECKED_SESSION_CATALOG_PHASE.get()
+        if (phase is not None and service is phase.systems_view()
+                and (definition.campaign_slug, definition.character_slug)
+                    == (phase.owner.campaign_slug, phase.owner.character_slug)
+                and _function_recipe_matches(_CHECKED_SESSION_READ_SOURCE, read_catalog_source)
+                and _ordinary_reconstruction_catalog_producers()
+                and any(_function_recipe_matches(recipe, legacy_reader) for recipe in _RECONSTRUCTION_CATALOG_READERS)):
+            source = read_catalog_source(service, definition.campaign_slug, pages)
+        if source is None:
+            return {"item_catalog": legacy_reader(definition, systems_service=service, campaign_page_records=pages)}
 
     # A parsed grant contract asks for this domain only when it owns such a slot.
     # The callback and its result live only in this invocation.
@@ -227,7 +263,12 @@ def reconstruction_artisan_arguments(definition, service, pages, legacy_reader):
 
     @cache
     def load_artisan_options():
-        catalog = _reconstruction_tool_catalog(definition, service, "AT")
+        if source is None:
+            catalog = _reconstruction_tool_catalog(definition, service, "AT")
+        else:
+            # Both this capture and its closing check use the owned Systems
+            # reader. This validation consumes no other builder catalog.
+            catalog = source.build_item(source.capture("item"), pages)
         return [row["value"] for row in _tool_proficiency_options(catalog, artisan_only=True)]
 
     return {"load_artisan_options": load_artisan_options}
@@ -240,6 +281,7 @@ from . import character_builder_static_bundle as _reconstruction_bundle
 _RECONSTRUCTION_CATALOG_READERS = tuple(_capture_function_recipe(reader) for reader in (
     _reconstruction_builder._effective_item_catalog_for_definition, read_item_catalog_for_definition,
 ))
+_CHECKED_SESSION_READ_SOURCE = _capture_function_recipe(read_catalog_source)
 _RECONSTRUCTION_NORMALIZER = _capture_function_recipe(_reconstruction_builder.normalize_definition_to_native_model)
 _RECONSTRUCTION_READ_FACADE = _capture_function_recipe(normalize_read_facade)
 _RECONSTRUCTION_ITEM_TYPE = _reconstruction_builder._item_type_code

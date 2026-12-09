@@ -14,6 +14,9 @@ from sqlite3 import Row
 from typing import Any
 from weakref import WeakSet
 
+import flask
+
+from . import db as _db
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 
 
@@ -33,6 +36,8 @@ _OWNED_READ = object()
 _RESERVED_READ = object()
 _HISTORY_READ_PHASE = ContextVar("character_history_read_phase", default=None)
 _HISTORY_POINT_READ_MIN_GENERATIONS = 128
+_SCALAR_FACT_TYPES = (str, bytes, bool, int, datetime, date, time, timedelta, timezone)
+_SEQUENCE_FACT_TYPES = (tuple, list, set, frozenset)
 
 
 def _measure_source_read_component(purpose, component):
@@ -58,11 +63,9 @@ def _measure_source_phase_component(phase, component):
 
 
 def _require_app_connection(connection):
-    from flask import g, has_app_context
-    if not has_app_context() or getattr(g, "db_connection", None) is not connection:
+    if not flask.has_app_context() or getattr(flask.g, "db_connection", None) is not connection:
         raise SourceReadConflict("Source reads require the application's exact current connection.")
-    from .db import get_db
-    if get_db() is not connection:  # Also refuse a previously quarantined handle.
+    if _db.get_db() is not connection:  # Also refuse a previously quarantined handle.
         raise SourceReadConflict("Source connection ownership is unavailable.")
 
 
@@ -85,14 +88,13 @@ def freeze(value):
     kind = type(value)
     if kind is float:
         return ("float", value.hex())
-    if value is None or kind in (str, bytes, bool, int, datetime, date, time,
-                                 timedelta, timezone):
+    if value is None or kind in _SCALAR_FACT_TYPES:
         return ("scalar", kind, value)
     if isinstance(value, PurePath):
         return ("path", kind, str(value))
     if kind is dict:
         return ("dict", tuple((freeze(k), freeze(v)) for k, v in value.items()))
-    if kind in (tuple, list, set, frozenset):
+    if kind in _SEQUENCE_FACT_TYPES:
         return ("sequence", kind, tuple(freeze(v) for v in value))
     if is_dataclass(value) and not isinstance(value, type):
         return ("record", kind, tuple((f.name, f.init, freeze(getattr(value, f.name)))
@@ -354,7 +356,9 @@ def _freeze_character_source_basis(basis):
 def _can_use_history_point_reads(connection, campaign, character):
     from .character_reconstruction_authority import ordinary_reconstruction_verifier
     from .committed_character_publication import _can_reuse_verified_pair
-    from .committed_publication import character_api_campaign_request, character_browser_campaign_request
+    from .committed_publication import (
+        character_api_campaign_request, character_browser_campaign_request, session_passive_score_read_request,
+    )
     from .committed_source_store import _ordinary_history_yaml
     from .db import get_db
 
@@ -366,7 +370,8 @@ def _can_use_history_point_reads(connection, campaign, character):
             and any(key == ("scalar", str, "character_history") and value[0] == "ordered-history"
                     and len(value[1][1]) >= _HISTORY_POINT_READ_MIN_GENERATIONS
                     for key, value in phase._basis[1])
-            and (character_browser_campaign_request(campaign) or character_api_campaign_request(campaign))
+            and (character_browser_campaign_request(campaign) or character_api_campaign_request(campaign)
+                 or session_passive_score_read_request(campaign))
             and get_db() is connection and connection.in_transaction and connection.total_changes == phase._initial_changes
             and _can_reuse_verified_pair(connection) and _ordinary_history_yaml()
             and ordinary_reconstruction_verifier())
@@ -385,6 +390,7 @@ class SourceReadPhase:
         self._service = service
         self._campaign_path = None
         self._basis = None
+        self._roster_projections = None
         self._initial_changes = owner.connection.total_changes
         try:
             if campaign is not None and campaign.slug != owner.campaign_slug:
@@ -392,9 +398,11 @@ class SourceReadPhase:
             from pathlib import Path
             # The path supplies existing hydration roots only, never file content.
             self._campaign_path = Path(service.repository_store.campaigns_dir) / owner.campaign_slug / "campaign.yaml"
-            self._basis = _freeze_character_source_basis(self._observe_basis())
-            self._page_index = {row["page_ref"]: freeze((row, source))
-                                for row, source in self.fact("pages")}
+            basis = self._observe_basis()
+            self._basis = _freeze_character_source_basis(basis)
+            if not owner._reserved and self.purpose in {"roster-card-read", "selected-character-read"}:
+                self._roster_projections = self._shared_roster_projections(basis["pages"])
+            self._page_index = self._index_page_basis(basis)
             from .systems_store import ConnectionReadSystemsStore
             self.store = ConnectionReadSystemsStore(service.store, owner.connection, self)
             previous = owner._last_guard
@@ -409,7 +417,9 @@ class SourceReadPhase:
                         raise SourceReadConflict("Systems facts changed between native read phases.")
             from .systems_service import PhaseCharacterReadSystemsService
             self._view = PhaseCharacterReadSystemsService(service, self)
-            actual_campaign = self.campaign()
+            actual_campaign = self._quick_campaign_settings(basis)
+            if actual_campaign is None:
+                actual_campaign = self.campaign()
             if campaign is not None and any(getattr(campaign, key) != getattr(actual_campaign, key) for key in (
                     "slug", "title", "summary", "system", "current_session", "source_wiki_root",
                     "player_content_dir", "assets_dir", "systems_library_slug", "systems_source_defaults")):
@@ -418,7 +428,7 @@ class SourceReadPhase:
             if not library_slug or self.store.get_library(library_slug) is None:
                 raise SourceReadUnavailable("Missing Systems library requires unphased initialization.")
             if record is not None:
-                self.bind_record(record)
+                self.bind_record(record, retry_if_advanced=self.purpose == "selected-character-read")
         except BaseException:
             self.invalidate()
             raise
@@ -433,14 +443,15 @@ class SourceReadPhase:
         if not self._open or not self.owner.connection.in_transaction:
             raise SourceReadConflict("Source phase has ended or lost its snapshot.")
 
-    def resolve(self, namespace, key, loader, *, domain_errors=()):
+    def resolve(self, namespace, key, loader, *, domain_errors=(), _projection_cache=None):
         self.require_open()
         try:
+            cache = self._cache if _projection_cache is None else _projection_cache
             identity = (namespace, freeze(key))
-            if identity not in self._cache:
-                self._cache[identity] = freeze(loader())
+            if identity not in cache:
+                cache[identity] = freeze(loader())
                 self.owner.counts["source_loads"] += 1
-            return thaw(self._cache[identity])
+            return thaw(cache[identity])
         except BaseException as exc:
             if not isinstance(exc, domain_errors):
                 self.owner._failed = True
@@ -545,6 +556,35 @@ class SourceReadPhase:
                 return thaw(value)
         raise SourceReadConflict("Unknown source phase fact.")
 
+    def _index_page_basis(self, basis):
+        from flask import request
+        from .committed_publication import (
+            character_browser_campaign_request, character_state_form_request, session_passive_score_read_request,
+        )
+
+        slug = self.owner.campaign_slug
+        selected_request = self.purpose == "selected-character-read" and (
+            (session_passive_score_read_request(slug) and request.endpoint == "campaign_session_dm_view")
+            or (character_browser_campaign_request(slug) and request.endpoint == "character_read_view"
+                and tuple(request.args.items(multi=True)) == (("page", "notes"),))
+        )
+        notes_write = (self.purpose == "ordinary-state-action" and character_state_form_request(slug)
+                       and request.endpoint == "character_session_notes")
+        comparison = (self.purpose == "roster-card-read" and self._roster_projections is not None
+                      and character_browser_campaign_request(slug)
+                      and request.endpoint == "campaign_play_view" and request.args.get("compare") == "1")
+        if (type(self) is _NATIVE_SOURCE_READ_PHASE and (selected_request or notes_write or comparison)
+                and self._stock_campaign_projections()
+                and all(type(fact) is dict and all(type(key) is str and type(value) in _PAGE_INDEX_SCALARS
+                                                  for key, value in fact.items())
+                        for pair in basis["pages"] for fact in pair)):
+            self.require_open()
+            # The opening observation already froze each pair. Keep the same
+            # immutable facts without rebuilding the full detached page list.
+            pages = dict(self._basis[1])[("scalar", str, "pages")][2]
+            return {row["page_ref"]: fact for (row, _), fact in zip(basis["pages"], pages, strict=True)}
+        return {row["page_ref"]: freeze((row, source)) for row, source in self.fact("pages")}
+
     def page_fact(self, ref):
         self.require_open()
         value = self._page_index.get(ref)
@@ -554,7 +594,7 @@ class SourceReadPhase:
         value = self.page_fact(ref)
         return value[1] if value is not None else None
 
-    def bind_record(self, record):
+    def bind_record(self, record, *, retry_if_advanced=False):
         from .character_models import CharacterDefinition, CharacterImportMetadata
         from .committed_source_store import _decode_mapping
         from .auth_store import parse_timestamp
@@ -562,14 +602,20 @@ class SourceReadPhase:
         generation, state = self.fact("generation"), self.fact("state")
         if (record.definition.campaign_slug != self.owner.campaign_slug
                 or record.definition.character_slug != self.owner.character_slug
-                or record.committed_revision != generation["revision"]
+                or record.state_record.campaign_slug != self.owner.campaign_slug
+                or record.state_record.character_slug != self.owner.character_slug):
+            raise SourceReadConflict("Supplied native record belongs to a different character.")
+        revisions = (record.committed_revision, record.state_record.revision)
+        captured = (generation["revision"], state["revision"])
+        if (retry_if_advanced and captured != revisions
+                and all(type(value) is int for value in revisions)
+                and all(current >= prior for current, prior in zip(captured, revisions))):
+            raise SourceReadBasisChanged("Character revisions advanced before the source phase opened.")
+        if (revisions != captured
                 or freeze(record.definition.to_dict()) != freeze(CharacterDefinition.from_dict(
                     _decode_mapping(generation["primary_bytes"])).to_dict())
                 or freeze(record.import_metadata.to_dict()) != freeze(CharacterImportMetadata.from_dict(
                     _decode_mapping(generation["secondary_bytes"])).to_dict())
-                or record.state_record.revision != state["revision"]
-                or record.state_record.campaign_slug != self.owner.campaign_slug
-                or record.state_record.character_slug != self.owner.character_slug
                 or record.state_record.updated_at != parse_timestamp(state["updated_at"])
                 or record.state_record.updated_by_user_id != state["updated_by_user_id"]
                 or freeze(record.state_record.state) != freeze(json.loads(state["state_json"]))):
@@ -600,8 +646,17 @@ class SourceReadPhase:
     def _page_record_matches(self, record):
         """Comparison only; an unsupported private recipe may stay ordinary."""
         self.require_open()
-        expected = self.page_store().get_page_record(self.owner.campaign_slug, record.page_ref,
-                    include_body=bool(record.page.content_loaded))
+        include_body = bool(record.page.content_loaded)
+
+        def load_expected():
+            return self.page_store().get_page_record(self.owner.campaign_slug, record.page_ref, include_body=include_body)
+
+        shared = self._roster_projections
+        if shared is not None and type(record.page_ref) is str and self._stock_campaign_projections():
+            expected = self.resolve("expected-page-record", (record.page_ref, include_body), load_expected,
+                                    _projection_cache=shared)
+        else:
+            expected = load_expected()
         def semantic(value):
             if value is None:
                 return None
@@ -616,18 +671,139 @@ class SourceReadPhase:
         self.require_open()
         return self._view
 
+    def _shared_roster_projections(self, pages):
+        from flask import has_request_context, request
+        from .committed_publication import (
+            character_api_campaign_request, character_browser_campaign_request, session_passive_score_roster_request,
+        )
+
+        slug = self.owner.campaign_slug
+        if not has_request_context():
+            return None
+        if self.purpose == "roster-card-read":
+            enabled = ((request.endpoint == "api.character_list" and character_api_campaign_request(slug))
+                       or (request.endpoint == "campaign_play_view" and request.args.get("compare") == "1"
+                           and character_browser_campaign_request(slug)))
+        else:
+            enabled = session_passive_score_roster_request(slug)
+        if not enabled or len(pages) > 512 or any(type(row) is not dict for pair in pages for row in pair):
+            return None
+        # All facts were proved by this phase. Hold only one bounded generation
+        # of the campaign-only input, never a Character or its derived values.
+        charge = sum(len(value) * (4 if type(value) is str else 1)
+                     for pair in pages for row in pair for value in row.values()
+                     if type(value) is str or type(value) is bytes)
+        if charge > 12 * 1024 * 1024:
+            return None
+        sources = tuple(pair for pair in self._basis[1] if pair[0] in {
+            ("scalar", str, "config"), ("scalar", str, "pages"),
+        })
+        connection = self.owner.connection
+        repository = self._service.repository_store
+        saved = getattr(request, "_cpw_roster_campaign_projections", None)
+        if (saved is None or saved[0] is not connection or saved[1] is not repository
+                or saved[2] != self._campaign_path or saved[3] != sources):
+            saved = request._cpw_roster_campaign_projections = connection, repository, self._campaign_path, sources, {}
+        return saved[4]
+
+    def _stock_campaign_projections(self):
+        from .campaign_page_store import (
+            _native_page_record_mapping, _ordinary_phase_page_projections, _stock_page_memo_providers,
+        )
+        from .repository_store import _ordinary_wiki_store, _stock_wiki_graph_providers
+
+        repository = self._service.repository_store
+        return (type(self) is _NATIVE_SOURCE_READ_PHASE
+                and not any(name in vars(self) for name, _recipe in _ROSTER_PHASE_PAGE_PROVIDERS)
+                and all(_function_recipe_matches(recipe, vars(type(self)).get(name))
+                        for name, recipe in _ROSTER_PHASE_PAGE_PROVIDERS)
+                and _ordinary_frozen_record_policy()
+                and _ordinary_wiki_store(repository) and _stock_wiki_graph_providers()
+                and _native_page_record_mapping(repository.page_store)
+                and _stock_page_memo_providers(repository.page_store)
+                and _ordinary_phase_page_projections())
+
+    def _quick_campaign_settings(self, basis):
+        """The opening Quick check compares settings only. Load the graph on use."""
+        import json
+        from flask import request
+        from . import committed_publication, repository
+        from .campaign_page_store import ordinary_equipment_page_phase
+        from .db import _InstrumentedConnection
+
+        connection = self.owner.connection
+        if (self.owner._reserved or type(connection) is not _InstrumentedConnection
+                or not committed_publication.character_quick_source_read_request(self.owner.campaign_slug)
+                or request.view_args.get("character_slug") != self.owner.character_slug
+                or "campaign" in vars(self)
+                or not _function_recipe_matches(_QUICK_CAMPAIGN_RECIPE, vars(type(self)).get("campaign"))
+                or not committed_publication._phase_page_providers_current()
+                or not committed_publication._page_batch_yaml_policy_matches()
+                or not committed_publication._snapshot_connection_supported(connection)
+                or not ordinary_equipment_page_phase(self, self.owner.campaign_slug)
+                or any(not _function_recipe_matches(recipe, vars(repository).get(name))
+                       for name, recipe in _QUICK_GRAPH_PROVIDERS)):
+            return None
+        # Hydration checks duplicate routes for the whole proved catalog, even
+        # for invisible pages. Preserve its ordinary refusal for unusual rows.
+        routes = [row["route_slug"] for row, _ in basis["pages"]]
+        if any(type(route) is not str for route in routes) or len(set(routes)) != len(routes):
+            return None
+        # The full graph can also refuse a duplicate visible redirect. Use
+        # its normal redirect normalization and defer to it on any collision.
+        redirects = set()
+        for row, _ in basis["pages"]:
+            raw = row["metadata_json"]
+            if type(raw) is not str:
+                return None
+            if '"redirect_from"' not in raw:
+                continue
+            try:
+                metadata = json.loads(raw)
+                if type(metadata) is not dict:
+                    return None
+                page = repository.build_page_from_content(
+                    source_path=f"db://{self.owner.campaign_slug}/{row['page_ref']}",
+                    default_slug=row["page_ref"], metadata=metadata,
+                    body_markdown="", raw_link_targets=[],
+                )
+                candidates = {repository.slugify(target) for target in page.redirect_from} - {""}
+            except (TypeError, ValueError, RecursionError):
+                return None
+            if not redirects.isdisjoint(candidates):
+                return None
+            redirects.update(candidates)
+        _, settings = self.fact("config")
+        path = self._campaign_path
+        spec = repository.CampaignConfig(path, settings,
+                                        path.parent / settings.get("player_content_dir", "content"),
+                                        settings["slug"], ())
+        return repository.hydrate_campaign(path, spec, [])
+
     def campaign(self):
         with _measure_source_phase_component(self, "campaign"):
             self.require_open()
             from .repository import CampaignConfig, hydrate_campaign, build_alias_index, resolve_campaign_links
-            settings = self.fact("config")[1]
-            spec = CampaignConfig(self._campaign_path, settings,
-                                  self._campaign_path.parent / settings.get("player_content_dir", "content"),
-                                  settings["slug"], ())
-            result = hydrate_campaign(self._campaign_path, spec, self.page_store().list_pages(self.owner.campaign_slug))
-            result.alias_index = build_alias_index(result)
-            resolve_campaign_links(result)
-            return result
+            from .repository_store import _ordinary_wiki_store, _stock_wiki_graph_providers
+
+            def build():
+                settings = self.fact("config")[1]
+                spec = CampaignConfig(self._campaign_path, settings,
+                                      self._campaign_path.parent / settings.get("player_content_dir", "content"),
+                                      settings["slug"], ())
+                result = hydrate_campaign(
+                    self._campaign_path, spec, self.page_store().list_pages(self.owner.campaign_slug),
+                )
+                result.alias_index = build_alias_index(result)
+                resolve_campaign_links(result)
+                return result
+
+            if (self.purpose in {"roster-card-read", "selected-character-read"}
+                    and _ordinary_wiki_store(self._service.repository_store) and _stock_wiki_graph_providers()):
+                shared = (self._roster_projections if self._roster_projections is not None
+                          and self._stock_campaign_projections() else None)
+                return self.resolve("campaign-graph", self.owner.campaign_slug, build, _projection_cache=shared)
+            return build()
 
     def page_store(self):
         self.require_open()
@@ -648,7 +824,9 @@ class SourceReadPhase:
                                if record.page.published and not record.page.is_deprecated_wiki_overview
                                and record.page.reveal_after_session <= int(settings.get("current_session", 0))),
                               key=lambda record: (*page_sort_key(record.page), record.page_ref))
-            return self.resolve("visible-character-pages", (include_body, sections), load)
+            shared = (self._roster_projections if self._roster_projections is not None
+                      and self._stock_campaign_projections() else None)
+            return self.resolve("visible-character-pages", (include_body, sections), load, _projection_cache=shared)
 
     def finish(self):
         if self._finished:
@@ -713,6 +891,7 @@ class SourceReadPhase:
     def invalidate(self):
         self._open = False
         self._basis = None
+        self._roster_projections = None
         self._page_index = {}
         errors = []
         context = getattr(self, "_qualified_context", None)
@@ -748,10 +927,18 @@ class SourceReadPhase:
 # Capture native diagnostic access before extension configuration. This is not
 # source authority or recipe admission and never invokes a phase provider.
 _NATIVE_SOURCE_READ_PHASE = SourceReadPhase
+_PAGE_INDEX_SCALARS = (str, bytes, int, bool, type(None))
 _NATIVE_SOURCE_PHASE_DICT = vars(SourceReadPhase)["__dict__"]
 
 _FROZEN_RECORD_RECIPES = tuple(_capture_function_recipe(function)
                                for function in (freeze, thaw, fields, is_dataclass))
+_ROSTER_PHASE_PAGE_PROVIDERS = tuple((name, _capture_function_recipe(vars(SourceReadPhase)[name]))
+    for name in ("page_store", "page_fact", "fact", "fact_value"))
+from . import repository as _quick_repository
+_QUICK_CAMPAIGN_RECIPE = _capture_function_recipe(SourceReadPhase.campaign)
+_QUICK_GRAPH_PROVIDERS = tuple((name, _capture_function_recipe(vars(_quick_repository)[name]))
+    for name in ("hydrate_campaign", "build_alias_index", "build_page_redirect_index",
+                 "build_page_from_content", "resolve_campaign_links", "resolve_link_targets"))
 
 
 def _ordinary_frozen_record_policy():
@@ -784,7 +971,8 @@ def native_source_phase(owner, *, systems_service, campaign, record, purpose):
 
 @contextmanager
 def native_character_source_context(record, *, source_read_owner=None, systems_service=None,
-                                    campaign=None, purpose="native-consumer", source_read_phase=None):
+                                    campaign=None, purpose="native-consumer", source_read_phase=None,
+                                    include_page_records=True):
     """Explicit scope for consumers that need service and page inputs together."""
     if source_read_phase is not None:
         source_read_phase.require_open()
@@ -792,7 +980,7 @@ def native_character_source_context(record, *, source_read_owner=None, systems_s
             raise SourceReadConflict("Read consumer received different phase ownership.")
         source_read_phase.bind_record(record)
         yield (source_read_phase, source_read_phase.systems_view(),
-               source_read_phase.character_pages(), source_read_phase.owner)
+               source_read_phase.character_pages() if include_page_records else None, source_read_phase.owner)
         return  # Read consumers do not finish or issue a nested phase.
     from .db import get_db
     if systems_service is None:
@@ -805,7 +993,7 @@ def native_character_source_context(record, *, source_read_owner=None, systems_s
         with native_source_phase(owner, systems_service=systems_service, campaign=campaign,
                                  record=record, purpose=purpose) as phase:
             if phase is not None:
-                yield phase, phase.systems_view(), phase.character_pages(), owner
+                yield phase, phase.systems_view(), phase.character_pages() if include_page_records else None, owner
             else:
                 from .character_page_records import list_visible_character_page_records
                 if campaign is None:

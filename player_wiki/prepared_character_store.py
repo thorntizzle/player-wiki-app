@@ -21,10 +21,13 @@ from .prepared_character_signing import (producer_identity_available, recipe_ide
 RECIPE_VERSION = "prepared-character-v7"
 MAX_SECTIONS = 16
 MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+WORKER_TARGET_BATCH = 256
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _ERROR_CODE = re.compile(r"[a-zA-Z0-9_]{1,64}\Z")
 CAMPAIGN_PREREQUISITE_ERROR = "campaign_unavailable"
 COMBAT_RULES_DEFERRED = "combat_rules_deferred"
+COMBAT_EQUIPMENT_SECTION = "combat_equipment"
+VERSIONED_API_SECTION = "api_character_values"
 
 
 def _producer_identity():
@@ -33,7 +36,7 @@ def _producer_identity():
     from .prepared_counter_capability import PRODUCER_VERSION
     return recipe_identity(RECIPE_VERSION + ":" + PRODUCER_VERSION
         + ":live-player-notes-v1:closed-long-rest-v1:closed-session-equipment-v2:equipment-dependency-v1:closed-session-inventory-v1:closed-full-inventory-v1:full-inventory-neutral-quantity-v1:current-snapshot-inventory-quantity-write-v1:closed-full-equipment-current-v1:combat-facts-v2:typed-item-spell-support-v1:native-replacement-tools-v1"
-        + ":request-character-display-urls-v1")
+        + ":request-character-display-urls-v1:imported-display-v1:combat-linked-display-v3")
 
 # One indexed, bounded metadata join. Canonical source bytes and page bodies are
 # absent. All selected source-input mutations advance durable epochs in the
@@ -258,6 +261,19 @@ def current_live_observation(connection, campaign, character) -> tuple[str, int]
     return row[0], row[1]
 
 
+def _insert_version(connection, campaign, character, token, encoded, issues_json):
+    version = str(uuid4())
+    connection.execute("""INSERT INTO main.prepared_character_versions
+        (version_id,campaign_slug,character_slug,input_token,section_count,created_at,issues_json)
+        VALUES(?,?,?,?,?,unixepoch('now'),?)""",
+        (version, campaign, character, token, len(encoded), issues_json))
+    connection.executemany("""INSERT INTO main.prepared_character_sections
+        (version_id,section,payload_json,signature) VALUES(?,?,?,?)""",
+        ((version, name, payload, section_signature(campaign, character, version, token, name, payload))
+            for name, payload in encoded.items()))
+    return version
+
+
 def publish(connection, campaign, character, owner, token,
             sections: dict[str, Any], issues: list, *, live_observation) -> bool:
     """Atomically publish an immutable complete version if source and lease match.
@@ -275,11 +291,18 @@ def publish(connection, campaign, character, owner, token,
         raise ValueError("Invalid prepared section name.")
     from .character_combat_facts import ORDER_SECTION, QUICK_SECTION, has_native_rules_basis
 
-    native_combat = ORDER_SECTION in sections or QUICK_SECTION in sections
+    native_combat = any(section in sections for section in (ORDER_SECTION, QUICK_SECTION, COMBAT_EQUIPMENT_SECTION))
     combat_deferred = COMBAT_RULES_DEFERRED in sections
     encoded = {name: _encode(payload) for name, payload in sections.items()}
     issues_json = _encode(issues)
-    if sum(len(value.encode("utf-8")) for value in (*encoded.values(), issues_json)) > MAX_PAYLOAD_BYTES:
+    payload_bytes = sum(len(value.encode("utf-8")) for value in (*encoded.values(), issues_json))
+    # Prefer the already admitted versioned data when the additional Combat
+    # workspace would exceed the existing bound.
+    for optional_section in (COMBAT_EQUIPMENT_SECTION, VERSIONED_API_SECTION):
+        if payload_bytes <= MAX_PAYLOAD_BYTES:
+            break
+        payload_bytes -= len(encoded.pop(optional_section, "").encode("utf-8"))
+    if not encoded or payload_bytes > MAX_PAYLOAD_BYTES:
         raise ValueError("Prepared publication exceeds its payload budget.")
     with owned_write(connection):
         if (type(live_observation) is not tuple or len(live_observation) != 2
@@ -300,16 +323,7 @@ def publish(connection, campaign, character, owner, token,
         if lease is None:
             _release_lease(connection, campaign, character, owner, token)
             return False
-        version = str(uuid4())
-        connection.execute("""INSERT INTO main.prepared_character_versions
-            (version_id,campaign_slug,character_slug,input_token,section_count,created_at,issues_json)
-            VALUES(?,?,?,?,?,unixepoch('now'),?)""",
-            (version, campaign, character, token, len(encoded), issues_json))
-        connection.executemany("""INSERT INTO main.prepared_character_sections
-            (version_id,section,payload_json,signature) VALUES(?,?,?,?)""",
-            ((version, name, payload,
-                section_signature(campaign, character, version, token, name, payload))
-                for name, payload in encoded.items()))
+        version = _insert_version(connection, campaign, character, token, encoded, issues_json)
         connection.execute("""UPDATE main.prepared_character_heads
             SET version_id=?,input_token=?,published_at=unixepoch('now'),
                 lease_owner=NULL,lease_token=NULL,lease_until=NULL,
@@ -364,6 +378,66 @@ def read_section(connection, campaign, character, section) -> Any | None:
     if not verify_section(campaign, character, row[2], row[3], section, row[0], row[1]):
         return None
     return json.loads(row[0])
+
+
+def versioned_api_head(connection, campaign, character, token):
+    """Find a current unleased sheet with room for one optional section."""
+    row = connection.execute("""SELECT version.version_id
+        FROM main.prepared_character_heads AS head
+        JOIN main.prepared_character_versions AS version
+          ON version.version_id=head.version_id AND version.campaign_slug=head.campaign_slug
+          AND version.character_slug=head.character_slug AND version.input_token=head.input_token
+        WHERE head.campaign_slug=? AND head.character_slug=? AND head.input_token=?
+          AND (head.lease_until IS NULL OR head.lease_until<=unixepoch('now'))
+          AND (version.section_count<? OR EXISTS (
+            SELECT 1 FROM main.prepared_character_sections AS optional
+            WHERE optional.version_id=version.version_id AND optional.section=?))""",
+        (campaign, character, token, MAX_SECTIONS, VERSIONED_API_SECTION)).fetchone()
+    return row[0] if row is not None else None
+
+
+def refresh_versioned_api_section(connection, campaign, character, evidence, values):
+    """Replace only the optional values by publishing a new immutable version."""
+    from .character_combat_facts import has_native_rules_basis
+    from .committed_publication import read_snapshot
+    from .prepared_character_live_schema import owned_schema_matches
+
+    version, token, live = evidence
+
+    @read_snapshot
+    def retained_sheet(*, connection):
+        if versioned_api_head(connection, campaign, character, token) != version:
+            return None
+        metadata = connection.execute("""SELECT section_count,issues_json
+            FROM main.prepared_character_versions WHERE version_id=?""", (version,)).fetchone()
+        rows = connection.execute("""SELECT section,payload_json,signature
+            FROM main.prepared_character_sections WHERE version_id=? LIMIT ?""",
+            (version, MAX_SECTIONS + 1)).fetchall()
+        if (metadata is None or type(metadata[1]) is not str or len(rows) != metadata[0]
+                or not all(type(payload) is str and verify_section(
+                    campaign, character, version, token, name, payload, signature)
+                    for name, payload, signature in rows if name != VERSIONED_API_SECTION)):
+            return None
+        return {name: payload for name, payload, _ in rows if name != VERSIONED_API_SECTION}, metadata[1]
+
+    retained = retained_sheet(connection=connection)
+    if retained is None:
+        return False
+    encoded, issues_json = retained
+    encoded[VERSIONED_API_SECTION] = _encode(values)
+    if (len(encoded) > MAX_SECTIONS
+            or sum(len(payload.encode("utf-8")) for payload in (*encoded.values(), issues_json)) > MAX_PAYLOAD_BYTES):
+        return True  # The current sheet could not fit this optional result.
+    with owned_write(connection):
+        if (current_token(connection, campaign, character) != token
+                or current_live_observation(connection, campaign, character) != live
+                or versioned_api_head(connection, campaign, character, token) != version
+                or not owned_schema_matches(connection) or not has_native_rules_basis(connection, campaign)):
+            return False
+        successor = _insert_version(connection, campaign, character, token, encoded, issues_json)
+        connection.execute("""UPDATE main.prepared_character_heads SET version_id=?
+            WHERE campaign_slug=? AND character_slug=?""", (successor, campaign, character))
+    return True
 
 
 def equipment_observation_basis(connection, campaign, character):
@@ -428,6 +502,60 @@ def _equipment_source_token(token):
         return _encode(parts[:4] + parts[5:])
     except (TypeError, ValueError, RecursionError):
         return None
+
+
+def has_stale_state_baseline(connection, campaign, character, token):
+    """Identify an existing version made stale by a Character state edit."""
+    if token is None:
+        return False
+    row = connection.execute("""SELECT version.input_token
+        FROM main.prepared_character_heads AS head
+        JOIN main.prepared_character_versions AS version
+          ON version.version_id=head.version_id AND version.campaign_slug=head.campaign_slug
+          AND version.character_slug=head.character_slug AND version.input_token=head.input_token
+        WHERE head.campaign_slug=? AND head.character_slug=? AND version.input_token<>?""",
+        (campaign, character, token)).fetchone()
+    basis = _equipment_source_token(token)
+    return row is not None and basis is not None and _equipment_source_token(row[0]) == basis
+
+
+def read_retained_currency_sections(connection, campaign, character, token, *, section=None):
+    """Authenticate retained display sections before the caller proves a currency edit."""
+    basis = _equipment_source_token(token)
+    if basis is None or section not in (None, "session_overview", "quick"):
+        return None
+    wanted = ("metadata", section) if section is not None else ("metadata",)
+    placeholders = ",".join("?" for section in wanted)
+    try:
+        rows = connection.execute("""SELECT selected.section,selected.payload_json,selected.signature,
+            version.version_id,version.input_token """ + _CURRENT_FROM + """
+            JOIN main.prepared_character_versions AS version
+              ON version.version_id=head.version_id AND version.campaign_slug=head.campaign_slug
+              AND version.character_slug=head.character_slug AND version.input_token=head.input_token
+            JOIN main.prepared_character_sections AS selected ON selected.version_id=version.version_id
+              AND selected.section IN (""" + placeholders + ")" + _TARGET,
+            (*wanted, campaign, character)).fetchall()
+    except sqlite3.OperationalError as exc:
+        if _missing_schema(exc):
+            return None
+        raise
+    if len(rows) != len(wanted) or {row[0] for row in rows} != set(wanted):
+        return None
+    version, original_token = rows[0][3:5]
+    if original_token == token or _equipment_source_token(original_token) != basis:
+        return None
+    sections = {}
+    try:
+        for name, payload, signature, row_version, row_token in rows:
+            if (row_version != version or row_token != original_token or type(payload) is not str
+                    or len(payload.encode("utf-8")) > MAX_PAYLOAD_BYTES
+                    or not verify_section(campaign, character, version, original_token, name, payload, signature)):
+                return None
+            sections[name] = json.loads(payload, object_pairs_hook=_unique_object,
+                                        parse_constant=_reject_json_constant)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return sections
 
 
 def read_equipment_dependency_pair(connection, campaign, character):
@@ -524,11 +652,31 @@ _PENDING_HEAD_SQL = """(published_token IS NULL OR published_token<>token OR com
     AND (lease_until IS NULL OR lease_until<=unixepoch('now'))"""
 
 
+def worker_targets(connection, *, after=None):
+    """Find a bounded page of exact committed DND-5E Character pairs."""
+    scope = " WHERE config_generation.system_code='DND-5E'"
+    parameters = ()
+    if after is not None:
+        scope += " AND (head.campaign_slug,head.character_slug)>(?,?)"
+        parameters = after
+    try:
+        rows = connection.execute(
+            "SELECT head.campaign_slug,head.character_slug" + _CURRENT_FROM + scope
+            + " ORDER BY head.campaign_slug,head.character_slug LIMIT ?",
+            (*parameters, WORKER_TARGET_BATCH),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if _missing_schema(exc):
+            return ()
+        raise
+    return tuple((row[0], row[1]) for row in rows)
+
+
 def observe_worker_heads(connection, targets):
     """Observe configured tokens and pending work together without claiming."""
     if not targets:
         return {}
-    if len(targets) > 256:
+    if len(targets) > WORKER_TARGET_BATCH:
         raise ValueError("Prepared worker scope exceeds 256 target pairs.")
     producer = _producer_identity()
     if producer is None:

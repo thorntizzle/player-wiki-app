@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import wraps
 from hashlib import sha256
 from inspect import getattr_static
 from io import BytesIO
@@ -27,10 +28,14 @@ from .auth import (
 )
 from .campaign_content_service import CampaignContentError, get_campaign_page_file, validated_campaign_asset_media_type
 from .campaign_wiki_safety import build_dm_player_wiki_page_summary
-from .committed_publication import active as committed_publication_active, dm_content_campaign_read_request, read_snapshot
+from .committed_publication import (
+    active as committed_publication_active, dm_content_campaign_read_request, dm_content_form_read,
+    manager_edit_recovery_request, read_snapshot,
+)
 from .committed_publication import revision as committed_source_revision
 from .input_limits import MAX_INGRESS_FILE_BYTES
 from .incident_diagnostics import access_decision
+from .manager_content_read import manager_edit_recovery_active
 from .managed_wiki_images import (
     MANAGED_WIKI_IMAGE_ROOT,
     committed_wiki_page_image,
@@ -214,6 +219,55 @@ def _mutation_dependencies() -> PlayerWikiMutationDependencies:
 
 def _build_dm_content_context(campaign_slug: str, **kwargs: Any) -> dict[str, object]:
     return current_app.extensions["publishing_dm_content_context_builder"](campaign_slug, **kwargs)
+
+
+def _render_wiki_edit_recovery(campaign_slug, *, form_data, error, existing_record=None, stale_page_ref=None,
+                               saved_campaign=None):
+    if manager_edit_recovery_request(campaign_slug):
+        if not can_access_campaign_scope(campaign_slug, "dm_content"):
+            abort(404)
+        if not can_manage_campaign_content(campaign_slug):
+            abort(403)
+        if (request.endpoint == "campaign_dm_content_create_player_wiki_page"
+                and form_data.source_session_article_id.strip() and not can_manage_campaign_session(campaign_slug)):
+            abort(403)
+    if stale_page_ref is not None:
+        current_campaign = _load_campaign(campaign_slug) if manager_edit_recovery_active(campaign_slug) else saved_campaign
+        existing_record = _get_edit_page_record(current_campaign, stale_page_ref, allow_missing=True)
+    else:
+        flash(error, "error")
+    context = _build_dm_content_context(
+        campaign_slug, dm_content_subpage="player-wiki",
+        player_wiki_edit_record=existing_record, player_wiki_form_data=form_data.as_mapping(),
+    )
+    if stale_page_ref is None:
+        return render_template("dm_content.html", **context), 400
+    context["player_wiki_edit_conflict"] = error
+    response = make_response(render_template("dm_content.html", **context), 409)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _recover_wiki_edit(campaign_slug, **kwargs):
+    recover = current_app.extensions.get("_publishing_edit_recovery_reader", _render_wiki_edit_recovery)
+    return recover(campaign_slug, **kwargs)
+
+
+def _wiki_edit_required(view):
+    @campaign_scope_access_required("dm_content")
+    def authorize(campaign_slug):
+        if not can_manage_campaign_content(campaign_slug):
+            abort(403)
+
+    @wraps(view)
+    def edit(campaign_slug, **kwargs):
+        with dm_content_form_read(campaign_slug):
+            refused = authorize(campaign_slug=campaign_slug)
+        if refused is not None:
+            return refused
+        return view(campaign_slug, **kwargs)
+
+    return edit
 
 
 def _parse_player_wiki_form() -> PlayerWikiFormInput:
@@ -570,19 +624,16 @@ def campaign_dm_content_new_player_wiki_page_from_session_article(campaign_slug:
     return render_template("dm_content.html", **context)
 
 
-@campaign_scope_access_required("dm_content")
+@_wiki_edit_required
 def campaign_dm_content_create_player_wiki_page(campaign_slug: str):
-    if not can_manage_campaign_content(campaign_slug):
-        abort(403)
     user = get_current_user()
     if user is None:
         abort(403)
-    campaign = _load_campaign(campaign_slug)
-    form_data = _parse_player_wiki_form()
-    if form_data.source_session_article_id.strip() and not can_manage_campaign_session(
-        campaign_slug
-    ):
-        abort(403)
+    with dm_content_form_read(campaign_slug):
+        campaign = _load_campaign(campaign_slug)
+        form_data = _parse_player_wiki_form()
+        if form_data.source_session_article_id.strip() and not can_manage_campaign_session(campaign_slug):
+            abort(403)
     image_upload = _capture_player_wiki_image()
     try:
         result = create_player_wiki_page(
@@ -593,13 +644,7 @@ def campaign_dm_content_create_player_wiki_page(campaign_slug: str):
             _mutation_dependencies(),
         )
     except (CampaignContentError, ValueError) as exc:
-        flash(str(exc), "error")
-        context = _build_dm_content_context(
-            campaign_slug,
-            dm_content_subpage="player-wiki",
-            player_wiki_form_data=form_data.as_mapping(),
-        )
-        return render_template("dm_content.html", **context), 400
+        return _recover_wiki_edit(campaign_slug, form_data=form_data, error=str(exc))
     flash(f"Created wiki page {result.record.page.title}.", "success")
     return redirect(
         url_for(
@@ -612,16 +657,15 @@ def campaign_dm_content_create_player_wiki_page(campaign_slug: str):
     )
 
 
-@campaign_scope_access_required("dm_content")
+@_wiki_edit_required
 def campaign_dm_content_update_player_wiki_page(campaign_slug: str, page_ref: str):
-    if not can_manage_campaign_content(campaign_slug):
-        abort(403)
     user = get_current_user()
     if user is None:
         abort(403)
-    campaign = _load_campaign(campaign_slug)
-    form_data = _parse_player_wiki_form()
-    existing_record = _get_edit_page_record(campaign, page_ref, allow_missing=True)
+    with dm_content_form_read(campaign_slug):
+        campaign = _load_campaign(campaign_slug)
+        form_data = _parse_player_wiki_form()
+        existing_record = _get_edit_page_record(campaign, page_ref, allow_missing=True)
     image_upload = _capture_player_wiki_image()
     try:
         result = update_player_wiki_page(
@@ -633,24 +677,10 @@ def campaign_dm_content_update_player_wiki_page(campaign_slug: str, page_ref: st
             _mutation_dependencies(),
         )
     except PlayerWikiStalePageConflict as exc:
-        latest = _get_edit_page_record(campaign, page_ref, allow_missing=True)
-        context = _build_dm_content_context(
-            campaign_slug, dm_content_subpage="player-wiki",
-            player_wiki_edit_record=latest, player_wiki_form_data=form_data.as_mapping(),
-        )
-        context["player_wiki_edit_conflict"] = str(exc)
-        response = make_response(render_template("dm_content.html", **context), 409)
-        response.headers["Cache-Control"] = "private, no-store"
-        return response
+        return _recover_wiki_edit(campaign_slug, form_data=form_data, error=str(exc),
+                                  stale_page_ref=page_ref, saved_campaign=campaign)
     except (CampaignContentError, ValueError) as exc:
-        flash(str(exc), "error")
-        context = _build_dm_content_context(
-            campaign_slug,
-            dm_content_subpage="player-wiki",
-            player_wiki_edit_record=existing_record,
-            player_wiki_form_data=form_data.as_mapping(),
-        )
-        return render_template("dm_content.html", **context), 400
+        return _recover_wiki_edit(campaign_slug, form_data=form_data, error=str(exc), existing_record=existing_record)
     flash(f"Updated wiki page {result.record.page.title}.", "success")
     return redirect(
         url_for(
@@ -803,9 +833,21 @@ def _register_legacy_endpoints(state: Any) -> None:
     for registration in registrations:
         rule, endpoint, view_func, *explicit_methods = registration
         methods = explicit_methods[0] if explicit_methods else ("GET",)
+        if endpoint == "campaign_dm_content_edit_player_wiki_page":
+            read_edit = state.app.extensions.get("_publishing_edit_document_reader")
+            if read_edit is not None:
+                view_func = read_edit(view_func)
         state.app.add_url_rule(rule, endpoint=endpoint, view_func=view_func, methods=methods)
 
 
-def register_publishing_routes(app: Any, *, dm_content_context_builder: Callable[..., dict[str, object]]) -> None:
+def register_publishing_routes(
+    app: Any, *, dm_content_context_builder: Callable[..., dict[str, object]],
+    read_edit: Callable | None = None,
+    read_recovery: Callable | None = None,
+) -> None:
     app.extensions["publishing_dm_content_context_builder"] = dm_content_context_builder
+    if read_edit is not None:
+        app.extensions["_publishing_edit_document_reader"] = read_edit
+    if read_recovery is not None:
+        app.extensions["_publishing_edit_recovery_reader"] = read_recovery(_render_wiki_edit_recovery)
     app.register_blueprint(publishing)

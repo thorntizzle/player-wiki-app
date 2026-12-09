@@ -101,20 +101,23 @@ Last updated: 2026-11-03
   path. Entry detail pages
   can surface related rules references and campaign overlays. The API entry
   detail retains its structured record and rendered content.
-- Stock browser entry detail selects published Mechanics overlays from
-  committed page metadata and the current Systems catalog in one read-only
-  snapshot. It reuses one campaign view for overlay links and renders a
-  body once when one or more cards match that entry or chapter section.
-  Configured providers and catalogs that still need preparation use the
-  ordinary overlay reader.
+- Stock browser entry detail uses one read-only snapshot for the selected
+  campaign, current audience and Systems catalog. Book links reuse the
+  audience and source policy while checking each selected entry and its
+  override. Overlay selection checks visible, committed Mechanics pages
+  and their Rules and entry targets. It resolves the campaign's page links
+  for matching cards and renders the body once per matching page.
+  Configured providers and catalogs that need preparation use the ordinary
+  document and overlay readers.
 - Class, subclass, and optional-feature browsing folds features into parent
   pages while keeping standalone feature entries searchable and directly
-  linkable. Stock campaign Systems entry search selects result labels in
+  linkable. Stock browser and versioned API entry search qualify results in
   the same snapshot as the source cards and current audience. Source and
   entry policy apply before the 250-result cap and results keep their
-  established order. Configured providers and legacy identities that
-  require separate link qualification use the ordinary result path.
-  Direct entry access still performs its own authorization.
+  established order. The API retains its full result fields and source cards.
+  Configured providers and legacy identities that require separate link
+  qualification use the ordinary result path. Direct entry access still
+  performs its own authorization.
 
 ## Registered Source Replacement Contract
 
@@ -156,6 +159,12 @@ Last updated: 2026-11-03
   loading it. Mechanics Review describes how entries are used by game
   mechanics and scopes the results to the current page, including an empty
   page with a continuation.
+- Stock Mechanics Review queue and selected-review documents reuse checked
+  campaign facts for admission, the existing signed state, and the page
+  layout. The current effective actor and each owner capability still govern
+  the review. After the snapshot, a changed Systems revision triggers fresh
+  actor and scope checks before the existing stale response renders.
+  Configured providers and selected Character previews use the ordinary route.
 - Stock Systems Settings and the Systems view in DM Content share a
   read-only campaign and catalog snapshot for the document and its entry
   links. Each link keeps its own entry visibility and enablement checks

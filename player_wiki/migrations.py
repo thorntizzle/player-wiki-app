@@ -10,6 +10,7 @@ import stat
 import time
 from _sqlite3 import complete_statement as _NATIVE_COMPLETE_STATEMENT
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -2979,6 +2980,24 @@ _ACCOUNT_ATTRIBUTION_INDEX_PAYLOAD = MigrationPayload(
 )
 CURRENT_SCHEMA_SQL = _ACCOUNT_ATTRIBUTION_INDEX_PAYLOAD.schema_sql
 
+_SESSION_PASSIVE_SCORE_SQL = """
+CREATE TABLE IF NOT EXISTS prepared_session_passive_scores (
+    campaign_slug TEXT NOT NULL,
+    character_slug TEXT NOT NULL,
+    input_digest TEXT NOT NULL CHECK(length(input_digest)=64),
+    payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB))<=16384),
+    signature TEXT NOT NULL CHECK(length(signature)=64),
+    PRIMARY KEY(campaign_slug,character_slug),
+    FOREIGN KEY(campaign_slug,character_slug)
+        REFERENCES character_state(campaign_slug,character_slug) ON DELETE CASCADE
+);
+"""
+_SESSION_PASSIVE_SCORE_PAYLOAD = MigrationPayload(
+    schema_sql=CURRENT_SCHEMA_SQL + "\n" + _SESSION_PASSIVE_SCORE_SQL,
+    transforms=(),
+)
+CURRENT_SCHEMA_SQL = _SESSION_PASSIVE_SCORE_PAYLOAD.schema_sql
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _BASELINE_NAME, _BASELINE_CHECKSUM, _BASELINE_PAYLOAD),
     Migration(
@@ -3124,6 +3143,8 @@ MIGRATIONS: tuple[Migration, ...] = (
         "b495590f4d639bc49b034f043931b5602a70240ff74701edf4b5904997aedf22",
         _ACCOUNT_ATTRIBUTION_INDEX_PAYLOAD,
     ),
+    Migration(39, "0039_prepared_session_passive_scores",
+        "bb6c645cb053efce37d3e4e8e1472f045111af7994c22cd7ae577d7eb5f15835", _SESSION_PASSIVE_SCORE_PAYLOAD),
 )
 
 _LARGE_BUILT_IN_SCHEMA_PROGRAMS = frozenset(
@@ -3140,6 +3161,19 @@ class MigrationLedgerInspection:
     is_current: bool
 
 
+_PREPARATION_REGISTRY_VALIDATION = ContextVar("preparation_registry_validation", default=None)
+
+
+@contextmanager
+def preparation_registry_validation():
+    """Share validation of the built-in migration definitions for one offline operation."""
+    token = _PREPARATION_REGISTRY_VALIDATION.set((None, None))
+    try:
+        yield
+    finally:
+        _PREPARATION_REGISTRY_VALIDATION.reset(token)
+
+
 def inspect_migration_ledger(
     connection: sqlite3.Connection,
     *,
@@ -3148,13 +3182,9 @@ def inspect_migration_ledger(
 ) -> MigrationLedgerInspection:
     """Inspect registry and ledger state without creating locks, tables, or files."""
 
-    built_in_request = (
-        registry is MIGRATIONS
-        and schema_sql is CURRENT_SCHEMA_SQL
-        and has_request_context()
-    )
+    built_in = registry is MIGRATIONS and schema_sql is CURRENT_SCHEMA_SQL
     migrations = tuple(registry)
-    if built_in_request:
+    if built_in and has_request_context():
         current_request = request._get_current_object()
         validated = getattr(current_request, "_cpw_validated_migration_registry", None)
         if (
@@ -3164,6 +3194,10 @@ def inspect_migration_ledger(
         ):
             validate_migration_registry(migrations, schema_sql=schema_sql)
             current_request._cpw_validated_migration_registry = (registry, schema_sql)
+    elif built_in and (validated := _PREPARATION_REGISTRY_VALIDATION.get()) is not None:
+        if validated[0] is not registry or validated[1] is not schema_sql:
+            validate_migration_registry(migrations, schema_sql=schema_sql)
+            _PREPARATION_REGISTRY_VALIDATION.set((registry, schema_sql))
     else:
         validate_migration_registry(migrations, schema_sql=schema_sql)
     ledger_exists = _migration_ledger_exists(connection)

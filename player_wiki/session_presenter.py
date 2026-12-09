@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import hmac
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from typing import Any
 
-from flask import current_app
+from flask import current_app, request
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .character_builder import CharacterBuildError
 from .character_mechanics_projection import (
     build_character_mechanics_projection,
     build_checked_dnd_passive_scores,
     build_dnd_passive_score_projection,
+    ordinary_checked_passive_score_inputs,
+    ordinary_qualified_prefix,
 )
 from .character_request_context import selected_character_read_context
 from .character_source_reads import SourceReadConflict, phase_of
@@ -233,19 +237,42 @@ def _project_session_passive_scores(
     campaign, record, *, systems_service, load_campaign_page_records, page_store, checked_passive_scores,
 ):
     if page_store is not None:
+        from .committed_publication import session_passive_score_read_request
+
+        versioned = (not checked_passive_scores and session_passive_score_read_request(campaign.slug)
+                     and request.endpoint == "api.session_state")
+        prepared = None
         try:
             with selected_character_read_context(
                 record, campaign=campaign, systems_service=systems_service, page_store=page_store, enabled=True,
             ) as (read_systems, _read_pages):
                 phase = phase_of(read_systems)
                 if phase is not None:
-                    project = (build_checked_dnd_passive_scores
-                               if checked_passive_scores and _passive_score_inputs_supported(record)
-                               else build_dnd_passive_score_projection)
-                    return project(
-                        campaign, record, systems_service=read_systems,
-                        campaign_page_records=phase.character_pages(sections={"Mechanics", "Items", "Spells"}),
-                    )
+                    checked = checked_passive_scores and _passive_score_inputs_supported(record)
+                    if checked and ordinary_prepared_score_recipe():
+                        from .prepared_session_scores import read_ready
+                        prepared = read_ready(phase, record)
+                    elif versioned and ordinary_versioned_passive_score_recipe():
+                        from .prepared_character_api import read_versioned_ready
+                        prepared = read_versioned_ready(phase, record)
+                    if prepared is None:
+                        from .committed_source_store import session_score_history_mappings
+
+                        project = build_checked_dnd_passive_scores if checked else build_dnd_passive_score_projection
+                        with session_score_history_mappings(phase) if versioned else nullcontext():
+                            return project(
+                                campaign, record, systems_service=read_systems,
+                                campaign_page_records=phase.character_pages(sections={"Mechanics", "Items", "Spells"}),
+                            )
+            if prepared is not None:
+                if versioned:
+                    from .prepared_character_api import closing_versioned_input_current as current
+                else:
+                    from .prepared_session_scores import closing_input_current as current
+                row, evidence = prepared
+                if not current(campaign.slug, record.definition.character_slug, evidence):
+                    raise SourceReadConflict("Prepared passive score inputs changed before response.")
+                return {"prepared_score_row": row}
         except SourceReadConflict as exc:
             raise CharacterBuildError("Current passive scores could not be verified.") from exc
     return build_character_mechanics_projection(
@@ -299,29 +326,53 @@ def present_session_dm_passive_score_rows(
             })
             continue
 
-        projected_definition = projection.get("definition")
-        stat_values = dict(getattr(projected_definition, "stats", {}) or {})
-        raw_stats = dict(record.definition.stats or {})
-        authority = projection.get("source_authority")
-
-        def passive_label(key: str) -> str:
-            value = stat_values.get(key)
-            status = authority.field_status(f"stats.{key}") if authority is not None else None
-            if value is not None and (status is None or status.is_effective):
-                return str(_coerce_nonnegative_int(value))
-            raw = raw_stats.get(key)
-            return f"Raw {raw} · NEEDS REPAIR" if raw is not None else "NEEDS REPAIR"
-
-        rows.append(
-            {
-                "name": record.definition.name,
-                "passive_perception": passive_label("passive_perception"),
-                "passive_insight": passive_label("passive_insight"),
-                "passive_investigation": passive_label("passive_investigation"),
-                "source_authority_identity": (authority.identity
-                                              if authority is not None and not checked_passive_scores else ""),
-                "projection_warnings": [dict(warning) for warning in projection.get("projection_warnings") or []
-                                        if isinstance(warning, dict)],
-            }
-        )
+        row = projection.get("prepared_score_row")
+        rows.append(row if row is not None else _passive_score_row(
+            record, projection, checked_passive_scores=checked_passive_scores))
     return rows
+
+
+def _passive_score_row(record, projection, *, checked_passive_scores):
+    projected_definition = projection.get("definition")
+    stat_values = dict(getattr(projected_definition, "stats", {}) or {})
+    raw_stats = dict(record.definition.stats or {})
+    authority = projection.get("source_authority")
+
+    def passive_label(key: str) -> str:
+        value = stat_values.get(key)
+        status = authority.field_status(f"stats.{key}") if authority is not None else None
+        if value is not None and (status is None or status.is_effective):
+            return str(_coerce_nonnegative_int(value))
+        raw = raw_stats.get(key)
+        return f"Raw {raw} · NEEDS REPAIR" if raw is not None else "NEEDS REPAIR"
+
+    return {
+        "name": record.definition.name,
+        "passive_perception": passive_label("passive_perception"),
+        "passive_insight": passive_label("passive_insight"),
+        "passive_investigation": passive_label("passive_investigation"),
+        "source_authority_identity": (authority.identity
+                                      if authority is not None and not checked_passive_scores else ""),
+        "projection_warnings": [dict(warning) for warning in projection.get("projection_warnings") or []
+                                if isinstance(warning, dict)],
+    }
+
+
+_CHECKED_SCORE_RECIPES = tuple((function.__name__, _capture_function_recipe(function)) for function in (
+    build_checked_dnd_passive_scores, _passive_score_inputs_supported, _passive_score_row,
+))
+_VERSIONED_SCORE_RECIPES = tuple((function.__name__, _capture_function_recipe(function)) for function in (
+    build_dnd_passive_score_projection, build_character_mechanics_projection,
+    _passive_score_inputs_supported, _passive_score_row,
+))
+
+
+def ordinary_prepared_score_recipe():
+    """Decline when the executing native score recipe is configured differently."""
+    return (ordinary_checked_passive_score_inputs()
+            and all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _CHECKED_SCORE_RECIPES))
+
+
+def ordinary_versioned_passive_score_recipe():
+    return (ordinary_qualified_prefix()
+            and all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _VERSIONED_SCORE_RECIPES))

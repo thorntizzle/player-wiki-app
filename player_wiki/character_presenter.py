@@ -10,12 +10,15 @@ from types import MappingProxyType
 from typing import Any
 
 import markdown
-from flask import g, has_app_context, has_request_context
+from flask import g, has_app_context, has_request_context, request
+
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 
 from .character_adjustments import effective_recoverable_max_hp
 from .character_builder import (
     SKILL_ABILITY_KEYS,
     DAMAGE_TYPE_LABELS,
+    FULL_DND_DERIVATION_COMPONENTS,
     WEAPON_PROPERTY_LABELS,
     _format_weight_value,
     _load_phb_armor_profiles,
@@ -31,12 +34,18 @@ from . import character_numeric_presentation as _numeric_presentation
 from .character_feature_values import is_current_family_member
 from .character_feature_capacities import assignment_kind
 from .character_mechanics_projection import (
+    FULL_CHARACTER_MECHANICS_CATALOGS,
+    FULL_CHARACTER_MECHANICS_COMPONENTS,
     build_armorer_combat_availability,
+    build_character_header_definition,
     build_character_inventory_item_ref,
     build_character_mechanics_projection,
+    build_dnd_roster_projection,
     coerce_xianxia_active_state_record,
     normalize_feature_name,
     normalize_page_ref_slug,
+    ordinary_character_mechanics_projection,
+    prepare_dnd_roster_projection,
     present_arcane_armor_state,
     present_xianxia_rule_references,
     project_spell_action_state,
@@ -260,7 +269,7 @@ ATTACK_NAME_SUFFIX_PATTERN = re.compile(r"\s*\([^)]*\)\s*$")
 
 
 @dataclass(frozen=True, slots=True)
-class DndSectionDependency:
+class CharacterSectionDependency:
     output_fields: tuple[str, ...]
     mechanics_components: frozenset[str]
     catalog_components: frozenset[str]
@@ -312,7 +321,7 @@ _DND_PROFILE_LINK_DERIVATION_COMPONENTS = frozenset({"sheet_entries"})
 _DND_ITEM_ABILITY_DERIVATION_COMPONENTS = frozenset(
     {"item_ability_minimums", "sheet_entries"}
 )
-_DND_SPELL_DEPENDENCY = DndSectionDependency(
+_DND_SPELL_DEPENDENCY = CharacterSectionDependency(
     output_fields=_DND_SPELL_FIELDS,
     mechanics_components=frozenset({"divine_avatar"}),
     catalog_components=frozenset({"spells"}),
@@ -327,7 +336,35 @@ _DND_SPELL_DEPENDENCY = DndSectionDependency(
 )
 DND_SECTION_DEPENDENCY_MANIFEST = MappingProxyType(
     {
-        "overview": DndSectionDependency(
+        "versioned_detail": CharacterSectionDependency(
+            output_fields=(
+                "spellcasting", "inventory", "item_use_actions", "arcane_armor_state", "artificer_recipe_view",
+                "xianxia_read", "overview_stats", "overview_stat_rows", "abilities", "skills", "proficiency_groups",
+                "player_notes_markdown", "player_notes_html", "reference_sections", "physical_description_markdown",
+                "physical_description_html", "personal_background_markdown", "personal_background_html",
+            ),
+            mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+            catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+            derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+        ),
+        "combat_summary": CharacterSectionDependency(
+            output_fields=("feature_groups", "attacks", "hidden_attacks"),
+            mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+            catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+            derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+        ),
+        "combat_workspace": CharacterSectionDependency(
+            output_fields=(
+                "overview_stats", "defensive_rules", "attacks", "hidden_attacks", "attack_reminders",
+                "abilities", "skills", "proficiency_groups", "feature_groups", "divine_avatar_forms_state",
+                "spellcasting", "resources", "arcane_armor_state", "item_use_actions", "inventory",
+                "currency", "other_currency",
+            ),
+            mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+            catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+            derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+        ),
+        "overview": CharacterSectionDependency(
             output_fields=_DND_OVERVIEW_FIELDS,
             mechanics_components=frozenset(
                 {
@@ -338,7 +375,7 @@ DND_SECTION_DEPENDENCY_MANIFEST = MappingProxyType(
             catalog_components=frozenset(),
             derivation_components=_DND_ITEM_ABILITY_DERIVATION_COMPONENTS,
         ),
-        "quick": DndSectionDependency(
+        "quick": CharacterSectionDependency(
             output_fields=_DND_QUICK_FIELDS,
             mechanics_components=frozenset(
                 {
@@ -365,7 +402,7 @@ DND_SECTION_DEPENDENCY_MANIFEST = MappingProxyType(
         ),
         "spells": _DND_SPELL_DEPENDENCY,
         "spellcasting": _DND_SPELL_DEPENDENCY,
-        "resources": DndSectionDependency(
+        "resources": CharacterSectionDependency(
             output_fields=("resources",),
             mechanics_components=frozenset(),
             catalog_components=frozenset(),
@@ -377,7 +414,7 @@ DND_SECTION_DEPENDENCY_MANIFEST = MappingProxyType(
                 }
             ),
         ),
-        "features": DndSectionDependency(
+        "features": CharacterSectionDependency(
             output_fields=("feature_groups", "divine_avatar_forms_state"),
             mechanics_components=frozenset(
                 {"arcane_armor", "divine_avatar", "equipment", "inventory"}
@@ -391,7 +428,7 @@ DND_SECTION_DEPENDENCY_MANIFEST = MappingProxyType(
                 }
             ),
         ),
-        "equipment": DndSectionDependency(
+        "equipment": CharacterSectionDependency(
             output_fields=("arcane_armor_state", "item_use_actions"),
             mechanics_components=frozenset(
                 {
@@ -411,19 +448,19 @@ DND_SECTION_DEPENDENCY_MANIFEST = MappingProxyType(
                 }
             ),
         ),
-        "inventory": DndSectionDependency(
+        "inventory": CharacterSectionDependency(
             output_fields=("inventory", "currency", "currency_values", "other_currency"),
             mechanics_components=frozenset({"equipment", "inventory"}),
             catalog_components=frozenset({"items"}),
             derivation_components=_DND_PROFILE_LINK_DERIVATION_COMPONENTS,
         ),
-        "abilities_skills": DndSectionDependency(
+        "abilities_skills": CharacterSectionDependency(
             output_fields=("abilities", "skills", "proficiency_groups"),
             mechanics_components=frozenset({"divine_avatar"}),
             catalog_components=frozenset(),
             derivation_components=_DND_ITEM_ABILITY_DERIVATION_COMPONENTS,
         ),
-        "personal": DndSectionDependency(
+        "personal": CharacterSectionDependency(
             output_fields=(
                 "physical_description_markdown",
                 "physical_description_html",
@@ -434,25 +471,113 @@ DND_SECTION_DEPENDENCY_MANIFEST = MappingProxyType(
             catalog_components=frozenset(),
             derivation_components=_DND_PROFILE_LINK_DERIVATION_COMPONENTS,
         ),
-        "portrait": DndSectionDependency(
+        "portrait": CharacterSectionDependency(
             output_fields=(),
             mechanics_components=frozenset(),
             catalog_components=frozenset(),
             derivation_components=_DND_PROFILE_LINK_DERIVATION_COMPONENTS,
         ),
-        "notes": DndSectionDependency(
+        "notes": CharacterSectionDependency(
             output_fields=("player_notes_markdown", "player_notes_html", "reference_sections"),
             mechanics_components=frozenset(),
             catalog_components=frozenset(),
             derivation_components=_DND_PROFILE_LINK_DERIVATION_COMPONENTS,
         ),
-        "controls": DndSectionDependency(
+        "controls": CharacterSectionDependency(
             output_fields=(),
             mechanics_components=frozenset(),
             catalog_components=frozenset(),
             derivation_components=_DND_PROFILE_LINK_DERIVATION_COMPONENTS,
         ),
     }
+)
+
+
+_XIANXIA_PRESENTATION_FIELDS = (
+    "xianxia_read", "xianxia_defense", "xianxia_actions", "xianxia_effort_damage",
+    "xianxia_check_formula", "xianxia_difficulty_states", "xianxia_honor_interactions",
+    "xianxia_skill_use_guardrails", "xianxia_rule_text_references",
+    "xianxia_active_state_reminders", "xianxia_stance_break",
+)
+
+_COMBAT_SERIALIZER_CONTEXT = CharacterSectionDependency(
+    output_fields=(
+        *DND_SECTION_DEPENDENCY_MANIFEST["combat_summary"].output_fields,
+        "inventory", "personal_background_markdown", "xianxia_read",
+    ),
+    mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+    catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+    derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+)
+
+_ARCHIVED_XIANXIA_BROWSER_DEPENDENCY = CharacterSectionDependency(
+    # Play counts Notes and Personal content from every pane.
+    output_fields=(
+        "overview_stats", "overview_stat_rows", "death_save_summary", "defensive_rules",
+        "resources", "inventory", "player_notes_markdown", "player_notes_html",
+        "reference_sections", "physical_description_markdown", "physical_description_html",
+        "personal_background_markdown", "personal_background_html",
+        *_XIANXIA_PRESENTATION_FIELDS,
+    ),
+    mechanics_components=frozenset({"xianxia", "inventory", "defensive_rules"}),
+    catalog_components=frozenset(),
+    derivation_components=frozenset(),
+)
+
+_RETAINED_CHARACTER_BROWSER_DEPENDENCY = CharacterSectionDependency(
+    # Retained mirrors can pair a saved Character with a different campaign ruleset.
+    # Keep the sections and navigation counts available to both browser surfaces.
+    output_fields=(
+        *_DND_OVERVIEW_FIELDS, "abilities", "skills", "proficiency_groups",
+        "resources", "attacks", "hidden_attacks", "feature_groups", "spellcasting",
+        "inventory", "currency", "currency_values", "other_currency",
+        "item_use_actions", "arcane_armor_state", "divine_avatar_forms_state",
+        "player_notes_markdown", "player_notes_html", "reference_sections",
+        "physical_description_markdown", "physical_description_html",
+        "personal_background_markdown", "personal_background_html",
+        *_XIANXIA_PRESENTATION_FIELDS,
+    ),
+    mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+    catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+    derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+)
+
+_XIANXIA_CULTIVATION_DEPENDENCY = CharacterSectionDependency(
+    output_fields=("xianxia_read",),
+    mechanics_components=frozenset({"xianxia"}),
+    catalog_components=frozenset(),
+    derivation_components=frozenset(),
+)
+
+_CHARACTER_AUTHORING_HEADER_DEPENDENCY = CharacterSectionDependency(
+    output_fields=(),
+    mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+    catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+    derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+)
+
+_CHARACTER_MARKDOWN_DEPENDENCY = CharacterSectionDependency(
+    output_fields=(
+        *_DND_QUICK_FIELDS, "feature_groups", "inventory", "currency", "other_currency",
+        "player_notes_markdown", "reference_sections",
+        "physical_description_markdown", "personal_background_markdown",
+    ),
+    mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+    catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+    derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+)
+
+_CHARACTER_PACKAGE_DEPENDENCY = CharacterSectionDependency(
+    # The version-2 package persists this presentation and traverses it for links.
+    output_fields=(
+        *_CHARACTER_MARKDOWN_DEPENDENCY.output_fields, *_XIANXIA_PRESENTATION_FIELDS,
+        "artificer_recipe_view", "item_use_actions", "arcane_armor_state",
+        "divine_avatar_forms_state", "source_definition_label", "activation_source",
+        "currency_values", "player_notes_html", "physical_description_html", "personal_background_html",
+    ),
+    mechanics_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+    catalog_components=FULL_CHARACTER_MECHANICS_CATALOGS,
+    derivation_components=FULL_DND_DERIVATION_COMPONENTS,
 )
 
 
@@ -557,14 +682,30 @@ def present_character_definition_directory(definitions: list[CharacterDefinition
     return cards
 
 
+_ROSTER_PROJECTION_RECIPES = tuple(_capture_function_recipe(function) for function in (
+    build_character_mechanics_projection, build_dnd_roster_projection,
+))
+
+
+def ordinary_numeric_roster_projection():
+    return (
+        _function_recipe_matches(_ROSTER_CARD_RECIPE, _present_character_roster_card)
+        and _function_recipe_matches(_ROSTER_PROJECTION_RECIPES[0], build_character_mechanics_projection)
+        and _function_recipe_matches(_ROSTER_PROJECTION_RECIPES[1], build_dnd_roster_projection)
+    )
+
+
 def present_character_roster(
     records: list[CharacterRecord], *, campaign: Campaign | None = None,
     systems_service: Any | None = None,
     campaign_page_records: list[Any] | None = None,
     use_source_phases: bool = False,
 ) -> list[dict[str, Any]]:
-    from .committed_publication import active
+    from .committed_publication import (
+        active, character_api_campaign_request, character_browser_campaign_request,
+    )
     from .character_source_reads import native_character_source_context, phase_of
+    from .committed_source_store import roster_history_mappings
     from .db import SourceReadConnectionFatal, get_db
 
     activated = active()
@@ -578,12 +719,36 @@ def present_character_roster(
             and phase_of(systems_service) is None and not get_db().in_transaction)
         if eligible:
             try:
+                prepared = None
                 with native_character_source_context(record, systems_service=systems_service,
-                        campaign=campaign, purpose="roster-card-read") as (phase, reader, _pages, _owner):
-                    proposed = deepcopy(_present_character_roster_card(record,
-                        activated=activated, campaign=phase.campaign() if phase is not None else campaign,
-                        systems_service=reader, campaign_page_records=campaign_page_records))
+                        campaign=campaign, purpose="roster-card-read", include_page_records=False
+                ) as (phase, reader, _pages, _owner):
+                    from .systems_service import ordinary_selected_character_phase
+                    versioned = (character_api_campaign_request(campaign.slug)
+                        and request.endpoint == "api.character_list")
+                    comparison = (character_browser_campaign_request(campaign.slug)
+                        and request.endpoint == "campaign_play_view" and request.args.get("compare") == "1")
+                    narrow = (
+                        phase is not None and (versioned or comparison)
+                        and ordinary_selected_character_phase(reader)
+                        and ordinary_numeric_roster_projection()
+                    )
+                    if narrow and versioned:
+                        from .prepared_character_api import read_versioned_roster
+                        prepared = read_versioned_roster(phase, record)
+                    if prepared is None:
+                        with roster_history_mappings(phase):
+                            proposed = deepcopy(_present_character_roster_card(record,
+                                activated=activated, campaign=phase.campaign() if phase is not None else campaign,
+                                systems_service=reader, campaign_page_records=campaign_page_records,
+                                narrow=narrow))
                 # No card escapes until the fresh post-snapshot guard succeeds.
+                if prepared is not None:
+                    from .prepared_character_api import closing_versioned_input_current
+                    from .character_source_reads import SourceReadConflict
+                    proposed, evidence = prepared
+                    if not closing_versioned_input_current(campaign.slug, record.definition.character_slug, evidence):
+                        raise SourceReadConflict("Prepared roster values changed before response.")
                 cards.append(proposed)
             except SourceReadConnectionFatal:
                 raise
@@ -600,7 +765,8 @@ def present_character_roster(
 
 
 def _present_character_roster_card(record, *, activated, campaign=None,
-        systems_service=None, campaign_page_records=None, allow_projection=True):
+        systems_service=None, campaign_page_records=None, allow_projection=True, narrow=False,
+        prepare_api_scores=False, prepared_projection=None):
     from .db import SourceReadConnectionFatal
 
     definition = record.definition
@@ -618,13 +784,21 @@ def _present_character_roster_card(record, *, activated, campaign=None,
             and campaign_page_records is not None
             and campaign.slug == definition.campaign_slug):
         try:
-            projection = build_character_mechanics_projection(
-                campaign=campaign, definition=definition, state=state,
-                state_revision=record.state_record.revision,
-                systems_service=systems_service,
-                campaign_page_records=campaign_page_records,
-                include_assignment_observations=False,
-            )
+            if prepared_projection is not None:
+                projection = prepared_projection
+            elif narrow:
+                projection = build_dnd_roster_projection(
+                    campaign, record, systems_service=systems_service,
+                    campaign_page_records=campaign_page_records,
+                )
+            else:
+                projection = build_character_mechanics_projection(
+                    campaign=campaign, definition=definition, state=state,
+                    state_revision=record.state_record.revision,
+                    systems_service=systems_service,
+                    campaign_page_records=campaign_page_records,
+                    include_assignment_observations=False,
+                )
             if not any(
                 row.get("code") in {"read_time_projection_failed", "transient_mechanics_projection_failed"}
                 for row in projection.get("projection_warnings") or []
@@ -727,47 +901,178 @@ def _present_character_roster_card(record, *, activated, campaign=None,
             ) or "--",
         }
 
-    return (
-        {
-            "slug": definition.character_slug,
-            "name": definition.name,
-            "class_level_text": _present_character_class_level_text(definition),
-            "species": str(profile.get("species") or ""),
-            "background": str(profile.get("background") or ""),
-            "current_hp": int(vitals.get("current_hp") or 0),
-            "max_hp": max_hp,
-            "temp_hp": int(vitals.get("temp_hp") or 0),
-            "hit_dice": hit_dice,
-            "resource_preview": resource_preview,
-            "source_authority_identity": authority.identity if authority is not None else "",
-            "projection_warnings": source_warnings,
-            "numeric_owner": (
-                "current_source_authority" if authority is not None
-                else "historical_table" if needs_authority else "saved_character"
-            ),
-            "search_text": character_roster_search_text(definition),
-        }
+    card = {
+        "slug": definition.character_slug,
+        "name": definition.name,
+        "class_level_text": _present_character_class_level_text(definition),
+        "species": str(profile.get("species") or ""),
+        "background": str(profile.get("background") or ""),
+        "current_hp": int(vitals.get("current_hp") or 0),
+        "max_hp": max_hp,
+        "temp_hp": int(vitals.get("temp_hp") or 0),
+        "hit_dice": hit_dice,
+        "resource_preview": resource_preview,
+        "source_authority_identity": authority.identity if authority is not None else "",
+        "projection_warnings": source_warnings,
+        "numeric_owner": (
+            "current_source_authority" if authority is not None
+            else "historical_table" if needs_authority else "saved_character"
+        ),
+        "search_text": character_roster_search_text(definition),
+    }
+    if prepare_api_scores:
+        from .session_presenter import _passive_score_inputs_supported, _passive_score_row
+
+        score = None
+        if authority is not None and _passive_score_inputs_supported(record):
+            try:
+                score = _passive_score_row(record, projection, checked_passive_scores=False)
+            except (TypeError, ValueError, OverflowError):
+                pass  # An optional API row cannot block ordinary sheet preparation.
+        return card, score
+    return card
+
+
+def prepare_character_roster_values(campaign, record, *, systems_service, campaign_page_records,
+                                    effective_values, prepare_api_scores):
+    """Use the same full worker projection for its card and optional API score."""
+    from .committed_publication import active
+    if has_request_context():
+        raise ValueError("Prepared roster values require the worker context.")
+    from .character_builder import CharacterBuildError
+
+    projection = None
+    if ordinary_numeric_roster_projection():
+        try:
+            projection = prepare_dnd_roster_projection(
+                campaign, record, systems_service=systems_service, effective_values=effective_values,
+            )
+        except (CharacterBuildError, TypeError, ValueError):
+            pass
+    result = _present_character_roster_card(
+        record, activated=active(), campaign=campaign, systems_service=systems_service,
+        campaign_page_records=campaign_page_records, prepare_api_scores=prepare_api_scores,
+        prepared_projection=projection,
     )
+    return result if prepare_api_scores else (result, None)
 
 
-def present_character_detail(
+def prepare_versioned_roster_card(campaign_slug, record, *, systems_service, connection):
+    """Calculate the API roster identity inside the same kind of owned roster phase."""
+    from flask import current_app
+    from .character_source_reads import native_character_source_context
+    from .committed_publication import preparation_page_reads
+    from .committed_source_store import preparation_history_mappings
+    from .systems_service import ordinary_selected_character_phase
+
+    if has_request_context() or not ordinary_numeric_roster_projection():
+        return None
+    with native_character_source_context(record, systems_service=systems_service,
+            purpose="roster-card-read") as (phase, reader, pages, owner):
+        if phase is None or phase.connection is not connection or not ordinary_selected_character_phase(reader):
+            return None
+        with (
+            preparation_page_reads(current_app._get_current_object(), campaign_slug, connection, source_owner=owner),
+            preparation_history_mappings(phase),
+        ):
+            return _present_character_roster_card(record, activated=True, campaign=phase.campaign(),
+                systems_service=reader, campaign_page_records=pages, narrow=True)
+
+
+def present_character_authoring_header(
     campaign: Campaign,
     record: CharacterRecord,
     *,
-    include_player_notes_section: bool = True,
-    systems_service: Any | None = None,
-    campaign_page_records: list[Any] | None = None,
-    include_operator_systems_references: bool = False,
-    xianxia_read_section: str | None = None,
+    systems_service: Any,
+    campaign_page_records: list[Any],
 ) -> dict[str, Any]:
-    return _present_character_detail(
-        campaign,
-        record,
-        include_player_notes_section=include_player_notes_section,
-        systems_service=systems_service,
+    """Provide the current identity fields used by the Character authoring forms."""
+    if (not ordinary_character_detail_formatter()
+            or not ordinary_character_mechanics_projection(build_character_mechanics_projection)):
+        detail = _present_character_detail(
+            campaign, record,
+            systems_service=systems_service, campaign_page_records=campaign_page_records,
+            _presentation_dependency=_CHARACTER_AUTHORING_HEADER_DEPENDENCY,
+        )
+        return {field: detail[field] for field in ("slug", "name", "class_level_text")}
+    definition = build_character_header_definition(
+        campaign, record, systems_service=systems_service,
         campaign_page_records=campaign_page_records,
-        include_operator_systems_references=include_operator_systems_references,
+    )
+    return {
+        "slug": definition.character_slug,
+        "name": definition.name,
+        "class_level_text": _present_character_class_level_text(definition),
+    }
+
+
+def present_character_browser_detail(
+    campaign: Campaign,
+    record: CharacterRecord,
+    *,
+    include_player_notes_section: bool,
+    systems_service: Any,
+    campaign_page_records: list[Any],
+    xianxia_read_section: str | None,
+) -> dict[str, Any]:
+    matching_archive = (
+        xianxia_read_section is not None
+        and is_xianxia_system(campaign.system)
+        and is_xianxia_system(record.definition.system)
+    )
+    return _present_character_detail(
+        campaign, record, include_player_notes_section=include_player_notes_section,
+        systems_service=systems_service, campaign_page_records=campaign_page_records,
         xianxia_read_section=xianxia_read_section,
+        _presentation_dependency=(
+            _ARCHIVED_XIANXIA_BROWSER_DEPENDENCY if matching_archive
+            else _RETAINED_CHARACTER_BROWSER_DEPENDENCY
+        ),
+    )
+
+
+def present_xianxia_cultivation_character(
+    campaign: Campaign,
+    record: CharacterRecord,
+    *,
+    systems_service: Any,
+    campaign_page_records: list[Any],
+) -> dict[str, Any]:
+    """Render the Character fields consumed by the gated Cultivation views."""
+    return _present_character_detail(
+        campaign, record, systems_service=systems_service,
+        campaign_page_records=campaign_page_records,
+        _presentation_dependency=_XIANXIA_CULTIVATION_DEPENDENCY,
+    )
+
+
+def present_character_package(
+    campaign: Campaign,
+    record: CharacterRecord,
+    *,
+    systems_service: Any,
+    campaign_page_records: list[Any],
+) -> dict[str, Any]:
+    """Render the private package presentation from its pinned operator inputs."""
+    return _present_character_detail(
+        campaign, record, systems_service=systems_service,
+        campaign_page_records=campaign_page_records, include_operator_systems_references=True,
+        _presentation_dependency=_CHARACTER_PACKAGE_DEPENDENCY,
+    )
+
+
+def present_dnd_character_markdown_fields(
+    campaign: Campaign,
+    record: CharacterRecord,
+    *,
+    systems_service: Any | None,
+    campaign_page_records: list[Any] | None,
+) -> dict[str, Any]:
+    """Render the current fields used by standalone Character Markdown."""
+    return _present_character_detail(
+        campaign, record, systems_service=systems_service,
+        campaign_page_records=campaign_page_records,
+        _presentation_dependency=_CHARACTER_MARKDOWN_DEPENDENCY,
     )
 
 
@@ -802,6 +1107,41 @@ def present_dnd_character_section(
     )
 
 
+def present_combat_character_summary(campaign: Campaign, record: CharacterRecord, *,
+                                     systems_service: Any, campaign_page_records: list[Any]) -> dict[str, Any]:
+    """Project the Character fields serialized by the Combat API."""
+    return _present_character_detail(campaign, record, dnd_scope="combat_summary",
+        include_player_notes_section=False, include_inventory_management_choices=False,
+        systems_service=systems_service, campaign_page_records=campaign_page_records)
+
+
+def present_combat_serializer_context(
+    campaign: Campaign, record: CharacterRecord, *,
+    systems_service: Any, campaign_page_records: list[Any],
+) -> dict[str, Any]:
+    """Provide the additional Character context used by configured Combat serializers."""
+    return _present_character_detail(
+        campaign, record, include_player_notes_section=False,
+        systems_service=systems_service, campaign_page_records=campaign_page_records,
+        _presentation_dependency=_COMBAT_SERIALIZER_CONTEXT,
+    )
+
+
+def present_combat_character_workspace(campaign: Campaign, record: CharacterRecord, *,
+                                       systems_service: Any, campaign_page_records: list[Any]) -> dict[str, Any]:
+    """Project the Character fields that the Combat workspace displays."""
+    return _present_character_detail(campaign, record, dnd_scope="combat_workspace",
+        include_player_notes_section=False, include_inventory_management_choices=False,
+        systems_service=systems_service, campaign_page_records=campaign_page_records)
+
+
+def present_versioned_character_detail(campaign: Campaign, record: CharacterRecord, *,
+                                       systems_service: Any, campaign_page_records: list[Any]) -> dict[str, Any]:
+    """Project the fields of the versioned Character response from current sources."""
+    return _present_character_detail(campaign, record, dnd_scope="versioned_detail",
+        systems_service=systems_service, campaign_page_records=campaign_page_records)
+
+
 def present_prepared_dnd_character_section(campaign, record, *, section,
         mechanics_projection, systems_service=None, campaign_page_records=None):
     """Worker formatter for qualified arithmetic, using the actual record/state.
@@ -833,6 +1173,13 @@ def present_dnd_character_section_counts(
     return _dnd_character_section_counts_from_projection(
         campaign, mechanics_projection, systems_service=systems_service,
     )
+
+
+def present_dnd_notes_with_reference_inputs(campaign, record, *, systems_service, campaign_page_records, reference_inputs):
+    """Present Notes with detached inputs for the stock browser's live formatter."""
+    return _present_character_detail(campaign, record, dnd_scope="notes",
+        systems_service=systems_service, campaign_page_records=campaign_page_records,
+        _notes_reference_inputs=reference_inputs)
 
 
 def _build_dnd_character_section_counts_projection(
@@ -1626,12 +1973,25 @@ def _present_character_detail(
     dnd_scope: str | None = None,
     _prepared_projection: dict[str, Any] | None = None,
     include_operator_systems_references: bool = False,
+    include_inventory_management_choices: bool = True,
     xianxia_read_section: str | None = None,
+    _presentation_dependency: CharacterSectionDependency | None = None,
+    _notes_reference_inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scope_dependency = (
         DND_SECTION_DEPENDENCY_MANIFEST[dnd_scope]
         if dnd_scope is not None
-        else None
+        else _presentation_dependency
+    )
+    if scope_dependency is None:
+        raise ValueError("Character presentation requires an explicit scope.")
+    scoped_mechanics = (
+        scope_dependency.mechanics_components != FULL_CHARACTER_MECHANICS_COMPONENTS
+        or scope_dependency.catalog_components != FULL_CHARACTER_MECHANICS_CATALOGS
+        or scope_dependency.derivation_components != FULL_DND_DERIVATION_COMPONENTS
+    ) and (
+        _prepared_projection is not None
+        or ordinary_character_mechanics_projection(build_character_mechanics_projection)
     )
     projection_kwargs: dict[str, Any] = {
         "campaign": campaign,
@@ -1641,9 +2001,10 @@ def _present_character_detail(
         "systems_service": systems_service,
         "campaign_page_records": campaign_page_records,
         "include_assignment_observations": (
-            scope_dependency is None or "feature_groups" in scope_dependency.output_fields),
+            not scoped_mechanics or "feature_groups" in scope_dependency.output_fields),
     }
-    if scope_dependency is not None:
+    # A narrower response can still use the ordinary full mechanics call.
+    if scoped_mechanics:
         projection_kwargs.update(
             {
                 "components": scope_dependency.mechanics_components,
@@ -1660,24 +2021,16 @@ def _present_character_detail(
         mechanics_projection = build_character_mechanics_projection(**projection_kwargs)
     definition = mechanics_projection["definition"]
     state = mechanics_projection["state"]
-    full_presentation = scope_dependency is None
-    requested_fields = (
-        frozenset()
-        if scope_dependency is None
-        else frozenset(scope_dependency.output_fields)
-    )
+    requested_fields = frozenset(scope_dependency.output_fields)
 
     def wants(*field_names: str) -> bool:
-        return full_presentation or bool(requested_fields.intersection(field_names))
+        return bool(requested_fields.intersection(field_names))
 
     build_overview = wants("overview_stats", "overview_stat_rows", "death_save_summary")
     build_abilities_skills = wants("abilities", "skills", "proficiency_groups")
     build_resources = wants("resources")
     build_spellcasting = wants("spellcasting")
-    build_spellcasting_summary_only = bool(
-        scope_dependency is not None
-        and scope_dependency.spellcasting_summary_only
-    )
+    build_spellcasting_summary_only = scope_dependency.spellcasting_summary_only
     build_features = wants("feature_groups")
     build_attacks = wants("attacks", "hidden_attacks", "attack_reminders")
     build_inventory = wants("inventory", "currency", "currency_values", "other_currency")
@@ -2772,8 +3125,9 @@ def _present_character_detail(
     inventory = []
     capability_entries = {entry["physical_id"]: entry for entry in source_authority.item_capability_entries(record.definition)} if source_authority is not None and build_inventory else {}
     external_choices = ()
-    if (any(entry["capability"].get("storage") for entry in capability_entries.values())
-            and has_request_context() and can_manage_campaign_content(campaign.slug)):
+    if (include_inventory_management_choices and has_request_context()
+            and any(entry["capability"].get("storage") for entry in capability_entries.values())
+            and can_manage_campaign_content(campaign.slug)):
         external_choices = external_spell_references(campaign.slug, systems_service)
     from .character_equipment_activation import effective_inventory_rows
     for item in effective_inventory_rows(record.definition, state) if build_inventory else []:
@@ -2864,10 +3218,15 @@ def _present_character_detail(
     ]
     other_currency = [str(item).strip() for item in list(currency_payload.get("other") or []) if str(item).strip()]
 
+    definition_payload = definition.to_dict() if build_notes else None
+    if _notes_reference_inputs is not None and definition_payload is not None:
+        _notes_reference_inputs.update(profile={key: profile.get(key) for key in
+            ("biography_markdown", "personality_markdown")},
+            reference_notes=deepcopy(definition_payload.get("reference_notes")))
     reference_sections = (
         build_reference_sections(
             campaign,
-            definition.to_dict(),
+            definition_payload,
             state,
             include_player_notes=include_player_notes_section,
         )
@@ -2954,15 +3313,15 @@ def _present_character_detail(
         "hit_dice": hit_dice,
         "player_notes_markdown": player_notes_markdown,
         "player_notes_html": render_campaign_markdown(campaign, player_notes_markdown)
-        if player_notes_markdown.strip()
+        if wants("player_notes_html") and player_notes_markdown.strip()
         else "",
         "physical_description_markdown": physical_description_markdown,
         "physical_description_html": render_campaign_markdown(campaign, physical_description_markdown)
-        if physical_description_markdown.strip()
+        if wants("physical_description_html") and physical_description_markdown.strip()
         else "",
         "personal_background_markdown": personal_background_markdown,
         "personal_background_html": render_campaign_markdown(campaign, personal_background_markdown)
-        if personal_background_markdown.strip()
+        if wants("personal_background_html") and personal_background_markdown.strip()
         else "",
         "class_level_text": class_level_text,
         "header_segments": [segment for segment in header_segments if str(segment.get("text") or "").strip()],
@@ -3013,19 +3372,23 @@ def _present_character_detail(
         "other_currency": other_currency,
         "reference_sections": reference_sections,
     }
-    if scope_dependency is None:
-        return result
-
     projection_fields = tuple(
         dict.fromkeys(
             (*DND_COMMON_PRESENTATION_FIELDS, *scope_dependency.output_fields)
         )
     )
+    if dnd_scope is None:
+        selected = set(projection_fields)
+        return {field: value for field, value in result.items() if field in selected}
     return {
         "presentation_scope": str(dnd_scope or ""),
         "projection_fields": projection_fields,
         **{field: result[field] for field in projection_fields},
     }
+
+
+def ordinary_character_detail_formatter() -> bool:
+    return _function_recipe_matches(_CHARACTER_DETAIL_FORMATTER_RECIPE, _present_character_detail)
 
 
 def dedupe_hidden_attacks(values: Any) -> list[dict[str, str]]:
@@ -5933,3 +6296,7 @@ def spell_level_label(level: int) -> str:
     if level == 3:
         return "3rd level"
     return f"{level}th level"
+
+
+_ROSTER_CARD_RECIPE = _capture_function_recipe(_present_character_roster_card)
+_CHARACTER_DETAIL_FORMATTER_RECIPE = _capture_function_recipe(_present_character_detail)

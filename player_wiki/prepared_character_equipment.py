@@ -140,8 +140,12 @@ def qualify_sources(campaign, record, projection, *, systems_service):
                 source = systems_service.get_entry_by_slug_for_campaign(campaign.slug, reference["slug"])
             elif row.get("page_ref"):
                 from .character_mechanics_projection import normalize_page_ref_slug
+                from .character_source_reads import phase_of
                 page_ref = normalize_page_ref_slug(row["page_ref"])
                 if page_ref:
+                    # The closed Character store does not expose the campaign
+                    # custom-entry scan. A page-linked row uses native Equipment.
+                    _require(phase_of(systems_service) is None)
                     source = systems_service.get_campaign_item_entry_by_page_ref(campaign.slug, page_ref)
             if reference or row.get("page_ref"):
                 _require(source is not None)

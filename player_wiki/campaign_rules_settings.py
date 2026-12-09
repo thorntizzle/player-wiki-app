@@ -6,9 +6,11 @@ import hashlib
 import json
 import uuid
 import sqlite3
+import sys
 
 from flask import g, has_app_context
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .source_transaction import source_callbacks_are_opaque
 
 ABI = 'campaign-rules-settings/v1'
@@ -391,6 +393,29 @@ def policy(campaign):
             {'revision':value.source_revision,'primary_sha256':value.source_sha})
 
 
+def ordinary_rules_binding():
+    try:
+        callback = _RULES_BIND_CELL.cell_contents
+    except ValueError:
+        return False
+    return (
+        sys.modules.get(__name__) is _RULES_MODULE
+        and bind is _RULES_BIND
+        and bind.__code__ is _RULES_BIND_CODE
+        and bind.__closure__ is _RULES_BIND_CLOSURE
+        and vars(bind).get("__wrapped__") is callback
+        and _function_recipe_matches(_RULES_BIND_RECIPE, callback)
+        and all(_function_recipe_matches(recipe, globals().get(name))
+                for name, recipe in _RULES_READ_RECIPES)
+    )
+
+
+def ordinary_prepared_rules_basis(connection, campaign):
+    from .character_combat_facts import has_native_rules_basis
+
+    return ordinary_rules_binding() and has_native_rules_basis(connection, campaign)
+
+
 def before_dml(connection,campaign):
     if not has_app_context():return
     receipt=g.get('_rules_write_receipts',{}).get(campaign)
@@ -621,3 +646,14 @@ def catalog_ready(connection, library, system="DND-5E"):
     return (sentinel is not None and sentinel['source_id']==DND5E_RULES_REFERENCE_SOURCE_ID
         and sentinel['seed_version']==DND5E_RULES_REFERENCE_VERSION
         and count==len(build_dnd5e_rules_reference_entries()))
+
+
+_RULES_MODULE = sys.modules[__name__]
+_RULES_BIND = bind
+_RULES_BIND_CODE = bind.__code__
+_RULES_BIND_CLOSURE = bind.__closure__
+(_RULES_BIND_CELL,) = _RULES_BIND_CLOSURE
+_RULES_BIND_RECIPE = _capture_function_recipe(_RULES_BIND_CELL.cell_contents)
+_RULES_READ_RECIPES = tuple(
+    (name, _capture_function_recipe(globals()[name])) for name in ("resolve", "policy")
+)

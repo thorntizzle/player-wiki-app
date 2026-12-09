@@ -1352,12 +1352,13 @@ def _reconstruction_verifier_functions(owner):
                  for name, function in vars(owner).items() if type(function) is FunctionType)
 
 
-def ordinary_reconstruction_verifier():
+def ordinary_reconstruction_verifier(*, notes=False):
     """Check the stock historical batch before sharing its numeric evidence."""
     import sys
     from . import character_models
 
-    for module, name, functions in _RECONSTRUCTION_VERIFIER_RECIPES:
+    recipes = (_NOTES_RECONSTRUCTION_VERIFIER_RECIPES if notes else _RECONSTRUCTION_VERIFIER_RECIPES)
+    for module, name, functions in recipes:
         if sys.modules.get(name) is not module:
             return False
         bindings = vars(module)
@@ -1369,11 +1370,27 @@ def ordinary_reconstruction_verifier():
                     or any(key is not old_key or value is not old_value
                            for (key, value), (old_key, old_value) in zip(keywords.items(), values))):
                 return False
+    if notes:
+        from ._native_read_policy import _function_binding_groups_match
+
+        if (not _function_binding_groups_match(_NOTES_RECONSTRUCTION_BINDINGS)
+                or not _ordinary_notes_reconstruction_codecs()):
+            return False
     if CharacterDefinition is not _RECONSTRUCTION_MODEL_RECIPES[0][0]:
         return False
     for model, bindings, methods in _RECONSTRUCTION_MODEL_RECIPES:
         current = vars(model)
-        if (getattr(character_models, model.__name__, None) is not model or len(current) != len(bindings)
+        # Ordinary deepcopy can add copyreg's native slot-name cache after
+        # the original declarations were captured.
+        has_slots = "__slotnames__" in current
+        if has_slots:
+            slotnames = current["__slotnames__"]
+            if (type(slotnames) is not list or any(type(name) is not str for name in slotnames)
+                    or tuple(slotnames) != current.get("__slots__")):
+                return False
+        lazy_slots = has_slots and all(name != "__slotnames__" for name, _ in bindings)
+        if (getattr(character_models, model.__name__, None) is not model
+                or len(current) != len(bindings) + lazy_slots
                 or any(current.get(name) is not value for name, value in bindings)):
             return False
         for function, code, defaults in methods:
@@ -1394,6 +1411,24 @@ _RECONSTRUCTION_VERIFIER_RECIPES = tuple(
 )
 
 
+def _notes_reconstruction_verifier_recipes():
+    import copy
+    from . import (
+        character_feature_composition, character_language_electives, character_page_companion,
+        character_profile, managed_resource_registry, repository, system_policy,
+    )
+
+    # These providers are called from the historical reconstruction validators.
+    # A configured validator or nested provider keeps its normal call sequence.
+    return _RECONSTRUCTION_VERIFIER_RECIPES + tuple(
+        (module, module.__name__, _reconstruction_verifier_functions(module))
+        for module in (
+            character_feature_composition, character_language_electives, character_page_companion,
+            character_profile, managed_resource_registry, repository, system_policy, copy,
+        )
+    )
+
+
 def _reconstruction_model_recipe(model):
     methods = (model.from_dict.__func__, model.to_dict, model.__init__)
     return model, tuple(vars(model).items()), tuple(
@@ -1404,3 +1439,136 @@ def _reconstruction_model_recipe(model):
 _RECONSTRUCTION_MODEL_RECIPES = tuple(
     _reconstruction_model_recipe(model) for model in (CharacterDefinition, CharacterImportMetadata)
 )
+
+
+_NOTES_RECONSTRUCTION_VERIFIER_RECIPES = _notes_reconstruction_verifier_recipes()
+
+
+def _notes_reconstruction_bindings():
+    from . import (
+        character_feature_composition, character_hp_recipe, character_models, character_native_requalification,
+        character_page_companion, character_profile, character_update_apply, managed_resource_registry,
+        system_policy,
+    )
+    from ._native_read_policy import _capture_function_bindings, _group_function_bindings
+
+    providers = (
+        verified_reconstruction_batch, reconstruction_source_links, _resource_owner_mappings,
+        character_hp_recipe.rational, character_hp_recipe.canonical_recipe,
+        character_models.CharacterDefinition.from_dict.__func__,
+        character_models.CharacterDefinition.to_dict,
+        character_native_requalification._generation,
+        character_feature_composition.wild_resource_registration,
+        character_page_companion.blocks_page_companion_heuristics, character_profile.profile_class_rows,
+        character_update_apply.canonical_digest, character_update_apply._canonical_json,
+        managed_resource_registry.resolve_managed_resource_family_and_member,
+        system_policy.normalize_system_code, system_policy.system_policy_for_code,
+    )
+    return _group_function_bindings(_capture_function_bindings(function) for function in providers)
+
+
+_NOTES_RECONSTRUCTION_BINDINGS = _notes_reconstruction_bindings()
+
+
+def _notes_reconstruction_codec_recipes():
+    import fractions
+    import hashlib
+    import json
+    import math
+    import re
+    from . import character_armor_models, character_feature_composition, character_hp_recipe, character_skill_adoptions
+    from ._native_read_policy import _capture_function_recipe, _group_function_recipes
+
+    providers = (
+        (json, ("dumps", "loads")), (re, ("sub", "_compile")),
+        (json.JSONEncoder, ("__init__", "default", "encode", "iterencode")),
+        (json.JSONDecoder, ("__init__", "raw_decode")),
+    )
+    functions = _group_function_recipes(
+        (vars(module), name, _capture_function_recipe(vars(module)[name]))
+        for module, names in providers for name in names
+    )
+    # A stable method reference alone does not prove how a call resolves it.
+    # Bind the complete declarations of the three codec/number classes and
+    # their Python bases, including the Fraction constructor's metaclass.
+    fraction = character_hp_recipe.Fraction
+    classes = dict.fromkeys(base for kind in (json.JSONEncoder, json.JSONDecoder, fraction, type(fraction))
+                           for base in type.__getattribute__(kind, "__mro__")
+                           if base is not object and base is not type)
+    declarations = tuple((kind, type(kind), type.__getattribute__(kind, "__mro__"),
+                          tuple(type.__getattribute__(kind, "__dict__").items())) for kind in classes)
+    bindings = tuple((vars(module), name, vars(module)[name]) for module, names in (
+        (hashlib, ("sha256",)), (character_armor_models, ("sha256",)),
+        (character_feature_composition, ("sha256",)), (character_skill_adoptions, ("sha256",)),
+        (fractions, ("math", "numbers")), (math, ("gcd",)),
+        (json, ("JSONEncoder", "JSONDecoder", "_default_encoder", "_default_decoder")),
+        (json.encoder, ("c_make_encoder", "encode_basestring", "encode_basestring_ascii", "_make_iterencode")),
+        (json.decoder, ("scanstring",)), (json.scanner, ("make_scanner",)),
+    ) for name in names)
+    instances = tuple((instance, vars(instance), tuple(vars(instance).items()))
+                      for instance in (json._default_encoder, json._default_decoder))
+    operations = tuple((function, function.__code__, function.__defaults__, function.__kwdefaults__)
+                       for function in (json.JSONDecoder.decode, fraction.__new__, fraction.__lt__,
+                                        fraction.__gt__, fraction.__eq__, fraction.denominator.fget,
+                                        fraction.numerator.fget))
+    return functions, declarations, bindings, instances, operations
+
+
+def _ordinary_notes_reconstruction_codecs():
+    from ._native_read_policy import _function_recipe_group_matches
+
+    functions, declarations, bindings, instances, operations = _NOTES_RECONSTRUCTION_CODECS
+    for kind, metaclass, mro, expected in declarations:
+        namespace = type.__getattribute__(kind, "__dict__")
+        if (type(kind) is not metaclass or type.__getattribute__(kind, "__mro__") is not mro
+                or len(namespace) != len(expected) or any(type(name) is not str for name in namespace)
+                or any(namespace.get(name) is not value for name, value in expected)):
+            return False
+    return (_function_recipe_group_matches(functions)
+            and all(function.__code__ is code and function.__defaults__ is defaults
+                    and function.__kwdefaults__ is keywords
+                    for function, code, defaults, keywords in operations)
+            and all(namespace.get(name) is value for namespace, name, value in bindings)
+            and all(object.__getattribute__(instance, "__dict__") is state
+                    and len(state) == len(expected) and all(type(name) is str for name in state)
+                    and all(state.get(name) is value for name, value in expected)
+                    for instance, state, expected in instances))
+
+
+_NOTES_RECONSTRUCTION_CODECS = _notes_reconstruction_codec_recipes()
+
+
+def _notes_reconstruction_tables():
+    from . import character_builder_constants, managed_resource_registry, system_policy
+    from .character_source_reads import freeze
+
+    declarations = (
+        (character_builder_constants, "SKILL_LABELS"),
+        (managed_resource_registry, "_MANAGED_RESOURCE_FAMILIES_BY_SLUG"),
+        (managed_resource_registry, "_MANAGED_RESOURCE_FAMILIES_BY_PAGE_REF"),
+        (system_policy, "_SYSTEM_CODE_BY_KEY"),
+    )
+    tables = tuple((module, name, vars(module)[name], freeze(vars(module)[name]))
+                   for module, name in declarations)
+    return tables, tuple(system_policy._SYSTEM_POLICIES.items())
+
+
+def ordinary_notes_reconstruction_tables():
+    """Compare the plain registry inputs used by the historical validators."""
+    from .character_read_catalogs import _ordinary_copy_policy
+    from .character_source_authority import _plain_preparation_data
+    from .character_source_reads import freeze
+    from .system_policy import _SYSTEM_POLICIES
+
+    if not _ordinary_copy_policy():
+        return False
+    for module, name, original, evidence in _NOTES_RECONSTRUCTION_TABLES:
+        current = vars(module).get(name)
+        if current is not original or not _plain_preparation_data(current) or freeze(current) != evidence:
+            return False
+    return (type(_SYSTEM_POLICIES) is dict and len(_SYSTEM_POLICIES) == len(_NOTES_RECONSTRUCTION_POLICIES)
+            and all(type(key) is str for key in _SYSTEM_POLICIES)
+            and all(_SYSTEM_POLICIES.get(key) is policy for key, policy in _NOTES_RECONSTRUCTION_POLICIES))
+
+
+_NOTES_RECONSTRUCTION_TABLES, _NOTES_RECONSTRUCTION_POLICIES = _notes_reconstruction_tables()

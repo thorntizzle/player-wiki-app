@@ -29,6 +29,35 @@ COMBAT_CHARACTER_WORKSPACE_SECTION_LABELS = {
 }
 
 
+def session_character_empty_state(*, role, can_manage_session, has_accessible_characters):
+    if can_manage_session:
+        return (
+            "No session character available",
+            "No active visible characters are available to open from the Session feature right now.",
+        )
+    if role == "observer":
+        return (
+            "Character tab unavailable",
+            "Observers stay on the main Session page. Only assigned players, DMs, and admins "
+            "can open the Character surface.",
+        )
+    if role == "player":
+        return (
+            "No session character available",
+            "This account does not currently have a session-enabled character assigned in this "
+            "campaign. Assigned players can open only their own session-enabled character here.",
+        )
+    if has_accessible_characters:
+        return (
+            "No session character available",
+            "No session-enabled character is available to open right now.",
+        )
+    return (
+        "Character tab unavailable",
+        "Only assigned players, DMs, and admins can open the Session character surface.",
+    )
+
+
 def build_dnd_session_section_navigation(
     section_counts: dict[str, int],
     *,

@@ -34,6 +34,7 @@ from .systems_ingest import (
 )
 from .system_policy import supports_dnd5e_systems_import
 from .systems_access import parse_source_category_page
+from .committed_publication import SYSTEMS_DOCUMENT_ENDPOINTS
 from .systems_labels import SYSTEMS_ENTRY_TYPE_LABELS, systems_entry_type_choice_labels
 from .mechanics_impact import (
     MechanicsImpactCursorError,
@@ -651,6 +652,17 @@ def _render_mechanics_browser_response(
     if len(fallback.get_data()) > MECHANICS_IMPACT_BROWSER_ERROR_MAX_BYTES:
         raise RuntimeError("Mechanics-impact error response exceeds its byte ceiling.")
     return fallback
+
+
+def render_changed_mechanics_review(campaign_slug: str):
+    campaign, _context, redirect_response = _mechanics_browser_admission(campaign_slug)
+    if redirect_response is not None:
+        return redirect_response
+    template = ("systems_mechanics_impact_queue.html" if request.endpoint == "campaign_systems_mechanics_impact_queue"
+                else "systems_mechanics_impact_detail.html")
+    return _render_mechanics_browser_response(
+        template, campaign=campaign, presentation=error_presentation(stale=True), status_code=409,
+    )
 
 
 def campaign_systems_mechanics_impact_queue(campaign_slug: str):
@@ -1480,6 +1492,9 @@ def _register_legacy_endpoints(state: Any) -> None:
         ),
     )
     for rule, endpoint, view_func, methods in registrations:
+        read_campaign = state.app.extensions.get("_systems_document_reader")
+        if read_campaign is not None and endpoint in SYSTEMS_DOCUMENT_ENDPOINTS:
+            view_func = read_campaign(view_func)
         state.app.add_url_rule(rule, endpoint=endpoint, view_func=view_func, methods=methods)
 
 
@@ -1496,6 +1511,7 @@ def register_systems_routes(
     build_dm_content_context: Callable[..., dict[str, object]],
     redirect_to_dm_content: Callable[..., Any],
     custom_entry_dom_id: Callable[[Any], str],
+    read_campaign: Callable[[Callable[..., Any]], Callable[..., Any]] | None = None,
 ) -> None:
     app.extensions["systems_route_dependencies"] = SystemsRouteDependencies(
         build_index_context=build_index_context,
@@ -1509,4 +1525,6 @@ def register_systems_routes(
         redirect_to_dm_content=redirect_to_dm_content,
         custom_entry_dom_id=custom_entry_dom_id,
     )
+    if read_campaign is not None:
+        app.extensions["_systems_document_reader"] = read_campaign
     app.register_blueprint(systems)

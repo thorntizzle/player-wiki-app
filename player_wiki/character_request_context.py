@@ -3,7 +3,7 @@
 This is request/phase-owned preparation, separate from the external-fact cache.
 Presenters still run their own normalization, transient and numeric recipes.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import fields
 from datetime import datetime, date, time, timedelta, timezone
@@ -45,7 +45,9 @@ def selected_character_read_context(record, *, campaign, systems_service, page_s
                                      record=record, purpose="selected-character-read") as phase:
                 if phase is not None and (not require_seeded_catalog or _selected_catalog_ready(phase, campaign)):
                     phase._qualified_context = QualifiedCharacterContext(phase)
-                    yield phase.systems_view(), phase.page_store()
+                    from .committed_source_store import native_notes_history_mappings
+                    with native_notes_history_mappings(phase):
+                        yield phase.systems_view(), phase.page_store()
                     return
     except (CommittedSourceConflict, SourceReadConflict) as error:
         if not require_seeded_catalog and not (retry_on_basis_change and isinstance(error, SourceReadBasisChanged)):
@@ -65,6 +67,32 @@ def _selected_catalog_ready(phase, campaign):
 
     library = phase.systems_view().get_campaign_library_slug(campaign.slug)
     return catalog_ready(phase.connection, library, system=campaign.system)
+
+
+def character_authoring_source_reads(campaign_slug, systems_service):
+    """Share stock read preparation without carrying it into a write phase."""
+    from .campaign_rules_settings import catalog_ready
+    from .character_mechanics_projection import ordinary_qualified_prefix
+    from .committed_publication import active, character_authoring_post_request, reconstruction_source_snapshot
+    from .db import SourceReadConnectionFatal, get_db
+    from .systems_access import _uses_native_index_providers
+    from .systems_service import ordinary_reconstruction_systems_service
+
+    if (not character_authoring_post_request(campaign_slug) or get_db().in_transaction
+            or not ordinary_reconstruction_systems_service(systems_service)
+            or not _uses_native_index_providers(systems_service) or not ordinary_qualified_prefix()
+            or not active()):
+        return nullcontext()
+    try:
+        library = systems_service.get_campaign_library_slug(campaign_slug)
+        if catalog_ready(get_db(), library):
+            return reconstruction_source_snapshot(campaign_slug)
+    except SourceReadConnectionFatal:
+        raise
+    except (RuntimeError, TypeError, ValueError):
+        # The existing preparation owns the ordinary missing-source feedback.
+        pass
+    return nullcontext()
 
 
 # These declarations are captured during ordinary app import, before extension
@@ -646,20 +674,22 @@ def _consume_checked_hp_authority(service, record, state):
 class _StateActionObservation:
     """Lazy, original-record authority within one captured state reservation.
 
-    Every entered provider retains its full current-record check and numeric
-    projection. One admitted HP field check can supply the adjacent proposed
-    state validation; the final full provider remains. Equivalent qualification
-    is shared by the existing prefix context. No reusable positive fact survives
+    One admitted HP field check can supply the adjacent proposed state
+    validation. Stock Notes and absolute Vitals may recheck the exact issued
+    authority against current inputs before the final raw guard. Equivalent
+    qualification is shared by the existing prefix context. No positive fact survives
     the first store write or an exceptional action exit.
     """
 
-    def __init__(self, service, record):
+    def __init__(self, service, record, *, recheck_issued_authority=False):
         from threading import get_ident
         self.service, self.record = service, record
         self.service_id = id(service)
         self.thread = get_ident()
         self.owner = self.phase = self.scope = None
         self.key = self.actor = self.policy = self.authority = None
+        self.notes_authority = None
+        self.recheck_issued_authority = recheck_issued_authority
         self.provider = None
         self.hp_recipe = self.hp_original = self.hp_issued = self.hp_claim = None
         self.entered = False
@@ -722,12 +752,47 @@ class _StateActionObservation:
             # Fresh uncached basis, complete history and Systems readset under
             # the still-held writer reservation, before consuming a prior result.
             self.phase._fresh_guard(self.phase._basis, tuple(self.phase._readset.values()))
-        # An entered numeric producer always runs fully. The optional HP handoff
-        # captures this exact issued result; it never replays or memoizes project.
-        result = producer(self.phase)
+        from .committed_source_store import native_notes_history_mappings
+        with native_notes_history_mappings(self.phase):
+            result = producer(self.phase)
         if self.hp_recipe is not None and self.hp_issued is None:
             self.hp_issued = result
+        if self.recheck_issued_authority:
+            from flask import current_app
+            from .character_source_authority import SourceAuthority
+
+            self.recheck_issued_authority = False
+            recipe = current_app.extensions.get("_native_checked_hp_authority_recipe")
+            if type(result) is SourceAuthority and _checked_hp_bindings(self.service, recipe):
+                try:
+                    self.authority = (result, _detached_fact(result), recipe)
+                except (SourceReadConflict, TypeError, ValueError, RecursionError):
+                    pass  # Unsupported representations retain the ordinary provider recheck.
         return result
+
+    def recheck_authority(self, record, authority):
+        from flask import request
+        from .prepared_character_writes import _native_notes_policies
+
+        claim, self.authority = self.authority, None
+        if claim is None or self.closed or self.declined or self.phase is None or self.record is not record:
+            return False
+        issued, contents, recipe = claim
+        if authority is not issued or not _checked_hp_bindings(self.service, recipe):
+            return False
+        self._check_final_bindings()
+        if _detached_fact(issued) != contents:
+            raise SourceReadConflict("Issued Character authority changed during validation.")
+        if request.endpoint == "character_session_notes" and _native_notes_policies(self.service):
+            # The stock Notes action reaches the existing full source guard
+            # immediately before its store write, under this same reservation.
+            self.notes_authority = claim
+            return True
+        self.phase._fresh_guard(self.phase._basis, tuple(self.phase._readset.values()))
+        self._check_final_bindings()
+        if not _checked_hp_bindings(self.service, recipe) or _detached_fact(issued) != contents:
+            raise SourceReadConflict("Issued Character authority changed during its recheck.")
+        return True
 
     def bind_checked_hp(self, authority):
         from .character_source_authority import SourceAuthority
@@ -779,11 +844,18 @@ class _StateActionObservation:
                 self.scope.__exit__(*(exc or (None, None, None)))
                 if _before_write:
                     self._check_final_bindings()
+                    if self.notes_authority is not None:
+                        issued, contents, recipe = self.notes_authority
+                        from .prepared_character_writes import _native_notes_policies
+                        if (not _native_notes_policies(self.service) or not _checked_hp_bindings(self.service, recipe)
+                                or _detached_fact(issued) != contents):
+                            raise SourceReadConflict("Issued Notes authority changed before saving.")
                     self.owner.before_state_write()
         finally:
             if self.owner is not None:
                 self.owner.close()
             self.authority = self.actor = self.key = self.policy = None
+            self.notes_authority = None
             self.phase = self.scope = self.record = self.service = None
             self.provider = None
             self.hp_recipe = self.hp_original = self.hp_issued = self.hp_claim = None
@@ -795,9 +867,10 @@ class _StateActionObservation:
 
 
 @contextmanager
-def ordinary_state_action_observation(service, record, *, enabled):
+def ordinary_state_action_observation(service, record, *, enabled, recheck_issued_authority=False):
     import sys
-    observation = _StateActionObservation(service, record) if enabled else None
+    observation = (_StateActionObservation(service, record, recheck_issued_authority=recheck_issued_authority)
+                   if enabled else None)
     token = _STATE_ACTION.set(observation)
     try:
         yield
@@ -856,3 +929,16 @@ def before_state_observation_write(service):
     observation = _STATE_ACTION.get()
     if observation is not None and observation.service is service:
         observation.before_write()
+
+
+def recheck_state_action_authority(service, record, proposed, authority):
+    from flask import request
+
+    observation = _STATE_ACTION.get()
+    if observation is None or observation.service is not service or observation.authority is None:
+        return False
+    if request.endpoint == "character_session_vitals":
+        vitals = proposed.get("vitals") if type(proposed) is dict else None
+        if type(vitals) is not dict or type(vitals.get("current_hp")) is not int or vitals["current_hp"] <= 0:
+            return False
+    return observation.recheck_authority(record, authority)

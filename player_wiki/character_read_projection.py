@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -30,6 +31,8 @@ _PROJECTION_FLIGHTS: dict[tuple[Any, ...], "_ProjectionFlight"] = {}
 _PROJECTION_CACHE_LOCK = RLock()
 _SYSTEMS_SERVICE_CACHE_TOKENS: WeakKeyDictionary[Any, int] = WeakKeyDictionary()
 _SYSTEMS_SERVICE_CACHE_TOKEN_COUNTER = 0
+_NOTES_SHELLS: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_NOTES_SHELL_LIMIT = 64
 _DND_READ_SHELL_COMPONENTS = frozenset({"divine_avatar"})
 _DND_READ_SHELL_CATALOGS = frozenset()
 _DND_READ_SHELL_DERIVATION_COMPONENTS = frozenset(
@@ -276,9 +279,16 @@ def build_dnd_character_read_shell_projection(
     systems_service: Any,
     campaign_page_records: list[Any],
 ) -> dict[str, Any]:
+    mechanics_projection = _build_dnd_character_read_shell_mechanics(
+        campaign, record, systems_service=systems_service, campaign_page_records=campaign_page_records,
+    )
+    return _dnd_character_read_shell_from_projection(mechanics_projection)
+
+
+def _build_dnd_character_read_shell_mechanics(campaign, record, *, systems_service, campaign_page_records):
     if not is_dnd_5e_system(getattr(record.definition, "system", "")):
         raise ValueError("The DND Character read shell projection requires a DND-5E character.")
-    mechanics_projection = build_character_mechanics_projection(
+    return build_character_mechanics_projection(
         campaign=campaign,
         definition=record.definition,
         state=record.state_record.state or {},
@@ -289,7 +299,6 @@ def build_dnd_character_read_shell_projection(
         catalog_components=_DND_READ_SHELL_CATALOGS,
         derivation_components=_DND_READ_SHELL_DERIVATION_COMPONENTS,
     )
-    return _dnd_character_read_shell_from_projection(mechanics_projection)
 
 
 def _dnd_character_read_shell_from_projection(
@@ -322,6 +331,143 @@ def _dnd_character_read_shell_from_projection(
             dict(mechanics_projection.get("divine_avatar_forms_state") or {})
         ),
     }
+
+
+def _native_notes_shell_token(connection, campaign_slug, character_slug):
+    from .character_combat_facts import has_native_rules_basis
+    from .combat_observation_cache import _system_epoch_ddl, _expected_system_epoch_ddl
+    from .prepared_character_live_schema import owned_schema_matches
+    from .prepared_character_store import current_token
+
+    if (not owned_schema_matches(connection) or _system_epoch_ddl(connection) != _expected_system_epoch_ddl()
+            or not has_native_rules_basis(connection, campaign_slug)):
+        return None
+    return current_token(connection, campaign_slug, character_slug)
+
+
+@contextmanager
+def native_notes_shell_observation():
+    """Publish a shell only after its selected phase and scoped inputs close."""
+    staged = {}
+    yield staged
+    if not staged:
+        return
+    from flask import abort
+    from .auth import campaign_integrity_unavailable_response
+    from .committed_publication import read_snapshot
+    from .db import get_db
+    from .prepared_character_store import current_live_observation
+
+    @read_snapshot
+    def closing_inputs():
+        target = get_db(), staged["campaign"], staged["character"]
+        return _native_notes_shell_token(*target), current_live_observation(*target)
+
+    if closing_inputs() != staged["observation"]:
+        abort(campaign_integrity_unavailable_response())
+    if staged.get("shell") is not None:
+        with _PROJECTION_CACHE_LOCK:
+            _NOTES_SHELLS[staged["key"]] = {"shell": staged["shell"], "notes": staged.get("notes")}
+            _NOTES_SHELLS.move_to_end(staged["key"])
+            while len(_NOTES_SHELLS) > _NOTES_SHELL_LIMIT:
+                _NOTES_SHELLS.popitem(last=False)
+
+
+def build_native_notes_read_shell(campaign, record, *, systems_service, page_store, campaign_page_records,
+                                  effective_visibility, build_shell, staged):
+    """Reuse only shell values, holding Notes text and the sheet body outside the cache."""
+    from flask import g, request
+    from .prepared_character_store import _encode, current_live_observation
+
+    arguments = {"systems_service": systems_service, "campaign_page_records": campaign_page_records}
+    if (build_shell is not build_dnd_character_read_shell_projection
+            or tuple(request.args.items(multi=True)) != (("page", "notes"),)
+            or not _ordinary_session_equipment_shell_counts(
+                campaign, record, systems_service=systems_service, page_store=page_store)):
+        return build_shell(campaign, record, **arguments)
+    phase = systems_service.source_read_phase
+    target = phase.connection, campaign.slug, record.definition.character_slug
+    token = _native_notes_shell_token(*target)
+    live = current_live_observation(*target)
+    provider = _systems_service_cache_token(phase._service)
+    state = record.state_record.state
+    notes = state.get("notes") if type(state) is dict else None
+    if (token is None or live is None or live[1] != record.state_record.revision or provider is None
+            or type(notes) is not dict or type(notes.get("player_notes_markdown")) is not str):
+        return build_shell(campaign, record, **arguments)
+    try:
+        mechanical_state = {**state, "notes": {**notes, "player_notes_markdown": ""}}
+        state_digest = hashlib.sha256(_encode(mechanical_state).encode("utf-8")).hexdigest()
+    except (TypeError, ValueError, RecursionError):
+        return build_shell(campaign, record, **arguments)
+    viewer = (getattr(g.get("current_user"), "id", None), getattr(g.get("authenticated_user"), "id", None),
+              g.get("current_auth_source"))
+    key = (provider, campaign.slug, record.definition.character_slug, token, state_digest,
+           viewer, _freeze(effective_visibility))
+    with _PROJECTION_CACHE_LOCK:
+        saved = _NOTES_SHELLS.get(key)
+        if saved is not None:
+            _NOTES_SHELLS.move_to_end(key)
+    if saved is not None:
+        staged.update(campaign=campaign.slug, character=record.definition.character_slug, observation=(token, live),
+                      key=key, shell=saved["shell"], notes=saved["notes"])
+        return deepcopy(saved["shell"])
+
+    projection = _build_dnd_character_read_shell_mechanics(campaign, record, **arguments)
+    value = _dnd_character_read_shell_from_projection(projection)
+    if (projection.get("source_authority") is not None and not any(row.get("code") in {
+            "read_time_projection_failed", "transient_mechanics_projection_failed",
+    } for row in projection.get("projection_warnings", []))):
+        try:
+            detached = _sanitize_projection_value(value)
+        except (TypeError, RecursionError):
+            return value
+        staged.update(campaign=campaign.slug, character=record.definition.character_slug,
+                      observation=(token, live), key=key, shell=detached)
+    return value
+
+
+def present_native_notes_read(campaign, record, *, systems_service, campaign_page_records, build_section, staged):
+    """Render the saved note and reference links from the current read phase."""
+    from flask import current_app
+    from . import character_presenter as presenter
+    from ._native_read_policy import _function_recipe_matches
+    from .prepared_character_store import _encode
+
+    arguments = {"systems_service": systems_service, "campaign_page_records": campaign_page_records}
+    if (not staged or current_app.url_default_functions or build_section is not presenter.present_dnd_character_section
+            or not all(_function_recipe_matches(recipe, vars(presenter).get(name))
+                       for name, recipe in _NATIVE_NOTES_PRESENTERS)):
+        return build_section(campaign, record, section="notes", **arguments)
+    cached = staged.get("notes")
+    if cached is not None:
+        import json
+
+        body, references = json.loads(cached)
+        body["projection_fields"] = tuple(body["projection_fields"])
+        text = record.state_record.state["notes"]["player_notes_markdown"]
+        body.update(state_revision=record.state_record.revision, player_notes_markdown=text,
+                    player_notes_html=presenter.render_campaign_markdown(campaign, text) if text.strip() else "",
+                    reference_sections=presenter.build_reference_sections(campaign, references, record.state_record.state))
+        return body
+
+    references = {}
+    body = presenter.present_dnd_notes_with_reference_inputs(campaign, record, reference_inputs=references, **arguments)
+    if (not body.get("source_authority_identity") or any(item.get("code") in {
+            "read_time_projection_failed", "transient_mechanics_projection_failed",
+    } for item in body.get("projection_warnings", []))):
+        return body
+    fields = {name: value for name, value in body.items() if name not in {
+        "source_authority_identity", "state_revision", "player_notes_markdown", "player_notes_html", "reference_sections",
+    }}
+    fields["projection_fields"] = list(fields["projection_fields"])
+    try:
+        encoded = _encode([fields, references])
+    except (TypeError, ValueError, RecursionError):
+        return body
+    if len(encoded.encode("utf-8")) <= 64 * 1024:
+        staged["notes"] = encoded
+    return body
 
 
 def _build_session_equipment_shell_counts(
@@ -411,9 +557,13 @@ from . import character_feature_capacities as _session_counts_capacities
 from . import character_spell_metrics as _session_counts_metrics
 from . import character_spell_grants as _session_counts_spell_grants
 from .character_request_context import _plain_recipe as _session_counts_plain_recipe
-from ._native_read_policy import _capture_class_recipe, _class_recipe_matches
+from ._native_read_policy import _capture_class_recipe, _capture_function_recipe, _class_recipe_matches
 from types import FunctionType as _SessionCountsFunction, ModuleType as _SessionCountsModule
 import sys as _session_counts_sys
+
+_NATIVE_NOTES_PRESENTERS = tuple((name, _capture_function_recipe(vars(_session_counts_presenter)[name]))
+    for name in ("present_dnd_character_section", "present_dnd_notes_with_reference_inputs", "_present_character_detail",
+                 "build_reference_sections", "render_campaign_markdown"))
 
 _SESSION_SHELL_COUNTS_FUNCTIONS = tuple(
     (module, name, declaration, function, function.__code__, function.__defaults__,
@@ -423,6 +573,7 @@ _SESSION_SHELL_COUNTS_FUNCTIONS = tuple(
     for module, names in (
         (_session_counts_sys.modules[__name__], (
             "build_dnd_character_read_shell_projection", "_dnd_character_read_shell_from_projection",
+            "_build_dnd_character_read_shell_mechanics",
             "_build_session_equipment_shell_counts", "_ordinary_session_equipment_shell_counts",
             "build_character_mechanics_projection", "spell_slot_lanes_from_spellcasting", "is_dnd_5e_system")),
         (_session_counts_presenter, (

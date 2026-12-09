@@ -744,6 +744,8 @@
         pollInFlight = true;
         let timeoutId = 0;
         let timedOut = false;
+        let completed = false;
+        const requestStartedAt = performance.now();
         try {
           if (readTicket) {
             timeoutId = window.setTimeout(() => {
@@ -751,7 +753,6 @@
               readTicket.controller.abort();
             }, readTicket.timeoutMs);
           }
-          const requestStartedAt = performance.now();
           const readIsCurrent = () => !asyncPolicy || asyncPolicy.snapshot().currentReadId === readTicket?.id;
           const options = {
             cache: "no-store",
@@ -857,6 +858,7 @@
             if (asyncPolicy) {
               asyncPolicy.settleRead(readTicket, "unchanged");
             }
+            completed = true;
             return buildLiveMetric(response, payload, { mode, requestMs, applyMs: 0 });
           }
           const applyStartedAt = performance.now();
@@ -867,6 +869,7 @@
           if (asyncPolicy) {
             asyncPolicy.settleRead(readTicket, "updated", replacement);
           }
+          completed = true;
           return buildLiveMetric(response, payload, {
             mode,
             requestMs,
@@ -890,7 +893,12 @@
           if (shouldRefreshImmediately && !isPaused()) {
             requestImmediateRefresh();
           } else if (reschedule) {
-            scheduleNextPoll();
+            const interval = getNextPollDelay();
+            const elapsed = completed && mode === "steady" && liveViewName === "session"
+              && interval === activeIntervalMs && !document.hidden ? performance.now() - requestStartedAt : 0;
+            // The active polling interval measures time between requests.
+            // Slow responses keep the normal single-request guard.
+            scheduleNextPoll(Math.max(0, Math.ceil(interval - elapsed)));
           }
         }
       };
@@ -948,12 +956,14 @@
             button.disabled = true;
           }
 
+          const headers = { "X-Requested-With": "XMLHttpRequest", "Accept": "application/json" };
+          const managerPane = form.closest("[data-session-dm-pane]")?.dataset.sessionDmPane;
+          if (liveViewName === "dm" && (managerPane === "tools" || managerPane === "staged")) {
+            headers["X-Session-Action-Receipt"] = managerPane;
+          }
           const response = await fetch(form.action, {
             method: (form.method || "POST").toUpperCase(),
-            headers: {
-              "X-Requested-With": "XMLHttpRequest",
-              "Accept": "application/json",
-            },
+            headers,
             body: new FormData(form),
             credentials: "same-origin",
           });

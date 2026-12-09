@@ -7,6 +7,7 @@ from typing import Any, Callable
 from flask import Response, abort, current_app, flash, redirect, request, url_for
 from itsdangerous import Signer
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth import get_authenticated_user
 from .character_ability_inputs import AbilityInputRecoveryRequired, advancement_scores
 from .character_adjustments import effective_recoverable_max_hp
@@ -25,7 +26,12 @@ from .character_recorded_advancement import is_recorded, manager_allowed, requir
 from .character_source_authority import NativeAdvancementValidationError
 from .character_request_context import selected_character_read_context
 from .character_source_reads import SourceReadConflict, phase_of
-from .committed_publication import CommittedSourceConflict
+from .committed_publication import CommittedSourceConflict, character_browser_campaign_request
+from .systems_service import level_up_systems_facts
+
+
+_FULL_REVIEW_CONSUMERS = tuple((name, _capture_function_recipe(globals()[name]))
+    for name in ("prepare_native_level_up_context", "bind_native_level_up_intent"))
 
 
 @dataclass(frozen=True)
@@ -36,7 +42,7 @@ class RenderedLevelUpPreview:
 
 @dataclass(frozen=True)
 class CharacterLevelUpRouteDependencies:
-    get_repository: Callable[..., object]
+    load_campaign_context: Callable[..., object]
     load_character_context: Callable[..., tuple[object, object]]
     campaign_supports_native_character_advancement: Callable[..., bool]
     redirect_unsupported_native_character_tools: Callable[..., object]
@@ -63,6 +69,8 @@ class CharacterLevelUpRouteDependencies:
     character_publication_coordinator: object
     render_protected_character_conflict: Callable[..., object | None]
     get_auth_store: Callable[[], object]
+    allows_selected_full_review: Callable[[], bool] | None = None
+    allow_combined_readback: bool = False
 
 
 def _browser_advancement_review(campaign_slug, character_slug, record, context, actor_id):
@@ -125,7 +133,7 @@ def register_character_level_up_route(
     dependencies: CharacterLevelUpRouteDependencies,
 ) -> None:
     def character_level_up_view(campaign_slug: str, character_slug: str):
-        if dependencies.get_repository().get_campaign(campaign_slug) is None:
+        if dependencies.load_campaign_context(campaign_slug) is None:
             abort(404)
         if not dependencies.has_session_mode_access(campaign_slug, character_slug):
             abort(403)
@@ -142,10 +150,17 @@ def register_character_level_up_route(
                 ),
             )
         systems_service = dependencies.get_systems_service()
-        if request.method == "GET" and request.args.get("_live_preview") == "1":
+        live_preview = request.method == "GET" and request.args.get("_live_preview") == "1"
+        full_review = (request.method == "GET" and not live_preview
+                       and character_browser_campaign_request(campaign_slug)
+                       and dependencies.allows_selected_full_review is not None
+                       and dependencies.allows_selected_full_review()
+                       and all(_function_recipe_matches(recipe, globals().get(name))
+                               for name, recipe in _FULL_REVIEW_CONSUMERS))
+        if live_preview or full_review:
             regions = tuple(dict.fromkeys(
                 value for part in request.args.get("regions", "").split(",") if (value := part.strip())
-            ))
+            )) if live_preview else None
             try:
                 with selected_character_read_context(
                     record, campaign=campaign, systems_service=systems_service,
@@ -155,14 +170,17 @@ def register_character_level_up_route(
                     result = handle_level_up(campaign_slug, character_slug, campaign, record,
                                              systems_service=read_service, preview_regions=regions)
             except (SourceReadConflict, CommittedSourceConflict):
-                abort(409, description="Character sources changed or are unavailable. Refresh the preview.")
+                message = ("Character sources changed or are unavailable. Refresh the preview." if live_preview
+                           else "Character sources changed or are unavailable. Reload the advancement review.")
+                abort(409, description=message)
             if isinstance(result, RenderedLevelUpPreview):
                 return dependencies.attach_live_response_diagnostics(
                     result.response, view_name="builder-level-up", changed=True,
                     state_check_ms=0.0, render_ms=result.render_ms,
                 )
             return result
-        return handle_level_up(campaign_slug, character_slug, campaign, record, systems_service=systems_service)
+        with level_up_systems_facts(campaign_slug, systems_service):
+            return handle_level_up(campaign_slug, character_slug, campaign, record, systems_service=systems_service)
 
     def handle_level_up(campaign_slug, character_slug, campaign, record, *, systems_service, preview_regions=None):
         phase = phase_of(systems_service)
@@ -310,6 +328,7 @@ def register_character_level_up_route(
                     load_committed_character=lambda: dependencies.load_character_context(campaign_slug, character_slug),
                     get_auth_store=dependencies.get_auth_store,
                     publisher=dependencies.character_publication_coordinator,
+                    allow_combined_readback=dependencies.allow_combined_readback,
                 ),
             )
         except NativeAdvancementValidationError as exc:

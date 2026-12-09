@@ -16,7 +16,7 @@ from .campaign_session_service import CampaignSessionService
 from .campaign_session_store import CampaignSessionStore
 from .committed_publication import CommittedSourceConflict, active, read_snapshot
 from .live_presenter import build_session_live_view_token
-from .repository_store import reuse_committed_campaign_facts, session_chat_campaign_basis
+from .repository_store import committed_session_chat_campaign, reuse_committed_campaign_facts, session_chat_campaign_basis
 from .rich_text import safe_rich_html
 from .session_models import SESSION_CHAT_PAGE_SIZE
 from .session_staged_read import native_session_article_connection
@@ -89,14 +89,27 @@ def _visible_chat_links(campaign_slug, dependencies, repository, basis):
     return digest, campaign
 
 
+def _revealed_chat_articles(service, campaign_slug, session_id, article_ids):
+    if not article_ids:
+        return [], {}
+    article_ids = sorted(article_ids)
+    articles = service.list_articles(campaign_slug, article_ids=article_ids)
+    if ({article.id for article in articles} != set(article_ids)
+            or any(article.status != "revealed" or article.revealed_in_session_id != session_id
+                   or len(article.body_markdown) > 40_000 for article in articles)):
+        return None
+    return articles, service.list_article_image_labels(article_ids)
+
+
 def prepare_retained_player_chat(campaign_slug, *, dependencies, mounted_session, view_token):
-    """Prepare a plain chat window inside the already authorized poll snapshot."""
+    """Prepare the current chat window inside the already authorized poll snapshot."""
     user = auth.get_current_user()
     if user is None or auth.get_campaign_role(campaign_slug) != "player":
         return None
     service = dependencies.get_campaign_session_service()
     auth_store = auth.get_auth_store()
-    if (session_chat_campaign_basis(auth.get_repository_store(), campaign_slug) is None
+    repository = auth.get_repository_store()
+    if (session_chat_campaign_basis(repository, campaign_slug) is None
             or not _native_chat_readers(dependencies, service, auth_store)):
         return None
     preferences = auth.get_current_user_preferences()
@@ -113,14 +126,31 @@ def prepare_retained_player_chat(campaign_slug, *, dependencies, mounted_session
     messages, has_older = service.read_message_page(
         active_session.id, viewer_user_id=user.id, can_manage_session=False,
     )
-    if any(row.campaign_slug != campaign_slug or row.message_type != "chat" or row.article_id is not None
-           for row in messages):
+    article_ids = set()
+    for message in messages:
+        if message.campaign_slug != campaign_slug:
+            return None
+        if message.message_type == "article_reveal" and type(message.article_id) is int and message.article_id > 0:
+            article_ids.add(message.article_id)
+        elif message.message_type != "chat" or message.article_id is not None:
+            return None
+    rich_articles = _revealed_chat_articles(service, campaign_slug, active_session.id, article_ids)
+    if rich_articles is None:
+        return None
+    articles, image_labels = rich_articles
+    campaign = committed_session_chat_campaign(repository, campaign_slug) if articles else None
+    if articles and campaign is None:
         return None
     return {
         "campaign_slug": campaign_slug,
         "active_session_id": active_session.id,
         "active_session": session_presenter.present_session_record(active_session, message_count=len(messages)),
-        "session_messages": session_presenter.present_session_messages(None, messages, [], {}, image_url_builder=None),
+        "session_messages": session_presenter.present_session_messages(
+            campaign, messages, articles, image_labels,
+            image_url_builder=lambda article_id: url_for(
+                "campaign_session_article_image", campaign_slug=campaign_slug, article_id=article_id,
+            ),
+        ),
         "current_user_preferences": preferences,
         "session_chat_has_older": has_older,
         "chat_is_open": True,
@@ -211,12 +241,10 @@ def _read_authorized_chat_state(campaign_slug, *, dependencies, repository):
         elif kind != "chat" or article_id is not None:
             return reconcile()
 
-    articles = service.list_articles(campaign_slug, article_ids=sorted(article_ids)) if article_ids else []
-    if ({article.id for article in articles} != article_ids
-            or any(article.status != "revealed" or article.revealed_in_session_id != active_session.id
-                   or len(article.body_markdown) > 40_000 for article in articles)):
+    rich_articles = _revealed_chat_articles(service, campaign_slug, active_session.id, article_ids)
+    if rich_articles is None:
         return reconcile()
-    labels = service.list_article_image_labels(sorted(article_ids)) if article_ids else {}
+    articles, labels = rich_articles
     preferences = auth.get_current_user_preferences()
     if user_id and auth_store.get_user_preferences(user_id).session_chat_order != preferences.session_chat_order:
         return reconcile()

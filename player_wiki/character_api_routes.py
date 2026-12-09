@@ -16,6 +16,7 @@ class CharacterDetailApiDependencies:
     get_repository: Callable[[], Any]
     serialize_character_record: Callable[..., dict[str, Any]]
     serialize_character_links: Callable[..., dict[str, Any]]
+    get_campaign: Callable[[str], Any] | None = None
 
 
 def register_character_detail_api_route(
@@ -40,7 +41,8 @@ def register_character_detail_api_route(
                 code="forbidden",
             )
         record = dependencies.load_character_record(campaign_slug, character_slug)
-        campaign = dependencies.get_repository().get_campaign(campaign_slug)
+        campaign = (dependencies.get_campaign(campaign_slug) if dependencies.get_campaign is not None
+                    else dependencies.get_repository().get_campaign(campaign_slug))
         if campaign is None:
             abort(404)
         return jsonify(

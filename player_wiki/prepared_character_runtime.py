@@ -1,4 +1,4 @@
-"""Opt-in prepared reads, current campaign facts and request closing checks.
+"""Prepared reads, current campaign facts and request closing checks.
 
 No source reconstruction runs here. Writers/worker own preparation. The normal
 route decorators still decide access and every write keeps its existing owner.
@@ -10,101 +10,103 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from flask import abort, current_app, g, has_request_context, make_response, request, session
 
+from .campaign_rules_settings import ordinary_prepared_rules_basis
 from .prepared_character_signing import producer_identity_available
 
 
-def participating_native_roster_request(campaign, character=None):
-    """Admit optional Inventory chooser facts, never its native selected pane.
+STANDALONE_PROFILE_PAGES = frozenset({"personal", "portrait", "controls"})
 
-    Keep this separate from participating_request: Inventory still obtains its
-    campaign facts, permissions and complete selected model on the native path.
-    """
+
+def standalone_notes_compatibility_request():
+    return (request.endpoint == "character_read_view"
+            and request.method in {"GET", "HEAD"}
+            and not (request.content_length or request.environ.get("wsgi.input_terminated"))
+            and request.args.get("page", "").strip().lower() == "notes"
+            and request.args.get("mode", "").strip().lower() == "session"
+            and not request.args.get("confirm_rest", "").strip())
+
+
+def standalone_profile_request():
+    return (request.endpoint == "character_read_view"
+            and (request.args.get("page", "").strip().lower() in STANDALONE_PROFILE_PAGES
+                 or standalone_notes_compatibility_request()))
+
+
+def post_rest_overview_request():
+    """Recognize the ordinary Overview read after a rest redirect."""
+    return (is_play_character_request()
+            and request.args.get("refresh_after_rest") == "1"
+            and request.args.get("page") == "overview"
+            and bool(request.args.get("character"))
+            and "combatant" not in request.args
+            and not request.values.get("confirm_rest", "").strip()
+            and request.args.get("compare") != "1")
+
+
+def participating_native_roster_request():
+    """Admit independent comparison cards for an ordinary Play Character read."""
     if (not has_request_context()
-            or not current_app.config.get("PREPARED_CHARACTER_READS")
             or not getattr(g, "prepared_native_admitted", False)
             or not is_play_character_request()
             or "combatant" in request.args
             or request.method not in {"GET", "HEAD"}
-            or request.args.get("page", "").strip().lower() != "inventory"
+            or request.args.get("compare") != "1"
             or request.args.get("manage") == "1"
             or request.args.get("refresh_after_rest") == "1"
-            or request.values.get("confirm_rest", "").strip()
-            or campaign not in current_app.config.get("PREPARED_CHARACTER_CAMPAIGNS", ())):
+            or request.values.get("confirm_rest", "").strip()):
         return False
-    configured = current_app.config.get("PREPARED_CHARACTER_SLUGS", ())
-    character = character or request.args.get("character")
-    return bool(configured and (not character or character in configured)
-                and producer_identity_available())
+    return producer_identity_available()
 
 
-def participating_request(campaign, character=None):
+def participating_request(campaign):
+    if not has_request_context():
+        return False
     if is_play_character_request() and (
-        "combatant" in request.args or request.args.get("refresh_after_rest") == "1"
+        "combatant" in request.args
+        or (request.args.get("refresh_after_rest") == "1" and not post_rest_overview_request())
     ):
-        # Show the committed rest through the normal fresh read while its
-        # prepared projection is being rebuilt. Play still checks access.
+        # Other returns after a rest and Combat-linked reads retain their
+        # ordinary fresh read path.
         return False
-    if not has_request_context() or not current_app.config.get("PREPARED_CHARACTER_READS"):
+    if (request.view_args or {}).get("campaign_slug") != campaign:
         return False
-    if not getattr(g, "prepared_native_admitted", False):
+    if not getattr(g, "prepared_native_admitted", False) or not producer_identity_available():
+        return False
+    if campaign in getattr(g, "prepared_display_declined_campaigns", ()):
         return False
     if request.method not in {"GET", "HEAD"} or request.args.get("manage") == "1":
         return False
     confirm_rest = request.values.get("confirm_rest", "").strip().lower()
     if confirm_rest and confirm_rest != "long":
         return False
-    campaigns = current_app.config.get("PREPARED_CHARACTER_CAMPAIGNS", ())
-    if not campaigns or campaign not in campaigns:
-        return False
     if request.endpoint == "character_read_view":
         page = request.values.get("page", "").strip().lower() or "quick"
-        if page == "inventory" and (confirm_rest
-                or campaign in getattr(g, "prepared_inventory_native_campaigns", ())):
+        if (page == "controls" or standalone_notes_compatibility_request()) and session.get("_flashes"):
+            # Let the ordinary reload present mutation feedback. A rejected
+            # prepared response could otherwise consume an unseen flash.
             return False
-        if page == "equipment" and (confirm_rest
-                or request.values.get("mode", "").strip().lower() not in {"", "read"}
-                or campaign in getattr(g, "prepared_equipment_native_campaigns", ())):
-            return False
-        if page not in {"quick", "features", "spellcasting", "issues", "notes", "inventory", "equipment"}:
-            return False
-        character = character or (request.view_args or {}).get("character_slug")
-    elif is_play_character_request():
-        page = request.args.get("page", "").strip().lower() or "overview"
-        if (page == "equipment"
-                and campaign in getattr(g, "prepared_equipment_native_campaigns", ())):
-            return False
-        if (page == "inventory"
-                and campaign in getattr(g, "prepared_inventory_native_campaigns", ())):
+        if standalone_profile_request() and confirm_rest:
             return False
         if page == "inventory" and confirm_rest:
             return False
-        if page not in {"overview", "features", "spells", "resources", "issues", "notes", "equipment", "inventory"}:
+        if page == "equipment" and (confirm_rest
+                or request.values.get("mode", "").strip().lower() not in {"", "read"}):
             return False
-        character = character or request.args.get("character")
+        if (page not in {"quick", "features", "spellcasting", "issues", "notes", "inventory", "equipment"}
+                and not standalone_profile_request()):
+            return False
+        return True
+    elif is_play_character_request():
+        page = request.args.get("page", "").strip().lower() or "overview"
+        if page in {"inventory", "personal"} and confirm_rest:
+            return False
+        if page not in {"overview", "features", "spells", "resources", "issues", "notes", "equipment", "inventory",
+                        "abilities_skills", "personal"}:
+            return False
+        return True
     elif request.endpoint == "api.character_rest_preview":
-        if (request.view_args or {}).get("rest_type") != "long":
-            return False
-        character = character or (request.view_args or {}).get("character_slug")
-    else:
-        return False
-    characters = current_app.config.get("PREPARED_CHARACTER_SLUGS", ())
-    if not characters:
-        return False
-    if character:
-        return character in characters
-    # An unselected Session chooser must remain legacy if it can include an
-    # account's character outside this deliberately bounded first slice.
-    from .auth import get_current_user, get_auth_store, get_campaign_role
-    user = get_current_user()
-    if user is None:
-        return False
-    owned = get_auth_store().list_character_assignments_for_user(user.id, campaign_slug=campaign)
-    if user.is_admin or get_campaign_role(campaign) == "dm":
-        # A closed chooser has identity-only admission. Keep an implicit owned
-        # selection outside this numerical slice on its ordinary native route.
-        return (request.args.get("closed") == "1" or not owned
-                or all(row.character_slug in characters for row in owned))
-    return bool(owned) and all(row.character_slug in characters for row in owned)
+        return (request.view_args or {}).get("rest_type") == "long"
+    return False
 
 
 _WRITE_ENDPOINTS = frozenset({
@@ -200,30 +202,27 @@ def campaign_facts(campaign):
     from .prepared_campaign_availability import read_summary, campaign_token
     from .repository_store import CampaignAccessFacts
 
+    page = request.args.get("page", "").strip().lower()
+    post_rest = post_rest_overview_request()
+    profile = standalone_profile_request()
+    if profile or (is_play_character_request() and (page == "abilities_skills" or post_rest)):
+        access = getattr(g, "prepared_access_observation", None)
+        if not access or access[0] != campaign:
+            return False, None
     cache = getattr(g, "prepared_campaign_facts", None)
     if cache is None:
         cache = g.prepared_campaign_facts = {}
-    optional = (not write and request.method in {"GET", "HEAD"}
-                 and ((is_play_character_request()
-                       and request.args.get("page", "").strip().lower() in {"equipment", "inventory"})
-                      or (request.endpoint == "character_read_view"
-                          and request.args.get("page", "").strip().lower() in {"inventory", "equipment"})))
-    decline_marker = ("prepared_inventory_native_campaigns"
-        if request.args.get("page", "").strip().lower() == "inventory"
-        else "prepared_equipment_native_campaigns")
+    read = not write
 
     def unavailable(message, *, initial=False):
-        # Optional Equipment/Inventory may choose native facts before any fact for
-        # this campaign was consumed. Keep that decision for the entire request,
-        # including later auth checks and the reader, even if a worker publishes.
-        if (initial and optional and campaign not in cache
+        # Before using prepared facts, the request can take the current read.
+        # Keep that decision through subsequent auth checks and rendering.
+        if (initial and read and campaign not in cache
                 and not any(item[0] == campaign for item in getattr(g, "prepared_campaign_reads", ()))
                 and not any(item[0] == campaign for item in getattr(g, "prepared_character_reads", ()))):
-            declined = getattr(g, decline_marker, frozenset())
-            setattr(g, decline_marker, declined | {campaign})
+            declined = getattr(g, "prepared_display_declined_campaigns", frozenset())
+            g.prepared_display_declined_campaigns = declined | {campaign}
             return False, None
-        # Other reads remain explicitly pending. Writes and already consumed
-        # observations retain their original conflict/freshness semantics.
         if write:
             raise CommittedSourceConflict(message)
         abort(_unavailable())
@@ -241,6 +240,8 @@ def campaign_facts(campaign):
     if owned:
         db.execute("BEGIN")
     try:
+        if read and not ordinary_prepared_rules_basis(db, campaign):
+            return unavailable("Prepared rules basis is unavailable.", initial=True)
         summary = read_summary(db, campaign, include_directory=write)
         token = campaign_token(db, campaign, include_directory=write)
         if summary is None or token is None:
@@ -255,7 +256,7 @@ def campaign_facts(campaign):
             if exists is None:
                 return True, None
             return unavailable("Prepared campaign availability is not current.", initial=True)
-        if optional and (type(summary) is not dict or type(summary.get("exists")) is not bool):
+        if read and (type(summary) is not dict or type(summary.get("exists")) is not bool):
             return unavailable("Prepared campaign availability is invalid.", initial=True)
         if not summary.get("exists"):
             value = None
@@ -264,7 +265,7 @@ def campaign_facts(campaign):
             if (summary.get("health") != "ready" or type(model) is not dict
                     or model.get("slug") != campaign or model.get("system") != "DND-5E"):
                 return unavailable("Prepared campaign availability is invalid.", initial=True)
-            if optional and (any(type(model.get(key)) is not str for key in ("title", "summary"))
+            if read and (any(type(model.get(key)) is not str for key in ("title", "summary"))
                     or type(model.get("current_session")) is not int or model["current_session"] < 0):
                 return unavailable("Prepared campaign metadata is invalid.", initial=True)
             if write and request.endpoint in _CAMPAIGN_CONTEXT_ENDPOINTS:
@@ -369,10 +370,7 @@ def _access_observation(db, campaign):
 
 
 def install(app):
-    """Register opt-in hooks; schema changes belong to manage.py init-db."""
-    if not app.config.get("PREPARED_CHARACTER_READS"):
-        return
-
+    """Register prepared request hooks; schema changes belong to manage.py init-db."""
     @app.before_request
     def prepare_read_context():
         from .character_request_context import _stock_provider
@@ -406,12 +404,17 @@ def install(app):
                 g.prepared_native_admitted = False
         write = bool(campaign and participating_write_request(campaign))
         read = bool(campaign and participating_request(campaign))
-        roster = bool(campaign and participating_native_roster_request(campaign))
+        roster = bool(campaign and participating_native_roster_request())
         if not campaign or not (write or read or roster):
             return None
         db = get_db()
+        optional_play_display = (read and is_play_character_request()
+                                 and (request.args.get("page", "").strip().lower() in {"personal", "abilities_skills"}
+                                      or post_rest_overview_request()))
+        optional_read = not write and (optional_play_display or (read and standalone_profile_request())
+                                       or (roster and not read))
         if db.in_transaction:
-            return None if roster and not (write or read) else _unavailable()
+            return None if optional_read else _unavailable()
         db.execute("BEGIN")
         try:
             observation = _access_observation(db,campaign)
@@ -420,7 +423,7 @@ def install(app):
         finally:
             db.rollback()
         if observation is None:
-            return None if roster and not (write or read) else _unavailable()
+            return None if optional_read else _unavailable()
         if write:
             from .auth import clear_campaign_visibility_cache
             clear_campaign_visibility_cache(campaign)
@@ -431,9 +434,8 @@ def install(app):
             # A missing observation declines before any card is consumed.
             g.prepared_roster_access_observation = (campaign,observation)
             if read:
-                # Inventory can consume a complete prepared pane or decline to
-                # its native chooser. Both paths retain the same fresh access
-                # observation; closing still validates every consumed fact.
+                # The view can also consume a complete prepared pane. Both
+                # paths start with the same fresh access observation.
                 g.prepared_access_observation = (campaign,observation)
         else:
             g.prepared_access_observation = (campaign,observation)
@@ -476,10 +478,15 @@ def install(app):
             valid = valid and all(
                 campaign_token(db, campaign, include_directory=directory) == token
                 for campaign, token, directory in campaigns)
-            prior = (getattr(g,"prepared_roster_access_observation",None)
-                     if participating_native_roster_request((request.view_args or {}).get("campaign_slug"))
-                     else getattr(g,"prepared_access_observation",None))
-            valid = valid and prior is not None and _access_observation(db,prior[0])==prior[1]
+            prior = (getattr(g, "prepared_access_observation", None)
+                     or getattr(g, "prepared_roster_access_observation", None))
+            valid = (valid and prior is not None
+                     and ordinary_prepared_rules_basis(db, prior[0])
+                     and _access_observation(db, prior[0]) == prior[1])
+            controls = getattr(g, "prepared_controls_observation", None)
+            if valid and controls is not None:
+                build_controls, campaign, character, observed = controls
+                valid = build_controls(campaign, character) == observed
         finally:
             db.rollback()
         if not valid:

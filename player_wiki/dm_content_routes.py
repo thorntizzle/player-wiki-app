@@ -35,6 +35,10 @@ from .session_models import SESSION_ARTICLE_SOURCE_KIND_SYSTEMS
 from .campaign_wiki_safety import (
     build_dm_player_wiki_page_summary, build_dm_player_wiki_removal_safety_index, dm_player_wiki_search_text,
 )
+from .manager_content_read import (
+    manager_edit_recovery_active, manager_wiki_catalog, manager_wiki_page_count, manager_wiki_source_links,
+    materialize_manager_wiki_cards,
+)
 from .campaign_content_service import list_campaign_page_files
 from .models import subsection_sort_key
 from .publishing_mutations import build_dm_player_wiki_form
@@ -690,7 +694,11 @@ def build_dm_content_page_context(
     player_wiki_query = request.args.get("q", "").strip()
     from .committed_publication import dm_content_campaign_read_request
 
-    player_wiki_catalog = not (
+    wiki_recovery = (normalized_subpage == "player-wiki" and player_wiki_form_data is not None
+                     and manager_edit_recovery_active(campaign_slug))
+    if wiki_recovery and can_manage_content:
+        player_wiki_page_count = manager_wiki_page_count(campaign)
+    player_wiki_catalog = not wiki_recovery and not (
         player_wiki_form_data is not None
         and request.endpoint == "campaign_dm_content_new_player_wiki_page_from_session_article"
         and dm_content_campaign_read_request(campaign_slug)
@@ -698,10 +706,9 @@ def build_dm_content_page_context(
     if not player_wiki_catalog:
         player_wiki_pagination["page"] = max(1, request.args.get("page", 1, type=int))
     if can_manage_content and normalized_subpage == "player-wiki" and player_wiki_catalog:
-        player_wiki_records = list_campaign_page_files(
-            campaign,
-            page_store=get_campaign_page_store(),
-        )
+        page_store = get_campaign_page_store()
+        catalog = manager_wiki_catalog(campaign, page_store)
+        player_wiki_records = catalog if catalog is not None else list_campaign_page_files(campaign, page_store=page_store)
         player_wiki_page_count = len(player_wiki_records)
         query = player_wiki_query.lower()
         matching_records = sorted(
@@ -723,13 +730,18 @@ def build_dm_content_page_context(
         selected_records = matching_records[start:start + _PLAYER_WIKI_PAGE_SIZE]
         player_wiki_pagination = {"page": page_number, "total_pages": total_pages, "match_count": match_count}
         if selected_records:
+            source_links = None
+            if catalog is not None:
+                selected_records = materialize_manager_wiki_cards(campaign, page_store, selected_records)
+                source_links = manager_wiki_source_links(campaign)
             player_wiki_removal_safety = build_dm_player_wiki_removal_safety_index(
                 campaign_slug,
                 campaign,
-                player_wiki_records,
+                selected_records if source_links is not None else player_wiki_records,
                 session_articles=get_campaign_session_service().list_article_provenance(campaign_slug),
                 character_records=get_character_repository().list_character_page_reference_records(campaign_slug),
                 target_page_refs={record.page_ref for record in selected_records},
+                **({"source_links": source_links} if source_links is not None else {}),
             )
             for record in selected_records:
                 page_summary = build_dm_player_wiki_page_summary(

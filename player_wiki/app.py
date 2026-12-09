@@ -40,15 +40,20 @@ from flask import (
     request,
     url_for,
 )
+from flask.json.provider import DefaultJSONProvider
 
+from . import auth as _wiki_auth_module
+from . import repository as _wiki_repository_module
+from . import models as _personal_page_models
 from .admin import register_admin
 from .request_lifecycle import MECHANICS_IMPACT_BROWSER_ENDPOINTS, register_request_lifecycle
 from .static_assets import StaticAssetVersions
 from .api import register_api
-from .committed_publication import CommittedMirrorRecovery, CommittedSourceConflict
+from .committed_publication import CommittedMirrorRecovery, CommittedSourceConflict, read_snapshot
 from .campaign_visibility_routes import (
     campaign_control_visibility_row,
     CampaignVisibilityBrowserDependencies,
+    native_visibility_recovery_renderers,
     register_campaign_visibility_browser_routes,
 )
 from .campaign_wiki_safety import wiki_publication_status_label
@@ -141,6 +146,7 @@ from .character_workspace_sections import (
     SESSION_CHARACTER_SECTION_LABELS,
     build_dnd_session_section_navigation,
     build_session_character_sections,
+    session_character_empty_state,
 )
 from .character_page_records import (
     list_builder_campaign_page_records as list_builder_campaign_page_records_for_store,
@@ -155,9 +161,12 @@ from .character_read_projection import (
     _ordinary_session_equipment_shell_counts,
     build_character_read_projection_cache_key,
     build_dnd_character_read_shell_projection,
+    build_native_notes_read_shell,
     load_cached_character_read_projection,
+    native_notes_shell_observation,
+    present_native_notes_read,
 )
-from .character_profile import ensure_profile_class_rows, profile_class_level_text, profile_primary_class_ref
+from .character_profile import ensure_profile_class_rows, profile_primary_class_ref
 from .character_service import CharacterStateValidationError, build_initial_state, merge_state_with_definition
 from .loading_presenter import select_campaign_loading_image_urls
 from .login_throttle import LoginThrottle
@@ -211,11 +220,13 @@ from .character_presenter import (
     XIANXIA_READ_SUBPAGE_LABELS,
     build_character_entry_href,
     format_signed,
-    present_character_detail,
+    present_character_authoring_header,
+    present_character_browser_detail,
     present_dnd_character_section,
     present_dnd_character_section_counts,
     present_character_directory,
     present_character_roster,
+    present_xianxia_cultivation_character,
     render_campaign_markdown,
     resolve_item_description_html,
 )
@@ -232,10 +243,11 @@ from .mechanics_impact import (
     MechanicsImpactKernel,
     MechanicsImpactOverlaySystemsService,
 )
-from .mechanics_impact_presenter import MechanicsImpactPresenter
+from .mechanics_impact_presenter import MECHANICS_IMPACT_BROWSER_REQUEST_TARGET_MAX_BYTES, MechanicsImpactPresenter
 from .auth_store import AuthStore
 from .campaign_combat_service import (
     CampaignCombatService,
+    present_available_combat_character_choices,
 )
 from .campaign_combat_store import CampaignCombatStore
 from .campaign_combat_preset_service import (
@@ -395,7 +407,7 @@ from .character_spell_mutation_routes import (
     register_character_spell_mutation_routes,
 )
 from .character_portrait_mutation_routes import register_character_portrait_mutation_routes
-from .character_repository import CharacterRepository
+from .character_repository import CharacterRepository, ordinary_character_visibility_provider
 from .character_models import CharacterDefinition, CharacterStateRecord
 from .character_campaign_options import build_campaign_page_character_option
 from .character_builder_static_bundle import (
@@ -449,7 +461,7 @@ from .combat_models import (
     COMBAT_SOURCE_KIND_MANUAL_NPC,
     COMBAT_SOURCE_KIND_SYSTEMS_MONSTER,
 )
-from .db import get_db_query_metrics
+from .db import get_db, get_db_query_metrics
 from .dm_content_routes import (
     build_dm_content_page_context,
     normalize_dm_content_subpage,
@@ -458,6 +470,12 @@ from .dm_content_routes import (
 )
 from . import auth as _systems_management_auth
 from . import dm_content_routes as _systems_management_dm_routes
+from . import publishing_routes as _manager_wiki_routes
+from .manager_content_read import (
+    dm_content_summary_providers, manager_content_document, manager_edit_recovery_active,
+    manager_edit_recovery_document, native_manager_page_store,
+    native_wiki_removal_builder, wiki_removal_providers,
+)
 from .models import section_sort_key
 from .asset_delivery import resolve_campaign_asset_file
 from . import play_npcs as _document_npc_routes, session_routes as _document_session_routes
@@ -470,6 +488,7 @@ from .session_closeout_routes import (
     SessionCloseoutRouteDependencies,
     register_session_closeout_routes,
 )
+from . import systems_routes as _systems_document_routes
 from .systems_routes import register_systems_routes
 from .player_choices import build_active_player_choices, build_session_message_recipient_player_choices
 from .session_article_publisher import (
@@ -484,7 +503,8 @@ from .session_article_publisher import (
 from .repository import Repository, normalize_lookup, slugify
 from .rich_text import safe_rich_html, wiki_article_html, wiki_article_presentation
 from .repository_store import (
-    RepositoryStore, manager_campaign_read, play_linked_repository_active, public_wiki_pages, public_wiki_read,
+    RepositoryStore, _stock_wiki_graph_providers, checked_campaign_facts, combat_table_campaign_facts, manager_campaign_read,
+    play_linked_repository_active, public_wiki_pages, public_wiki_read, public_wiki_search_matches,
     public_wiki_read_active, reuse_committed_campaign_facts,
 )
 
@@ -630,6 +650,7 @@ _NATIVE_FULL_INVENTORY_ALIASES = _NATIVE_SESSION_INVENTORY_ALIASES + tuple(
         "build_character_inventory_item_ref", "build_shared_character_item_catalog",
         "list_visible_character_page_records_for_store", "list_character_source_page_records",
     ))
+_NATIVE_CHARACTER_ITEM_CATALOG = _capture_function_recipe(build_shared_character_item_catalog)
 # This records stock callable identity only, never data or positive authority.
 # Keep the original outside extensions so replacing a manager cannot grant
 # itself preparation/read admission by replacing a companion callback too.
@@ -763,7 +784,7 @@ if "_FULL_EQUIPMENT_HANDOFF_SEEN" not in globals():
 
 
 _NATIVE_SESSION_ROSTER_RECIPES = tuple(
-    (name, getattr(_native_session_roster_presenter, name))
+    (name, _capture_function_recipe(vars(_native_session_roster_presenter)[name]))
     for name in (
         "present_character_roster", "_present_character_roster_card",
         "present_character_directory", "present_character_definition_directory",
@@ -772,6 +793,32 @@ _NATIVE_SESSION_ROSTER_RECIPES = tuple(
         "is_dnd_5e_system",
     )
 )
+
+_NATIVE_SESSION_PERSONAL_PROVIDERS = tuple(
+    (owner, name, _capture_function_recipe(vars(owner)[name]))
+    for owner, names in (
+        (_native_session_roster_presenter, ("present_dnd_character_section", "_present_character_detail",
+            "render_campaign_markdown", "_render_campaign_markdown_html", "build_alias_index")),
+        (_wiki_repository_module, ("build_alias_index",)),
+        (_personal_page_models.Campaign, ("visible_pages", "is_page_visible")),
+    ) for name in names
+)
+
+
+def _ordinary_session_roster_projection():
+    return (present_character_roster is _native_session_roster_presenter.present_character_roster
+            and present_character_directory is _native_session_roster_presenter.present_character_directory
+            and _native_session_roster_presenter.ordinary_numeric_roster_projection()
+            and all(_function_recipe_matches(recipe, vars(_native_session_roster_presenter).get(name))
+                    for name, recipe in _NATIVE_SESSION_ROSTER_RECIPES))
+
+
+def _ordinary_session_character_display():
+    return (present_dnd_character_section is _native_session_roster_presenter.present_dnd_character_section
+            and _ordinary_session_roster_projection()
+            and all(_function_recipe_matches(recipe, vars(owner).get(name))
+                    for owner, name, recipe in _NATIVE_SESSION_PERSONAL_PROVIDERS)
+            and _stock_wiki_graph_providers())
 
 # Session shell/count sharing must retain both app and module-local aliases.
 _NATIVE_SESSION_SHELL_COUNTS_ALIASES = tuple((name, globals()[name]) for name in (
@@ -804,16 +851,12 @@ from . import campaign_rules_settings as _combat_rules_settings
 from . import character_mechanics_projection as _combat_numeric_projection
 from . import committed_character_publication as _combat_character_publication
 
-_COMBAT_COMPATIBILITY_RULES_BIND = _combat_rules_settings.bind
-_COMBAT_COMPATIBILITY_RULES_BIND_CODE = _COMBAT_COMPATIBILITY_RULES_BIND.__code__
-_COMBAT_COMPATIBILITY_RULES_BIND_RECIPE = _capture_function_recipe(_COMBAT_COMPATIBILITY_RULES_BIND.__wrapped__)
 _COMBAT_COMPATIBILITY_SOURCE_RECIPES = tuple(
     (module, module.__name__, name, _capture_function_recipe(vars(module)[name]))
     for module, names in (
         (_combat_numeric_projection, ("build_character_numeric_projection", "build_effective_character_values",
                                       "_ordinary_linked_numeric_catalog")),
         (_combat_character_publication, ("load_for_write", "_verified_character_pair")),
-        (_combat_rules_settings, ("resolve", "policy")),
     )
     for name in names
 )
@@ -851,6 +894,7 @@ from .systems_custom_entry_writes import custom_entry_editor_basis, custom_entry
 from .systems_access import (
     management_entry_link_access,
     read_campaign_source_browse,
+    systems_book_entry_link_access,
 )
 from .systems_service import LICENSE_CLASS_LABELS, SystemsService
 from .systems_store import SystemsStore
@@ -1062,6 +1106,99 @@ BUILDER_RELEVANT_CAMPAIGN_SECTIONS = frozenset(
         CAMPAIGN_ITEMS_SECTION,
     }
 )
+
+
+def _build_character_read_header_actions(campaign, record, *, systems_service, page_records, get_spell_catalog):
+    builder_pages = [row for row in page_records
+                     if str(row.page.section or "").strip() in BUILDER_RELEVANT_CAMPAIGN_SECTIONS]
+    readiness = native_level_up_readiness(
+        systems_service, campaign.slug, record.definition, campaign_page_records=builder_pages,
+    )
+    linked_authoring = build_linked_feature_authoring_support(record.definition, readiness=readiness)
+    can_retrain = False
+    if page_records and linked_authoring.get("supported"):
+        retraining = build_native_character_retraining_context(
+            record.definition, campaign_page_records=page_records,
+            optionalfeature_catalog={
+                str(entry.slug or "").strip(): entry
+                for entry in _list_campaign_enabled_entries(systems_service, campaign.slug, "optionalfeature")
+                if str(entry.slug or "").strip()
+            },
+            spell_catalog=get_spell_catalog(),
+        )
+        can_retrain = bool(retraining.get("feature_rows"))
+    return {
+        "level_up_readiness": {
+            "status": str(readiness.get("status") or "").strip(),
+            "message": str(readiness.get("message") or "").strip(),
+            "reasons": [str(reason or "").strip() for reason in list(readiness.get("reasons") or [])
+                        if str(reason or "").strip()],
+        },
+        "linked_feature_authoring": {
+            "supported": bool(linked_authoring.get("supported")),
+            "is_imported": bool(linked_authoring.get("is_imported")),
+            "message": str(linked_authoring.get("message") or "").strip(),
+        },
+        "can_retrain": can_retrain,
+    }
+
+
+_STANDALONE_PROFILE_HEADER_PROVIDERS = tuple(
+    (name, _capture_function_recipe(globals()[name])) for name in (
+        "_build_character_read_header_actions", "native_level_up_readiness",
+        "build_linked_feature_authoring_support", "build_native_character_retraining_context",
+        "_list_campaign_enabled_entries", "_build_spell_catalog",
+    )
+)
+_STANDALONE_PORTRAIT_PROVIDERS = WeakKeyDictionary()
+
+
+def _ordinary_standalone_profile_display():
+    return (_ordinary_session_character_display()
+            and all(_function_recipe_matches(recipe, globals().get(name))
+                    for name, recipe in _STANDALONE_PROFILE_HEADER_PROVIDERS))
+
+
+def ordinary_profile_portrait_provider(app, provider):
+    expected = _STANDALONE_PORTRAIT_PROVIDERS.get(app)
+    return expected is not None and provider is expected[0] and provider.__code__ is expected[1]
+
+
+def prepare_character_read_header_actions(campaign, record, *, systems_service, page_records):
+    if not _ordinary_standalone_profile_display():
+        return None
+    return _build_character_read_header_actions(
+        campaign, record, systems_service=systems_service, page_records=page_records,
+        get_spell_catalog=lambda: _build_spell_catalog(_list_campaign_enabled_entries(
+            systems_service, campaign.slug, "spell")),
+    )
+
+
+_NATIVE_LEVEL_UP_REVIEW_READS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("native_level_up_readiness",
+                 "list_builder_campaign_page_records_for_store", "list_character_source_page_records",
+                 "list_visible_character_page_records_for_store", "render_template")
+)
+_NATIVE_LEVEL_UP_BUILDER = build_native_level_up_context
+_NATIVE_LEVEL_UP_BUILDER_CODE = build_native_level_up_context.__code__
+_NATIVE_LEVEL_UP_BUILDER_DEFAULTS = build_native_level_up_context.__defaults__
+_NATIVE_LEVEL_UP_BUILDER_KWDEFAULTS = tuple(build_native_level_up_context.__kwdefaults__.items())
+
+
+def _allows_selected_full_level_up_review():
+    # This builder's stock keyword defaults include empty tuples.
+    if (build_native_level_up_context is not _NATIVE_LEVEL_UP_BUILDER
+            or build_native_level_up_context.__code__ is not _NATIVE_LEVEL_UP_BUILDER_CODE
+            or build_native_level_up_context.__defaults__ is not _NATIVE_LEVEL_UP_BUILDER_DEFAULTS):
+        return False
+    defaults = build_native_level_up_context.__kwdefaults__
+    return (type(defaults) is dict and len(defaults) == len(_NATIVE_LEVEL_UP_BUILDER_KWDEFAULTS)
+            and all(type(name) is str for name in defaults)
+            and all(name in defaults and defaults[name] is value
+                    for name, value in _NATIVE_LEVEL_UP_BUILDER_KWDEFAULTS)
+            and all(_function_recipe_matches(recipe, globals().get(name))
+                    for name, recipe in _NATIVE_LEVEL_UP_REVIEW_READS))
 
 _SOURCE_HEALTH_COLLECTION_METHODS = tuple(
     (kind, tuple((name, _capture_function_recipe(vars(kind)[name])) for name in methods))
@@ -1530,9 +1667,53 @@ def _build_cached_combat_status_detail_html(
 
 
 _SYSTEMS_MANAGEMENT_DM_RENDERER = _capture_function_recipe(build_dm_content_page_context)
+_MANAGER_WIKI_BROWSER_PROVIDERS = tuple(
+    (module, name, _capture_function_recipe(vars(module)[name]))
+    for module, names in (
+        (_systems_management_dm_routes, ("render_template", "list_campaign_page_files", "dm_player_wiki_search_text",
+                                         "build_dm_player_wiki_page_summary",
+                                         "can_manage_campaign_content", "can_manage_campaign_session",
+                                         "can_manage_campaign_systems", "can_manage_campaign_dm_content")),
+        (_manager_wiki_routes, ("render_template", "_get_repository", "_load_campaign", "_get_page_record",
+                                "_build_dm_content_context", "get_campaign_page_file", "can_manage_campaign_content")),
+    )
+    for name in names
+)
+_MANAGER_WIKI_EDIT_RECORD = _manager_wiki_routes._get_edit_page_record
+_MANAGER_WIKI_EDIT_BODY = _capture_function_recipe(_MANAGER_WIKI_EDIT_RECORD.__wrapped__)
+_MANAGER_WIKI_RECOVERY_PROVIDERS = tuple(
+    (name, _capture_function_recipe(vars(_manager_wiki_routes)[name]))
+    for name in ("_render_wiki_edit_recovery", "can_access_campaign_scope", "can_manage_campaign_session", "flash", "make_response")
+)
+_VISIBILITY_RECOVERY_PROVIDERS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("can_manage_campaign_visibility", "get_current_user", "get_auth_store",
+                 "build_default_campaign_visibility_by_scope", "campaign_control_visibility_row", "most_private_visibility")
+)
 _DOCUMENT_HELP_RENDERER = _capture_function_recipe(build_campaign_browser_help_context)
 _DOCUMENT_MEDIA_SELECTOR = _capture_function_recipe(select_campaign_loading_image_urls)
 _DOCUMENT_ASSET_RESOLVER = _capture_function_recipe(resolve_campaign_asset_file)
+_GLOBAL_WIKI_PROVIDERS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("can_access_campaign_scope", "can_access_campaign_systems_entry", "campaign_systems_search_visibilities",
+                 "get_current_user", "jsonify", "render_template")
+)
+_GLOBAL_WIKI_ROUTE_AUTH_PROVIDERS = tuple(
+    (name, _capture_function_recipe(vars(_wiki_auth_module)[name]))
+    for name in ("can_access_campaign_route_scope", "access_decision", "campaign_integrity_unavailable_response",
+                 "abort", "redirect", "url_for")
+)
+_GLOBAL_WIKI_JSON = tuple(
+    (name, _capture_function_recipe(getattr(DefaultJSONProvider, name)))
+    for name in ("response", "_prepare_response_obj", "dumps", "default")
+)
+_GLOBAL_WIKI_PAGE_SEARCH = _capture_function_recipe(CampaignPageStore.search_page_records)
+_GLOBAL_WIKI_PREVIEW_BODY = _capture_function_recipe(Repository.get_page_body_html)
+_GLOBAL_WIKI_PREVIEW_RENDERERS = tuple(
+    (name, _capture_function_recipe(vars(_wiki_repository_module)[name]))
+    for name in ("load_page_content", "render_page_content", "render_campaign_page_markdown")
+)
+_GLOBAL_WIKI_ARTICLE_FILTER = _capture_function_recipe(wiki_article_html)
 _SETUP_VIEW_NORMALIZER = _capture_function_recipe(normalize_combat_dm_view)
 _DOCUMENT_NPC_RENDERER = _capture_function_recipe(_document_npc_routes.build_play_npc_context)
 _DOCUMENT_PLAY_NAVIGATION = tuple((name, _capture_function_recipe(vars(_document_session_routes)[name]))
@@ -1543,11 +1724,51 @@ _SESSION_NAVIGATION_ASSIGNMENTS = tuple((name, _capture_function_recipe(vars(Aut
     for name in ("list_character_assignments_for_user", "get_character_assignment"))
 _SESSION_NAVIGATION_POLICY = tuple((name, _capture_function_recipe(globals()[name]))
     for name in ("get_owned_character_slugs", "has_session_mode_access", "can_access_campaign_scope", "get_campaign_role"))
+_BROWSER_CHARACTER_ACCESS = tuple(
+    (name, _capture_function_recipe(vars(_wiki_auth_module)[name]))
+    for name in ("has_session_mode_access", "can_access_campaign_scope", "can_access_own_character",
+                 "can_manage_campaign_session", "can_manage_campaign_content", "get_campaign_role",
+                 "get_current_user", "get_auth_store")
+)
+
+
+def _ordinary_prepared_browser_access(app, repository):
+    return (
+        app.extensions.get("character_repository") is repository
+        and ordinary_character_visibility_provider(repository)
+        and all(globals().get(name) is vars(_wiki_auth_module).get(name)
+                and _function_recipe_matches(recipe, globals().get(name))
+                for name, recipe in _BROWSER_CHARACTER_ACCESS)
+        and all(sys.modules.get(module_name) is module
+                and _function_recipe_matches(recipe, vars(module).get(name))
+                for module, module_name, name, recipe in _COMBAT_COMPATIBILITY_SOURCE_RECIPES
+                if module is _combat_character_publication)
+    )
+
+
 _SESSION_DOCUMENT_PROJECTION = tuple((name, _capture_function_recipe(globals()[name]))
     for name in ("build_session_projection", "present_session_messages", "present_session_articles",
                  "present_session_record", "present_session_log_summaries"))
 _SESSION_CHAT_ACTOR_INPUTS = tuple((name, _capture_function_recipe(globals()[name]))
     for name in ("get_current_user_preferences", "can_manage_campaign_session", "can_post_campaign_session_messages"))
+_SESSION_ACTION_READS = tuple((kind, name, _capture_function_recipe(vars(kind)[name]))
+    for kind in (CampaignSessionService, CampaignSessionStore)
+    for name in ("get_active_session", "get_article", "get_live_revision"))
+_SESSION_CLOSEOUT_AUTHORITY = tuple((name, _capture_function_recipe(globals()[name])) for name in (
+    "can_manage_campaign_content", "can_manage_campaign_session", "can_access_campaign_scope",
+    "can_manage_campaign_combat", "can_manage_campaign_dm_content", "supports_combat_tracker",
+    "get_authenticated_user", "get_view_as_user", "get_current_auth_source",
+))
+_SESSION_CLOSEOUT_READS = tuple(
+    (kind, tuple((name, _capture_function_recipe(getattr(kind, name))) for name in names))
+    for kind, names in (
+        (CampaignSessionCloseoutService, ("get_closeout", "list_summaries", "_authorize",
+                                         "_parse_positive_int", "_validate_closeout_shape")),
+        (CampaignSessionService, ("get_session_log",)),
+        (CampaignSessionStore, ("get_session", "get_closeout", "list_closeout_summaries", "_map_session",
+                                "_map_closeout", "_map_closeout_item", "_map_closeout_summary")),
+    )
+)
 _NATIVE_SPELLCASTING_READS = tuple((name, _capture_function_recipe(globals()[name])) for name in (
     "build_dnd_character_read_shell_projection", "present_dnd_character_section",
     "build_character_mechanics_projection", "build_character_spell_management_context",
@@ -1564,6 +1785,37 @@ _SYSTEMS_MANAGEMENT_DM_READS = tuple(
         (CampaignSessionStore, ("count_staged_articles",)),
     )
 )
+_SYSTEMS_DOCUMENT_AUTHORITY = tuple((name, _capture_function_recipe(globals()[name])) for name in (
+    "can_access_campaign_scope", "can_access_campaign_systems_entry", "can_access_campaign_systems_source",
+    "can_manage_campaign_systems", "can_manage_campaign_content", "can_manage_campaign_combat",
+    "can_manage_campaign_dm_content", "get_campaign_role", "get_current_user",
+))
+_SYSTEMS_REVIEW_PROVIDERS = tuple(
+    (kind, tuple((name, _capture_function_recipe(vars(kind)[name])) for name in methods))
+    for kind, methods in (
+        (MechanicsImpactPresenter, ("access_context", "present_queue", "load_review", "present_review")),
+        (MechanicsImpactKernel, ("access_context", "_context", "list_queue_for_context", "review",
+                                 "_list_affected_consumers_resolved", "_preview_resolved")),
+        (MechanicsImpactCursorCodec, ("encode", "decode")),
+        (CharacterRepository, ("list_source_health_consumers",)),
+        (CampaignPageStore, ("list_source_health_mechanics_consumers",)),
+        (CampaignCombatStore, ("list_source_health_consumers",)),
+        (CampaignCombatPresetStore, ("list_source_health_consumers",)),
+    )
+)
+_SYSTEMS_REVIEW_ROUTES = tuple((name, _capture_function_recipe(vars(_systems_document_routes)[name])) for name in (
+    "_mechanics_presenter", "_mechanics_browser_admission", "_render_mechanics_browser_response",
+    "parse_mechanics_impact_queue_query", "parse_mechanics_impact_detail_query", "render_changed_mechanics_review",
+))
+_SYSTEMS_DOCUMENT_ROUTE_PROVIDERS = tuple(
+    (name, _capture_function_recipe(vars(_systems_document_routes)[name]))
+    for name in ("_dependencies", "parse_source_category_page", "render_template")
+)
+_SYSTEMS_DOCUMENT_VIEWS = {
+    name: (view, view.__code__, _capture_function_recipe(getattr(view, "__wrapped__", view)))
+    for name in _systems_document_routes.SYSTEMS_DOCUMENT_ENDPOINTS
+    for view in (vars(_systems_document_routes)[name],)
+}
 
 
 def create_app(*, database_path: Path | None = None) -> Flask:
@@ -1601,7 +1853,15 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     def build_campaign_session_closeout_authorization_context(
         requested_campaign_slug: str,
     ) -> CampaignSessionCloseoutAuthorizationContext:
-        campaign = repository_store.get().get_campaign(requested_campaign_slug)
+        from .committed_publication import session_closeout_read_request, session_management_action_request
+
+        campaign = None
+        if ((session_closeout_read_request(requested_campaign_slug) and native_closeout_manager_read())
+                or session_management_action_request(requested_campaign_slug, {"campaign_session_closeout_open"})):
+            if native_play_combat_campaign_repository():
+                campaign = checked_campaign_facts(repository_store, requested_campaign_slug)
+        if campaign is None:
+            campaign = repository_store.get().get_campaign(requested_campaign_slug)
         actor = get_authenticated_user()
         return CampaignSessionCloseoutAuthorizationContext(
             campaign_slug=campaign.slug if campaign is not None else "",
@@ -1614,11 +1874,33 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             is_read_only=get_current_auth_source() == "view_as",
         )
 
+    closeout_authorization_code = build_campaign_session_closeout_authorization_context.__code__
     campaign_session_closeout_service = CampaignSessionCloseoutService(
         campaign_session_store,
         auth_store,
         authorization_adapter=build_campaign_session_closeout_authorization_context,
     )
+
+    def native_closeout_manager_read():
+        from .auth import native_current_read_authority
+
+        return (not app.url_default_functions and native_current_read_authority()
+                and all(_function_recipe_matches(recipe, globals().get(name))
+                        for name, recipe in _SESSION_CLOSEOUT_AUTHORITY)
+                and campaign_session_closeout_service.store is campaign_session_store
+                and campaign_session_service.store is campaign_session_store
+                and campaign_session_closeout_service._authorization_adapter
+                    is build_campaign_session_closeout_authorization_context
+                and build_campaign_session_closeout_authorization_context.__code__ is closeout_authorization_code
+                and all(type(provider) is kind
+                        and not {"__getattr__", "__getattribute__"} & vars(kind).keys()
+                        and all(name not in vars(provider) and _function_recipe_matches(recipe, getattr(kind, name, None))
+                                for name, recipe in recipes)
+                        for provider, (kind, recipes) in zip(
+                            (campaign_session_closeout_service, campaign_session_service, campaign_session_store),
+                            _SESSION_CLOSEOUT_READS, strict=True,
+                        )))
+
     campaign_combat_service = CampaignCombatService(
         campaign_combat_store,
         character_repository,
@@ -1638,21 +1920,29 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     def build_campaign_combat_preset_authorization_context(
         requested_campaign_slug: str,
     ) -> CampaignCombatPresetAuthorizationContext:
-        from .committed_publication import encounter_setup_read_request
+        from .auth import native_current_read_authority
+        from .committed_publication import active, encounter_setup_read_request
 
-        if (encounter_setup_read_request(requested_campaign_slug)
+        campaign = (combat_table_campaign_facts(repository_store, requested_campaign_slug)
+                    if native_play_combat_campaign_repository() else None)
+        if (campaign is None and encounter_setup_read_request(requested_campaign_slug)
                 and request.args.get("preset_mode") != "apply"
                 and native_document_campaign_consumer()
                 and get_repository is native_wiki_repository
                 and app.extensions.get("repository_store") is repository_store):
             campaign = get_document_campaign(requested_campaign_slug)
-        else:
+        elif campaign is None:
             campaign = repository_store.get().get_campaign(requested_campaign_slug)
         actor = get_authenticated_user()
+        authority_current = True
+        if (has_request_context() and request.endpoint == "campaign_combat_preset_apply"
+                and get_db().in_transaction and active() and native_current_read_authority()):
+            clear_campaign_visibility_cache(requested_campaign_slug)
+            authority_current = has_current_request_read_identity()
         return CampaignCombatPresetAuthorizationContext(
             campaign_slug=campaign.slug if campaign is not None else "",
             actor_user_id=actor.id if actor is not None else None,
-            can_manage_combat=can_manage_campaign_combat(requested_campaign_slug),
+            can_manage_combat=authority_current and can_manage_campaign_combat(requested_campaign_slug),
             combat_supported=bool(
                 campaign is not None and supports_combat_tracker(campaign.system)
             ),
@@ -1958,10 +2248,11 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             return []
 
         from .committed_publication import (
-            character_browser_campaign_request, document_campaign_request, encounter_setup_read_request,
+            character_authoring_post_request, character_browser_campaign_request,
+            document_campaign_request, encounter_setup_read_request,
         )
 
-        if character_browser_campaign_request(campaign_slug):
+        if character_browser_campaign_request(campaign_slug) or character_authoring_post_request(campaign_slug):
             campaign = get_character_browser_campaign(campaign_slug, linked=False)
         elif (document_campaign_request(campaign_slug) and get_campaign_asset_file is native_loading_asset_file
               and (not encounter_setup_read_request(campaign_slug) or native_document_campaign_consumer())
@@ -2548,31 +2839,31 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
         results: list[dict[str, str]] = []
         if can_access_campaign_scope(campaign_slug, "wiki"):
-            page_records = get_campaign_page_store().search_page_records(
-                campaign.slug,
-                normalized_query,
-                limit=max(limit, 1),
-                include_body=False,
-                current_session=campaign.current_session,
-            )
-            for record in page_records:
-                if not campaign.is_page_visible(record.page):
+            page_matches = public_wiki_search_matches(campaign, normalized_query, limit=max(limit, 1))
+            if page_matches is None:
+                page_records = get_campaign_page_store().search_page_records(
+                    campaign.slug, normalized_query, limit=max(limit, 1), include_body=False,
+                    current_session=campaign.current_session,
+                )
+                page_matches = ((record.page_ref, record.page) for record in page_records)
+            for page_ref, page in page_matches:
+                if not campaign.is_page_visible(page):
                     continue
-                context_parts = [record.page.section]
-                if record.page.subsection:
-                    context_parts.append(record.page.subsection)
+                context_parts = [page.section]
+                if page.subsection:
+                    context_parts.append(page.subsection)
                 subtitle = " / ".join(part for part in context_parts if part)
                 results.append(
                     {
-                        "result_id": f"wiki:{record.page_ref}",
+                        "result_id": f"wiki:{page_ref}",
                         "kind": "wiki",
                         "kind_label": "Wiki",
-                        "title": record.page.title,
+                        "title": page.title,
                         "subtitle": subtitle,
                         "select_label": (
-                            f"{record.page.title} - Wiki - {subtitle}"
+                            f"{page.title} - Wiki - {subtitle}"
                             if subtitle
-                            else f"{record.page.title} - Wiki"
+                            else f"{page.title} - Wiki"
                         ),
                     }
                 )
@@ -2840,12 +3131,16 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     app.extensions["_native_encounter_setup_consumer"] = native_document_campaign_consumer
 
     def load_campaign_context(campaign_slug: str):
-        from .committed_publication import character_browser_campaign_request, document_campaign_request
+        from .committed_publication import (
+            character_authoring_post_request, character_browser_campaign_request, document_campaign_request,
+            session_management_action_request,
+        )
 
-        if character_browser_campaign_request(campaign_slug):
+        if character_browser_campaign_request(campaign_slug) or character_authoring_post_request(campaign_slug):
             campaign = get_character_browser_campaign(campaign_slug)
         elif document_campaign_request(campaign_slug) and native_document_campaign_consumer():
-            linked = request.endpoint in {"campaign_session_view", "campaign_session_dm_view"}
+            linked = (request.endpoint in {"campaign_session_view", "campaign_session_dm_view"}
+                      or session_management_action_request(campaign_slug))
             if request.endpoint == "campaign_play_view":
                 pane = request.args.get("view")
                 linked = pane in {None, "", "session"} or (pane == "npcs" and any(
@@ -3009,13 +3304,30 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             pass
         unsupplied = object()
         def project(phase, systems=unsupplied, page_store=unsupplied):
+            project_systems = phase.systems_view() if phase is not None else (
+                systems if systems is not unsupplied else get_systems_service()
+            )
+            if phase is not None:
+                sections = None
+                if (phase.purpose == "ordinary-state-action" and has_request_context()
+                        and request.endpoint in {"character_session_notes", "character_session_vitals"}):
+                    # The numeric recipe keeps these sections and blank legacy
+                    # sections. The phase still observes the full page basis.
+                    sections = {CAMPAIGN_MECHANICS_SECTION, CAMPAIGN_ITEMS_SECTION, "Spells", ""}
+                page_records = phase.character_pages(sections=sections)
+            elif page_store is not unsupplied:
+                page_records = list_visible_character_page_records_for_store(
+                    page_store, campaign.slug, campaign, include_body=True, excluded_sections={"Sessions"},
+                )
+            else:
+                page_records = list_visible_character_page_records(campaign.slug, campaign)
             projection = build_character_numeric_projection(
                 campaign=campaign,
                 definition=definition,
                 state=state,
                 state_revision=state_revision,
-                systems_service=phase.systems_view() if phase is not None else (systems if systems is not unsupplied else get_systems_service()),
-                campaign_page_records=phase.character_pages() if phase is not None else (list_visible_character_page_records_for_store(page_store, campaign.slug, campaign, include_body=True, excluded_sections={"Sessions"}) if page_store is not unsupplied else list_visible_character_page_records(campaign.slug, campaign)),
+                systems_service=project_systems,
+                campaign_page_records=page_records,
                 _failure_diagnostics=failure_diagnostics,
             )
             if any(row.get("code") in {"read_time_projection_failed", "transient_mechanics_projection_failed"}
@@ -3161,6 +3473,13 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         if not active(connection):
             raise SourceReadConflict("Play Character lost committed source authority.")
 
+        if linked and play_combat_poll_sources_native(connection, linked=True):
+            from .character_combat_facts import read_linked_display
+
+            display = read_linked_display(connection, record)
+            if display is not None:
+                return record, display
+
         def load_authority_campaign():
             campaign = repository_store.get().get_campaign(campaign_slug)
             if campaign is None:
@@ -3188,9 +3507,9 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
     play_combat_pair_body = load_play_combat_character_pair.__code__
 
-    def play_combat_poll_sources_native(connection):
+    def play_combat_poll_sources_native(connection, *, linked=False):
         from .committed_character_publication import _can_reuse_verified_pair
-        from .committed_publication import COMBAT_COMPATIBILITY_ROSTER_READS
+        from .committed_publication import COMBAT_COMPATIBILITY_ROSTER_READS, encounter_setup_read_request
 
         if (app.extensions.get("_play_combat_poll_sources_native") is not play_combat_poll_sources_native
                 or app.extensions.get("_play_combat_character_read_pair") is not load_play_combat_character_pair
@@ -3200,17 +3519,14 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 or not native_play_combat_campaign_repository()
                 or not _can_reuse_verified_pair(connection)):
             return False
-        if not has_request_context() or request.endpoint not in COMBAT_COMPATIBILITY_ROSTER_READS:
+        if not linked and (not has_request_context() or (request.endpoint not in COMBAT_COMPATIBILITY_ROSTER_READS
+                and not encounter_setup_read_request((request.view_args or {}).get("campaign_slug")))):
             return True
 
         return (all(sys.modules.get(module_name) is module
                     and _function_recipe_matches(recipe, vars(module).get(name))
                     for module, module_name, name, recipe in _COMBAT_COMPATIBILITY_SOURCE_RECIPES)
-                and _combat_rules_settings.bind is _COMBAT_COMPATIBILITY_RULES_BIND
-                and _COMBAT_COMPATIBILITY_RULES_BIND.__code__ is _COMBAT_COMPATIBILITY_RULES_BIND_CODE
-                and _function_recipe_matches(
-                    _COMBAT_COMPATIBILITY_RULES_BIND_RECIPE,
-                    vars(_COMBAT_COMPATIBILITY_RULES_BIND).get("__wrapped__"))
+                and _combat_rules_settings.ordinary_rules_binding()
                 and systems_service.repository_store is repository_store
                 and _combat_numeric_projection._ordinary_linked_numeric_catalog(systems_service)
                 and native_character_page_source_reader(
@@ -3341,15 +3657,25 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         campaign_slug: str,
         *,
         campaign_page_records: list[object] | None = None,
+        equipment_read_phase=None,
     ) -> dict[str, object]:
         from .committed_publication import active
 
         page_store = get_campaign_page_store()
         if active():
-            current_records = list_visible_character_page_records_for_store(
-                page_store, campaign_slug, None, include_body=True,
-                excluded_sections={"Sessions"},
-            )
+            from .campaign_page_store import ordinary_equipment_page_phase
+
+            if (ordinary_equipment_page_phase(equipment_read_phase, campaign_slug)
+                    and CHARACTER_ITEMS_SECTION == CAMPAIGN_ITEMS_SECTION
+                    and _function_recipe_matches(_NATIVE_CHARACTER_ITEM_CATALOG, build_shared_character_item_catalog)):
+                current_records = equipment_read_phase.page_records(
+                    include_body=True, sections={CHARACTER_ITEMS_SECTION},
+                )
+            else:
+                current_records = list_visible_character_page_records_for_store(
+                    page_store, campaign_slug, None, include_body=True,
+                    excluded_sections={"Sessions"},
+                )
             if campaign_page_records is not None:
                 selected_refs = {str(getattr(record, "page_ref", "") or "")
                                  for record in campaign_page_records}
@@ -4036,6 +4362,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         return portrait
 
     app.extensions["prepared_character_portrait_builder"] = build_character_portrait_display
+    _STANDALONE_PORTRAIT_PROVIDERS[app] = (build_character_portrait_display, build_character_portrait_display.__code__)
 
     def finalize_character_definition_for_write(
         campaign_slug: str,
@@ -4220,7 +4547,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         normalized_confirm_rest = str(confirm_rest or "").strip().lower()
         if normalized_confirm_rest in {"short", "long"}:
             route_values["confirm_rest"] = normalized_confirm_rest
-        if after_rest and app.config.get("PREPARED_CHARACTER_READS"):
+        if after_rest:
             route_values["refresh_after_rest"] = "1"
         if is_async_request() and request.values.get("fragment") == "1":
             route_values["fragment"] = "1"
@@ -4644,12 +4971,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         )
 
     def list_session_accessible_character_records(campaign_slug: str, *, narrow_navigation=False,
-                                                  character_slug: str | None = None):
+                                                  character_slugs: set[str] | None = None):
         repository = get_character_repository()
         store = get_auth_store() if narrow_navigation else None
-        if character_slug is not None:
+        if character_slugs is not None:
             records = repository.list_visible_characters(
-                campaign_slug, omit_held=True, character_slugs={character_slug},
+                campaign_slug, omit_held=True, character_slugs=character_slugs,
             )
         elif (narrow_navigation and get_campaign_role(campaign_slug) == "player"
                 and type(repository) is CharacterRepository and type(store) is AuthStore
@@ -4715,41 +5042,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             page=read_page,
         )
         return f"{href}{anchor}" if anchor else href
-
-    def build_session_character_empty_state(
-        campaign_slug: str,
-        *,
-        can_manage_session: bool,
-        accessible_records: list[object],
-    ) -> tuple[str, str]:
-        if can_manage_session:
-            return (
-                "No session character available",
-                "No active visible characters are available to open from the Session feature right now.",
-            )
-
-        role = get_campaign_role(campaign_slug)
-        if role == "observer":
-            return (
-                "Character tab unavailable",
-                "Observers stay on the main Session page. Only assigned players, DMs, and admins "
-                "can open the Character surface.",
-            )
-        if role == "player":
-            return (
-                "No session character available",
-                "This account does not currently have a session-enabled character assigned in this "
-                "campaign. Assigned players can open only their own session-enabled character here.",
-            )
-        if accessible_records:
-            return (
-                "No session character available",
-                "No session-enabled character is available to open right now.",
-            )
-        return (
-            "Character tab unavailable",
-            "Only assigned players, DMs, and admins can open the Session character surface.",
-        )
 
     def build_combat_route_values(
         campaign_slug: str,
@@ -4869,7 +5161,10 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         return None, None
 
     def require_supported_combat_system(campaign_slug: str):
-        campaign = load_campaign_context(campaign_slug)
+        campaign = (combat_table_campaign_facts(repository_store, campaign_slug)
+                    if native_play_combat_campaign_repository() else None)
+        if campaign is None:
+            campaign = load_campaign_context(campaign_slug)
         if not supports_combat_tracker(campaign.system):
             flash(
                 f"Combat tracker support for {campaign.system or 'this system'} is not available yet.",
@@ -5133,19 +5428,24 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         if notes_error is not None:
             return notes_error
         from .prepared_character_runtime import participating_request
-        from .prepared_character_reader import build_character_context
+        from .prepared_character_reader import PreparedDisplayUnavailable, build_character_context
         from .prepared_character_live import LiveOverlayUnavailable
         try:
             prepared_context = build_character_context(campaign_slug, character_slug,
-                enabled=(participating_request(campaign_slug, character_slug)
+                enabled=(participating_request(campaign_slug)
                     and (request.values.get("page", "").strip().lower() != "inventory"
-                         or _native_full_inventory_manager_builder(app) is not None)),
+                         or _native_full_inventory_manager_builder(app) is not None)
+                    and _ordinary_standalone_profile_display()
+                    and _ordinary_prepared_browser_access(app, get_character_repository())
+                    and (request.args.get("page", "").strip().lower() != "portrait"
+                         or ordinary_profile_portrait_provider(app, app.extensions.get("prepared_character_portrait_builder")))),
                 force_session_mode=force_session_mode, status_code=status_code,
                 protected_conflict=protected_conflict, notes_draft=notes_draft,
                 physical_description_draft=physical_description_draft,
-                background_draft=background_draft)
-        except LiveOverlayUnavailable:
-            g.prepared_character_reads = []
+                background_draft=background_draft,
+                build_controls=(build_character_controls_context
+                    if request.args.get("page", "").strip().lower() == "controls" and get_auth_store() is auth_store else None))
+        except (PreparedDisplayUnavailable, LiveOverlayUnavailable):
             prepared_context = None
         if prepared_context is not None:
             return render_character_read_response(status_code, quick_fragment_eligible=True, **prepared_context)
@@ -5168,11 +5468,16 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             is_dnd_5e_system(getattr(campaign, "system", ""))
             and is_dnd_5e_system(getattr(record.definition, "system", ""))
         )
-        from .committed_publication import character_browser_campaign_request
+        from .committed_publication import character_browser_campaign_request, character_equipment_read_request
         from .systems_access import _uses_native_index_providers
 
         selected_systems_service = get_systems_service()
         selected_page_store = get_campaign_page_store()
+        selected_section_read = (
+            requested_character_subpage in {"equipment", "features", "notes"}
+            and request.endpoint == "character_read_view"
+            and character_browser_campaign_request(campaign_slug)
+        )
         spellcasting_read = (scoped_dnd_read and dnd5e_spellcasting_tools_supported
             and requested_character_subpage == "spellcasting" and request.endpoint == "character_read_view"
             and character_browser_campaign_request(campaign_slug)
@@ -5184,10 +5489,11 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 selected_page_store, source_reader=list_character_source_page_records,
                 visible_reader=list_visible_character_page_records_for_store,
             ))
-        with selected_character_read_context(
+        with native_notes_shell_observation() as notes_shell, selected_character_read_context(
             record, campaign=campaign, systems_service=selected_systems_service,
             page_store=selected_page_store,
-            enabled=(scoped_dnd_read and (requested_character_subpage in {"", "quick", "inventory"} or spellcasting_read)
+            enabled=(scoped_dnd_read and (requested_character_subpage in {"", "quick", "inventory"}
+                or selected_section_read or spellcasting_read)
                 and request.method in {"GET", "HEAD"} and status_code == 200
                 and not protected_conflict and notes_draft is None
                 and physical_description_draft is None and background_draft is None
@@ -5220,12 +5526,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                     read_page_store, campaign_slug, campaign,
                     include_body=not scoped_dnd_read, excluded_sections={"Sessions"},
                 )
-                builder_campaign_page_records = [
-                    page_record
-                    for page_record in campaign_page_records
-                    if str(page_record.page.section or "").strip()
-                    in BUILDER_RELEVANT_CAMPAIGN_SECTIONS
-                ]
             visible_campaign_page_manifest = list(campaign_page_records)
 
             def materialize_feature_phase_pages(phase, phase_campaign, *, section):
@@ -5305,6 +5605,13 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                             section="shell",
                             campaign=campaign,
                         )
+                    if requested_character_subpage == "notes":
+                        return build_native_notes_read_shell(
+                            campaign, record, systems_service=read_systems_service, page_store=read_page_store,
+                            campaign_page_records=shell_campaign_page_records,
+                            effective_visibility=character_read_effective_visibility,
+                            build_shell=build_dnd_character_read_shell_projection, staged=notes_shell,
+                        )
                     return build_dnd_character_read_shell_projection(
                         campaign,
                         record,
@@ -5349,9 +5656,18 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 nonlocal shared_item_catalog
                 if shared_item_catalog is None:
                     with measure_character_read_component("catalogs"):
+                        from .character_source_reads import phase_of
+
+                        phase = None
+                        if (character_equipment_read_request(campaign_slug)
+                                and native_character_page_source_reader(
+                                    selected_page_store, source_reader=list_character_source_page_records,
+                                    visible_reader=list_visible_character_page_records_for_store)):
+                            phase = phase_of(read_page_store)
                         shared_item_catalog = build_character_item_catalog(
                             campaign_slug,
                             campaign_page_records=campaign_page_records,
+                            equipment_read_phase=phase,
                         )
                 return shared_item_catalog
 
@@ -5368,14 +5684,6 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                         )
                 return shared_spell_catalog
 
-            retraining_page_records = (
-                [
-                    page_record
-                    for page_record in visible_campaign_page_manifest
-                ]
-                if can_use_session_mode and native_character_tools_supported
-                else []
-            )
             level_up_readiness = None
             linked_feature_authoring: dict[str, object] = {
                 "supported": False,
@@ -5395,50 +5703,10 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 )
 
                 def build_character_header_projection() -> dict[str, object]:
-                    readiness = native_level_up_readiness(
-                        read_systems_service,
-                        campaign_slug,
-                        record.definition,
-                        campaign_page_records=builder_campaign_page_records,
+                    return _build_character_read_header_actions(
+                        campaign, record, systems_service=read_systems_service,
+                        page_records=visible_campaign_page_manifest, get_spell_catalog=get_read_spell_catalog,
                     )
-                    linked_authoring = build_linked_feature_authoring_support(
-                        record.definition,
-                        readiness=readiness,
-                    )
-                    projected_can_retrain = False
-                    if retraining_page_records and bool(linked_authoring.get("supported")):
-                        retraining_context = build_native_character_retraining_context(
-                            record.definition,
-                            campaign_page_records=retraining_page_records,
-                            optionalfeature_catalog={
-                                str(entry.slug or "").strip(): entry
-                                for entry in _list_campaign_enabled_entries(
-                                    read_systems_service,
-                                    campaign_slug,
-                                    "optionalfeature",
-                                )
-                                if str(entry.slug or "").strip()
-                            },
-                            spell_catalog=get_read_spell_catalog(),
-                        )
-                        projected_can_retrain = bool(retraining_context.get("feature_rows"))
-                    return {
-                        "level_up_readiness": {
-                            "status": str(readiness.get("status") or "").strip(),
-                            "message": str(readiness.get("message") or "").strip(),
-                            "reasons": [
-                                str(reason or "").strip()
-                                for reason in list(readiness.get("reasons") or [])
-                                if str(reason or "").strip()
-                            ],
-                        },
-                        "linked_feature_authoring": {
-                            "supported": bool(linked_authoring.get("supported")),
-                            "is_imported": bool(linked_authoring.get("is_imported")),
-                            "message": str(linked_authoring.get("message") or "").strip(),
-                        },
-                        "can_retrain": projected_can_retrain,
-                    }
 
                 with measure_character_read_component("readiness"):
                     header_projection = load_cached_character_read_projection(
@@ -5486,6 +5754,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
 
             def present_selected_character():
                 nonlocal campaign_page_records
+                if scoped_dnd_read and character_subpage == "notes" and notes_shell:
+                    return present_native_notes_read(
+                        campaign, record, systems_service=read_systems_service,
+                        campaign_page_records=campaign_page_records,
+                        build_section=present_dnd_character_section, staged=notes_shell,
+                    )
                 if source_phase_features_read and character_subpage == "features":
                     from copy import deepcopy
                     from .character_source_reads import native_character_source_context
@@ -5532,7 +5806,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                         campaign_page_records=campaign_page_records,
                     )
                     if scoped_dnd_read
-                    else present_character_detail(
+                    else present_character_browser_detail(
                         campaign,
                         record,
                         include_player_notes_section=not is_session_mode,
@@ -6171,6 +6445,18 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             status_code,
         )
 
+    def load_character_authoring_header(
+        campaign_slug: str, character_slug: str, campaign_page_records: list[object] | None,
+    ):
+        campaign, record = load_character_context(campaign_slug, character_slug)
+        if campaign_page_records is None:
+            campaign_page_records = list_visible_character_page_records(campaign_slug, campaign)
+        character = present_character_authoring_header(
+            campaign, record, systems_service=get_systems_service(),
+            campaign_page_records=campaign_page_records,
+        )
+        return campaign, character
+
     def render_character_edit_page(
         campaign_slug: str,
         character_slug: str,
@@ -6179,23 +6465,14 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         campaign_page_records: list[object] | None = None,
         status_code: int = 200,
     ):
-        campaign, record = load_character_context(campaign_slug, character_slug)
-        resolved_campaign_page_records = (
-            campaign_page_records
-            if campaign_page_records is not None
-            else list_visible_character_page_records(campaign_slug, campaign)
+        campaign, character = load_character_authoring_header(
+            campaign_slug, character_slug, campaign_page_records,
         )
         return (
             render_template(
                 "character_edit.html",
                 campaign=campaign,
-                character=present_character_detail(
-                    campaign,
-                    record,
-                    include_player_notes_section=True,
-                    systems_service=get_systems_service(),
-                    campaign_page_records=resolved_campaign_page_records,
-                ),
+                character=character,
                 edit_context=edit_context,
                 active_nav="characters",
             ),
@@ -6210,23 +6487,14 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         campaign_page_records: list[object] | None = None,
         status_code: int = 200,
     ):
-        campaign, record = load_character_context(campaign_slug, character_slug)
-        resolved_campaign_page_records = (
-            campaign_page_records
-            if campaign_page_records is not None
-            else list_visible_character_page_records(campaign_slug, campaign)
+        campaign, character = load_character_authoring_header(
+            campaign_slug, character_slug, campaign_page_records,
         )
         return (
             render_template(
                 "character_retraining.html",
                 campaign=campaign,
-                character=present_character_detail(
-                    campaign,
-                    record,
-                    include_player_notes_section=True,
-                    systems_service=get_systems_service(),
-                    campaign_page_records=resolved_campaign_page_records,
-                ),
+                character=character,
                 retraining_context=retraining_context,
                 active_nav="characters",
             ),
@@ -6537,13 +6805,31 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             checked_passive_scores=True,
         )
 
-    def read_session_passive_score_card(campaign_slug: str, character_slug: str):
+    @read_snapshot
+    def current_session_passive_score_cards(campaign_slug: str, cards):
+        clear_campaign_visibility_cache(campaign_slug)
+        if not has_current_request_read_identity() or not can_manage_campaign_session(campaign_slug):
+            abort(403)
+        records = list_session_accessible_character_records(campaign_slug, character_slugs=set(cards))
+        return {record.definition.character_slug: cards[record.definition.character_slug]
+                for record in records if record.definition.character_slug in cards
+                and is_dnd_5e_system(record.definition.system)}
+
+    def read_session_passive_score_cards(campaign_slug: str, character_slugs: tuple[str, ...], batch: bool):
         campaign = load_campaign_context(campaign_slug)
         if not is_dnd_5e_system(campaign.system):
-            return None
-        records = list_session_accessible_character_records(campaign_slug, character_slug=character_slug)
+            return {}
+        records = [record for record in list_session_accessible_character_records(
+            campaign_slug, character_slugs=set(character_slugs),
+        ) if record.definition.character_slug in character_slugs and is_dnd_5e_system(record.definition.system)]
         rows = build_session_passive_score_rows(campaign, records)
-        return rows[0] if rows else None
+        cards = {record.definition.character_slug: row for record, row in zip(records, rows, strict=True)}
+        if batch and cards:
+            # End all Character phases before reading current access for the group.
+            if get_db().in_transaction:
+                abort(403)
+            return current_session_passive_score_cards(campaign_slug, cards)
+        return cards
 
     def build_campaign_session_page_context(
         campaign_slug: str,
@@ -7003,22 +7289,29 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         background_draft: str | None = None,
     ) -> dict[str, object]:
         from .prepared_character_runtime import participating_request
-        from .prepared_character_reader import build_session_context
+        from .prepared_character_reader import PreparedDisplayUnavailable, build_session_context
         from .prepared_character_live import LiveOverlayUnavailable
+        prepared_page = (requested_subpage or request.args.get("page", "")).strip().lower()
+        prepared_access = g.get("prepared_access_observation")
         try:
+            explicit_comparison = request.args.get("compare") == "1"
+            ordinary_display = (participating_request(campaign_slug)
+                                and _ordinary_session_character_display()
+                                and _ordinary_prepared_browser_access(app, get_character_repository()))
             prepared_context = build_session_context(campaign_slug,
-                enabled=(participating_request(campaign_slug, selected_character_slug)
-                    and ((requested_subpage or request.args.get("page", "")).strip().lower() != "inventory"
+                enabled=(ordinary_display
+                    and (prepared_page != "inventory"
                          or (_native_inventory_read_policy()
                              and all(globals().get(name) is recipe
-                                     for name, recipe in _NATIVE_SESSION_INVENTORY_ALIASES)))),
+                                     for name, recipe in _NATIVE_SESSION_INVENTORY_ALIASES)))
+                    and (prepared_page != "personal"
+                         or (prepared_access and prepared_access[0] == campaign_slug))),
                 session_service=get_campaign_session_service(),
                 selected_character_slug=selected_character_slug,
                 requested_subpage=requested_subpage, requested_confirm_rest=requested_confirm_rest,
                 notes_draft=notes_draft, physical_description_draft=physical_description_draft,
-                background_draft=background_draft)
-        except LiveOverlayUnavailable:
-            g.prepared_character_reads = []
+                background_draft=background_draft, allow_currency_dependency=explicit_comparison and ordinary_display)
+        except (PreparedDisplayUnavailable, LiveOverlayUnavailable):
             prepared_context = None
         if prepared_context is not None:
             return prepared_context
@@ -7107,22 +7400,16 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 or ""
             )
         )
+        compare_characters = bool(can_manage_session and selected_character_slug and len(accessible_records) > 1
+                                  and request.args.get("compare") == "1")
 
         with measure_character_read_component("session-roster"):
-            session_character_cards = []
-            # Match the template's chooser predicate: a hidden one-player chooser
-            # consumes identity/count only, so it needs no mechanics projection.
-            session_roster_projection_identity = None
-            if can_manage_session or len(accessible_records) > 1:
+            if compare_characters:
                 from .prepared_character_reader import build_native_session_roster_cards
                 prepared_roster = build_native_session_roster_cards(
                     campaign, accessible_records,
-                    enabled=(present_character_roster is _native_session_roster_presenter.present_character_roster
-                        and present_character_directory is _native_session_roster_presenter.present_character_directory
-                        and all(getattr(_native_session_roster_presenter, name, None) is recipe
-                                for name, recipe in _NATIVE_SESSION_ROSTER_RECIPES)),
-                    selected_character_slug=selected_character_slug,
-                    requested_subpage=requested_subpage, requested_confirm_rest=requested_confirm_rest,
+                    enabled=_ordinary_session_roster_projection(),
+                    requested_confirm_rest=requested_confirm_rest,
                     notes_draft=notes_draft, physical_description_draft=physical_description_draft,
                     background_draft=background_draft,
                 )
@@ -7135,21 +7422,22 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                     session_roster = [prepared_roster[record.definition.character_slug]
                         if record.definition.character_slug in prepared_roster else next(native_cards)
                         for record in accessible_records]
-                    # Bind every visible card, including native fallback changes,
-                    # alongside the exact consumed prepared source/live observations.
-                    session_roster_projection_identity = (
-                        [{field: card[field] for field in (
-                            "slug", "name", "class_level_text", "species", "background",
-                            "current_hp", "max_hp", "temp_hp", "resource_preview",
-                        )} for card in session_roster],
-                        tuple(getattr(g, "prepared_character_reads", ())),
-                    )
                 else:
                     session_roster = present_roster_with_current_context(accessible_records, campaign)
                 g.session_roster_prepared_cards = len(prepared_roster)
                 g.session_roster_native_cards = len(accessible_records) - len(prepared_roster)
             else:
                 session_roster = present_character_directory(accessible_records)
+            session_roster_projection_identity = [(card["slug"], card["name"]) for card in session_roster]
+            if compare_characters:
+                session_roster_projection_identity = (
+                    [{field: card[field] for field in (
+                        "slug", "name", "class_level_text", "species", "background",
+                        "current_hp", "max_hp", "temp_hp", "resource_preview",
+                    )} for card in session_roster],
+                    tuple(getattr(g, "prepared_character_reads", ())),
+                )
+            session_character_cards = []
             for card in session_roster:
                 card_slug = str(card.get("slug") or "").strip()
                 session_character_cards.append(
@@ -7270,7 +7558,10 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                             and (combined_subpage := str(
                                 requested_subpage if requested_subpage is not None
                                 else request.args.get("page", "")
-                            ).strip().lower()) in {"equipment", "inventory"}
+                            ).strip().lower()) in {
+                                "", "overview", "notes", "features", "spells", "resources",
+                                "personal", "abilities_skills", "equipment", "inventory",
+                            }
                             and all(globals().get(name) is function
                                     for name, function in _NATIVE_SESSION_SHELL_COUNTS_ALIASES)
                             and _ordinary_session_equipment_shell_counts(
@@ -7286,7 +7577,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                             section_counts = shell_projection["section_counts"]
                             if combined_subpage == "inventory":
                                 g.session_inventory_shell_counts_combined = True
-                            else:
+                            elif combined_subpage == "equipment":
                                 g.session_equipment_shell_counts_combined = True
                         else:
                             shell_projection = build_dnd_character_read_shell_projection(
@@ -7478,7 +7769,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                             else {}
                         )
                     with measure_character_read_component("presentation"):
-                        character = present_character_detail(
+                        character = present_character_browser_detail(
                             campaign,
                             record,
                             include_player_notes_section=True,
@@ -7642,10 +7933,8 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                     "active_session_id": (
                         int(active_session_record.id) if active_session_record is not None else 0
                     ),
-                    "projection": hashlib.sha256(
-                        repr(character_projection_identity if session_roster_projection_identity is None
-                             else (character_projection_identity, session_roster_projection_identity)).encode("utf-8")
-                    ).hexdigest(),
+                    "projection": hashlib.sha256(repr((character_projection_identity,
+                                                        session_roster_projection_identity)).encode("utf-8")).hexdigest(),
                     "access": hashlib.sha256(
                         repr(access_identity_payload).encode("utf-8")
                     ).hexdigest(),
@@ -7655,13 +7944,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             (
                 session_character_empty_state_title,
                 session_character_empty_state_message,
-            ) = build_session_character_empty_state(
-                campaign_slug,
+            ) = session_character_empty_state(
+                role=campaign_role,
                 can_manage_session=can_manage_session,
-                accessible_records=accessible_records,
+                has_accessible_characters=bool(accessible_records),
             )
 
-        if session_roster_projection_identity is not None and not selected_character_slug:
             session_character_response_identity["projection"] = hashlib.sha256(
                 repr(session_roster_projection_identity).encode("utf-8")
             ).hexdigest()
@@ -7694,6 +7982,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 else ""
             ),
             "session_character_cards": session_character_cards,
+            "session_character_compare_open": compare_characters,
             "session_character_can_close": bool(can_manage_session and selected_character_slug),
             "session_character_close_href": (
                 url_for("campaign_play_view", view="character",
@@ -8133,15 +8422,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             )
 
             if can_manage_combat and include_control_choices:
-                available_character_choices = [
-                    {
-                        "slug": record.definition.character_slug,
-                        "name": record.definition.name,
-                        "subtitle": profile_class_level_text(record.definition.profile).strip(),
-                        "initiative_bonus": str(int(record.definition.stats.get("initiative_bonus") or 0)),
-                    }
-                    for record in combat_service.list_available_player_characters(campaign_slug)
-                ]
+                available_character_choices = present_available_combat_character_choices(combat_service, campaign_slug)
 
                 if can_access_dm_content:
                     available_statblock_choices = [
@@ -9193,25 +9474,28 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         book_headers = []
         book_section_outline = []
         if entry.entry_type == "book":
+            can_read_link = systems_book_entry_link_access(
+                campaign_slug, systems_service, can_access_campaign_systems_entry,
+            )
             related_race_entries = [
                 candidate
                 for candidate in systems_service.build_related_races_for_entry(campaign_slug, entry)
-                if can_access_campaign_systems_entry(campaign_slug, candidate.slug)
+                if can_read_link(candidate.slug)
             ]
             related_feat_entries = [
                 candidate
                 for candidate in systems_service.build_related_feats_for_entry(campaign_slug, entry)
-                if can_access_campaign_systems_entry(campaign_slug, candidate.slug)
+                if can_read_link(candidate.slug)
             ]
             related_item_entries = [
                 candidate
                 for candidate in systems_service.build_related_items_for_entry(campaign_slug, entry)
-                if can_access_campaign_systems_entry(campaign_slug, candidate.slug)
+                if can_read_link(candidate.slug)
             ]
             related_monster_entries = [
                 candidate
                 for candidate in systems_service.build_related_monsters_for_entry(campaign_slug, entry)
-                if can_access_campaign_systems_entry(campaign_slug, candidate.slug)
+                if can_read_link(candidate.slug)
             ]
             book_source_context_sections = systems_service.build_source_context_sections_for_entry(entry)
             if book_source_context_sections:
@@ -9245,7 +9529,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                     section_related_rule_entries = [
                         candidate
                         for candidate in book_related_rules_by_anchor.get(anchor, [])
-                        if can_access_campaign_systems_entry(campaign_slug, candidate.slug)
+                        if can_read_link(candidate.slug)
                     ]
                     section_related_entity_groups = []
                     for group in book_related_entities_by_anchor.get(anchor, []):
@@ -9257,7 +9541,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                         accessible_group_entries = [
                             candidate
                             for candidate in group_entries
-                            if can_access_campaign_systems_entry(campaign_slug, candidate.slug)
+                            if can_read_link(candidate.slug)
                         ]
                         if not accessible_group_entries:
                             continue
@@ -9614,6 +9898,74 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             payload["ok"] = mutation_succeeded
         return payload
 
+    def build_session_action_receipt(campaign_slug, receipt, *, anchor):
+        from sqlite3 import OperationalError
+        from .auth import native_current_read_authority
+        from .committed_publication import active, session_management_action_request, _snapshot_connection_supported
+        from .session_manager_poll import _manager_readers
+
+        session_id, article_id = receipt
+        panel = "tools" if article_id is None else "staged"
+        endpoint = "campaign_session_start" if article_id is None else "campaign_session_reveal_article"
+        if (type(session_id) is not int or session_id <= 0
+                or not session_management_action_request(campaign_slug, {endpoint})
+                or request.headers.get("X-Session-Action-Receipt") != panel
+                or get_current_auth_source() != "browser_session" or not native_current_read_authority()
+                or not native_play_combat_campaign_repository()
+                or not all(_function_recipe_matches(recipe, globals().get(name))
+                           for name, recipe in (*_SESSION_DOCUMENT_PROJECTION, *_SESSION_CHAT_ACTOR_INPUTS))
+                or not all(_function_recipe_matches(recipe, vars(kind).get(name))
+                           for kind, name, recipe in _SESSION_ACTION_READS)):
+            return None
+        service = _manager_readers(app.extensions["session_route_dependencies"])
+        connection = get_db()
+        if service is None or connection.in_transaction or not _snapshot_connection_supported(connection):
+            return None
+
+        @read_snapshot
+        def read():
+            if not active(connection):
+                return None
+            clear_campaign_visibility_cache(campaign_slug)
+            if not has_current_request_read_identity() or not can_manage_campaign_session(campaign_slug):
+                abort(403)
+            current = service.get_active_session(campaign_slug)
+            if current is None or current.id != session_id:
+                return None
+            if article_id is not None:
+                article = service.get_article(campaign_slug, article_id)
+                if article is None or not article.is_revealed or article.revealed_in_session_id != session_id:
+                    return None
+            context = build_campaign_session_page_context(
+                campaign_slug, session_subpage="dm", panel_scope=f"dm:{panel}", include_character_navigation=False,
+            )
+            fragment_key, template = (
+                ("controls_html", "_session_status_controls_card.html") if panel == "tools"
+                else ("staged_articles_html", "_session_staged_articles_card.html")
+            )
+            return {
+                "ok": True, "changed": True, "active_session_id": session_id,
+                "live_revision": context["session_live_revision"], "live_view_token": context["session_live_view_token"],
+                # A fragment has no receipt for the manager's other panes.
+                "manager_projection_token": "", "anchor": anchor,
+                "status_html": render_template("_session_status_card.html", **context),
+                fragment_key: render_template(template, **context),
+            }
+
+        prior = connection.execute("PRAGMA query_only").fetchone()[0]
+        try:
+            connection.execute("PRAGMA query_only = ON")
+            payload = read()
+        except OperationalError as error:
+            if "readonly" not in str(error).lower():
+                raise
+            payload = None
+        finally:
+            connection.execute(f"PRAGMA query_only = {prior}")
+        if payload is not None:
+            payload["flash_html"] = render_flash_stack_html()
+        return payload
+
     def respond_to_campaign_session_mutation(
         campaign_slug: str,
         *,
@@ -9625,6 +9977,11 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     ):
         session_subpage = "dm" if redirect_to_dm else "session"
         if is_async_request():
+            manager_action_receipt = g.pop("session_manager_action_receipt", None)
+            if mutation_succeeded and redirect_to_dm and manager_action_receipt is not None:
+                receipt = build_session_action_receipt(campaign_slug, manager_action_receipt, anchor=anchor)
+                if receipt is not None:
+                    return jsonify(receipt)
             return jsonify(
                 build_campaign_session_live_state(
                     campaign_slug,
@@ -9910,9 +10267,11 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 return []
             if request.endpoint in MECHANICS_IMPACT_BROWSER_ENDPOINTS:
                 return []
-            from .committed_publication import dm_content_recovery_read_request
+            from .committed_publication import dm_content_recovery_read_request, manager_edit_recovery_request
 
-            if dm_content_recovery_read_request((request.view_args or {}).get("campaign_slug")):
+            slug = (request.view_args or {}).get("campaign_slug")
+            if (dm_content_recovery_read_request(slug)
+                    and (not manager_edit_recovery_request(slug) or manager_edit_recovery_active(slug))):
                 return []
             if g.get("committed_play_linked_attempt") and not play_linked_repository_active():
                 # An error document must not start a second campaign observation.
@@ -10046,7 +10405,63 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             active_nav="wiki",
         )
 
+    wiki_search_dispatch = {}
+    wiki_search_context_processors = tuple(app.template_context_processors[None])
+
+    def native_global_wiki_view():
+        from .auth import native_current_read_authority
+        from .systems_access import native_systems_document_catalog
+
+        preview = request.endpoint == "campaign_global_search_preview"
+        if preview:
+            if not request.args.get("result_id", "").strip().startswith("wiki:"):
+                return False
+        elif len(request.args.get("q", "").strip()) < 2:
+            return False
+        view = app.view_functions.get(request.endpoint)
+        body = getattr(view, "__wrapped__", None)
+        declared = getattr(body, "__wrapped__", None)
+        if (app.url_default_functions or get_repository is not native_wiki_repository
+                or app.extensions.get("repository_store") is not repository_store
+                or view is None or body is None or declared is None
+                or wiki_search_dispatch.get(request.endpoint) != (view, view.__code__, body, body.__code__, declared, declared.__code__)
+                or type(app.json) is not DefaultJSONProvider
+                or not all(name not in vars(app.json)
+                           and _function_recipe_matches(recipe, getattr(DefaultJSONProvider, name, None))
+                           for name, recipe in _GLOBAL_WIKI_JSON)
+                or not all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _GLOBAL_WIKI_PROVIDERS)
+                or not all(_function_recipe_matches(recipe, vars(_wiki_auth_module).get(name))
+                           for name, recipe in _GLOBAL_WIKI_ROUTE_AUTH_PROVIDERS)
+                or not native_current_read_authority()):
+            return False
+        store = get_campaign_page_store()
+        if not native_manager_page_store(store):
+            return False
+        if preview:
+            return (tuple(app.template_context_processors[None]) == wiki_search_context_processors
+                    and _function_recipe_matches(_GLOBAL_WIKI_PREVIEW_BODY, vars(Repository).get("get_page_body_html"))
+                    and all(_function_recipe_matches(recipe, vars(_wiki_repository_module).get(name))
+                            for name, recipe in _GLOBAL_WIKI_PREVIEW_RENDERERS)
+                    and _function_recipe_matches(_GLOBAL_WIKI_ARTICLE_FILTER, app.jinja_env.filters.get("wiki_article_html"))
+                    and get_campaign_asset_file is native_loading_asset_file
+                    and _function_recipe_matches(_DOCUMENT_ASSET_RESOLVER, resolve_campaign_asset_file))
+        return ("search_page_records" not in vars(store)
+                and _function_recipe_matches(_GLOBAL_WIKI_PAGE_SEARCH, vars(CampaignPageStore).get("search_page_records"))
+                and get_systems_service() is app.extensions.get("systems_service")
+                and systems_service.repository_store is repository_store
+                and native_systems_document_catalog(systems_service))
+
+    def prepare_global_wiki_view(campaign_slug, connection):
+        from .systems_access import systems_management_catalog_prepared
+
+        if not has_current_request_read_identity():
+            abort(403)
+        return (request.endpoint == "campaign_global_search_preview"
+                or not can_access_campaign_scope(campaign_slug, "systems")
+                or systems_management_catalog_prepared(campaign_slug, connection))
+
     @app.get("/campaigns/<campaign_slug>/global-search")
+    @public_wiki_read(native_global_wiki_view, prepare=prepare_global_wiki_view)
     @campaign_scope_access_required("campaign")
     def campaign_global_search(campaign_slug: str):
         query = request.args.get("q", "").strip()
@@ -10071,6 +10486,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         return jsonify({"results": results, "message": message})
 
     @app.get("/campaigns/<campaign_slug>/global-search/preview")
+    @public_wiki_read(native_global_wiki_view, prepare=prepare_global_wiki_view)
     @campaign_scope_access_required("campaign")
     def campaign_global_search_preview(campaign_slug: str):
         result_id = request.args.get("result_id", "").strip()
@@ -10099,6 +10515,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
                 )
             }
         )
+
+    for endpoint in ("campaign_global_search", "campaign_global_search_preview"):
+        view = app.view_functions[endpoint]
+        body = view.__wrapped__
+        declared = body.__wrapped__
+        wiki_search_dispatch[endpoint] = (view, view.__code__, body, body.__code__, declared, declared.__code__)
 
     @app.get("/campaigns/<campaign_slug>/help")
     @campaign_scope_access_required("campaign")
@@ -10146,7 +10568,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     register_session_routes(
         app,
         build_campaign_session_shell_context=build_campaign_session_shell_context,
-        read_session_passive_score_card=read_session_passive_score_card,
+        read_session_passive_score_cards=read_session_passive_score_cards,
         build_play_combat_character_context=combat_character_reads.build_play_combat_character_context,
         build_committed_play_combat_character_context=combat_character_reads.build_committed_play_combat_character_context,
         build_session_live_metadata=build_session_live_metadata,
@@ -10171,6 +10593,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     )
     register_session_closeout_routes(
         app,
+        read_campaign=partial(manager_campaign_read, qualified=native_closeout_manager_read),
         dependencies=SessionCloseoutRouteDependencies(
             login_required=login_required,
             load_campaign_context=load_campaign_context,
@@ -10270,8 +10693,53 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     app.extensions["_systems_management_native_sources"] = (
         systems_service, repository_store, native_systems_management_renderer,
     )
+
+    manager_wiki_context_inputs = build_campaign_dm_content_page_context.keywords.copy()
+
+    def native_manager_wiki_document():
+        from .committed_publication import manager_content_read_request, manager_edit_recovery_request
+
+        slug = (request.view_args or {}).get("campaign_slug")
+        if not (manager_content_read_request(slug) or manager_edit_recovery_request(slug)):
+            return True
+        return (get_repository is native_wiki_repository
+                and app.extensions.get("repository_store") is repository_store
+                and app.extensions.get("publishing_dm_content_context_builder") is build_campaign_dm_content_page_context
+                and build_campaign_dm_content_page_context.keywords == manager_wiki_context_inputs
+                and _function_recipe_matches(_SYSTEMS_MANAGEMENT_DM_RENDERER, build_campaign_dm_content_page_context.func)
+                and _manager_wiki_routes._get_edit_page_record is _MANAGER_WIKI_EDIT_RECORD
+                and _function_recipe_matches(_MANAGER_WIKI_EDIT_BODY, _MANAGER_WIKI_EDIT_RECORD.__wrapped__)
+                and all(_function_recipe_matches(recipe, vars(module).get(name))
+                        for module, name, recipe in _MANAGER_WIKI_BROWSER_PROVIDERS)
+                and native_manager_page_store(get_campaign_page_store())
+                and native_wiki_removal_builder(_systems_management_dm_routes.build_dm_player_wiki_removal_safety_index)
+                and dm_content_summary_providers() and wiki_removal_providers())
+
+    read_manager_wiki_document = partial(manager_content_document, qualified=native_manager_wiki_document)
+    manager_recovery_dispatch = {}
+    manager_context_processors = tuple(app.template_context_processors[None])
+
+    def read_manager_edit_recovery(view, *, native_providers):
+        def qualified():
+            handler = app.view_functions.get(request.endpoint)
+            body = getattr(handler, "__wrapped__", None)
+            return (handler is not None and body is not None
+                    and manager_recovery_dispatch.get(request.endpoint) == (handler, handler.__code__, body, body.__code__)
+                    and not request.blueprints
+                    and tuple(app.template_context_processors[None]) == manager_context_processors
+                    and native_providers())
+
+        return manager_edit_recovery_document(view, qualified=qualified)
+
+    def native_wiki_edit_recovery():
+        return (native_manager_wiki_document()
+                and all(_function_recipe_matches(recipe, vars(_manager_wiki_routes).get(name))
+                        for name, recipe in _MANAGER_WIKI_RECOVERY_PROVIDERS))
+
     register_publishing_routes(
         app,
+        read_edit=read_manager_wiki_document,
+        read_recovery=partial(read_manager_edit_recovery, native_providers=native_wiki_edit_recovery),
         dm_content_context_builder=build_campaign_dm_content_page_context,
     )
     register_dm_content_routes(
@@ -10330,8 +10798,78 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         ),
     )
 
+    mechanics_authorize_code = build_mechanics_impact_access_context.__code__
+    mechanics_cursor = mechanics_impact_kernel._cursor_codec
+    mechanics_clock = mechanics_impact_kernel._clock
+    mechanics_clock_code = mechanics_clock.__code__
+    systems_document_callbacks = {
+        name: (callback, callback.__code__) for name, callback in (
+            ("load_campaign", load_campaign_context), ("get_service", get_systems_service),
+            ("build_entry_context", build_campaign_systems_entry_context),
+        )
+    }
+    mechanics_owner_callbacks = {
+        name: (callback, callback.__code__)
+        for name, callback in mechanics_impact_kernel._inventory_adapters.items()
+    }
+
+    def native_systems_document_read():
+        from .auth import native_current_read_authority
+        from .systems_access import native_systems_document_catalog
+
+        endpoint = request.endpoint
+        dispatch, dispatch_code = systems_document_dispatch[endpoint]
+        view, view_code, body = _SYSTEMS_DOCUMENT_VIEWS[endpoint]
+        if (app.url_default_functions or get_repository is not native_wiki_repository
+                or app.view_functions.get(endpoint) is not dispatch or dispatch.__code__ is not dispatch_code
+                or dispatch.__wrapped__ is not view or vars(_systems_document_routes).get(endpoint) is not view
+                or view.__code__ is not view_code
+                or not _function_recipe_matches(body, getattr(view, "__wrapped__", view))
+                or not all(_function_recipe_matches(recipe, vars(_systems_document_routes).get(name))
+                           for name, recipe in _SYSTEMS_DOCUMENT_ROUTE_PROVIDERS)
+                or app.extensions.get("systems_route_dependencies") is not systems_document_dependencies
+                or any(getattr(systems_document_dependencies, name) is not callback or callback.__code__ is not code
+                       for name, (callback, code) in systems_document_callbacks.items())
+                or app.extensions.get("systems_service") is not systems_service
+                or systems_service.repository_store is not repository_store
+                or systems_service.store is not systems_store
+                or not native_systems_document_catalog(systems_service) or not native_current_read_authority()
+                or not all(_function_recipe_matches(recipe, globals().get(name))
+                           for name, recipe in _SYSTEMS_DOCUMENT_AUTHORITY)):
+            return False
+        if endpoint == "campaign_systems_entry_detail":
+            return True
+        # Selected Character previews retain their separately owned read.
+        if (len(request.query_string) > MECHANICS_IMPACT_BROWSER_REQUEST_TARGET_MAX_BYTES
+                or "preview" in request.args or "character" in request.args):
+            return False
+        return (app.extensions.get("mechanics_impact_presenter") is mechanics_impact_presenter
+                and app.extensions.get("mechanics_impact_kernel") is mechanics_impact_kernel
+                and mechanics_impact_presenter.kernel is mechanics_impact_kernel
+                and mechanics_impact_kernel.store is systems_store
+                and mechanics_impact_kernel.systems_service is systems_service
+                and mechanics_impact_kernel._cursor_codec is mechanics_cursor
+                and mechanics_impact_kernel._clock is mechanics_clock and mechanics_clock.__code__ is mechanics_clock_code
+                and mechanics_impact_kernel._authorize is build_mechanics_impact_access_context
+                and build_mechanics_impact_access_context.__code__ is mechanics_authorize_code
+                and all(_function_recipe_matches(recipe, vars(_systems_document_routes).get(name))
+                        for name, recipe in _SYSTEMS_REVIEW_ROUTES)
+                and type(mechanics_impact_kernel._inventory_adapters) is dict
+                and mechanics_impact_kernel._inventory_adapters.keys() == mechanics_owner_callbacks.keys()
+                and all(mechanics_impact_kernel._inventory_adapters[name] is callback and callback.__code__ is code
+                        for name, (callback, code) in mechanics_owner_callbacks.items())
+                and all(type(provider) is kind and not {"__getattr__", "__getattribute__"} & vars(kind).keys()
+                        and all(name not in vars(provider) and _function_recipe_matches(recipe, vars(kind).get(name))
+                                for name, recipe in methods)
+                        for provider, (kind, methods) in zip(
+                            (mechanics_impact_presenter, mechanics_impact_kernel, mechanics_cursor, character_repository,
+                             campaign_page_store, campaign_combat_store, campaign_combat_preset_store),
+                            _SYSTEMS_REVIEW_PROVIDERS, strict=True,
+                        )))
+
     register_systems_routes(
         app,
+        read_campaign=partial(manager_campaign_read, qualified=native_systems_document_read),
         build_index_context=build_campaign_systems_index_context,
         build_source_context=build_campaign_systems_source_context,
         build_source_category_context=build_campaign_systems_source_category_context,
@@ -10343,10 +10881,22 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         redirect_to_dm_content=redirect_to_campaign_dm_content,
         custom_entry_dom_id=custom_systems_entry_dom_id,
     )
+    systems_document_dependencies = app.extensions["systems_route_dependencies"]
+    systems_document_dispatch = {
+        name: (app.view_functions[name], app.view_functions[name].__code__) for name in _SYSTEMS_DOCUMENT_VIEWS
+    }
+
+    def native_visibility_edit_recovery():
+        return (get_repository is native_wiki_repository
+                and app.extensions.get("repository_store") is repository_store
+                and native_visibility_recovery_renderers()
+                and all(_function_recipe_matches(recipe, globals().get(name))
+                        for name, recipe in _VISIBILITY_RECOVERY_PROVIDERS))
 
     register_campaign_visibility_browser_routes(
         app,
         read_campaign=manager_campaign_read,
+        read_recovery=partial(read_manager_edit_recovery, native_providers=native_visibility_edit_recovery),
         dependencies=CampaignVisibilityBrowserDependencies(
             login_required=login_required,
             load_campaign_context=load_campaign_context,
@@ -10356,6 +10906,12 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             campaign_visibility_scopes=CAMPAIGN_VISIBILITY_SCOPES,
         ),
     )
+    from .committed_publication import VISIBILITY_EDIT_RECOVERY_ENDPOINT, WIKI_EDIT_RECOVERY_ENDPOINTS
+
+    for endpoint in (*WIKI_EDIT_RECOVERY_ENDPOINTS, VISIBILITY_EDIT_RECOVERY_ENDPOINT):
+        handler = app.view_functions[endpoint]
+        body = handler.__wrapped__
+        manager_recovery_dispatch[endpoint] = (handler, handler.__code__, body, body.__code__)
 
     @app.get("/campaigns/<campaign_slug>/source-health")
     @login_required
@@ -10398,7 +10954,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
         get_campaign_session_service=get_campaign_session_service,
         redirect_to_campaign_dm_content=redirect_to_campaign_dm_content,
         normalize_session_article_form_mode=normalize_session_article_form_mode,
-        read_campaign=manager_campaign_read,
+        read_campaign=read_manager_wiki_document,
     )
 
     from .prepared_dm_status import bind_renderers as bind_prepared_dm_renderers
@@ -10581,7 +11137,7 @@ def create_app(*, database_path: Path | None = None) -> Flask:
     register_character_level_up_route(
         app,
         dependencies=CharacterLevelUpRouteDependencies(
-            get_repository=get_repository,
+            load_campaign_context=load_campaign_context,
             load_character_context=load_character_context,
             campaign_supports_native_character_advancement=(
                 campaign_supports_native_character_advancement
@@ -10626,6 +11182,8 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             character_publication_coordinator=character_publication_coordinator,
             render_protected_character_conflict=render_protected_character_conflict,
             get_auth_store=get_auth_store,
+            allows_selected_full_review=_allows_selected_full_level_up_review,
+            allow_combined_readback=True,
         ),
     )
 
@@ -10719,8 +11277,8 @@ def create_app(*, database_path: Path | None = None) -> Flask:
             merge_state_with_definition=lambda *args, **kwargs: (
                 merge_state_with_definition(*args, **kwargs)
             ),
-            present_character_detail=lambda *args, **kwargs: (
-                present_character_detail(*args, **kwargs)
+            present_cultivation_character=lambda *args, **kwargs: (
+                present_xianxia_cultivation_character(*args, **kwargs)
             ),
             list_xianxia_generic_technique_learning_options=(
                 lambda *args, **kwargs: (

@@ -79,6 +79,10 @@ Last updated: 2026-10-19
   affected edits. Saved values and diagnostic details are available in a
   disclosure, with a source-review link for authorized managers.
 - DND resource cards on the shared CharacterPane use the existing revision-checked resource mutation, retain autosubmit on blur, and expose a compact per-card `Save` action wherever the current-value field is editable.
+- After a coin-only edit, the ordinary Quick sheet can reuse its signed display
+  with the live revision and supported vitals. Reuse requires matching Character
+  source and history and proof that the remaining state is unchanged. Inventory
+  reads the new balance through its own current-data path.
 - Inventory and Equipment item presentation on Character, Session Character, and Combat selected-PC surfaces uses compact up-to-three-column grids where space allows, stepping down to two columns on tablet/narrow layouts and one column on mobile while preserving item detail dialogs, quantity fields, equipment state toggles, and autosave behavior.
 - DND rest confirmations and native saves use the same automatic recovery
   evaluation. Preview changes and repair notices come from the decisions that
@@ -87,8 +91,10 @@ Last updated: 2026-10-19
   Character show automatic recovery separately from editable final HP and
   Hit Dice. Those fields start from the modeled state, and saving checks
   the revision that the player or manager reviewed.
-  A confirmed Play rest reads the saved sheet immediately while its prepared
-  projection can refresh.
+  A confirmed Play rest reads the saved sheet immediately. The Overview
+  return can use the current signed projection and live state when the saved
+  rest leaves its baseline valid. If that projection needs a rebuild, the
+  ordinary read still shows the committed result.
   Character and Play Character preserve the selected rest in the confirmation URL.
   Returning to a confirmation through browser history reads a fresh preview. An
   ordinary Character pane does not restore a confirmation, and a pending
@@ -103,8 +109,10 @@ Last updated: 2026-10-19
   Standalone Combat detail and DM status consumers still use the shared
   Character presentation and state-edit contracts where applicable.
 - With no sheet open, Play Character lists the manager's available sheets by
-  name at the top of the pane. A player with multiple assignments can switch
-  above the open sheet using named links, with their current sheet marked.
+  name at the top of the pane. The chooser can mount within the current Play
+  document. The selected sheet has a name-only switcher for managers and
+  players with multiple available sheets. Managers can open **Compare
+  characters** for the full roster previews when needed.
 - A normal Character read constructs only the managers and catalogs required by
   the selected section. One request-level campaign-page scan is reused by the
   selected presentation and any required manager instead of repeating the scan
@@ -140,11 +148,11 @@ Last updated: 2026-10-19
   deliberately deferred mechanics does not produce an authority-unavailable
   warning on the directory. Initial full record acquisition remains in use.
 - Activated DND assignment GETs construct authority and their complete detached
-  display inside one owned source-read phase. Mechanical card consumers such as
-  the Session chooser retain the full mechanics projection, including all item,
+  display inside one owned source-read phase. The explicit Play Character
+  comparison retains the full mechanics projection, including all item,
   recipe and attack warnings. Each card remains scoped to its exact saved
   character and is exposed only after the fresh post-snapshot guard succeeds.
-  The Flask identity directory does not enter those mechanical card phases.
+  The identity directories do not enter those mechanical card phases.
   Ordinary source conflicts retain historical fallback; connection cleanup
   failures propagate. Existing write authority, ambient transactions and
   nonrequest callers retain their original paths.
@@ -217,6 +225,11 @@ Last updated: 2026-10-19
 - Character roster API search checks the admitted name, class label, species
   and background before loading matching Character records and building their
   detailed cards. Assigned-only viewers search their assigned identities.
+  Stock DND-5E roster cards keep their verified HP, Hit Dice, resource previews,
+  warnings, and authority identity. The worker can prepare those exact API
+  values in a roster source phase. Reads with missing or out-of-date values use
+  the live numeric projection. Names, ordering, portrait links and access
+  remain request-time decisions.
 - Prepared Character sheets keep their signed mechanics when a different
   Character changes the directory. Play uses current committed identities
   while its prepared directory refreshes. The selected Character's records
@@ -312,6 +325,11 @@ Last updated: 2026-10-19
   play state. The derived `definition.yaml` and `import.yaml` mirrors default to
   `campaigns/<campaign-slug>/characters/<character-slug>/`. Unprepared
   legacy sources use that YAML pair for offline admission and recovery.
+- For a retained mirror record with a different saved system from its campaign,
+  the Character and Play views use a browser projection of the saved record.
+  The selected Combat Character workspace and Combat API each use their own
+  display projection. Committed-source admission still requires the campaign's
+  ruleset, and normal app startup still requires runtime preparation.
 - Character slugs are exact, cross-platform-safe directory names; Character reads, creation/import,
   and deletion reject path-like or escaping identities before state or filesystem effects.
 - `definition.yaml` carries a normalized top-level `system` discriminator.
@@ -377,9 +395,13 @@ Last updated: 2026-10-19
 - Reimports may refresh stable sheet structure, but must preserve live mutable state and safe native-managed overlays.
 - Combat JSON reads expose `selected_player_combat_sections` for the selected tracked PC. Those sections are read-only projections of presented character data; durable combat edits still use the normal combat or character-state mutation lanes.
 
-Activated DND Quick/Inventory GET/HEAD and selected Session Character GET/HEAD reads use
-a selected-character source phase after the existing access checks. Session
-roster cards keep their independent phases. Common source qualification may be
+Activated DND Quick, Inventory, Notes, Equipment and Features GET/HEAD reads
+and selected Session Character GET/HEAD reads can use a selected-character
+source phase after the existing access checks. Native Features can read the
+sheet shell and feature body in that same phase. Explicit Session comparison
+cards keep their independent phases. A comparison card that needs a native
+read can use the qualified roster calculation for HP and resource values.
+Common source qualification may be
 reused only for complete matching request/actor/provider, definition, state and
 normalized page inputs inside that phase; each display recipe still derives
 its own catalogs, transient effects and final numbers. The closing guard also
@@ -390,10 +412,102 @@ original keys and values. Detached display values leave after the guard succeeds
 custom providers, ambient transactions and error responses retain their existing
 behavior. Ordinary HP, notes and currency saves can share equivalent original-
 record qualification after their own writer reservation and durable capture.
-Every numeric producer and proposed-state validation still runs; fresh raw
-source/history/Systems guards and actor/provider checks close the observation
-before the first state-store write. Borrowed nested/publication reservations
-retain their prior path. No durable Character snapshot is introduced.
+For stock Notes and eligible absolute Vitals saves, the numeric producer
+materializes only the campaign page sections it consumes. The writer can
+recheck its exact first authority result against the complete captured source
+basis after validating the proposed state. Fresh source, history, Systems,
+actor and provider checks still close the observation before the first
+state-store write. Custom providers, zero-HP transitions and borrowed
+publication reservations retain their original write paths. Native Notes and
+Vitals forms can also reuse their request's campaign facts and graph after a
+current config and page proof. Batching runs inside the owned read snapshot,
+and writes still acquire their own reservation and current Character state.
+
+Eligible browser panes always prefer verified prepared data. Read availability
+depends on the Character's current sources and preparation, independent of
+operator write enrollment or the worker's scheduling settings.
+When a browser pane lacks a current prepared campaign summary,
+Character head, or section, the sheet and Play use their current scoped reads.
+This includes newly created Characters before the worker publishes. The route
+still applies ordinary sheet access and current source checks. Prepared facts
+already used by access checks remain subject to closing freshness validation.
+Every Character presentation declares its output fields. Character, linked
+Combat, versioned detail, archived Xianxia and operator exports each use the
+scope their response needs. Preparation and current reads share the Character
+mechanics calculation.
+
+Stock Notes reads and saves can reuse detached decoding of identical history
+bytes and the frozen page index from their respective source phases. A Notes
+save can also reuse interpreted catalog facts from matching current rows during
+that request. A stock history check can reuse a reconstructed origin for its
+retained fields while the same SQLite transaction is protected. Each field
+still verifies its own marker and saved input. Configured providers run the
+ordinary checks. The save computes current numeric authority and validates the
+proposed state inside its writer reservation.
+Full-sheet Notes stays editable when the campaign Session is closed.
+Session-origin edits retain the active-Session gate.
+
+The standalone Notes `mode=session` compatibility link can use the prepared
+read shell for ordinary GET and HEAD requests. It preserves the existing
+editor, revision, saved note, reference links and compatibility navigation.
+Rest confirmations, queued feedback and mutation recovery use their ordinary
+paths. If the prepared display cannot be verified, the ordinary Notes reader
+remains available.
+
+Standalone Personal and Portrait can use the current signed Character display
+and header actions. Personal renders the saved description and background
+against the verified visible wiki link index. Portrait uses the verified image
+reference and text, and the image route checks access to the current file.
+The page checks current visibility and edit access on every read. Portrait
+forms carry the current Character revision. Older artifacts without the
+prepared header actions and unavailable or unsupported projections retain
+the ordinary display path.
+
+Standalone D&D 5E Controls can reuse that prepared shell. The reader gets
+ownership, account choices and permissions from the ordinary Controls
+builder inside the current read snapshot. It pins delete review to both the
+current committed definition and play-state revisions. Before responding, it
+checks that the source, revisions, access and visible Controls facts still
+match. Reloads carrying mutation feedback use the ordinary Controls reader.
+
+Stock Notes reads can retain their verified shell and static display values
+across a note-only save. The cache binds the reader, source inputs and every
+other state value. The view renders the current note and reference links again
+and checks the exact live revision and source basis before returning.
+
+The versioned Character detail and eligible selected-PC Combat reads can use
+the selected-character read phase. Matching Combat receipts continue
+to skip rebuilding the workspace. Versioned roster cards retain HP, Hit Dice,
+resource previews and warnings, with an independent proof for each Character.
+Stock readers can reuse a detached copy of the campaign link graph within the
+same verified phase. The phase closes before its result is returned.
+
+With preparation enabled for the Character, the worker can also publish exact
+versioned card values. Each card matches the committed record and live state
+revision, including its roster-specific authority identity. During a rebuild,
+the compiler and the separate roster phase can reuse detached decoding of the
+same committed historical bytes. Each phase checks its current rows and verifies
+its history and authority independently. The worker refreshes those optional
+values after a live-only edit without rebuilding the sheet. The API uses the
+current roster calculation while the optional values are unavailable.
+
+Numeric roster cards can also reuse detached campaign projections within one
+request when their independently checked config and page inputs match. On the
+versioned roster, each Systems catalog observation reads the current selected
+rows. Identical stock inputs can reuse their interpreted entries. Character
+state, recorded authority and the closing checks remain specific to each card.
+
+Stock Play comparison builds each card's page index from the verified facts
+already frozen within that card's source phase. Current page proofs, Character
+mechanics, catalog resolution and the closing checks still run for each card.
+
+Browser Create and Level Up can reuse detached campaign and visible-page
+projections after checking the current committed inputs. The stock Level Up
+review uses the same checked Character source phase as incremental previews.
+Custom full-review readers use the ordinary service. Eligible stock
+preparation on save can share a read-only view of campaign settings and Systems
+inputs. The existing publication reservations and post-save confirmation read
+their own current authority and saved revisions.
 
 Browser and JSON Currency writes share one intent. A submission sets absolute
 amounts or applies one nonzero relative adjustment to the reviewed revision.
@@ -746,8 +860,8 @@ The native mutation handlers still qualify every submitted action.
 Missing, stale or unsupported selected models, changed native helpers, management
 requests and unsupported Avatar numeric-selector transitions retain native
 fallback. Quantity, currency, charges, activation, storage and infusion changes
-remain baseline-invalidating. Unsupported nonselected chooser cards use the
-existing prepared chooser's pending-details presentation.
+remain baseline-invalidating. An explicit manager comparison shows pending
+details for unsupported nonselected prepared cards.
 
 Full-character Inventory can use a separate complete prepared section containing
 the native Inventory display, its add/edit/removal manager and qualified external
@@ -826,6 +940,17 @@ coverage belong to the external prototype checkpoint, not release readiness.
 Prepared display coverage does not establish production latency,
 competing-writer or sustained-load safety.
 
+Within one Character compilation the worker can share validation of the
+built-in migration definitions and reuse detached decoding of identical
+historical source bytes. Database ledger checks, witness admission, fresh
+source and state checks, and signed publication still run. Each compilation
+starts with a fresh scope.
+
+Committed DND-5E Markdown and PDF imports can use prepared display even when
+the saved record has no native reconstruction choices. Preparation preserves
+the stored definition and import metadata. These imports keep the native edit
+path and receive no prepared mutation certificate.
+
 The opt-in full Character Equipment read can consume a separately signed
 `equipment_full` display only at its current input head. Preparation must retain
 the native scoped presentation and the complete native manager built with the
@@ -849,8 +974,9 @@ routes retain their active-Session gate, and an admitted prepared write still
 requires the same fresh active Session and exact access observation before commit.
 
 Historical reconstruction-origin validation evaluates the complete native producer
-for each retained field. Callback-aware database facade admission does not treat
-a public raw-handle probe as proof of a reusable native result. Configured,
+for each retained field outside the fenced Notes check. Callback-aware database
+facade admission does not treat a public raw-handle probe as proof of a reusable
+native result. Configured,
 marked, unowned and otherwise unproved provider contexts retain ordinary full
 evaluation. Historical alias scans can reuse a complete batch of detached
 hits from the bounded stock YAML cache in one parser observation. Each stored

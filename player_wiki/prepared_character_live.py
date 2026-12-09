@@ -308,7 +308,7 @@ def _avatar_root(root, *, nested=False):
         _avatar_root(snapshot.get("forms_state"), nested=True)
 
 
-_VARIANT_SCOPES = {"quick", "features", "spellcasting", "session_overview", "session_spells", "resources", "notes"}
+_VARIANT_SCOPES = {"quick", "features", "spellcasting", "session_overview", "resources", "notes"}
 _NUMERIC_ROOTS = {"abilities", "skills", "overview_stats", "overview_stat_rows",
                   "attacks", "hidden_attacks", "attack_reminders", "spellcasting",
                   "numeric_statuses", "prepared_spell_manager"}
@@ -393,9 +393,14 @@ def _avatar_context(dto, state, capability):
     for variant in variants.values():
         _require(type(variant) is dict and set(variant) == {"sections", "header"}
                  and type(variant["sections"]) is dict
-                 and set(variant["sections"]) == _VARIANT_SCOPES
                  and type(variant["header"]) is list
                  and all(type(patches) is list for patches in variant["sections"].values()))
+        sections = variant["sections"]
+        scopes = set(sections)
+        # Older signed heads duplicated exactly the same patches for Play.
+        _require(scopes == _VARIANT_SCOPES or (
+            scopes == _VARIANT_SCOPES | {"session_spells"}
+            and _same(sections["session_spells"], sections["spellcasting"])))
     presented = present_qualified_divine_avatar_forms_state(
         state, form_keys=[capability["form_key"]], max_hp=maximum,
         cleanup_available=recorded_divine_avatar_form_state(
@@ -554,7 +559,7 @@ def _spellcasting(spellcasting, rows, pools):
                                  and current + key[1] <= maximum)
 
 
-def overlay_section(selected, metadata):
+def overlay_section(selected, metadata, *, include_live_notes=True):
     """Detach a baseline section and overlay its usage-dependent fields only."""
     result = _plain(selected)
     _require(type(result) is dict and type(metadata) is dict
@@ -586,7 +591,7 @@ def overlay_section(selected, metadata):
             _variant_patches(result, equipment_variants[kind])
     elif variant is not None:
         _require(type(result.get("presentation_scope")) is str)
-        scope = {"overview": "session_overview", "spells": "session_spells"}.get(
+        scope = {"overview": "session_overview", "spells": "spellcasting"}.get(
             result.get("presentation_scope"), result.get("presentation_scope"))
         _require(type(variant) is dict and scope in _VARIANT_SCOPES)
         previous_numeric = _plain(result.get("numeric_statuses")) if scope in {"resources", "notes"} else None
@@ -605,13 +610,13 @@ def overlay_section(selected, metadata):
     if "spellcasting" in result:
         _spellcasting(result["spellcasting"], rows, pools)
     from .prepared_character_resources import overlay as overlay_resources
-    scope = {"overview": "session_overview", "spells": "session_spells"}.get(
+    scope = {"overview": "session_overview", "spells": "spellcasting"}.get(
         result.get("presentation_scope"), result.get("presentation_scope"))
     try:
         overlay_resources(metadata.get("resource_live_model"), state, result, section=scope)
     except (TypeError, ValueError, KeyError, IndexError):
         raise LiveOverlayUnavailable() from None
-    if scope == "notes":
+    if scope == "notes" and include_live_notes:
         notes = metadata.get("private_live_notes")
         model = metadata.get("notes_live_model")
         _require(type(notes) is dict and set(notes) == {"player_notes_markdown", "player_notes_html"}

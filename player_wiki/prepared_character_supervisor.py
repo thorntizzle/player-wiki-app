@@ -21,7 +21,7 @@ class PreparedWorkerSupervisor:
     def __init__(self, app):
         from .prepared_character_worker import configured_targets
         self.app = app
-        self.targets = frozenset(configured_targets(app))
+        self.targets = configured_targets(app)
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
         self.process = None
@@ -59,7 +59,7 @@ class PreparedWorkerSupervisor:
             "PLAYER_WIKI_GIT_SHA": config["APP_GIT_SHA"],
             "PLAYER_WIKI_GIT_DIRTY": str(bool(config["APP_GIT_DIRTY"])).lower(),
             "PLAYER_WIKI_RUNTIME": config["APP_RUNTIME"],
-            "PLAYER_WIKI_PREPARED_CHARACTER_READS": "true",
+            "PLAYER_WIKI_PREPARED_CHARACTER_READS": str(bool(config["PREPARED_CHARACTER_EXPLICIT_READS"])).lower(),
             "PLAYER_WIKI_PREPARED_CHARACTER_WRITES": str(bool(config["PREPARED_CHARACTER_WRITES"])).lower(),
             "PLAYER_WIKI_PREPARED_CHARACTER_WORKER": "true",
             "PLAYER_WIKI_PREPARED_CHARACTER_CAMPAIGNS": ",".join(config["PREPARED_CHARACTER_CAMPAIGNS"]),
@@ -93,7 +93,8 @@ class PreparedWorkerSupervisor:
                 (worker_id + ":%",)).fetchall()
             for row in rows:
                 campaign, character, owner, token = tuple(row)
-                if (campaign, character) in self.targets and owner.startswith(worker_id + ":"):
+                if ((self.targets is None or (campaign, character) in self.targets)
+                        and owner.startswith(worker_id + ":")):
                     release(db, campaign, character, owner, token)
 
     def _stop_child(self, process):
@@ -181,7 +182,11 @@ def attach_prepared_worker(app):
     existing = app.extensions.get("prepared_character_supervisor")
     if existing is not None:
         return existing
-    supervisor = PreparedWorkerSupervisor(app)
+    try:
+        supervisor = PreparedWorkerSupervisor(app)
+    except ValueError:
+        app.logger.warning("Prepared worker unavailable: invalid explicit Character scope.")
+        return None
     app.extensions["prepared_character_supervisor"] = supervisor
     supervisor.start()
     return supervisor

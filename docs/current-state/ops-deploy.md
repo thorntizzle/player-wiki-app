@@ -144,10 +144,25 @@ advisory and all rows have `actionable` set to false.
   Characters at the same Character source token. Older
   `campaign_unavailable` markers are cleared only when an attempt takes the
   Character lease. Character compile failures still use their own token.
-  The supervised worker observes its configured heads together on idle ticks.
+  The application starts the supervised worker by default. With no explicit
+  diagnostic scope, it discovers exact admitted DND-5E campaign and Character
+  pairs from current SQLite records in batches of up to 256. Publication
+  and import can make pairs eligible while the worker is running. On restart
+  after a restore, the worker discovers the pairs from the restored database.
+  Supply both diagnostic scope lists to restrict enrollment. An incomplete
+  explicit scope leaves the web app available and skips worker startup.
+  One-shot Systems saves do not start a background worker.
+  Readers prefer verified prepared data for every eligible Character. The
+  existing `PLAYER_WIKI_PREPARED_CHARACTER_READS` environment setting supplies
+  the explicit operator opt-in for scoped prepared writes and state
+  normalization. Prepared writes also require their separate write opt-in.
+  Detailed compiler diagnostics require live diagnostics.
+  The worker observes its current batch of heads together on idle ticks.
   It reuses a verified Summary for scheduling while the observed database and
   producer stay current. An actual attempt rechecks the Summary, then verifies
   its source and lease at claim and publication.
+  Passive-score and API refresh queues each continue from their own last
+  observed pair, independent of the main preparation rotation.
 
 ## Diagnostics And Live Health
 
@@ -392,12 +407,14 @@ the ownership of any transaction the caller already has open.
   Settings preparations, enabled selections, and selection serials are part
   of that payload.
   Prepared versions, signed sections, heads, full/baseline epochs, campaign
-  summaries and worker lease/failure metadata are preserved too. They are
-  derived data, not a replacement for durable play state; backup does not purge
-  them or require every retained artifact to be current or the signing secret
-  to be available. Ordinary currentness/signature checks decline stale
-  prepared data after restore. These archives remain private recovery material.
-  Use `ops.py inspect <archive>` for the archive's version and eligibility.
+  summaries, signed Session passive-score rows and worker lease/failure metadata
+  are preserved too. Backup preserves these derived rows even when the signing
+  secret is unavailable or the rows are stale. Ordinary currentness and
+  signature checks determine which prepared rows the app can serve after restore.
+  These archives remain private recovery material.
+  Committed setup and verified archives support schema 39, which adds the
+  Session passive-score cache. Use `ops.py inspect <archive>` for the archive's
+  version and eligibility.
   It reports `verified_v3` for an admitted v3 archive. Supported v1 and v2
   archives remain inspectable. Direct restore and rehearsal require verified v3. Self-consistent historical v3 archives can restore to
   an eligible absent target with `migration_required=True`; restore itself

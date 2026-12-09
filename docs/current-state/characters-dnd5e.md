@@ -44,6 +44,11 @@ the class Hit Die maximum plus permanent Constitution modifier asks for explicit
 confirmation. Reconstructed physical Hit Die and completed-advancement inputs
 use their own existing rules. The JSON API retains its existing save contract.
 
+After signed browser Level Up, the stock witness check verifies the committed
+sheet's current source digest and numeric basis using the same authority it
+uses to confirm the saved resources. The publication checks still re-read
+sources before and inside the write reservation.
+
 Selected Systems backgrounds project their unique current narrative features
 into the shared Sheet, Session, Combat and markdown presentation. A missing
 stored companion does not require adding a feature to the character: the

@@ -27,13 +27,15 @@ from .character_markdown_exporter import (
     render_dnd_character_markdown,
 )
 from .character_page_records import list_visible_character_page_records
-from .character_presenter import present_character_detail
+from .character_presenter import present_character_package
 from .db import get_db
 from .local_export_output import export_destination, staged_export
 from .managed_wiki_images import is_managed_wiki_asset_target
+from .migrations import preparation_registry_validation
 from .models import Campaign, Page, page_sort_key, section_sort_key, subsection_sort_key
 from .repository import render_campaign_page_markdown
 from .system_policy import is_dnd_5e_system
+from .systems_service import operator_systems_read_cache
 from .backup_archive import DEFAULT_LIMITS, _scan_campaign_files
 from .snapshot_coherence import SnapshotCoherenceError, inspect_snapshot_coherence
 from .sqlite_safety import snapshot_sqlite_database
@@ -67,6 +69,7 @@ def _activation_enabled(source_path: Path) -> bool:
             raise CampaignPackageExportError("The campaign activation proof is invalid.") from exc
 
 
+@preparation_registry_validation()
 def export_campaign_package(
     *,
     app: Any,
@@ -232,14 +235,15 @@ def _export_campaign_package_view(
     )
     files.write_jsonl(output_dir / "campaign" / "pages.jsonl", page_records)
     systems_summary = _export_systems(app=app, campaign=campaign, output_dir=output_dir, files=files)
-    character_summary = _export_characters(
-        app=app,
-        campaign=campaign,
-        output_dir=output_dir,
-        files=files,
-        include_inactive_characters=include_inactive_characters,
-        committed=committed,
-    )
+    with operator_systems_read_cache(app.extensions["systems_service"]):
+        character_summary = _export_characters(
+            app=app,
+            campaign=campaign,
+            output_dir=output_dir,
+            files=files,
+            include_inactive_characters=include_inactive_characters,
+            committed=committed,
+        )
     sqlite_table_summary = _export_campaign_sqlite_rows(campaign.slug, output_dir, files)
     audit = _build_audit(
         campaign=campaign,
@@ -1076,12 +1080,11 @@ def _export_characters(
                 "updated_by_user_id": record.state_record.updated_by_user_id,
             },
         )
-        presented = present_character_detail(
+        presented = present_character_package(
             campaign,
             record,
             systems_service=systems_service,
             campaign_page_records=campaign_page_records,
-            include_operator_systems_references=True,
         )
         if presented.get("state_revision") != record.state_record.revision:
             raise CampaignPackageExportError("Presented character state revision changed during export.")

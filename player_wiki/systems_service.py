@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from ._native_read_policy import (
+    _capture_function_bindings, _capture_function_recipe, _function_binding_groups_match,
+    _function_recipe_matches, _function_recipe_group_matches, _group_function_bindings,
+    _group_function_recipes,
+)
 from .character_source_reads import source_active
 from .systems_feature_semantics import FeatureSemantics, enabled_source_ids, feature_entries_by_identity
 
@@ -8,6 +13,7 @@ from hashlib import sha256
 import json
 import logging
 import re
+import sqlite3
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,15 +21,16 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
+from types import FunctionType
 from typing import Callable, Literal, TypeVar
 
-from flask import g, has_request_context
+from flask import current_app, g, has_request_context, request
 import markdown
 
 from .auth_store import isoformat, utcnow
 from .campaign_page_refresh import CampaignPageReferenceError
 from .committed_publication import read_snapshot
-from .db import get_db
+from .db import _InstrumentedConnection, get_db
 from .campaign_item_mechanics import (
     build_campaign_item_mechanics_metadata,
     campaign_item_character_metadata,
@@ -656,8 +663,28 @@ EGW_BETRAYER_ITEM_TITLE_KEYS = {
 }
 
 
-def _systems_service_request_cache() -> dict[tuple[object, ...], object] | None:
+_OPERATOR_SYSTEMS_CACHE = ContextVar("operator_systems_cache", default=None)
+
+
+@contextmanager
+def operator_systems_read_cache(service):
+    """Share the ordinary Systems cache for one local export's source reads."""
+    if has_request_context() or not ordinary_level_up_readback_service(service):
+        yield
+        return
+    token = _OPERATOR_SYSTEMS_CACHE.set((service, get_db(), {}))
+    try:
+        yield
+    finally:
+        _OPERATOR_SYSTEMS_CACHE.reset(token)
+
+
+def _systems_service_read_cache(service) -> dict[tuple[object, ...], object] | None:
     if not has_request_context():
+        scoped = _OPERATOR_SYSTEMS_CACHE.get()
+        if (scoped is not None and scoped[0] is service and scoped[1] is get_db()
+                and ordinary_level_up_readback_service(service)):
+            return scoped[2]
         return None
     cache = getattr(g, "_systems_service_request_cache", None)
     if isinstance(cache, dict):
@@ -692,6 +719,170 @@ def _systems_snapshot_cache_identity(service, campaign_slug, entry_types):
     return memo[key]
 
 
+_LEVEL_UP_SYSTEMS_FACTS = ContextVar("level_up_systems_facts", default=None)
+_LEVEL_UP_FACTS_STAMP_SQL = """
+    SELECT version.data_version, schema.schema_version, total_changes()
+    FROM pragma_data_version() AS version CROSS JOIN pragma_schema_version() AS schema
+    WHERE NOT EXISTS (SELECT 1 FROM sqlite_temp_schema)
+      AND NOT EXISTS (SELECT 1 FROM pragma_database_list() WHERE name NOT IN ('main', 'temp'))
+"""
+
+
+@dataclass(slots=True)
+class _LevelUpSystemsFacts:
+    service: SystemsService
+    campaign_slug: str
+    request_owner: object
+    connection: object
+    store: SystemsStore
+    phase: _LevelUpSystemsPhase | None = None
+
+
+class _LevelUpSystemsPhase:
+    def __init__(self, *, reserved):
+        self.reserved = reserved
+        self.stamp = None
+        self.values = {}
+        self.declined = False
+
+    def observe(self, owner):
+        from . import committed_publication
+        from .campaign_rules_settings import _bound
+
+        connection = owner.connection
+        if (self.declined or type(connection) is not _InstrumentedConnection
+                or request._get_current_object() is not owner.request_owner
+                or g.get("db_connection") is not connection
+                or g.get("_source_read_fatal_connection") is not None
+                or not _stock_level_up_systems_providers(owner.service, owner.store)
+                or _bound.get() is not None
+                or not committed_publication._snapshot_connection_supported(connection)):
+            return False
+        if connection.in_transaction != self.reserved:
+            if self.reserved:
+                self.declined = True
+                self.values.clear()
+            return False
+        try:
+            row = connection.execute(_LEVEL_UP_FACTS_STAMP_SQL).fetchone()
+        except sqlite3.Error:
+            # An optional observation must leave errors to the original read.
+            row = None
+        stamp = tuple(row) if row is not None else None
+        if stamp is None or (self.stamp is not None and stamp[1:] != self.stamp[1:]):
+            # Local writes and schema edits end reuse for this phase, including
+            # writes later rolled back to a savepoint.
+            self.declined = True
+            self.values.clear()
+            return False
+        if stamp != self.stamp:
+            # An external commit invalidates every fact together.
+            self.values.clear()
+            self.stamp = stamp
+        return True
+
+
+@contextmanager
+def level_up_systems_facts(campaign_slug, service):
+    """Enrol the native browser POST without opening a SQLite transaction."""
+    from .committed_publication import character_authoring_post_request
+
+    if (not character_authoring_post_request(campaign_slug)
+            or request.endpoint != "character_level_up_view"
+            or not _function_recipe_matches(_LEVEL_UP_GET_DB_RECIPE, get_db)
+            or not ordinary_reconstruction_systems_service(service)):
+        yield
+        return
+    connection = get_db()
+    owner = _LevelUpSystemsFacts(service, campaign_slug, request._get_current_object(),
+                                connection, service.store)
+    token = _LEVEL_UP_SYSTEMS_FACTS.set(owner)
+    try:
+        reset_level_up_systems_facts(campaign_slug)
+        yield
+    finally:
+        owner.phase = None
+        _LEVEL_UP_SYSTEMS_FACTS.reset(token)
+
+
+def reset_level_up_systems_facts(campaign_slug, *, reserved=False, suspend=False):
+    owner = _LEVEL_UP_SYSTEMS_FACTS.get()
+    if (owner is not None and type(campaign_slug) is str and owner.campaign_slug == campaign_slug
+            and has_request_context()
+            and request._get_current_object() is owner.request_owner):
+        owner.phase = None
+        if not suspend:
+            # Record the start before any source or callback can perform local
+            # writes, even when the first lookup follows a savepoint write.
+            phase = _LevelUpSystemsPhase(reserved=reserved)
+            if phase.observe(owner):
+                owner.phase = phase
+
+
+def level_up_systems_facts_enrolled():
+    return _LEVEL_UP_SYSTEMS_FACTS.get() is not None
+
+
+def _level_up_systems_fact_phase(service, campaign_slug=None):
+    owner = _LEVEL_UP_SYSTEMS_FACTS.get()
+    if (owner is None or owner.service is not service or owner.phase is None
+            or not has_request_context()
+            or (campaign_slug is not None
+                and (type(campaign_slug) is not str or owner.campaign_slug != campaign_slug))):
+        return None
+    phase = owner.phase
+    return (owner, phase) if phase.observe(owner) else None
+
+
+def _retain_level_up_systems_fact(receipt, stamp, key, value):
+    owner, phase = receipt
+    if owner.phase is phase and phase.observe(owner) and phase.stamp == stamp:
+        phase.values[key] = value
+
+
+def _copy_level_up_policy(value):
+    system, library, defaults, source = value
+    return system, library, deepcopy(defaults), source.copy()
+
+
+def _level_up_cached_revision(service, loader):
+    receipt = _level_up_systems_fact_phase(service)
+    if receipt is None:
+        return loader()
+    phase = receipt[1]
+    if "revision" in phase.values:
+        return phase.values["revision"]
+    stamp = phase.stamp
+    value = loader()
+    if type(value) is str:
+        _retain_level_up_systems_fact(receipt, stamp, "revision", value)
+    return value
+
+
+def _level_up_cache_identity(service, campaign_slug, entry_types, *, populate):
+    if _LEVEL_UP_SYSTEMS_FACTS.get() is None or type(entry_types) is not tuple:
+        return None
+    if any(type(kind) is not str for kind in entry_types):
+        return None
+    receipt = _level_up_systems_fact_phase(service, campaign_slug)
+    if receipt is None:
+        return None
+    phase = receipt[1]
+    # The stock cache context is independent of entry types. Configured
+    # context providers are excluded by the phase's admission checks.
+    key = ("identity", campaign_slug)
+    if key in phase.values or not populate:
+        return phase.values.get(key)
+    stamp = phase.stamp
+    revision = service.get_durable_revision()
+    context = (service.get_cache_context(campaign_slug, entry_types=entry_types)
+               if campaign_slug is not None else None)
+    value = (revision, context)
+    if revision is not None and (campaign_slug is None or "policy" in phase.values):
+        _retain_level_up_systems_fact(receipt, stamp, key, value)
+    return value
+
+
 def _systems_combat_entry(service, campaign_slug, identifier, *, by_slug):
     """Return the input slot only for ordinary SQLite-backed rule entry reads."""
     from .campaign_rules_settings import _bound
@@ -724,12 +915,16 @@ def _systems_service_cache_get(
                    if campaign_slug is not None else None)
         return phase.resolve("systems-service", (cache_key, context), build_value)
     scoped_receipt = _systems_snapshot_cache_identity(systems_service, campaign_slug, entry_types)
-    if scoped_receipt is None:
+    observed_identity = None
+    if scoped_receipt is not None:
+        revision, context = scoped_receipt
+    elif (observed_identity := _level_up_cache_identity(
+            systems_service, campaign_slug, entry_types, populate=True)) is not None:
+        revision, context = observed_identity
+    else:
         revision = systems_service.get_durable_revision()
         context = systems_service.get_cache_context(campaign_slug, entry_types=entry_types) if campaign_slug is not None else None
-    else:
-        revision, context = scoped_receipt
-    cache = _systems_service_request_cache()
+    cache = _systems_service_read_cache(systems_service)
     if cache is None or revision is None:
         return build_value()
     # The uncached token catches writes through other stores/raw connections in
@@ -743,8 +938,17 @@ def _systems_service_cache_get(
     if key in cache:
         return cache[key]
     value = build_value()
-    if (scoped_receipt is not None or (systems_service.get_durable_revision() == revision
-            and (campaign_slug is None or systems_service.get_cache_context(campaign_slug, entry_types=entry_types) == context))):
+    closing_identity = (_level_up_cache_identity(systems_service, campaign_slug, entry_types, populate=False)
+                        if observed_identity is not None else None)
+    if scoped_receipt is not None:
+        confirmed = True
+    elif closing_identity is not None:
+        confirmed = closing_identity == observed_identity
+    else:
+        confirmed = (systems_service.get_durable_revision() == revision
+                     and (campaign_slug is None or
+                          systems_service.get_cache_context(campaign_slug, entry_types=entry_types) == context))
+    if confirmed:
         cache[key] = value
     return value
 
@@ -1053,7 +1257,7 @@ class SystemsService(FeatureSemantics):
 
     def get_durable_revision(self) -> str | None:
         loader = getattr(self.store, "get_durable_revision", None)
-        return loader() if callable(loader) else None
+        return _level_up_cached_revision(self, loader) if callable(loader) else None
 
     @contextmanager
     def combat_detail_read(self, campaign_slug: str, page_store):
@@ -1147,7 +1351,14 @@ class SystemsService(FeatureSemantics):
         prepared_policy = policy(campaign_slug)
         if prepared_policy is not None:
             return prepared_policy
-        from .committed_publication import CommittedSourceConflict, active, config
+        from .committed_publication import CommittedSourceConflict, config
+        receipt = _level_up_systems_fact_phase(self, campaign_slug) if type(campaign_slug) is str else None
+        stamp = None
+        if receipt is not None:
+            phase = receipt[1]
+            if "policy" in phase.values:
+                return _copy_level_up_policy(phase.values["policy"])
+            stamp = phase.stamp
         if source_active(self):
             try:
                 source, settings = config(campaign_slug)
@@ -1155,12 +1366,20 @@ class SystemsService(FeatureSemantics):
                 # RepositoryStore's committed config loader skips these invalid
                 # campaigns. Preserve its absent-policy result, never stale data.
                 return None
-            return (
+            value = (
                 normalize_system_code(settings.get("system", "")),
                 default_systems_library_slug(settings.get("systems_library", "")),
                 list(settings.get("systems_sources") or []),
                 source,
             )
+            if receipt is not None and len(source["primary_bytes"]) <= 64 * 1024:
+                try:
+                    detached = _copy_level_up_policy(value)
+                except RecursionError:
+                    pass
+                else:
+                    _retain_level_up_systems_fact(receipt, stamp, "policy", detached)
+            return value
         campaign = self._get_campaign(campaign_slug)
         if campaign is None:
             return None
@@ -1190,7 +1409,8 @@ class SystemsService(FeatureSemantics):
             tuple(sorted((source_id, *values) for source_id, values in defaults.items())),
         )
         if source is not None:
-            return (*context, source["revision"], source["primary_sha256"], self.store.get_durable_revision())
+            revision = _level_up_cached_revision(self, self.store.get_durable_revision)
+            return (*context, source["revision"], source["primary_sha256"], revision)
         return context
 
     def get_campaign_library_slug(self, campaign_slug: str) -> str:
@@ -5029,6 +5249,7 @@ class SystemsService(FeatureSemantics):
         limit: int,
         visible_to: tuple[str, ...] | None,
         search_cards: bool = False,
+        check_direct_access: bool = False,
     ) -> list[SystemsEntryRecord] | list[SystemsSearchEntry] | None:
         # None preserves the enabled-option contract of non-browser Character callers.
         enabled_sources = {row.source.source_id: row for row in source_states if row.is_enabled}
@@ -5049,11 +5270,11 @@ class SystemsService(FeatureSemantics):
                     "fallback": self.clamp_visibility_for_source(row.source, "") in visible_to,
                     **{visibility: self.clamp_visibility_for_source(row.source, visibility) in visible_to for visibility in (VISIBILITY_PUBLIC, VISIBILITY_PLAYERS, VISIBILITY_DM, VISIBILITY_PRIVATE)},
                 }
-        if search_cards:
+        if search_cards or check_direct_access:
             return self.store._search_eligible_campaign_entries(
                 library_slug, campaign_slug=campaign_slug, query=query.strip().lower(),
                 source_ids=sorted(enabled_sources), entry_type=entry_type, limit=limit, offset=0,
-                source_visibility=source_visibility, search_cards=True,
+                source_visibility=source_visibility, search_cards=search_cards, check_direct_access=check_direct_access,
             )
         return self.store.search_entries(
             library_slug, query=query, source_ids=sorted(enabled_sources),
@@ -5309,6 +5530,17 @@ class SystemsService(FeatureSemantics):
         return self._get_campaign(campaign_slug) is not None
 
     def _get_campaign(self, campaign_slug: str):
+        from .committed_publication import character_authoring_request
+        from .repository_store import _ordinary_wiki_store
+
+        if character_authoring_request(campaign_slug):
+            repository = self.repository_store
+            if (ordinary_selected_character_service(self) and _ordinary_wiki_store(repository)
+                    and repository is current_app.extensions.get("repository_store")
+                    and _function_recipe_matches(_AUTHORING_CAMPAIGN_PROVIDER,
+                        vars(type(repository)).get("get_character_browser_campaign"))
+                    and "get_character_browser_campaign" not in vars(repository)):
+                return repository.get_character_browser_campaign(campaign_slug)
         return self.repository_store.get().get_campaign(campaign_slug)
 
     def _get_campaign_item_page_record(self, campaign_slug: str, page_ref: str):
@@ -7093,8 +7325,7 @@ class PhaseCharacterReadSystemsService(CharacterReadSystemsService):
 
     def _list_visible_campaign_mechanics_page_records(self, campaign_slug):
         self._check_campaign(campaign_slug)
-        return [record for record in self.source_read_phase.page_records(include_body=True)
-                if str(record.page.section or "").strip() == "Mechanics"]
+        return self.source_read_phase.page_records(include_body=True, sections={"Mechanics"})
 
     def _build_campaign_page_body_html(self, campaign_slug, page_ref):
         self._check_campaign(campaign_slug)
@@ -7113,6 +7344,85 @@ _COMBAT_SYSTEMS_CONTEXT_PROVIDERS = tuple((name, vars(SystemsService)[name]) for
 _COMBAT_SYSTEMS_STORE_REVISION = SystemsStore.get_durable_revision
 
 
+def _level_up_policy_modules():
+    from . import campaign_rules_settings, committed_publication, committed_source_store, migrations
+
+    return campaign_rules_settings, committed_publication, committed_source_store, migrations
+
+
+_LEVEL_UP_POLICY_MODULES = _level_up_policy_modules()
+_LEVEL_UP_POLICY_PROVIDERS = tuple(
+    tuple((name, _capture_function_recipe(vars(module)[name])) for name in names)
+    for module, names in zip(_LEVEL_UP_POLICY_MODULES, (
+        ("policy",),
+        ("active", "_activation_schema_matches", "config", "get_db", "current",
+         "_read_validated_config", "_validated_config_parts", "_decode_config_mapping"),
+        ("_validate_config_payload", "_decode_mapping"),
+        ("_migration_ledger_exists", "_read_and_validate_ledger"),
+    ), strict=True)
+)
+_LEVEL_UP_SOURCE_ACTIVE = _capture_function_recipe(source_active)
+_LEVEL_UP_GET_DB_RECIPE = _capture_function_recipe(get_db)
+_LEVEL_UP_STORE_REVISION = _capture_function_recipe(_COMBAT_SYSTEMS_STORE_REVISION)
+_LEVEL_UP_CONTEXT_PROVIDERS = tuple((name, _capture_function_recipe(provider))
+                                    for name, provider in _COMBAT_SYSTEMS_CONTEXT_PROVIDERS)
+_LEVEL_UP_PROVIDER_RECIPES = _group_function_recipes((
+    (globals(), "source_active", _LEVEL_UP_SOURCE_ACTIVE),
+    (vars(SystemsStore), "get_durable_revision", _LEVEL_UP_STORE_REVISION),
+    *((vars(SystemsService), name, recipe) for name, recipe in _LEVEL_UP_CONTEXT_PROVIDERS),
+    *((vars(module), name, recipe)
+      for module, providers in zip(_LEVEL_UP_POLICY_MODULES, _LEVEL_UP_POLICY_PROVIDERS, strict=True)
+      for name, recipe in providers),
+))
+_LEVEL_UP_LEDGER_INSPECTOR = _LEVEL_UP_POLICY_MODULES[-1].inspect_migration_ledger
+_LEVEL_UP_LEDGER_CODE = _LEVEL_UP_LEDGER_INSPECTOR.__code__
+_LEVEL_UP_LEDGER_SCHEMA = _LEVEL_UP_POLICY_MODULES[-1].CURRENT_SCHEMA_SQL
+_LEVEL_UP_LEDGER_REGISTRY = _LEVEL_UP_POLICY_MODULES[-1].MIGRATIONS
+
+
+_LEVEL_UP_SYSTEMS_SERVICE = SystemsService
+_LEVEL_UP_SYSTEMS_STORE = SystemsStore
+_LEVEL_UP_ABSENT = object()
+# Whole class layout is checked when enrolling the native service. During a
+# phase, recheck the lookup paths and the exact providers the memo can bypass.
+_LEVEL_UP_DISPATCH = tuple(
+    (kind, kind.__mro__, tuple((name, vars(kind).get(name, _LEVEL_UP_ABSENT)) for name in names))
+    for kind, names in (
+        (SystemsService, ("__dict__", "__getattribute__", "__getattr__", "source_read_phase", "store")),
+        (FeatureSemantics, ("__dict__", "__getattribute__", "__getattr__", "source_read_phase", "store")),
+        (SystemsStore, ("__dict__", "__getattribute__", "__getattr__")),
+    )
+)
+
+
+def _stock_level_up_systems_providers(service, store):
+    if (type(service) is not _LEVEL_UP_SYSTEMS_SERVICE or SystemsService is not _LEVEL_UP_SYSTEMS_SERVICE
+            or type(store) is not _LEVEL_UP_SYSTEMS_STORE or SystemsStore is not _LEVEL_UP_SYSTEMS_STORE
+            or any(kind.__mro__ is not bases or any(vars(kind).get(name, _LEVEL_UP_ABSENT) is not provider
+                                                  for name, provider in entries)
+                   for kind, bases, entries in _LEVEL_UP_DISPATCH)):
+        return False
+    values = vars(service)
+    return (values.get("store") is store and "source_read_phase" not in values and not vars(store)
+            and all(current is stock for current, stock in
+                    zip(_level_up_policy_modules(), _LEVEL_UP_POLICY_MODULES, strict=True))
+            and _stock_level_up_ledger_inspector()
+            and all(name not in values for name, _ in _LEVEL_UP_CONTEXT_PROVIDERS)
+            and _function_recipe_group_matches(_LEVEL_UP_PROVIDER_RECIPES))
+
+
+def _stock_level_up_ledger_inspector():
+    migrations = _LEVEL_UP_POLICY_MODULES[-1]
+    inspector = migrations.inspect_migration_ledger
+    if (inspector is not _LEVEL_UP_LEDGER_INSPECTOR or inspector.__code__ is not _LEVEL_UP_LEDGER_CODE
+            or inspector.__defaults__ is not None):
+        return False
+    defaults = inspector.__kwdefaults__
+    return (type(defaults) is dict and len(defaults) == 2
+            and defaults.get("schema_sql") is migrations.CURRENT_SCHEMA_SQL is _LEVEL_UP_LEDGER_SCHEMA
+            and defaults.get("registry") is migrations.MIGRATIONS is _LEVEL_UP_LEDGER_REGISTRY)
+
+
 _COMBAT_SYSTEMS_ENTRY_PROVIDERS = (*_COMBAT_SYSTEMS_CONTEXT_PROVIDERS, *((name, vars(SystemsService)[name])
     for name in ("get_campaign_library", "get_campaign_library_slug", "ensure_builtin_library_seeded",
                  "_load_entry_for_campaign", "_load_entry_by_slug_for_campaign",
@@ -7121,6 +7431,29 @@ _COMBAT_SYSTEMS_ENTRY_PROVIDERS = (*_COMBAT_SYSTEMS_CONTEXT_PROVIDERS, *((name, 
 _COMBAT_SYSTEMS_STORE_ENTRIES = tuple((name, vars(SystemsStore)[name]) for name in (
     "get_durable_revision", "get_entry", "get_entry_by_slug", "_map_entry", "get_library",
 ))
+
+_LEVEL_UP_READBACK_ENTRY_RECIPES = _group_function_recipes((
+    *((vars(owner), name, _capture_function_recipe(provider, allow_empty_tuple=True))
+      for owner, providers in ((SystemsService, _COMBAT_SYSTEMS_ENTRY_PROVIDERS),
+                               (SystemsStore, _COMBAT_SYSTEMS_STORE_ENTRIES))
+      for name, provider in providers),
+    *((globals(), name, _capture_function_recipe(globals()[name], allow_empty_tuple=True))
+      for name in ("_systems_combat_entry", "_systems_service_cache_get", "enabled_source_ids",
+                   "feature_entries_by_identity")),
+))
+
+
+def ordinary_level_up_readback_service(service):
+    """Admit the same stock Systems policy and entry readers for one shared check."""
+    return (ordinary_reconstruction_systems_service(service)
+            and _stock_level_up_systems_providers(service, service.store)
+            and _function_recipe_group_matches(_LEVEL_UP_READBACK_ENTRY_RECIPES)
+            and _function_binding_groups_match(_LEVEL_UP_READBACK_METHOD_BINDINGS)
+            and all(method.__code__ is code and method.__defaults__ is defaults
+                    and method.__kwdefaults__ is keywords
+                    and (keywords is None or (len(keywords) == len(values)
+                        and all(name in keywords and keywords[name] is value for name, value in values)))
+                    for method, code, defaults, keywords, values in _LEVEL_UP_READBACK_METHODS))
 
 
 # Positive ordinary-provider boundary; custom dispatch remains on the legacy
@@ -7198,6 +7531,12 @@ _SELECTED_READ_PHASE = tuple((name, _selected_read_declaration(PhaseCharacterRea
     for name in _SELECTED_READ_NAMES
     if _selected_read_declaration(PhaseCharacterReadSystemsService, name) is not _SELECTED_READ_ABSENT)
 _SELECTED_READ_TYPES = (SystemsService, CharacterReadSystemsService)
+_AUTHORING_CAMPAIGN_PROVIDER = _capture_function_recipe(RepositoryStore.get_character_browser_campaign)
+_COMBAT_DETAIL_PROVIDER = SystemsService.combat_detail_read
+_COMBAT_DETAIL_WRAPPER_CODE = _COMBAT_DETAIL_PROVIDER.__code__
+_COMBAT_DETAIL_BODY = _COMBAT_DETAIL_PROVIDER.__wrapped__
+_COMBAT_DETAIL_BODY_RECIPE = _capture_function_recipe(_COMBAT_DETAIL_BODY)
+_COMBAT_DETAIL_LOOKUP_RECIPE = _capture_function_recipe(SystemsService._combat_detail_preparation)
 
 
 def ordinary_selected_character_service(service):
@@ -7212,6 +7551,20 @@ def ordinary_selected_character_service(service):
                 for name in ("store", "repository_store", "__getattr__"))
         and type(vars(service)) is dict and all(type(name) is str for name in vars(service))
         and not any(name in vars(service) for name, _original in recipe))
+
+
+def ordinary_combat_detail_service(service):
+    """Check the ordinary provider before replacing its legacy read context."""
+    return (type(service) is _SELECTED_READ_TYPES[0]
+        and ordinary_selected_character_service(service)
+        and "combat_detail_read" not in vars(service)
+        and "_combat_detail_preparation" not in vars(service)
+        and _selected_read_declaration(type(service), "combat_detail_read") is _COMBAT_DETAIL_PROVIDER
+        and _COMBAT_DETAIL_PROVIDER.__code__ is _COMBAT_DETAIL_WRAPPER_CODE
+        and _COMBAT_DETAIL_PROVIDER.__closure__[0].cell_contents is _COMBAT_DETAIL_BODY
+        and _function_recipe_matches(_COMBAT_DETAIL_BODY_RECIPE, _COMBAT_DETAIL_BODY)
+        and _function_recipe_matches(_COMBAT_DETAIL_LOOKUP_RECIPE,
+            _selected_read_declaration(type(service), "_combat_detail_preparation")))
 
 
 def ordinary_selected_character_phase(service):
@@ -7230,6 +7583,23 @@ _RECONSTRUCTION_SYSTEMS_CLASSES = (SystemsService, FeatureSemantics, SystemsStor
 _RECONSTRUCTION_SYSTEMS_DECLARATIONS = tuple(
     (kind, kind.__mro__, tuple(vars(kind).items()))
     for kind in _RECONSTRUCTION_SYSTEMS_CLASSES
+)
+
+
+def _capture_level_up_readback_methods():
+    recipes = []
+    for _kind, _bases, declarations in _RECONSTRUCTION_SYSTEMS_DECLARATIONS:
+        for _name, provider in declarations:
+            method = provider.__func__ if type(provider) in (classmethod, staticmethod) else provider
+            if type(method) is FunctionType:
+                recipes.append((method, method.__code__, method.__defaults__, method.__kwdefaults__,
+                                tuple((method.__kwdefaults__ or {}).items())))
+    return tuple(recipes)
+
+
+_LEVEL_UP_READBACK_METHODS = _capture_level_up_readback_methods()
+_LEVEL_UP_READBACK_METHOD_BINDINGS = _group_function_bindings(
+    _capture_function_bindings(method) for method, *_ in _LEVEL_UP_READBACK_METHODS
 )
 
 

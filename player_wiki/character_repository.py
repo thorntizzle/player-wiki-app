@@ -11,7 +11,9 @@ from typing import Any, Callable, Mapping
 
 import yaml
 
-from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+from ._native_read_policy import (
+    _capture_class_recipe, _capture_function_recipe, _class_recipe_matches, _function_recipe_matches,
+)
 from .character_models import (
     CharacterDefinition, CharacterImportMetadata, CharacterRecord,
     character_import_identity_matches, load_character_import_sidecar,
@@ -500,6 +502,53 @@ class CharacterRepository:
         except (CharacterImportOwnershipConflict, CharacterOperationHeld):
             return None
 
+    def _bounded_committed_definitions(self, campaign_slug, slugs, pointers, connection,
+                                       settings, *, cap_error, omit_held=False):
+        from .committed_character_publication import (
+            CharacterImportOwnershipConflict, CharacterOperationHeld,
+            _can_share_content_character_pair, _verified_character_pair,
+        )
+        from .committed_publication import CommittedSourceConflict
+        from .committed_source_store import _character_system_code
+        from .db import get_db
+
+        reuse = (type(self) is CharacterRepository
+                 and _BOUNDED_DEFINITION_REPOSITORY is CharacterRepository
+                 and _class_recipe_matches(_BOUNDED_DEFINITION_REPOSITORY_RECIPE)
+                 and connection.in_transaction
+                 and connection is get_db()
+                 and all(name not in vars(self) and _function_recipe_matches(
+                     recipe, _character_roster_method(name),
+                 ) for name, recipe in _SETUP_STOCK_ROSTER_READS)
+                 and _can_share_content_character_pair(connection))
+        read_source = self._committed_roster_source if omit_held else self._committed_source
+        total = 0
+        for slug in slugs:
+            if reuse:
+                try:
+                    source, definition, _ = _verified_character_pair(
+                        connection, campaign_slug, slug, allow_tombstone=True)
+                except (CharacterImportOwnershipConflict, CharacterOperationHeld):
+                    if omit_held:
+                        continue
+                    raise
+                if source is None or source["revision"] != pointers[slug]:
+                    raise CommittedSourceConflict("Committed Character proof needs repair.")
+            else:
+                source = read_source(campaign_slug, slug, pointers[slug], connection)
+            if (omit_held and source is None) or source["tombstone"]:
+                continue
+            size = len(source["primary_bytes"])
+            total += size
+            if (size > SOURCE_HEALTH_DEFINITION_FILE_MAX_BYTES
+                    or total > SOURCE_HEALTH_DEFINITION_AGGREGATE_MAX_BYTES):
+                raise ValueError(cap_error)
+            if not reuse:
+                definition = self._committed_definition(campaign_slug, slug, source, settings)
+            elif _character_system_code(definition) != normalize_system_code(settings.get("system")):
+                raise CommittedSourceConflict("Committed Character proof needs repair.")
+            yield slug, definition, size
+
     @staticmethod
     def _committed_inventory_digest(config_row, pointers, connection, campaign_slug):
         proofs = connection.execute(
@@ -733,6 +782,43 @@ class CharacterRepository:
     def invalidate_character(self, campaign_slug: str, character_slug: str) -> None:
         self._character_payload_cache.pop((campaign_slug, character_slug), None)
 
+    def _stock_encounter_setup_roster(self, campaign_slug):
+        from .committed_publication import encounter_setup_read_request
+
+        return (encounter_setup_read_request(campaign_slug) and type(self) is CharacterRepository
+                and type(self.state_store) is CharacterStateStore
+                and all(name not in vars(self.state_store) and _function_recipe_matches(
+                    recipe, vars(CharacterStateStore).get(name),
+                ) for name, recipe in _SETUP_STOCK_STATE_READS)
+                and "_committed_character_snapshot" not in vars(self)
+                and vars(CharacterRepository).get("_committed_character_snapshot") is _SETUP_ROSTER_SNAPSHOT
+                and _SETUP_ROSTER_SNAPSHOT.__code__ is _SETUP_ROSTER_SNAPSHOT_CODE
+                and _function_recipe_matches(_SETUP_ROSTER_SNAPSHOT_BODY,
+                    _SETUP_ROSTER_SNAPSHOT.__closure__[0].cell_contents)
+                and all(name not in vars(self) and _function_recipe_matches(
+                    recipe, _character_roster_method(name),
+                ) for name, recipe in _SETUP_STOCK_ROSTER_READS))
+
+    def read_encounter_setup_choices(self, campaign_slug, *, read_tracked_slugs):
+        from .committed_character_publication import can_read_encounter_setup_choices, read_encounter_setup_choice
+        from .committed_publication import active
+
+        if (not self._stock_encounter_setup_roster(campaign_slug)
+                or not _class_recipe_matches(_BOUNDED_DEFINITION_REPOSITORY_RECIPE)
+                or not all(name not in vars(self) and _function_recipe_matches(
+                    recipe, _character_roster_method(name),
+                ) for name, recipe in _SETUP_CHOICE_REPOSITORY_READS)
+                or not active()):
+            return None
+        with self._committed_character_snapshot(campaign_slug) as (connection, _, settings, pointers):
+            if not can_read_encounter_setup_choices(connection):
+                return None
+            tracked_slugs = read_tracked_slugs()
+            return [choice for slug, revision in sorted(pointers.items()) if (
+                choice := read_encounter_setup_choice(self, connection, campaign_slug, slug,
+                                                      revision, settings, tracked=slug in tracked_slugs)
+            ) is not None]
+
     def list_characters(
         self, campaign_slug: str, *, omit_held: bool = False,
         character_slugs: set[str] | None = None,
@@ -744,22 +830,9 @@ class CharacterRepository:
             return []
         if active():
             from .committed_character_publication import can_read_encounter_setup_characters, read_encounter_setup_character
-            from .committed_publication import encounter_setup_read_request
-
-            setup_roster = (omit_held and character_slugs is None and _matches_definition is None
-                            and encounter_setup_read_request(campaign_slug) and type(self) is CharacterRepository
-                            and type(self.state_store) is CharacterStateStore
-                            and all(name not in vars(self.state_store) and _function_recipe_matches(
-                                recipe, vars(CharacterStateStore).get(name),
-                            ) for name, recipe in _SETUP_STOCK_STATE_READS)
-                            and "_committed_character_snapshot" not in vars(self)
-                            and vars(CharacterRepository).get("_committed_character_snapshot") is _SETUP_ROSTER_SNAPSHOT
-                            and _SETUP_ROSTER_SNAPSHOT.__code__ is _SETUP_ROSTER_SNAPSHOT_CODE
-                            and _function_recipe_matches(_SETUP_ROSTER_SNAPSHOT_BODY,
-                                _SETUP_ROSTER_SNAPSHOT.__closure__[0].cell_contents)
-                            and all(name not in vars(self) and _function_recipe_matches(
-                                recipe, _character_roster_method(name),
-                            ) for name, recipe in _SETUP_STOCK_ROSTER_READS))
+            setup_roster = (type(self) is CharacterRepository and omit_held
+                            and character_slugs is None and _matches_definition is None
+                            and self._stock_encounter_setup_roster(campaign_slug))
             read_source = self._committed_roster_source if omit_held else self._committed_source
             selected = tuple(character_slugs) if character_slugs is not None else None
             with self._committed_character_snapshot(campaign_slug, character_slugs=selected) as (
@@ -976,17 +1049,11 @@ class CharacterRepository:
                 if len(pointers) > parsed_limit:
                     raise ValueError("Session readiness Character definitions exceed their cap.")
                 available_slugs = []
-                definition_bytes = 0
-                for slug in sorted(pointers):
-                    source = self._committed_roster_source(campaign_slug, slug, pointers[slug], connection)
-                    if source is None or source["tombstone"]:
-                        continue
-                    payload = source["primary_bytes"]
-                    if (len(payload) > SOURCE_HEALTH_DEFINITION_FILE_MAX_BYTES
-                            or definition_bytes + len(payload) > SOURCE_HEALTH_DEFINITION_AGGREGATE_MAX_BYTES):
-                        raise ValueError("Session readiness Character definitions exceed their byte cap.")
-                    definition_bytes += len(payload)
-                    definition = self._committed_definition(campaign_slug, slug, source, settings)
+                for slug, definition, _size in self._bounded_committed_definitions(
+                    campaign_slug, sorted(pointers), pointers, connection, settings,
+                    cap_error="Session readiness Character definitions exceed their byte cap.",
+                    omit_held=True,
+                ):
                     if definition.get("status") == "active":
                         available_slugs.append(slug)
                 return SessionReadinessCharacterSummary(tuple(available_slugs))
@@ -1065,17 +1132,12 @@ class CharacterRepository:
                 definitions = {}
                 byte_count = 0
                 file_count = 0
-                for slug in selected:
-                    source = self._committed_source(campaign_slug, slug, pointers[slug], connection)
-                    if source["tombstone"]:
-                        continue
-                    payload = source["primary_bytes"]
-                    if (len(payload) > SOURCE_HEALTH_DEFINITION_FILE_MAX_BYTES
-                            or byte_count + len(payload) > SOURCE_HEALTH_DEFINITION_AGGREGATE_MAX_BYTES):
-                        raise ValueError("Character Source Health definitions exceed their byte cap.")
-                    byte_count += len(payload)
+                for slug, definition, size in self._bounded_committed_definitions(
+                    campaign_slug, selected, pointers, connection, settings,
+                    cap_error="Character Source Health definitions exceed their byte cap.",
+                ):
+                    byte_count += size
                     file_count += 1
-                    definition = self._committed_definition(campaign_slug, slug, source, settings)
                     status = str(definition.get("status") or "").strip()
                     targets.append(_source_health_character_target(
                         campaign_slug, slug, system_code=normalize_system_code(settings.get("system")),
@@ -1872,6 +1934,11 @@ def _character_roster_method(name):
     return member.__func__ if type(member) is staticmethod else member
 
 
+_BOUNDED_DEFINITION_REPOSITORY = CharacterRepository
+_BOUNDED_DEFINITION_REPOSITORY_RECIPE = _capture_class_recipe(
+    CharacterRepository, inherited=("__getattribute__",), absent=("__getattr__",),
+    getsets=("__dict__",),
+)
 _SETUP_ROSTER_SNAPSHOT = CharacterRepository._committed_character_snapshot
 _SETUP_ROSTER_SNAPSHOT_CODE = _SETUP_ROSTER_SNAPSHOT.__code__
 _SETUP_ROSTER_SNAPSHOT_BODY = _capture_function_recipe(_SETUP_ROSTER_SNAPSHOT.__wrapped__)
@@ -1883,3 +1950,33 @@ _SETUP_STOCK_STATE_READS = tuple(
     (name, _capture_function_recipe(vars(CharacterStateStore)[name]))
     for name in ("get_state", "_map_state")
 )
+_SETUP_CHOICE_REPOSITORY_READS = tuple(
+    (name, _capture_function_recipe(_character_roster_method(name)))
+    for name in ("list_characters", "list_visible_characters", "is_character_visible", "_stock_encounter_setup_roster")
+)
+_BROWSER_CHARACTER_VISIBILITY_READS = _SETUP_STOCK_ROSTER_READS + tuple(
+    (name, recipe) for name, recipe in _SETUP_CHOICE_REPOSITORY_READS
+    if name != "_stock_encounter_setup_roster"
+) + tuple(
+    (name, _capture_function_recipe(_character_roster_method(name)))
+    for name in ("get_character", "get_visible_character", "list_committed_character_directory")
+)
+
+
+def ordinary_character_visibility_provider(repository):
+    if (type(repository) is not _BOUNDED_DEFINITION_REPOSITORY
+            or not _class_recipe_matches(_BOUNDED_DEFINITION_REPOSITORY_RECIPE)):
+        return False
+    state = repository.state_store
+    return (
+        type(state) is CharacterStateStore
+        and "_committed_character_snapshot" not in vars(repository)
+        and vars(CharacterRepository).get("_committed_character_snapshot") is _SETUP_ROSTER_SNAPSHOT
+        and _SETUP_ROSTER_SNAPSHOT.__code__ is _SETUP_ROSTER_SNAPSHOT_CODE
+        and _function_recipe_matches(_SETUP_ROSTER_SNAPSHOT_BODY,
+                                     _SETUP_ROSTER_SNAPSHOT.__closure__[0].cell_contents)
+        and all(name not in vars(repository) and _function_recipe_matches(recipe, _character_roster_method(name))
+                for name, recipe in _BROWSER_CHARACTER_VISIBILITY_READS)
+        and all(name not in vars(state) and _function_recipe_matches(recipe, vars(CharacterStateStore).get(name))
+                for name, recipe in _SETUP_STOCK_STATE_READS)
+    )

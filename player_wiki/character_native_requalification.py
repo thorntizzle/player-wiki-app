@@ -6,6 +6,7 @@ separate confirmed-audit loader qualifies the eventual durable result.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -189,7 +190,7 @@ def _generation(connection: Any, campaign: str, character: str, digest: str,
                 index: list[dict[str, Any]] | None = None, *,
                 cached_mappings: dict[bytes, dict] | None = None,
                 read_mapping=None) -> tuple[dict[str, Any], dict[str, Any]]:
-    from .committed_source_store import _decode_mapping
+    from .committed_source_store import _decode_mapping, current_selected_history_mapping
     rows = index
     if rows is None:
         if type(revision) is int and 1 <= revision <= 2**63 - 1:
@@ -209,7 +210,11 @@ def _generation(connection: Any, campaign: str, character: str, digest: str,
             continue
         if "decoded" not in row:
             cached = cached_mappings.get(raw) if cached_mappings is not None else None
-            row["decoded"] = cached if cached is not None else (read_mapping or _decode_mapping)(raw)
+            if cached is None:
+                decoder = (read_mapping or current_selected_history_mapping(connection, campaign, character)
+                           or _decode_mapping)
+                cached = decoder(raw)
+            row["decoded"] = cached
             row["canonical_digest"] = (_digest(CharacterDefinition.from_dict(row["decoded"]).to_dict())
                                        if isinstance(row["decoded"], dict) else None)
         payload = row["decoded"]
@@ -2348,6 +2353,39 @@ def _replay_numeric_authorizations(payload, batch, *, copy_first=False, supersed
     return payload
 
 
+@contextmanager
+def _notes_reconstruction_scope(connection, campaign, character, history_cache):
+    """Fence one stock historical proof loop on the current Notes connection."""
+    from .character_reconstruction_authority import (
+        ordinary_notes_reconstruction_tables, ordinary_reconstruction_verifier,
+    )
+    from .character_source_reads import SourceReadConflict
+    from .committed_publication import _reconstruction_read_snapshot, reconstruction_source_snapshot
+    from .committed_source_store import notes_reconstruction_mapping
+    from .source_transaction import current_source_guard
+
+    reader = (notes_reconstruction_mapping(connection, campaign, character)
+              if type(history_cache) is _RequalificationBatchCache else None)
+    if (reader is None or current_source_guard() is not None or _reconstruction_read_snapshot.get() is not None
+            or not ordinary_reconstruction_verifier(notes=True)
+            or not ordinary_notes_reconstruction_tables()):
+        yield None
+        return
+    # The same snapshot used by reconstruction preparation enforces SQLite's
+    # read-only mode and prevents a nested transaction or savepoint change.
+    with reconstruction_source_snapshot(campaign):
+        snapshot = _reconstruction_read_snapshot.get()
+        if snapshot is None:
+            yield None
+            return
+        yield reader, snapshot
+        if (not snapshot.current(connection) or current_source_guard(connection) is not snapshot.transaction_guard
+                or notes_reconstruction_mapping(connection, campaign, character) is not reader
+                or not ordinary_reconstruction_verifier(notes=True)
+                or not ordinary_notes_reconstruction_tables()):
+            raise SourceReadConflict("Notes lost its reserved reconstruction history.")
+
+
 def _verified_requalification_batch(connection: Any, campaign: str, character: str,
                                     audit_row: Any, metadata: dict[str, Any], *,
                                     history_cache: dict[str, Any] | None = None) -> tuple[dict[str, Any], ...]:
@@ -2499,82 +2537,95 @@ def _verified_requalification_batch(connection: Any, campaign: str, character: s
         if historical_capacity_keys:
             values = {key: value for key, value in values.items() if key not in historical_capacity_keys}
         retained_keys = []
-        from .committed_source_store import selected_history_mapping_reader
+        from .committed_source_store import notes_reconstruction_mapping, selected_history_mapping_reader
         from .character_reconstruction_authority import (
             _NATIVE_RECONSTRUCTION_BATCH, ordinary_reconstruction_verifier, verified_reconstruction_batch,
         )
         from .db import get_db_query_metrics
+        from .source_transaction import current_source_guard
 
-        read_mapping = (selected_history_mapping_reader(connection)
-                        if verified_reconstruction_batch is _NATIVE_RECONSTRUCTION_BATCH
-                        and _generation is _NATIVE_HISTORY_GENERATION else None)
-        reconstruct_origins = {}
-        metrics = (get_db_query_metrics() if read_mapping is not None
-                   and type(history_cache) is _RequalificationBatchCache else None)
-        transaction = ((connection.total_changes, metrics["commit_count"], metrics["rollback_count"])
-                       if metrics is not None else None)
-        for item in retained:
-            old = by_audit.get(item.get("audit_id")) if isinstance(item, dict) else None
-            if old is None or any(item.get(key) != old[key] for key in (
-                    "actor_user_id", "event_type", "metadata_sha256", "generation")):
-                return ()
-            key = (item.get("target_kind"), item.get("target_id"), item.get("metric"))
-            if key in retained_keys or key not in values:
-                return ()
-            retained_keys.append(key)
-            current = values[key]
-            old_definition = CharacterDefinition.from_dict(old["definition"])
-            old_values = numeric_target_values(old_definition, _historical_capacity_state(old_definition, old["metadata"]))
-            previous = old_values.get(key)
-            accepted = dict(history_cache or {}).get("accepted_batches", {}).get(old["audit_id"], ())
-            if old["event_type"] in {"character_native_created", "character_native_spell_selected", "character_native_leveled"}:
-                from .character_source_repair import NativeSpellChoiceDecision
-                accepted = tuple(w for w in dict(history_cache or {}).get("prior_numeric_witnesses", ())
-                    if type(w) is NativeSpellChoiceDecision and w.origin[2] == old["audit_id"])
-            if old["event_type"] == "character_native_edited":
-                from .character_external_proficiencies import ExternalProficiencyCustody
-                accepted = tuple(w for w in dict(history_cache or {}).get("prior_numeric_witnesses", ())
-                    if type(w) is ExternalProficiencyCustody and w.origin[1] == old["audit_id"])
-            if old["metadata"].get("manager_action") == "native_reconstruct":
-                from .character_reconstruction_authority import verified_reconstruction_batch
+        stock_verifier = (verified_reconstruction_batch is _NATIVE_RECONSTRUCTION_BATCH
+                          and _generation is _NATIVE_HISTORY_GENERATION)
+        scope = (_notes_reconstruction_scope(connection, campaign, character, history_cache)
+                 if stock_verifier else nullcontext())
+        with scope as notes_proof:
+            read_mapping = (notes_proof[0] if notes_proof is not None else
+                            selected_history_mapping_reader(connection) if stock_verifier else None)
+            reconstruct_origins = {}
+            metrics = (get_db_query_metrics() if read_mapping is not None
+                       and type(history_cache) is _RequalificationBatchCache else None)
+            transaction = ((connection.total_changes, metrics["commit_count"], metrics["rollback_count"])
+                           if metrics is not None else None)
+            for item in retained:
+                old = by_audit.get(item.get("audit_id")) if isinstance(item, dict) else None
+                if old is None or any(item.get(key) != old[key] for key in (
+                        "actor_user_id", "event_type", "metadata_sha256", "generation")):
+                    return ()
+                key = (item.get("target_kind"), item.get("target_id"), item.get("metric"))
+                if key in retained_keys or key not in values:
+                    return ()
+                retained_keys.append(key)
+                current = values[key]
+                old_definition = CharacterDefinition.from_dict(old["definition"])
+                old_values = numeric_target_values(old_definition, _historical_capacity_state(old_definition, old["metadata"]))
+                previous = old_values.get(key)
+                accepted = dict(history_cache or {}).get("accepted_batches", {}).get(old["audit_id"], ())
+                if old["event_type"] in {"character_native_created", "character_native_spell_selected", "character_native_leveled"}:
+                    from .character_source_repair import NativeSpellChoiceDecision
+                    accepted = tuple(w for w in dict(history_cache or {}).get("prior_numeric_witnesses", ())
+                        if type(w) is NativeSpellChoiceDecision and w.origin[2] == old["audit_id"])
+                if old["event_type"] == "character_native_edited":
+                    from .character_external_proficiencies import ExternalProficiencyCustody
+                    accepted = tuple(w for w in dict(history_cache or {}).get("prior_numeric_witnesses", ())
+                        if type(w) is ExternalProficiencyCustody and w.origin[1] == old["audit_id"])
+                if old["metadata"].get("manager_action") == "native_reconstruct":
+                    from .character_reconstruction_authority import verified_reconstruction_batch
 
-                if transaction is not None:
-                    metrics = get_db_query_metrics()
-                    if (not connection.in_transaction or not ordinary_reconstruction_verifier()
-                            or (connection.total_changes, metrics["commit_count"], metrics["rollback_count"]) != transaction):
-                        transaction = None
-                        reconstruct_origins.clear()
-                origin_id = old["audit_id"]
-                if origin_id in reconstruct_origins:
-                    accepted = reconstruct_origins[origin_id]
-                else:
-                    mapping_args = ({"read_mapping": read_mapping} if read_mapping is not None
-                        and verified_reconstruction_batch is _NATIVE_RECONSTRUCTION_BATCH
-                        and _generation is _NATIVE_HISTORY_GENERATION else {})
-                    accepted = verified_reconstruction_batch(connection, campaign, character,
-                        {"actor_user_id": old["actor_user_id"]}, old["metadata"],
-                        prior_witnesses=tuple((history_cache or {}).get("prior_numeric_witnesses", ())),
-                        **mapping_args)
                     if transaction is not None:
-                        # Only this loop's marker reader consumes the numeric rows.
-                        reconstruct_origins[origin_id] = tuple(row for row in accepted if type(row) is dict)
-            if old["metadata"].get("manager_action") == "native_language_elective_decision":
-                from .character_language_electives import confirmed_batch_for_audit
-                accepted = confirmed_batch_for_audit(tuple(dict(history_cache or {}).get("prior_numeric_witnesses", ())),
-                    old["audit_id"], old["metadata"])
-            if _historical_numeric_marker(old, key, accepted_currentness=accepted) is None:
-                return ()
-            current = _retained_identity(*key, current)
-            previous = _retained_identity(*key, previous)
-            # Equality authenticates the seed before either hash format is
-            # interpreted. Legacy omission hashes never excuse substitution.
-            if current != previous:
-                return ()
-            hashes = {numeric_value_digest(current)}
-            if key[0] == "resource" and key[1].startswith("resource:"):
-                hashes.add(numeric_value_digest({name:value for name,value in current.items() if name != "initial_current"}))
-            if item.get("input_digest") not in hashes:
-                return ()
+                        metrics = get_db_query_metrics()
+                        ordinary_verifier = (ordinary_reconstruction_verifier(notes=True) if notes_proof is not None
+                                             else ordinary_reconstruction_verifier())
+                        if (not connection.in_transaction or not ordinary_verifier
+                                or (connection.total_changes, metrics["commit_count"], metrics["rollback_count"]) != transaction
+                                or (notes_proof is not None and (
+                                    not notes_proof[1].current(connection)
+                                    or current_source_guard(connection) is not notes_proof[1].transaction_guard
+                                    or notes_reconstruction_mapping(connection, campaign, character) is not read_mapping))):
+                            transaction = None
+                            reconstruct_origins.clear()
+                    origin_id = old["audit_id"]
+                    if origin_id in reconstruct_origins:
+                        accepted = reconstruct_origins[origin_id]
+                    else:
+                        mapping_args = ({"read_mapping": read_mapping} if read_mapping is not None
+                            and verified_reconstruction_batch is _NATIVE_RECONSTRUCTION_BATCH
+                            and _generation is _NATIVE_HISTORY_GENERATION else {})
+                        accepted = verified_reconstruction_batch(connection, campaign, character,
+                            {"actor_user_id": old["actor_user_id"]}, old["metadata"],
+                            prior_witnesses=tuple((history_cache or {}).get("prior_numeric_witnesses", ())),
+                            **mapping_args)
+                        if transaction is not None:
+                            # Only this loop's marker reader consumes the numeric rows.
+                            numeric_rows = tuple(row for row in accepted if type(row) is dict)
+                            if notes_proof is None or numeric_rows:
+                                reconstruct_origins[origin_id] = numeric_rows
+                if old["metadata"].get("manager_action") == "native_language_elective_decision":
+                    from .character_language_electives import confirmed_batch_for_audit
+                    accepted = confirmed_batch_for_audit(tuple(dict(history_cache or {}).get("prior_numeric_witnesses", ())),
+                        old["audit_id"], old["metadata"])
+                if _historical_numeric_marker(old, key, accepted_currentness=accepted) is None:
+                    return ()
+                current = _retained_identity(*key, current)
+                previous = _retained_identity(*key, previous)
+                # Equality authenticates the seed before either hash format is
+                # interpreted. Legacy omission hashes never excuse substitution.
+                if current != previous:
+                    return ()
+                hashes = {numeric_value_digest(current)}
+                if key[0] == "resource" and key[1].startswith("resource:"):
+                    hashes.add(numeric_value_digest({name:value for name,value in current.items() if name != "initial_current"}))
+                if item.get("input_digest") not in hashes:
+                    return ()
         from .character_ability_inputs import KEYS
         if not all(("field", f"stats.ability_scores.{ability}.score", "base") in retained_keys for ability in KEYS):
             return ()

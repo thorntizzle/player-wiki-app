@@ -83,7 +83,7 @@ def main(argv=None):
         from .db import get_db
         from .systems_mutations import save_shared_core_entries
 
-        app = create_runtime_app()
+        app = create_runtime_app(start_prepared_worker=False)
         with app.app_context():
             actual = Path(get_db().execute("PRAGMA database_list").fetchone()[2]).resolve(strict=True)
             actual_campaigns = app.extensions["repository_store"].campaigns_dir.resolve(strict=True)

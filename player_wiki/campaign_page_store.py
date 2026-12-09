@@ -1309,9 +1309,24 @@ class PhaseCampaignPageStore:
     def list_page_records(self, campaign_slug, *, include_body=False, content_dir=None, sections=None):
         # Only the stock mapper takes its section from these proved projections.
         preselect = sections if sections is not None and _native_page_record_mapping(self._mapper) else None
-        records = (self._map_record(row, include_body=include_body) for row, _ in self._rows(campaign_slug)
-                   if preselect is None or str(row["section"] or "").strip() in preselect)
-        ordered = sorted(records, key=lambda record: (*page_sort_key(record.page), record.page_ref))
+
+        def load():
+            records = (self._map_record(row, include_body=include_body) for row, _ in self._rows(campaign_slug)
+                       if preselect is None or str(row["section"] or "").strip() in preselect)
+            return sorted(records, key=lambda record: (*page_sort_key(record.page), record.page_ref))
+
+        phase = self.source_read_phase
+        from .committed_publication import character_equipment_read_request
+        if (include_body is False and sections is None and character_equipment_read_request(campaign_slug)
+                and type(self) is PhaseCampaignPageStore
+                and vars(self).keys() == {"source_read_phase", "_mapper"}
+                and ordinary_equipment_page_phase(phase, campaign_slug)
+                and self._mapper is phase._service.repository_store.page_store):
+            # The campaign graph and the Equipment manifest consume the same
+            # proved cards. Keep them detached because graph hydration changes
+            # each Page's link fields before the manifest is selected.
+            return phase.resolve("equipment-page-cards", campaign_slug, load)
+        ordered = load()
         return (ordered if sections is None else
                 [record for record in ordered if str(record.page.section or "").strip() in sections])
 
@@ -1335,3 +1350,49 @@ class PhaseCampaignPageStore:
     def get_page_body_markdown(self, campaign_slug, route_slug):
         record = self.get_page_by_route_slug(campaign_slug, route_slug, include_body=True)
         return record.body_markdown if record is not None else None
+
+
+_PHASE_PAGE_PROJECTION_CLASS = PhaseCampaignPageStore
+_PHASE_PAGE_PROJECTION_TYPE = _capture_class_recipe(PhaseCampaignPageStore,
+    inherited=("__new__", "__getattribute__", "__setattr__", "__delattr__"),
+    absent=("__getattr__",), getsets=("__dict__",))
+_PHASE_PAGE_PROJECTION_RECORD = _capture_class_recipe(CampaignPageRecord, functions=("__init__",), slots=True,
+    inherited=("__new__", "__getattribute__", "__setattr__"), absent=("__getattr__", "__dict__"))
+
+from .character_source_reads import SourceReadPhase as _PHASE_PAGE_SOURCE
+_EQUIPMENT_PAGE_PHASE_RECIPES = tuple(
+    (name, _capture_function_recipe(vars(_PHASE_PAGE_SOURCE)[name]))
+    for name in ("_stock_campaign_projections", "page_records")
+)
+_EQUIPMENT_PAGE_RESOLVER = _PHASE_PAGE_SOURCE.resolve
+_EQUIPMENT_PAGE_RESOLVER_CODE = _EQUIPMENT_PAGE_RESOLVER.__code__
+_EQUIPMENT_PAGE_RESOLVER_DEFAULTS = _EQUIPMENT_PAGE_RESOLVER.__kwdefaults__
+_EQUIPMENT_PAGE_RESOLVER_ERRORS = _EQUIPMENT_PAGE_RESOLVER_DEFAULTS["domain_errors"]
+
+
+def _ordinary_phase_page_projections():
+    return (PhaseCampaignPageStore is _PHASE_PAGE_PROJECTION_CLASS
+            and _class_recipe_matches(_PHASE_PAGE_PROJECTION_TYPE)
+            and _class_recipe_matches(_PHASE_PAGE_PROJECTION_RECORD)
+            and all(_function_recipe_matches(recipe, vars(PhaseCampaignPageStore).get(name))
+                    for name, recipe in _PHASE_PAGE_PROJECTION_METHODS))
+
+
+def ordinary_equipment_page_phase(phase, campaign_slug):
+    return (type(phase) is _PHASE_PAGE_SOURCE and phase.purpose == "selected-character-read"
+            and phase.owner.campaign_slug == campaign_slug
+            and "resolve" not in vars(phase)
+            and vars(_PHASE_PAGE_SOURCE).get("resolve") is _EQUIPMENT_PAGE_RESOLVER
+            and _EQUIPMENT_PAGE_RESOLVER.__code__ is _EQUIPMENT_PAGE_RESOLVER_CODE
+            and _EQUIPMENT_PAGE_RESOLVER.__kwdefaults__ is _EQUIPMENT_PAGE_RESOLVER_DEFAULTS
+            and _EQUIPMENT_PAGE_RESOLVER_DEFAULTS.keys() == {"domain_errors", "_projection_cache"}
+            and _EQUIPMENT_PAGE_RESOLVER_DEFAULTS["domain_errors"] is _EQUIPMENT_PAGE_RESOLVER_ERRORS
+            and _EQUIPMENT_PAGE_RESOLVER_DEFAULTS["_projection_cache"] is None
+            and all(name not in vars(phase)
+                    and _function_recipe_matches(recipe, vars(_PHASE_PAGE_SOURCE).get(name))
+                    for name, recipe in _EQUIPMENT_PAGE_PHASE_RECIPES)
+            and phase._stock_campaign_projections())
+
+
+_PHASE_PAGE_PROJECTION_METHODS = tuple((name, _capture_function_recipe(vars(PhaseCampaignPageStore)[name]))
+    for name in ("__init__", "_rows", "_map_record", "list_page_records", "list_pages", "get_page_record"))

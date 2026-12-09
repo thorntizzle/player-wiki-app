@@ -43,6 +43,7 @@ def register_session_closeout_routes(
     app: Flask,
     *,
     dependencies: SessionCloseoutRouteDependencies,
+    read_campaign: Callable[[Callable[..., Any]], Callable[..., Any]] | None = None,
 ) -> None:
     def authorize(campaign_slug: str, *, mutation: bool) -> None:
         if not dependencies.can_manage_campaign_content(campaign_slug):
@@ -473,6 +474,8 @@ def register_session_closeout_routes(
         ),
     )
     for rule, endpoint, handler, methods in registrations:
+        if methods == ("GET",) and read_campaign is not None:
+            handler = read_campaign(handler)
         app.add_url_rule(
             rule,
             endpoint=endpoint,

@@ -57,3 +57,27 @@ def render_live_notes(campaign, model, state):
     if type(html) is not str:
         raise ValueError("Unsupported rendered player Notes")
     return text, html, model["reference_count"] + int(bool(html))
+
+
+def render_live_personal(campaign, model, state):
+    """Render Personal from confirmed live text and the signed visible links."""
+    index = _checked_model(model)
+    identity = _campaign_alias_identity(index)
+    notes = state.get("notes")
+    if type(notes) is not dict:
+        raise ValueError("Unsupported live Personal text")
+    rendered = {}
+    for key, field in (("physical_description_markdown", "physical_description"),
+                       ("background_markdown", "personal_background")):
+        value = notes.get(key)
+        if value is None:
+            value = ""
+        if type(value) is not str:
+            raise ValueError("Unsupported live Personal text")
+        rendered[f"{field}_markdown"] = value
+        html = (render_campaign_markdown(campaign, value, _alias_index=index, _alias_identity=identity)
+                if value.strip() else "")
+        if type(html) is not str:
+            raise ValueError("Unsupported live Personal rendering")
+        rendered[f"{field}_html"] = html
+    return rendered

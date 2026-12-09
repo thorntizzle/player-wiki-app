@@ -3,13 +3,17 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from operator import attrgetter
 from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 from . import character_builder_derivation as _character_builder_derivation
 from ._native_read_policy import (
     _capture_class_recipe,
+    _capture_function_recipe,
     _class_recipe_matches,
+    _function_recipe_matches,
 )
 from .auth_store import (
     isoformat,
@@ -4969,10 +4973,24 @@ class PreparedNativeDerivationFoundation:
     _automatic_prepared_lookup_keys_by_row: dict[str, frozenset[str]]
 
 
-_COMBAT_CATALOG_ENTRY_TYPE = SystemsEntryRecord
-_COMBAT_CATALOG_ENTRY_RECIPE = _capture_class_recipe(
+_PLAIN_CATALOG_ENTRY_TYPE = SystemsEntryRecord
+_PLAIN_CATALOG_TEXT_FIELDS = (
+    "library_slug", "source_id", "entry_key", "entry_type", "slug", "title",
+    "source_page", "source_path", "search_text",
+)
+_PLAIN_CATALOG_TEXT = attrgetter(*_PLAIN_CATALOG_TEXT_FIELDS)
+_PLAIN_CATALOG_ENTRY_FIELDS = (
+    "id", *_PLAIN_CATALOG_TEXT_FIELDS, "player_safe_default", "dm_heavy",
+    "metadata", "body", "rendered_html", "created_at", "updated_at",
+)
+_PLAIN_CATALOG_ENTRY_RECIPE = _capture_class_recipe(
     SystemsEntryRecord, inherited=("__getattribute__",), absent=("__getattr__",), slots=True,
 )
+_NATIVE_CATALOG_ENTRY_RECIPE = _capture_class_recipe(
+    SystemsEntryRecord, functions=("__init__",),
+    inherited=("__getattribute__", "__setattr__", "__new__"), absent=("__getattr__",), slots=True,
+)
+_PLAIN_CATALOG_ENTRY_INIT = _capture_function_recipe(SystemsEntryRecord.__init__)
 
 
 class _NonPlainEntry(Exception):
@@ -5003,7 +5021,7 @@ def _copy_catalog_tree(value, memo, depth=0):
     raise _NonPlainEntry
 
 
-def _copy_combat_catalog_entry(entry):
+def _copy_plain_catalog_entry(entry):
     """Copy a plain catalog record without invoking deepcopy on each JSON leaf."""
     memo = {}
     try:
@@ -5012,6 +5030,33 @@ def _copy_combat_catalog_entry(entry):
     except _NonPlainEntry:
         return deepcopy(entry)
     return deepcopy(entry, memo)
+
+
+def _copy_native_bundle_entry(entry):
+    """Copy an ordinary record. Return None before invoking any custom copier."""
+    texts = _PLAIN_CATALOG_TEXT(entry)
+    created, updated = entry.created_at, entry.updated_at
+    if (type(entry.id) is not int or any(type(value) is not str for value in texts)
+            or type(entry.player_safe_default) is not bool or type(entry.dm_heavy) is not bool
+            or type(entry.rendered_html) is not str
+            or any(type(value) is not datetime
+                   or (value.tzinfo is not None and value.tzinfo is not timezone.utc)
+                   for value in (created, updated))):
+        return None
+    memo = {}
+    try:
+        metadata = _copy_catalog_tree(entry.metadata, memo)
+        body = _copy_catalog_tree(entry.body, memo)
+    except _NonPlainEntry:
+        return None
+    # deepcopy preserves UTC and None by identity and recreates the datetime.
+    # Keep its shared-reference behavior when the two timestamps are one value.
+    copied_created = created.replace()
+    copied_updated = copied_created if updated is created else updated.replace()
+    return SystemsEntryRecord(
+        entry.id, *texts, entry.player_safe_default, entry.dm_heavy, metadata, body,
+        entry.rendered_html, copied_created, copied_updated,
+    )
 
 
 def _deep_detach_native_derivation_value(value: Any, *, entry_copy=None) -> Any:
@@ -5031,6 +5076,53 @@ def _deep_detach_native_derivation_value(value: Any, *, entry_copy=None) -> Any:
     if isinstance(value, frozenset):
         return frozenset(detach(item) for item in value)
     return deepcopy(value)
+
+
+_NATIVE_CATALOG_RESOLVER = _capture_function_recipe(_resolve_definition_sheet_entries)
+_NATIVE_CATALOG_DETACH = _capture_function_recipe(_deep_detach_native_derivation_value)
+_NATIVE_CATALOG_LEGACY_COPY = _capture_function_recipe(_copy_plain_catalog_entry)
+_NATIVE_CATALOG_ENTRY_COPY = _capture_function_recipe(_copy_native_bundle_entry)
+_NATIVE_CATALOG_TREE_COPY = _capture_function_recipe(_copy_catalog_tree)
+
+
+def _copy_native_catalog(root, fallback):
+    """Detach ordinary inputs in one pass, retiring reuse at a configured leaf."""
+    owned = True
+
+    def detach(value):
+        nonlocal owned
+        if not owned:
+            return fallback(value)
+        kind = type(value)
+        if value is None or kind is str or kind is bytes or kind is bool or kind is int or kind is float:
+            return value
+        if kind is dict and all(type(key) is str for key in value):
+            return {deepcopy(key): detach(item) for key, item in value.items()}
+        if kind is list:
+            return [detach(item) for item in value]
+        if kind is tuple:
+            return tuple(detach(item) for item in value)
+        if kind is set:
+            return {detach(item) for item in value}
+        if kind is frozenset:
+            return frozenset(detach(item) for item in value)
+        if kind is _PLAIN_CATALOG_ENTRY_TYPE:
+            try:
+                copied = _copy_native_bundle_entry(value)
+            except AttributeError:
+                copied = None
+            if copied is not None:
+                return copied
+        # Preserve the original copy protocol, including opaque mapping
+        # proxies. A later sibling may depend on side effects of that protocol.
+        owned = False
+        return fallback(value)
+
+    result = detach(root)
+    return result, owned
+
+
+_NATIVE_CATALOG_COPY = _capture_function_recipe(_copy_native_catalog)
 
 def _native_derivation_profile_identity(profile: dict[str, Any] | None) -> str:
     return json.dumps(
@@ -5112,19 +5204,38 @@ def _prepare_native_foundation_impl(
     if _read_source is None:
         from flask import has_request_context, request
         from .character_read_catalogs import _ordinary_copy_policy
-        if (has_request_context() and request.endpoint in {
+        from .committed_publication import character_authoring_request
+        if (has_request_context() and (request.endpoint in {
                 "campaign_play_combat_reference", "campaign_combat_dm_view",
                 "campaign_combat_dm_live_state", "campaign_combat_advance_turn",
-            } and SystemsEntryRecord is _COMBAT_CATALOG_ENTRY_TYPE
-                and _class_recipe_matches(_COMBAT_CATALOG_ENTRY_RECIPE)
+            } or character_authoring_request(definition.campaign_slug))
+                and SystemsEntryRecord is _PLAIN_CATALOG_ENTRY_TYPE
+                and _class_recipe_matches(_PLAIN_CATALOG_ENTRY_RECIPE)
                 and _ordinary_copy_policy()):
-            copy_entry = _copy_combat_catalog_entry
+            copy_entry = _copy_plain_catalog_entry
 
     def detach(value):
         if _read_source is None:
             return _deep_detach_native_derivation_value(value, entry_copy=copy_entry)
         from .character_read_foundation import detach_read_preparation
         return detach_read_preparation(value, _read_source.phase)
+
+    def can_copy_native_catalog():
+        return (copy_entry is not None and request.endpoint == "character_level_up_view"
+                and request.method == "POST"
+                and _function_recipe_matches(_NATIVE_CATALOG_DETACH, _deep_detach_native_derivation_value)
+                and _function_recipe_matches(_NATIVE_CATALOG_LEGACY_COPY, copy_entry)
+                and _function_recipe_matches(_NATIVE_CATALOG_COPY, _copy_native_catalog)
+                and _function_recipe_matches(_NATIVE_CATALOG_ENTRY_COPY, _copy_native_bundle_entry)
+                and _function_recipe_matches(_NATIVE_CATALOG_TREE_COPY, _copy_catalog_tree)
+                and SystemsEntryRecord is _PLAIN_CATALOG_ENTRY_TYPE
+                and _class_recipe_matches(_NATIVE_CATALOG_ENTRY_RECIPE)
+                and SystemsEntryRecord.__slots__ == _PLAIN_CATALOG_ENTRY_FIELDS
+                and _function_recipe_matches(_PLAIN_CATALOG_ENTRY_INIT, SystemsEntryRecord.__init__)
+                and _ordinary_copy_policy())
+
+    def copy_catalog(value):
+        return (_copy_native_catalog(value, detach) if can_copy_native_catalog() else (detach(value), False))
 
     detached_definition = CharacterDefinition.from_dict(
         deepcopy(definition.to_dict())
@@ -5136,6 +5247,7 @@ def _prepare_native_foundation_impl(
     )
     detached_page_records = deepcopy(list(campaign_page_records or []))
     static_bundle: dict[str, Any] | None = None
+    owned_catalogs = set()
     supplied_catalogs = _read_source is None and item_catalog is not None and spell_catalog is not None
     needs_static_bundle = bool(
         systems_service is not None
@@ -5152,14 +5264,27 @@ def _prepare_native_foundation_impl(
         )
     )
     if needs_static_bundle:
-        static_bundle = detach(
-            (_build_common_builder_static_bundle(
+        bundle = (
+            _build_common_builder_static_bundle(
                 builder_source_reader(systems_service), detached_definition.campaign_slug,
                 campaign_page_records=detached_page_records,
-            ) if _read_source is None else _read_source.bundle(detached_page_records))
+            ) if _read_source is None else _read_source.bundle(detached_page_records)
         )
+        if can_copy_native_catalog() and type(bundle) is dict and all(type(key) is str for key in bundle):
+            static_bundle = {}
+            for key, value in bundle.items():
+                copied_key = deepcopy(key)
+                copied, owned = copy_catalog(value)
+                static_bundle[copied_key] = copied
+                if owned and key in {"item_catalog", "spell_catalog"}:
+                    owned_catalogs.add(key)
+        else:
+            static_bundle = detach(bundle)
 
     resolved_entries: dict[str, Any] = {}
+    stock_sheet_resolver = not owned_catalogs or _function_recipe_matches(
+        _NATIVE_CATALOG_RESOLVER, _resolve_definition_sheet_entries,
+    )
     if "sheet_entries" in selected_derivation_components:
         if derivation_components is None:
             if supplied_catalogs and systems_service is not None:
@@ -5188,24 +5313,22 @@ def _prepare_native_foundation_impl(
                 resolved_background=resolved_background,
             )
 
-    resolved_item_catalog = (
-        detach(item_catalog)
-        if item_catalog is not None
-        else detach(
-            (static_bundle or {}).get("item_catalog") or {}
-        )
-        if static_bundle is not None
-        else detach(_build_item_catalog([]))
-    )
-    resolved_spell_catalog = (
-        detach(spell_catalog)
-        if spell_catalog is not None
-        else detach(
-            (static_bundle or {}).get("spell_catalog") or {}
-        )
-        if static_bundle is not None
-        else detach(_build_spell_catalog([]))
-    )
+    def take_catalog(supplied, key, build_empty):
+        if supplied is not None:
+            return copy_catalog(supplied)[0]
+        if static_bundle is None:
+            return detach(build_empty([]))
+        catalog = static_bundle.get(key) or {}
+        # The stock sheet resolver consumes profile entries from other slots.
+        # A completely detached catalog has not escaped to another consumer.
+        if (key in owned_catalogs and stock_sheet_resolver
+                and _function_recipe_matches(_NATIVE_CATALOG_RESOLVER, _resolve_definition_sheet_entries)
+                and can_copy_native_catalog()):
+            return catalog
+        return copy_catalog(catalog)[0]
+
+    resolved_item_catalog = take_catalog(item_catalog, "item_catalog", _build_item_catalog)
+    resolved_spell_catalog = take_catalog(spell_catalog, "spell_catalog", _build_spell_catalog)
     automatic_prepared_lookup_keys_by_row: dict[str, frozenset[str]] = {}
     if "spellcasting" in selected_derivation_components:
         resolved_entries = _prepare_native_spellcasting_profiles(resolved_entries)

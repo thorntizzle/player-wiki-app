@@ -8,7 +8,9 @@ access: the caller supplies independently verified manager audit witnesses.
 from __future__ import annotations
 
 def _avatar_refusal(stage, **details):
-    print(__import__("json").dumps({"event": "avatar_variant_refusal", "stage": stage, **details}), flush=True)
+    from .character_read_diagnostics import emit_character_preparation_diagnostic
+
+    emit_character_preparation_diagnostic("avatar_variant_refusal", stage=stage, **details)
     return None
 
 

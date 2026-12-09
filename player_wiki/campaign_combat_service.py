@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from yaml import YAMLError
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .campaign_combat_store import (
     CampaignCombatConflictError,
     CampaignCombatRevisionConflictError,
@@ -16,6 +17,7 @@ from .campaign_combat_store import (
 from .character_adjustments import effective_recoverable_max_hp
 from .db import get_db
 from .character_repository import CharacterRepository
+from .character_profile import profile_class_level_text
 from .character_store import (
     CharacterStateConflictError, source_write_transaction, source_writer_reserved,
 )
@@ -172,6 +174,11 @@ def project_player_combatant(
     combatant: CampaignCombatantRecord, record: object, *, source_authority: Any | None = None,
 ) -> CampaignCombatantRecord:
     snapshot = build_character_combat_snapshot(record, source_authority=source_authority)
+    return apply_player_combat_snapshot(combatant, snapshot)
+
+
+def apply_player_combat_snapshot(combatant: CampaignCombatantRecord,
+                                 snapshot: dict[str, int | str]) -> CampaignCombatantRecord:
     return replace(
         combatant,
         display_name=str(snapshot["display_name"]),
@@ -1571,3 +1578,34 @@ class CampaignCombatService:
         if minimum is not None and parsed < minimum:
             raise CampaignCombatValidationError(f"{label} cannot be less than {minimum}.")
         return parsed
+
+
+_SETUP_FULL_CHARACTER_LIST = _capture_function_recipe(CampaignCombatService.list_available_player_characters)
+_SETUP_COMBATANT_READS = tuple((name, _capture_function_recipe(vars(CampaignCombatStore)[name]))
+    for name in ("list_combatants", "_map_combatant"))
+
+
+def present_available_combat_character_choices(service, campaign_slug):
+    """Use the narrow committed chooser for the stock Setup consumer."""
+    from .committed_publication import encounter_setup_read_request
+
+    if (encounter_setup_read_request(campaign_slug) and type(service) is CampaignCombatService
+            and "list_available_player_characters" not in vars(service)
+            and _function_recipe_matches(_SETUP_FULL_CHARACTER_LIST, CampaignCombatService.list_available_player_characters)
+            and type(service.character_repository) is CharacterRepository
+            and type(service.store) is CampaignCombatStore
+            and all(name not in vars(service.store)
+                    and _function_recipe_matches(recipe, vars(CampaignCombatStore).get(name))
+                    for name, recipe in _SETUP_COMBATANT_READS)):
+        def read_tracked_slugs():
+            return {row.character_slug for row in service.store.list_combatants(campaign_slug) if row.character_slug}
+
+        choices = service.character_repository.read_encounter_setup_choices(campaign_slug, read_tracked_slugs=read_tracked_slugs)
+        if choices is not None:
+            return choices
+    return [
+        {"slug": record.definition.character_slug, "name": record.definition.name,
+         "subtitle": profile_class_level_text(record.definition.profile).strip(),
+         "initiative_bonus": str(int(record.definition.stats.get("initiative_bonus") or 0))}
+        for record in service.list_available_player_characters(campaign_slug)
+    ]

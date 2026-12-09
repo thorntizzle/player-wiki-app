@@ -83,6 +83,7 @@ def build_dm_player_wiki_removal_safety_index(
     character_records: list[object],
     retained_index_targets: tuple[str, ...] = (),
     target_page_refs: set[str] | None = None,
+    source_links=None,
 ) -> dict[str, dict[str, object]]:
     # Sources remain campaign-wide even when only a page of targets is shown.
     targets = page_records if target_page_refs is None else [
@@ -124,14 +125,16 @@ def build_dm_player_wiki_removal_safety_index(
                 if target_ref != source_ref:
                     backlinks_by_page_ref[target_ref].append(source_title)
 
-    for record in page_records:
-        source_page = getattr(record, "page", None)
-        source_page_ref = str(getattr(record, "page_ref", "") or "").strip()
-        if not source_page_ref or source_page is None:
-            continue
-
-        source_title = str(getattr(source_page, "title", "") or source_page_ref).strip()
-        add_backlinks(source_page_ref, source_title, getattr(source_page, "raw_link_targets", []) or [])
+    if source_links is None:
+        source_links = (
+            (record.page_ref, getattr(page, "title", ""), getattr(page, "raw_link_targets", []))
+            for record in page_records if getattr(record, "page_ref", "")
+            and (page := getattr(record, "page", None)) is not None
+        )
+    for source_ref, title, raw_targets in source_links:
+        source_ref = str(source_ref or "").strip()
+        if source_ref:
+            add_backlinks(source_ref, str(title or source_ref).strip(), raw_targets or [])
     add_backlinks("index", "the retained legacy index", retained_index_targets)
 
     character_hooks_by_page_ref: defaultdict[str, list[str]] = defaultdict(list)

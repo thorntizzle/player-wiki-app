@@ -379,7 +379,7 @@ class _StockYamlRecipe:
             namespace = _module_namespace(module)
             entries = tuple((name, value) for name, value in namespace.items()
                             if not name.startswith("__"))
-            self.namespaces.append((namespace, entries, False))
+            self.namespaces.append((namespace, entries, tuple(name for name, _ in entries)))
             for name, value in entries:
                 if type(value) is type:
                     origin = _type_field(value, "__module__")
@@ -566,7 +566,7 @@ class _StockYamlRecipe:
             self.classes.append((cls, type(cls), mro))
             namespace = _type_field(cls, "__dict__")
             entries = tuple(namespace.items())
-            self.namespaces.append((namespace, entries, True))
+            self.namespaces.append((namespace, entries, None))
             for _name, value in entries:
                 function = (object.__getattribute__(value, "__func__")
                             if type(value) is staticmethod or type(value) is classmethod else value)
@@ -607,23 +607,38 @@ class _StockYamlRecipe:
         for function in external_functions:
             capture(function)
 
+        # Many callbacks resolve the same globals. Observe each exact binding
+        # once per check, in discovery order, without retaining a verdict.
+        unique_bindings = {}
+        for namespace, name, expected in self.bindings:
+            key = (id(namespace), name)
+            if key in unique_bindings:
+                if unique_bindings[key][2] is not expected:
+                    raise ValueError("YAML binding changed during recipe capture")
+            else:
+                unique_bindings[key] = (namespace, name, expected)
+        self.bindings = tuple(unique_bindings.values())
+
     def matches(self):
         try:
             if any(type(module) is not ModuleType for module in self.modules):
                 return False
-            if any(any(type(name) is not str for name in namespace)
-                   for namespace in self.key_namespaces):
-                return False
-            for namespace, entries, complete in self.namespaces:
-                if any(type(k) is not str for k in namespace):
-                    return False
-                if complete:
+            for namespace in self.key_namespaces:
+                for name in namespace:
+                    if type(name) is not str:
+                        return False
+            for namespace, entries, expected_names in self.namespaces:
+                for name in namespace:
+                    if type(name) is not str:
+                        return False
+                if expected_names is None:
                     if len(namespace) != len(entries):
                         return False
-                elif tuple(k for k in namespace if not k.startswith("__")) != tuple(k for k, _ in entries):
+                elif tuple(k for k in namespace if not k.startswith("__")) != expected_names:
                     return False
-                if any(namespace.get(name, _MISSING) is not value for name, value in entries):
-                    return False
+                for name, value in entries:
+                    if namespace.get(name, _MISSING) is not value:
+                        return False
             for cls, metaclass, mro in self.classes:
                 if type(cls) is not metaclass or _type_field(cls, "__mro__") is not mro:
                     return False
@@ -635,10 +650,12 @@ class _StockYamlRecipe:
                 if len(container) != len(saved):
                     return False
                 if mapping:
-                    if any(not any(type(k) is t for t in (str, type(None), int)) for k in container):
-                        return False
-                    if any(container.get(k, _MISSING) is not v for k, v in saved):
-                        return False
+                    for key in container:
+                        if key is not None and type(key) is not str and type(key) is not int:
+                            return False
+                    for key, value in saved:
+                        if container.get(key, _MISSING) is not value:
+                            return False
                 elif any(a is not b for a, b in zip(container, saved)):
                     return False
             for namespace, name, expected in self.bindings:

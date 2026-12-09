@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import hashlib
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import math
 import marshal
 import re
 import sqlite3
 import sys
+from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timezone
 from pathlib import PurePosixPath
+from threading import Lock
 from typing import Any, Callable
 from types import BuiltinFunctionType, ModuleType
 
@@ -535,28 +538,41 @@ def cached_history_yaml_mappings(values: tuple[bytes, ...]) -> dict[bytes, dict]
 
 _HISTORY_MAPPING_COPY = deepcopy
 _HISTORY_MAPPING_CHARGE = _yaml_mapping_cache_charge
+_ROSTER_HISTORY_MAPPINGS = OrderedDict()
+_ROSTER_HISTORY_LOCK = Lock()
+_ROSTER_HISTORY_MAX_BYTES = 16 * 1024 * 1024
+_roster_history_bytes = 0
 
 
-def selected_history_mapping_reader(connection):
+def selected_history_mapping_reader(connection, *, preparation_phase=None, notes_phase=None):
     """Share only detached parsing within one selected Character observation."""
     from flask import has_request_context, request
     from .committed_character_publication import _can_reuse_verified_pair
     from .committed_publication import (
-        character_browser_campaign_request, compact_combat_source_snapshot, session_passive_score_read_request,
+        character_browser_campaign_request, character_equipment_read_request, compact_combat_source_snapshot,
+        session_passive_score_read_request, _snapshot_connection_supported,
     )
 
-    if not has_request_context():
+    combat_snapshot = None
+    if preparation_phase is None:
+        if not has_request_context():
+            return None
+        campaign = (request.view_args or {}).get("campaign_slug")
+        selected_character = (_ordinary_notes_history_phase(notes_phase) if notes_phase is not None else
+            request.method in {"GET", "HEAD"} and (
+            request.endpoint in {"api.character_list", "api.character_detail", "api.content_character_detail"}
+            or (request.endpoint == "campaign_play_view" and character_browser_campaign_request(campaign))
+            or character_equipment_read_request(campaign)
+            or session_passive_score_read_request(campaign)
+        ))
+        combat_snapshot = None if selected_character else compact_combat_source_snapshot(connection)
+        if (not selected_character and combat_snapshot is None) or not _can_reuse_verified_pair(connection):
+            return None
+    elif (has_request_context() or preparation_phase.connection is not connection
+            or not _snapshot_connection_supported(connection)
+            or not _pure_history_yaml.stock_yaml_parser_unchanged(yaml.safe_load)):
         return None
-    campaign = (request.view_args or {}).get("campaign_slug")
-    selected_character = request.method in {"GET", "HEAD"} and (
-        request.endpoint in {"api.character_list", "api.character_detail", "api.content_character_detail"}
-        or (request.endpoint == "campaign_play_view" and character_browser_campaign_request(campaign))
-        or session_passive_score_read_request(campaign)
-    )
-    combat_snapshot = None if selected_character else compact_combat_source_snapshot(connection)
-    if ((not selected_character and combat_snapshot is None)
-            or not _can_reuse_verified_pair(connection) or not connection.in_transaction
-            or not _ordinary_history_yaml() or deepcopy is not _HISTORY_MAPPING_COPY
+    if (not connection.in_transaction or not _ordinary_history_yaml() or deepcopy is not _HISTORY_MAPPING_COPY
             or _yaml_mapping_cache_charge is not _HISTORY_MAPPING_CHARGE):
         return None
 
@@ -565,12 +581,32 @@ def selected_history_mapping_reader(connection):
 
     def decode(raw):
         nonlocal charge
-        if (type(raw) is not bytes or len(raw) > _YAML_CACHE_MAX_INPUT
-                or not _can_reuse_verified_pair(connection) or not connection.in_transaction
+        if type(raw) is not bytes or len(raw) > _YAML_CACHE_MAX_INPUT:
+            return _decode_mapping(raw)
+        scoped = None
+        if preparation_phase is None:
+            admitted = _can_reuse_verified_pair(connection)
+            if notes_phase is not None:
+                scoped = _current_selected_history_scope(connection)
+                admitted = (admitted and scoped is not None and scoped[0] is notes_phase
+                            and _ordinary_notes_history_phase(notes_phase))
+        else:
+            scoped = _current_selected_history_scope(connection)
+            admitted = (not has_request_context() and scoped is not None and scoped[0] is preparation_phase
+                        and _snapshot_connection_supported(connection)
+                        and _pure_history_yaml.stock_yaml_parser_unchanged(yaml.safe_load))
+        if (not admitted or not connection.in_transaction
                 or not _ordinary_history_yaml() or deepcopy is not _HISTORY_MAPPING_COPY
                 or _yaml_mapping_cache_charge is not _HISTORY_MAPPING_CHARGE
                 or (combat_snapshot is not None and compact_combat_source_snapshot(connection) is not combat_snapshot)):
             return _decode_mapping(raw)
+        if preparation_phase is None:
+            scoped = _current_selected_history_scope(connection)
+        if (scoped is not None and scoped[2]
+                and _read_roster_history_mapping is _ROSTER_HISTORY_READER
+                and _read_roster_history_mapping.__code__ is _ROSTER_HISTORY_READER_CODE
+                and _pure_history_yaml.stock_yaml_parser_unchanged(yaml.safe_load)):
+            return _read_roster_history_mapping(raw)
         if raw in mappings:
             return deepcopy(mappings[raw])
         mapping = _decode_mapping(raw)
@@ -582,6 +618,234 @@ def selected_history_mapping_reader(connection):
         return mapping
 
     return decode
+
+
+def _read_roster_history_mapping(raw):
+    """Reuse the existing compact YAML format for stock historical blobs."""
+    from flask import has_request_context, request
+
+    global _roster_history_bytes
+    current_request = request._get_current_object() if has_request_context() else None
+    if (not _ROSTER_HISTORY_MAX_BYTES or not _roster_history_codec_current()
+            or getattr(current_request, "_cpw_committed_yaml_compact_disabled", False)):
+        return _decode_mapping(raw)
+    key = hashlib.sha256(raw).digest()
+    with _ROSTER_HISTORY_LOCK:
+        saved = _ROSTER_HISTORY_MAPPINGS.get(key)
+        if saved is not None:
+            _ROSTER_HISTORY_MAPPINGS.move_to_end(key)
+    if saved is not None:
+        try:
+            mapping = _restore_compact_yaml(saved[0])
+        except MemoryError:
+            raise
+        except Exception:
+            if current_request is not None:
+                current_request._cpw_committed_yaml_compact_disabled = True
+            return _decode_mapping(raw)
+        if _roster_history_codec_current():
+            return mapping
+        return _decode_mapping(raw)
+
+    mapping = _decode_mapping(raw)
+    if (mapping is None or not _roster_history_codec_current()
+            or _yaml_mapping_cache_charge(raw, mapping) is None):
+        return mapping
+    try:
+        compact = _compact_yaml_mapping(mapping)
+    except MemoryError:
+        raise
+    except Exception:
+        if current_request is not None:
+            current_request._cpw_committed_yaml_compact_disabled = True
+        return mapping
+    if compact is None or not _roster_history_codec_current():
+        return mapping
+    size = sys.getsizeof(compact) + 512
+    if size > _ROSTER_HISTORY_MAX_BYTES:
+        return mapping
+    with _ROSTER_HISTORY_LOCK:
+        if key not in _ROSTER_HISTORY_MAPPINGS:
+            while _ROSTER_HISTORY_MAPPINGS and (
+                len(_ROSTER_HISTORY_MAPPINGS) >= _YAML_CACHE_MAX_ENTRIES
+                or _roster_history_bytes + size > _ROSTER_HISTORY_MAX_BYTES
+            ):
+                _, (_, charge) = _ROSTER_HISTORY_MAPPINGS.popitem(last=False)
+                _roster_history_bytes -= charge
+            _ROSTER_HISTORY_MAPPINGS[key] = (compact, size)
+            _roster_history_bytes += size
+    return mapping
+
+
+_SELECTED_HISTORY_MAPPING = ContextVar("selected_history_mapping", default=None)
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+_ROSTER_HISTORY_READER = _read_roster_history_mapping
+_ROSTER_HISTORY_READER_CODE = _read_roster_history_mapping.__code__
+_ROSTER_HISTORY_CODEC = tuple((function.__name__, _capture_function_recipe(function)) for function in (
+    _yaml_atom, _yaml_codec_current, _compact_yaml_mapping, _restore_compact_yaml,
+    _decode_mapping, _load_committed_yaml, _parse_yaml_bytes_uncached, _yaml_mapping_cache_charge,
+))
+
+
+def _roster_history_codec_current():
+    return (_yaml_codec_current() and _pure_history_yaml.stock_yaml_parser_unchanged(yaml.safe_load)
+            and all(_function_recipe_matches(recipe, globals().get(name))
+                    for name, recipe in _ROSTER_HISTORY_CODEC))
+
+
+@contextmanager
+def roster_history_mappings(phase):
+    """Admit pure decoding only inside the numeric roster's own source phase."""
+    from flask import has_request_context, request
+    from .committed_publication import character_api_campaign_request, character_browser_campaign_request
+    from .systems_service import ordinary_selected_character_phase
+
+    if phase is None or phase.purpose != "roster-card-read" or not has_request_context():
+        yield
+        return
+    slug = phase.owner.campaign_slug
+    if not (((request.endpoint == "api.character_list" and character_api_campaign_request(slug))
+            or (request.endpoint == "campaign_play_view" and request.args.get("compare") == "1"
+                and character_browser_campaign_request(slug)))
+            and ordinary_selected_character_phase(phase.systems_view())):
+        yield
+        return
+    with _selected_history_mappings(phase, share_roster_mappings=True):
+        yield
+
+
+@contextmanager
+def session_score_history_mappings(phase):
+    """Reuse detached parsing while one score's historical witnesses are read."""
+    from flask import request
+    from .committed_publication import session_passive_score_read_request
+    from .systems_service import ordinary_selected_character_phase
+
+    if not session_passive_score_read_request(phase.owner.campaign_slug):
+        yield
+        return
+    # Adjacent Session Tools requests can prove the same generations. Keep
+    # their witness validation live and reuse only the detached decoded bytes.
+    share_history = (request.endpoint == "campaign_session_dm_view"
+                     and ordinary_selected_character_phase(phase.systems_view()))
+    with _selected_history_mappings(phase, share_roster_mappings=share_history):
+        yield
+
+
+@contextmanager
+def preparation_history_mappings(phase):
+    """Detach stock YAML in the worker's compile and API-roster snapshots."""
+    from flask import has_request_context
+    from .character_reconstruction_authority import ordinary_reconstruction_verifier
+    from .systems_service import ordinary_selected_character_phase
+
+    if (phase is None or has_request_context()
+            or phase.purpose not in {"selected-character-read", "roster-card-read"}
+            or not ordinary_selected_character_phase(phase.systems_view())):
+        yield
+        return
+    # The adjacent roster phase must prove its own current rows and witnesses.
+    # Only the detached parse of the exact historical bytes can cross phases.
+    with _selected_history_mappings(phase, preparation=True,
+                                    share_roster_mappings=ordinary_reconstruction_verifier()):
+        yield
+
+
+def _ordinary_notes_history_phase(phase):
+    from flask import has_request_context, request
+    from .character_store import source_writer_reserved
+    from .systems_service import ordinary_selected_character_phase
+
+    if phase is None or not has_request_context() or phase.owner._phase is not phase:
+        return False
+    owner = phase.owner
+    target = request.view_args or {}
+    if (target.get("campaign_slug") != owner.campaign_slug or target.get("character_slug") != owner.character_slug
+            or not ordinary_selected_character_phase(phase.systems_view())):
+        return False
+    if owner._reserved:
+        return (phase.purpose == "ordinary-state-action" and getattr(owner, "_state_action", False)
+                and source_writer_reserved(owner.connection) and request.method == "POST"
+                and request.endpoint == "character_session_notes")
+    return (phase.purpose == "selected-character-read" and request.method in {"GET", "HEAD"}
+            and request.endpoint == "character_read_view"
+            and tuple(request.args.items(multi=True)) == (("page", "notes"),))
+
+
+@contextmanager
+def native_notes_history_mappings(phase):
+    """Share pure YAML decoding while the stock Notes authority proves its history."""
+    with _selected_history_mappings(phase, share_roster_mappings=True, notes=True):
+        yield
+
+
+@contextmanager
+def _selected_history_mappings(phase, *, share_roster_mappings=False, preparation=False, notes=False):
+    from .character_reconstruction_authority import ordinary_reconstruction_verifier
+    from .character_source_reads import SourceReadConflict
+
+    if notes and not _ordinary_notes_history_phase(phase):
+        yield
+        return
+    owner = phase.owner
+    if ((owner._reserved and not notes) or owner._phase is not phase
+            or not _function_recipe_matches(_SELECTED_HISTORY_READER_RECIPE, selected_history_mapping_reader)
+            or (not preparation and not ordinary_reconstruction_verifier())):
+        yield
+        return
+    reader = selected_history_mapping_reader(phase.connection, preparation_phase=phase if preparation else None,
+                                             notes_phase=phase if notes else None)
+    if reader is None:
+        yield
+        return
+    token = _SELECTED_HISTORY_MAPPING.set((phase, reader, share_roster_mappings, notes))
+    try:
+        yield
+        if share_roster_mappings and (not ordinary_reconstruction_verifier() or not _ordinary_history_yaml()):
+            raise SourceReadConflict("Character history providers changed during the roster read.")
+    finally:
+        _SELECTED_HISTORY_MAPPING.reset(token)
+
+
+def _current_selected_history_scope(connection):
+    scoped = _SELECTED_HISTORY_MAPPING.get()
+    if scoped is None:
+        return None
+    phase = scoped[0]
+    owner = phase.owner
+    if (owner._phase is phase and owner.connection is connection
+            and connection.total_changes == phase._initial_changes):
+        phase.require_open()
+        return scoped
+    return None
+
+
+def current_selected_history_mapping(connection, campaign, character):
+    scoped = _current_selected_history_scope(connection)
+    if scoped is not None:
+        owner = scoped[0].owner
+        if owner.campaign_slug == campaign and owner.character_slug == character:
+            return scoped[1]
+    return None
+
+
+def notes_reconstruction_mapping(connection, campaign, character):
+    """The live Notes decoder can support a fenced reconstruction proof."""
+    from .committed_character_publication import _can_reuse_verified_pair
+
+    scoped = _current_selected_history_scope(connection)
+    if scoped is not None and scoped[3]:
+        phase, reader, _, _ = scoped
+        if (phase.owner.campaign_slug == campaign and phase.owner.character_slug == character
+                and _ordinary_notes_history_phase(phase) and _can_reuse_verified_pair(connection)
+                and _ordinary_history_yaml() and _read_roster_history_mapping is _ROSTER_HISTORY_READER
+                and _read_roster_history_mapping.__code__ is _ROSTER_HISTORY_READER_CODE
+                and _roster_history_codec_current()):
+            return reader
+    return None
+
+
+_SELECTED_HISTORY_READER_RECIPE = _capture_function_recipe(selected_history_mapping_reader)
 
 
 def _legacy_enum_values_valid(connection: sqlite3.Connection) -> bool:

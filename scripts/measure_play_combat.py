@@ -148,7 +148,7 @@ def synthetic_runtime(root, character_count):
         Config, DB_PATH=database, CAMPAIGNS_DIR=campaigns, SECRET_KEY=secrets.token_hex(32),
         TRUST_PROXY=False, SESSION_COOKIE_SECURE=False, BASE_URL="http://127.0.0.1",
         LIVE_DIAGNOSTICS=True, REQUEST_TRAIL_ENABLED=False, INCIDENT_DIAGNOSTICS_ENABLED=False,
-        PREPARED_CHARACTER_READS=False, PREPARED_CHARACTER_WRITES=False,
+        PREPARED_CHARACTER_WRITES=False,
     ):
         app = create_runtime_app(start_prepared_worker=False)
     try:

@@ -10,7 +10,7 @@ from typing import Any
 from .character_markdown_format import PRESENTATION_MARKDOWN_MARKER
 from .character_models import CharacterRecord
 from .character_path_safety import validate_character_slug
-from .character_presenter import present_character_detail
+from .character_presenter import present_dnd_character_markdown_fields
 from .models import Campaign
 from .system_policy import is_dnd_5e_system
 
@@ -54,7 +54,7 @@ def render_dnd_character_markdown(
 
     character = presented_character
     if character is None:
-        character = present_character_detail(
+        character = present_dnd_character_markdown_fields(
             campaign,
             record,
             systems_service=systems_service,

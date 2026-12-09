@@ -6,6 +6,7 @@ from typing import Any, Callable, Mapping, Sequence
 from flask import Blueprint, Flask, abort, current_app, flash, jsonify, redirect, render_template, request, url_for
 from itsdangerous import BadSignature, URLSafeSerializer
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth import clear_campaign_visibility_cache, get_auth_store, load_campaign_management_state
 from .campaign_visibility import (
     CAMPAIGN_VISIBILITY_SCOPES,
@@ -22,6 +23,7 @@ from .campaign_visibility import (
     normalize_visibility_choice,
 )
 from .db import get_db
+from .committed_publication import dm_content_form_read, manager_edit_recovery_request
 
 
 _VISIBILITY_AUDIENCES = {
@@ -34,6 +36,15 @@ _VISIBILITY_PREVIEW = {
     campaign: {section: most_private_visibility(campaign, section) for section in VISIBILITY_ORDER}
     for campaign in VISIBILITY_ORDER
 }
+_VISIBILITY_RENDERER = _capture_function_recipe(render_template)
+_VISIBILITY_SERIALIZER = URLSafeSerializer
+_VISIBILITY_BASELINE_WRITER = _capture_function_recipe(URLSafeSerializer.dumps)
+
+
+def native_visibility_recovery_renderers():
+    return (_function_recipe_matches(_VISIBILITY_RENDERER, render_template)
+            and URLSafeSerializer is _VISIBILITY_SERIALIZER
+            and _function_recipe_matches(_VISIBILITY_BASELINE_WRITER, URLSafeSerializer.dumps))
 
 
 class CampaignVisibilityValidationError(ValueError):
@@ -188,6 +199,7 @@ def register_campaign_visibility_browser_routes(
     *,
     dependencies: CampaignVisibilityBrowserDependencies,
     read_campaign: Callable = lambda view: view,
+    read_recovery: Callable = lambda view: view,
 ) -> None:
     def visibility_serializer():
         return URLSafeSerializer(current_app.secret_key, salt="campaign-visibility-form-v1")
@@ -221,10 +233,17 @@ def register_campaign_visibility_browser_routes(
 
         return render_control_panel(campaign_slug)
 
-    def campaign_control_panel_update_visibility(campaign_slug: str):
-        dependencies.load_campaign_context(campaign_slug)
-        if not dependencies.can_manage_campaign_visibility(campaign_slug):
+    @read_recovery
+    def recover_visibility(campaign_slug, *, draft=None, error, status):
+        if manager_edit_recovery_request(campaign_slug) and not dependencies.can_manage_campaign_visibility(campaign_slug):
             abort(403)
+        return render_control_panel(campaign_slug, draft=draft, error=error, status=status)
+
+    def campaign_control_panel_update_visibility(campaign_slug: str):
+        with dm_content_form_read(campaign_slug):
+            dependencies.load_campaign_context(campaign_slug)
+            if not dependencies.can_manage_campaign_visibility(campaign_slug):
+                abort(403)
 
         user = dependencies.get_current_user()
         if user is None:
@@ -237,7 +256,7 @@ def register_campaign_visibility_browser_routes(
                     or set(reviewed) != set(dependencies.campaign_visibility_scopes)):
                 raise ValueError
         except (BadSignature, TypeError, ValueError):
-            return render_control_panel(
+            return recover_visibility(
                 campaign_slug, error="Review the current visibility settings before saving.", status=400,
             )
 
@@ -254,12 +273,12 @@ def register_campaign_visibility_browser_routes(
         except CampaignVisibilityDenied:
             abort(403)
         except CampaignVisibilityConflict:
-            return render_control_panel(
+            return recover_visibility(
                 campaign_slug, draft=values, status=409,
                 error="Visibility settings changed while you were editing. Review the saved settings beside your draft.",
             )
         except CampaignVisibilityValidationError as exc:
-            return render_control_panel(campaign_slug, draft=values, error=str(exc), status=400)
+            return recover_visibility(campaign_slug, draft=values, error=str(exc), status=400)
 
         if saved.changed_scopes:
             flash(f"Updated visibility for {', '.join(saved.changed_scopes)}.", "success")

@@ -22,6 +22,16 @@ Last updated: 2026-10-05
 - With committed sources, stock Campaign Home and Wiki section, article, and API reads verify the requested campaign's page and settings inputs inside a checked snapshot. When those inputs match, the request gets its own copy of the prepared graph and its proved search text. The request still checks access and reads the selected article body. Page edits, publication, reveal changes, and new redirect inputs are reflected in the next read. Search retains the unfiltered visible navigation. Configured repository providers and legacy databases retain their existing read path.
 - Wiki, Session and Character Markdown share Obsidian link parsing. Code examples and escaped brackets stay literal. Text in raw HTML comments, attributes and existing anchors adds no Wiki reference. Page links and public backlinks use the same parsed target, including escaped delimiters in an alias. Removal checks still consider genuine references from hidden pages and every candidate for an ambiguous alias. Existing page generations keep their saved projection proof, and readers derive link targets from the proved Markdown.
 - The shared global search row is the ordinary ad hoc lookup path for visible wiki pages and accessible Systems entries. Eligibility is applied before the existing result cap and hydration, so hidden early matches cannot crowd out visible later matches. Wiki precedence and ordering, Systems ordering, source/entry overrides, and View As rules remain in force; the assigned Character option has its own separate scope. Campaign Home retains old `?q=` URLs. When a query has no matches, **Browse all sections** returns to unfiltered Campaign Home through a native link.
+- Stock global Wiki search and previews share a currently verified campaign
+  graph. Search matches the proved text in the existing Wiki order and stops
+  at the result cap. Preview reads the selected article and its current links
+  and image reference. Configured providers and catalogs that need preparation
+  use the ordinary search and preview paths.
+- Campaign Home, Wiki sections and articles show loading feedback until the
+  page and stylesheet are ready. Article images finish loading independently,
+  and the text and navigation remain usable if an image fails. These pages
+  use the text loading cover. Protected article images keep their existing
+  authorization and revision checks.
 - Wiki section pages link to Campaign Home above the title. Published article
   pages put Campaign Home and the section above the title, followed by an
   optional summary and image. Pages that link here groups visible backlinks

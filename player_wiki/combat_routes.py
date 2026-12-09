@@ -870,7 +870,7 @@ def campaign_combat_dm_view(campaign_slug: str):
             stock_setup = current_app.extensions.get("_native_encounter_setup_consumer")
             if (encounter_setup_read_request(campaign_slug)
                     and request.args.get("preset_page", "1") == "1"
-                    and "preset" not in request.args and not request.args.get("preset_mode")
+                    and not request.args.get("preset_mode")
                     and stock_setup is not None and stock_setup()):
                 require_encounter_setup_preset_access(service, campaign_slug)
             else:

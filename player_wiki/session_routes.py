@@ -12,6 +12,7 @@ from flask import (
     abort,
     current_app,
     flash,
+    g,
     jsonify,
     make_response,
     redirect,
@@ -77,6 +78,7 @@ from .session_manager_poll import (
     read_manager_poll,
 )
 from .session_presenter import present_session_record, retain_session_article_draft
+from .session_models import CampaignSessionRecord, SessionArticleRecord
 from .session_projection import present_session_chat_page
 from .session_staged_read import native_session_article_connection, read_authorized_article_image
 from .play_navigation import play_workspace_views
@@ -97,7 +99,7 @@ SESSION_DM_VIEW_KEYS = (
 @dataclass(frozen=True)
 class SessionRouteDependencies:
     build_campaign_session_shell_context: Callable[..., dict[str, object]]
-    read_session_passive_score_card: Callable[[str, str], dict[str, object] | None]
+    read_session_passive_score_cards: Callable[[str, tuple[str, ...], bool], dict[str, dict[str, object]]]
     build_play_combat_character_context: Callable[..., dict[str, object]]
     build_committed_play_combat_character_context: Callable[..., dict[str, object]]
     build_session_live_metadata: Callable[[str, str], dict[str, object]]
@@ -342,13 +344,19 @@ def campaign_session_dm_view(campaign_slug: str):
 
     is_xhr = request.headers.get("X-Requested-With") == "XMLHttpRequest"
     if is_xhr and requested_dm_view == "tools" and "passive_score_character" in request.args:
-        character_slugs = request.args.getlist("passive_score_character")
-        if len(character_slugs) != 1 or not character_slugs[0]:
+        character_slugs = tuple(request.args.getlist("passive_score_character"))
+        batch = request.args.get("passive_score_batch") == "1"
+        if (len(character_slugs) > (4 if batch else 1) or not all(character_slugs)
+                or len(set(character_slugs)) != len(character_slugs)):
             abort(404)
-        character = _dependencies().read_session_passive_score_card(campaign_slug, character_slugs[0])
-        if character is None:
+        cards = _dependencies().read_session_passive_score_cards(campaign_slug, character_slugs, batch)
+        if not cards:
             abort(404)
-        response = make_response(render_template("_session_passive_score_card.html", character=character))
+        if batch:
+            html = render_template("_session_passive_score_batch.html", cards=cards)
+        else:
+            html = render_template("_session_passive_score_card.html", character=cards[character_slugs[0]])
+        response = make_response(html)
         response.headers["Cache-Control"] = "private, no-store"
         return response
     context = _dependencies().build_campaign_session_shell_context(
@@ -710,7 +718,7 @@ def campaign_session_reveal_article(campaign_slug: str, article_id: int):
     dependencies = _dependencies()
     mutation_succeeded = False
     try:
-        dependencies.get_campaign_session_service().reveal_article(
+        result = dependencies.get_campaign_session_service().reveal_article(
             campaign_slug,
             article_id,
             revealed_by_user_id=user.id,
@@ -721,6 +729,10 @@ def campaign_session_reveal_article(campaign_slug: str, article_id: int):
     else:
         flash("Session article revealed on the player Session page and saved to the chat history.", "success")
         mutation_succeeded = True
+        if (type(result) is tuple and len(result) == 2 and type(result[0]) is SessionArticleRecord
+                and result[0].id == article_id and result[0].campaign_slug == campaign_slug
+                and request.headers.get("X-Session-Action-Receipt") == "staged"):
+            g.session_manager_action_receipt = (result[0].revealed_in_session_id, article_id)
 
     return dependencies.respond_to_campaign_session_mutation(
         campaign_slug,
@@ -1116,7 +1128,7 @@ def campaign_session_start(campaign_slug: str):
     dependencies = _dependencies()
     mutation_succeeded = False
     try:
-        dependencies.get_campaign_session_service().begin_session(
+        result = dependencies.get_campaign_session_service().begin_session(
             campaign_slug,
             started_by_user_id=user.id,
         )
@@ -1125,6 +1137,9 @@ def campaign_session_start(campaign_slug: str):
     else:
         flash("Session started. Players can now use the Session page chat.", "success")
         mutation_succeeded = True
+        if (type(result) is CampaignSessionRecord and result.campaign_slug == campaign_slug
+                and request.headers.get("X-Session-Action-Receipt") == "tools"):
+            g.session_manager_action_receipt = (result.id, None)
 
     return dependencies.respond_to_campaign_session_mutation(
         campaign_slug,
@@ -1336,7 +1351,7 @@ def register_session_routes(
     app: Any,
     *,
     build_campaign_session_shell_context: Callable[..., dict[str, object]],
-    read_session_passive_score_card: Callable[[str, str], dict[str, object] | None],
+    read_session_passive_score_cards: Callable[[str, tuple[str, ...], bool], dict[str, dict[str, object]]],
     build_play_combat_character_context: Callable[..., dict[str, object]],
     build_committed_play_combat_character_context: Callable[..., dict[str, object]],
     build_session_live_metadata: Callable[[str, str], dict[str, object]],
@@ -1364,7 +1379,7 @@ def register_session_routes(
 ) -> None:
     app.extensions["session_route_dependencies"] = SessionRouteDependencies(
         build_campaign_session_shell_context=build_campaign_session_shell_context,
-        read_session_passive_score_card=read_session_passive_score_card,
+        read_session_passive_score_cards=read_session_passive_score_cards,
         build_play_combat_character_context=build_play_combat_character_context,
         build_committed_play_combat_character_context=build_committed_play_combat_character_context,
         build_session_live_metadata=build_session_live_metadata,

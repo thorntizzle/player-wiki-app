@@ -22,6 +22,25 @@ from .session_source_presenter import (
     LEGACY_WIKI_IMAGE_OMISSION_NOTICE,
     get_pullable_session_wiki_article_payload,
 )
+from .manager_content_read import manager_content_active
+from .session_staged_read import native_session_article_connection, read_authorized_article_image
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+
+
+_API_IMAGE_RENDERERS = tuple((name, _capture_function_recipe(globals()[name])) for name in (
+    "send_file", "native_session_article_connection",
+))
+_STOCK_IMAGE_READER = read_authorized_article_image
+_STOCK_IMAGE_READER_CODE = _STOCK_IMAGE_READER.__code__
+_STOCK_IMAGE_BODY = _capture_function_recipe(_STOCK_IMAGE_READER.__wrapped__)
+
+
+def native_session_api_image_renderer():
+    return (read_authorized_article_image is _STOCK_IMAGE_READER
+            and read_authorized_article_image.__code__ is _STOCK_IMAGE_READER_CODE
+            and _function_recipe_matches(_STOCK_IMAGE_BODY, read_authorized_article_image.__wrapped__)
+            and all(_function_recipe_matches(recipe, globals().get(name))
+                    for name, recipe in _API_IMAGE_RENDERERS))
 
 
 @dataclass(frozen=True)
@@ -88,6 +107,7 @@ def register_session_api_read_routes(
     api: Blueprint,
     *,
     dependencies: SessionApiReadDependencies,
+    read_image: Callable = lambda view: view,
 ) -> None:
     def session_state(campaign_slug: str):
         session_service = dependencies.get_session_service()
@@ -169,6 +189,15 @@ def register_session_api_read_routes(
 
     def session_article_image(campaign_slug: str, article_id: int):
         session_service = dependencies.get_session_service()
+        if manager_content_active(campaign_slug) and 0 < article_id <= (1 << 63) - 1:
+            connection = native_session_article_connection(session_service)
+            image = read_authorized_article_image(
+                session_service, campaign_slug, article_id, dependencies.can_manage_session, connection=connection,
+            )
+            if image is None:
+                abort(404)
+            return send_file(BytesIO(image.data_blob), mimetype=image.media_type, download_name=image.filename)
+
         article = session_service.get_article(campaign_slug, article_id)
         image = session_service.get_article_image(campaign_slug, article_id)
         if article is None or image is None:
@@ -386,9 +415,7 @@ def register_session_api_read_routes(
     session_article_source_search_view = dependencies.session_scope_access_required(
         dependencies.login_required(session_article_source_search)
     )
-    session_article_image_view = dependencies.session_scope_access_required(
-        session_article_image
-    )
+    session_article_image_view = read_image(dependencies.session_scope_access_required(session_article_image))
     session_log_detail_view = dependencies.session_scope_access_required(
         dependencies.login_required(session_log_detail)
     )

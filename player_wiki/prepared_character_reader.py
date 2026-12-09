@@ -6,7 +6,6 @@ chooser can read current source identities while its prepared directory refreshe
 Permission and active Session observations belong to this request.
 """
 from __future__ import annotations
-from .play_navigation import is_play_character_request
 
 import hashlib
 import json
@@ -15,16 +14,22 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 from flask import abort, current_app, g, request, url_for
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, ServiceUnavailable
 
 from . import auth
+from .campaign_rules_settings import ordinary_prepared_rules_basis
 from .character_routes import character_portrait_url
 from .character_spell_mutation_routes import character_spell_manager_action_urls
+from .character_workspace_sections import session_character_empty_state
 from .db import get_db
-from .committed_publication import CommittedSourceConflict
+from .committed_publication import CommittedSourceConflict, character_quick_source_read_request
 from .prepared_campaign_availability import read_summary, campaign_token, character_directory
 from .prepared_character_live import (overlay_metadata, overlay_section, LiveOverlayUnavailable)
-from .prepared_character_store import current_token, read_section, current_live_state
+from .prepared_character_runtime import (
+    post_rest_overview_request, standalone_notes_compatibility_request, STANDALONE_PROFILE_PAGES,
+)
+from .prepared_character_store import current_token, read_section, current_live_state, has_stale_state_baseline
+from .prepared_comparison_currency import read_dependency as read_currency_comparison_dependency
 from .session_presenter import present_session_record
 from . import prepared_character_compiler as _full_equipment_compiler
 from ._native_read_policy import _function_recipe_matches as _full_equipment_recipe_matches
@@ -33,17 +38,23 @@ _FULL_EQUIPMENT_COMPILER_NAMESPACE = vars(_full_equipment_compiler)
 _FULL_EQUIPMENT_BUILDER_RECIPE = _full_equipment_compiler._FULL_EQUIPMENT_BUILDER_RECIPE
 
 
-def _full_equipment_candidate(db, campaign, character):
-    """Optional current full pane; no retained-pair or state-epoch exemption."""
+def stock_full_equipment_builder(app):
+    """Recognize the bound equipment producer without invoking its manager."""
     namespace = _FULL_EQUIPMENT_COMPILER_NAMESPACE
     if (vars(_full_equipment_compiler) is not namespace
             or not _full_equipment_recipe_matches(_FULL_EQUIPMENT_BUILDER_RECIPE,
                                                   namespace.get("_full_equipment_builder"))):
         return None
-    builder = namespace["_full_equipment_builder"](current_app._get_current_object())
+    return namespace["_full_equipment_builder"](app)
+
+
+def _full_equipment_candidate(db, campaign, character):
+    """Optional current full pane; no retained-pair or state-epoch exemption."""
+    app = current_app._get_current_object()
+    builder = stock_full_equipment_builder(app)
     if builder is None:
         return None
-    helper = namespace["_full_equipment"]
+    helper = _FULL_EQUIPMENT_COMPILER_NAMESPACE["_full_equipment"]
     try:
         metadata, token = _metadata(db, campaign.slug, character,
             campaign_context=campaign, include_notes=False, include_note_count=True,
@@ -58,7 +69,7 @@ def _full_equipment_candidate(db, campaign, character):
         metadata["private_equipment_avatar_variants"] = envelope["avatar_variants"]
         selected = overlay_section(selected, metadata)
         selected["portrait"] = metadata.get("portrait")
-        if namespace["_full_equipment_builder"](current_app._get_current_object()) is not builder:
+        if stock_full_equipment_builder(app) is not builder:
             return None
         return metadata, token, selected, envelope["manager"]
     except CommittedSourceConflict:
@@ -78,11 +89,14 @@ _SESSION_LABELS = {
     "features": "Features", "equipment": "Equipment", "inventory": "Inventory",
     "abilities_skills": "Abilities and Skills", "notes": "Notes", "personal": "Personal",
 }
-_PREPARING = "Character preparation is pending or unavailable. Refresh after preparation finishes."
 _ROSTER_VISIBLE_FIELDS = (
     "slug", "name", "class_level_text", "species", "background",
     "current_hp", "max_hp", "temp_hp", "resource_preview",
 )
+
+
+class PreparedDisplayUnavailable(ServiceUnavailable):
+    description = "Character preparation is pending or unavailable. Refresh after preparation finishes."
 
 
 def _eligible(enabled, page, allowed, *, status_code=200, protected_conflict=False,
@@ -105,7 +119,7 @@ def _snapshot():
     # This adapter owns no ambient writer/source snapshot. Re-entering a
     # protected mutation response must take its original route instead.
     if db.in_transaction:
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     db.execute("BEGIN")
     try:
         yield db
@@ -113,7 +127,18 @@ def _snapshot():
         db.rollback()
 
 
+def _consume_campaign(slug, token, include_directory):
+    consumed = getattr(g, "prepared_campaign_reads", None)
+    if consumed is None:
+        consumed = g.prepared_campaign_reads = []
+    consumed.append((slug, token, include_directory))
+
+
 def _campaign(db, slug, *, required=True, include_directory=False):
+    if not ordinary_prepared_rules_basis(db, slug):
+        if required:
+            raise PreparedDisplayUnavailable
+        return None
     summary = read_summary(db, slug, include_directory=include_directory)
     refresh_directory = include_directory and summary is None
     if refresh_directory:
@@ -121,35 +146,33 @@ def _campaign(db, slug, *, required=True, include_directory=False):
     if summary is None:
         if not required:
             return None
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     if not summary.get("exists"):
         abort(404)
     fields = summary.get("campaign")
     if summary.get("health") != "ready" or not isinstance(fields, dict):
         if not required:
             return None
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     if fields.get("slug") != slug or fields.get("system") != "DND-5E":
         if not required:
             return None
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     token = campaign_token(db, slug, include_directory=include_directory)
     if token is None:
         if not required:
             return None
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     if refresh_directory:
         try:
             summary["character_directory"] = character_directory(current_app, slug)
             summary["directory_schema"] = 1
-        except (CommittedSourceConflict, ValueError, sqlite3.Error):
+        except (CommittedSourceConflict, sqlite3.Error):
+            raise ServiceUnavailable from None
+        except ValueError:
             if not required:
                 return None
-            abort(503, description=_PREPARING)
-    consumed = getattr(g, "prepared_campaign_reads", None)
-    if consumed is None:
-        consumed = g.prepared_campaign_reads = []
-    consumed.append((slug, token, include_directory))
+            raise PreparedDisplayUnavailable
     return SimpleNamespace(**{key: fields[key] for key in
         ("slug", "title", "summary", "system", "current_session")},
         _prepared_directory_schema=summary.get("directory_schema"),
@@ -167,7 +190,7 @@ def _directory(campaign, *, required=True):
             or len({row["slug"] for row in rows}) != len(rows)):
         if not required:
             return None
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     return rows
 
 
@@ -189,7 +212,7 @@ def _source_slugs(db, campaign, character=None):
         parameters.append(character)
     rows = db.execute(query + " ORDER BY current.object_ref LIMIT 257", parameters).fetchall()
     if len(rows) > 256:
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     return [str(row[0]) for row in rows]
 
 
@@ -201,8 +224,7 @@ def _consume_character(campaign, character, token, observation):
 
 
 def build_native_session_roster_cards(campaign, records, *, enabled,
-                                     selected_character_slug=None,
-                                     requested_subpage=None, requested_confirm_rest=None,
+                                     requested_confirm_rest=None,
                                      notes_draft=None, physical_description_draft=None,
                                      background_draft=None):
     """Optionally replace visible native chooser cards, never native selection.
@@ -212,28 +234,15 @@ def build_native_session_roster_cards(campaign, records, *, enabled,
     authority/warning/hit-dice fields are not consumed here. No retained source
     authority identity becomes a current request authority.
     """
-    page = str(request.args.get("page", "") if requested_subpage is None
-               else requested_subpage).strip().lower() or "overview"
-    if page == "inventory":
-        from .prepared_character_runtime import participating_native_roster_request
-        if not participating_native_roster_request(campaign.slug, selected_character_slug):
-            return {}
-        access = getattr(g, "prepared_roster_access_observation", None)
-    else:
-        access = getattr(g, "prepared_access_observation", None)
-    if (not _eligible(enabled, page, {"equipment", "inventory"},
-            requested_confirm_rest=requested_confirm_rest, notes_draft=notes_draft,
-            physical_description_draft=physical_description_draft,
-            background_draft=background_draft)
-            or not is_play_character_request()
-            or not current_app.config.get("PREPARED_CHARACTER_READS")
-            or not getattr(g, "prepared_native_admitted", False)
-            or campaign.slug not in current_app.config.get("PREPARED_CHARACTER_CAMPAIGNS", ())
+    from .prepared_character_runtime import participating_native_roster_request
+
+    access = getattr(g, "prepared_roster_access_observation", None)
+    if (not enabled or not participating_native_roster_request()
+            or str(requested_confirm_rest or "").strip()
+            or any(draft is not None for draft in
+                   (notes_draft, physical_description_draft, background_draft))
             or getattr(campaign, "system", None) != "DND-5E"
             or not access or access[0] != campaign.slug):
-        return {}
-    configured = current_app.config.get("PREPARED_CHARACTER_SLUGS", ())
-    if not configured or selected_character_slug and selected_character_slug not in configured:
         return {}
     db = get_db()
     # Optional reuse cannot acquire, roll back or reject an ambient native
@@ -246,10 +255,12 @@ def build_native_session_roster_cards(campaign, records, *, enabled,
     identities = present_character_directory(records)
     cards = {}
     with _snapshot() as db:
+        if not ordinary_prepared_rules_basis(db, campaign.slug):
+            return {}
         for record, identity in zip(records, identities):
             definition = record.definition
             slug = definition.character_slug
-            if (slug not in configured or definition.campaign_slug != campaign.slug
+            if (definition.campaign_slug != campaign.slug
                     or definition.system != "DND-5E" or definition.status != "active"
                     or record.state_record.campaign_slug != campaign.slug
                     or record.state_record.character_slug != slug
@@ -261,6 +272,10 @@ def build_native_session_roster_cards(campaign, records, *, enabled,
             metadata = read_section(db, campaign.slug, slug, "metadata")
             token = current_token(db, campaign.slug, slug)
             live = current_live_state(db, campaign.slug, slug, strict=True)
+            if metadata is None and live is not None:
+                retained = read_currency_comparison_dependency(db, campaign.slug, slug, token, live=live)
+                if retained is not None:
+                    metadata = retained[0][0]
             try:
                 if (type(metadata) is not dict or token is None or live is None
                         or metadata.get("campaign_slug") != campaign.slug
@@ -300,12 +315,23 @@ def build_native_session_roster_cards(campaign, records, *, enabled,
 
 
 def _metadata(db, campaign, character, *, campaign_context, include_notes=True,
-              include_note_count=False, required=True, consume=True, _dependency=None):
-    # Only Equipment and full Inventory supply this after paired signatures,
-    # explicit source/nonstate basis and complete restored-state proof. This
-    # does not admit the retained version for any other selected section.
+              include_note_count=False, required=True, consume=True, allow_stale_state_fallback=False,
+              _dependency=None, currency_scope=None):
+    # Retained dependencies have their own exact source and state proofs.
+    # They never admit the rest of the retained sheet or a writer.
     metadata = read_section(db, campaign, character, "metadata") if _dependency is None else _dependency[0]
     token = current_token(db, campaign, character) if _dependency is None else _dependency[1]
+    retained_payload = None
+    retained_section = None
+    if metadata is None and currency_scope is not None:
+        retained_section = currency_scope if currency_scope in {"session_overview", "quick"} else None
+        retained = read_currency_comparison_dependency(db, campaign, character, token, section=retained_section)
+        if retained is not None and (retained_section is None or type(retained[1]) is dict):
+            _dependency, retained_payload = retained
+            metadata = _dependency[0]
+    if (allow_stale_state_fallback and metadata is None
+            and has_stale_state_baseline(db, campaign, character, token)):
+        return None, None
     if (not isinstance(metadata, dict) or token is None
             or metadata.get("campaign_slug") != campaign
             or metadata.get("character_slug") != character
@@ -314,7 +340,7 @@ def _metadata(db, campaign, character, *, campaign_context, include_notes=True,
             or not isinstance(metadata.get("shell"), dict)):
         if not required:
             return None, None
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     if not required and metadata["status"] != "active":
         abort(404)
     live = current_live_state(db, campaign, character) if _dependency is None else _dependency[2]
@@ -322,6 +348,8 @@ def _metadata(db, campaign, character, *, campaign_context, include_notes=True,
         raise LiveOverlayUnavailable()
     observation = (live["epoch"], live["revision"])
     metadata = overlay_metadata(metadata, live["state"], live["revision"], observation)
+    if retained_payload is not None:
+        metadata["private_retained_currency_section"] = (retained_section, retained_payload)
     if include_notes or include_note_count:
         from .prepared_character_notes import render_live_notes
         try:
@@ -427,12 +455,43 @@ def _inventory_candidate(db, campaign, character, identity):
         return None
 
 
-def _selected(db, campaign, character, metadata, section):
+def _personal_candidate(db, campaign, character, identity, *, comparison_scope=None):
+    """Use the current signed header and render the two saved text fields."""
+    from .prepared_character_notes import render_live_personal
+
+    metadata, token = _metadata(db, campaign.slug, character, campaign_context=campaign,
+                                include_notes=False, include_note_count=True,
+                                required=False, consume=False, currency_scope=comparison_scope)
+    if metadata is None or metadata.get("name") != identity["name"]:
+        return None
+    header = metadata["header"]
+    if header.get("slug") != character or header.get("name") != metadata["name"]:
+        return None
+    try:
+        personal = render_live_personal(campaign, metadata.get("notes_live_model"), metadata["private_live_state"])
+    except CommittedSourceConflict:
+        raise
+    except (TypeError, ValueError, KeyError, RecursionError):
+        return None
+    shell = metadata["shell"]
+    return metadata, token, {
+        **header, **personal, "portrait": metadata.get("portrait"),
+        "death_save_summary": shell.get("death_save_summary"),
+        "divine_avatar_forms_state": shell.get("divine_avatar_forms_state"),
+    }
+
+
+def _selected(db, campaign, character, metadata, section, *, prepared_payload=None, include_live_notes=True):
     if metadata.get("status") != "active":
         abort(404)
-    selected = read_section(db, campaign, character, section)
+    selected = prepared_payload
+    retained = metadata.get("private_retained_currency_section")
+    if selected is None and retained is not None and retained[0] == section:
+        selected = retained[1]
+    if selected is None:
+        selected = read_section(db, campaign, character, section)
     if not isinstance(selected, dict):
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     if section == "issues":
         selected = {
             **dict(metadata.get("header") or {}),
@@ -441,11 +500,52 @@ def _selected(db, campaign, character, metadata, section):
         }
     elif (selected.get("slug") != character
           or selected.get("state_revision") != metadata["private_baseline_state_revision"]):
-        abort(503, description=_PREPARING)
+        raise PreparedDisplayUnavailable
     for key in ("death_save_summary", "divine_avatar_forms_state"):
         selected.setdefault(key, metadata.get("shell", {}).get(key))
     selected["portrait"] = metadata.get("portrait")
-    return selected if section == "issues" else overlay_section(selected, metadata)
+    return selected if section == "issues" else overlay_section(selected, metadata, include_live_notes=include_live_notes)
+
+
+def _standalone_header_actions(metadata):
+    actions = metadata.get("standalone_profile_actions")
+    if (type(actions) is not dict or type(actions.get("level_up_readiness")) is not dict
+            or type(actions.get("linked_feature_authoring")) is not dict
+            or type(actions.get("can_retrain")) is not bool):
+        return None
+    return actions
+
+
+def _standalone_profile_candidate(db, campaign, character, page):
+    from .prepared_character_notes import render_live_personal
+
+    include_notes = page == "notes"
+    metadata, token = _metadata(db, campaign.slug, character, campaign_context=campaign,
+                                include_notes=include_notes, required=False, consume=False)
+    if metadata is None:
+        return None
+    if page == "portrait" and metadata.get("standalone_profile_portrait") is not True:
+        return None
+    actions = _standalone_header_actions(metadata)
+    if actions is None:
+        return None
+    # Notes and the standalone profile panes use the same scoped mechanics
+    # and visible source pages. Reuse its header and review facts only.
+    scoped = read_section(db, campaign.slug, character, "notes")
+    if (type(scoped) is not dict or scoped.get("slug") != character
+            or scoped.get("state_revision") != metadata["private_baseline_state_revision"]):
+        return None
+    selected = _selected(db, campaign.slug, character, metadata, "notes",
+                         prepared_payload=scoped, include_live_notes=include_notes)
+    if not include_notes:
+        selected.pop("reference_sections", None)
+    selected["presentation_scope"] = page
+    if page == "personal":
+        try:
+            selected.update(render_live_personal(campaign, metadata.get("notes_live_model"), metadata["private_live_state"]))
+        except (TypeError, ValueError, KeyError, RecursionError):
+            return None
+    return metadata, token, selected, actions
 
 
 def _full_inventory_candidate(db, campaign, character):
@@ -560,12 +660,13 @@ def build_rest_preview(record, rest_type):
     from .prepared_character_runtime import participating_request
     if (type(record) is not CharacterRecord or rest_type != "long"
             or request.endpoint != "api.character_rest_preview"
-            or not participating_request(record.definition.campaign_slug,
-                                         record.definition.character_slug)
+            or not participating_request(record.definition.campaign_slug)
             or get_db().in_transaction):
         return None
     campaign, character = record.definition.campaign_slug, record.definition.character_slug
     with _snapshot() as db:
+        if not ordinary_prepared_rules_basis(db, campaign):
+            return None
         metadata = read_section(db, campaign, character, "metadata")
         token = current_token(db, campaign, character)
         live = current_live_state(db, campaign, character)
@@ -603,19 +704,25 @@ def _management(campaign, character, page, *, session=False):
 def build_character_context(campaign_slug, character_slug, *, enabled,
                             requested_subpage=None, force_session_mode=False,
                             status_code=200, protected_conflict=False, notes_draft=None,
-                            physical_description_draft=None, background_draft=None):
+                            physical_description_draft=None, background_draft=None, build_controls=None):
     """Return character_read.html kwargs, or None for a legacy-only request."""
     page = str(request.values.get("page", "") if requested_subpage is None
                else requested_subpage).strip().lower() or "quick"
-    # The existing prepared character context presents read-mode controls.
-    # Preserve the legacy Notes session-mode form/draft behavior separately.
-    if page == "notes" and (force_session_mode or request.values.get("mode", "").strip().lower() == "session"):
+    requested_mode = request.values.get("mode", "").strip().lower()
+    compatibility_notes = page == "notes" and standalone_notes_compatibility_request()
+    if page == "notes" and (force_session_mode or (requested_mode == "session" and not compatibility_notes)):
         return None
     if page == "equipment" and (force_session_mode
             or request.values.get("mode", "").strip().lower() not in {"", "read"}
             or request.values.get("confirm_rest", "").strip()):
         return None
-    if not _eligible(enabled, page, {"quick", "features", "spellcasting", "issues", "notes", "inventory", "equipment"},
+    profile_page = page in STANDALONE_PROFILE_PAGES or compatibility_notes
+    if profile_page:
+        access = getattr(g, "prepared_access_observation", None)
+        if force_session_mode or request.values.get("confirm_rest", "").strip() or not access or access[0] != campaign_slug:
+            return None
+    if not _eligible(enabled, page, {"quick", "features", "spellcasting", "issues", "notes", "inventory", "equipment"}
+                     | STANDALONE_PROFILE_PAGES,
                      status_code=status_code, protected_conflict=protected_conflict,
                      notes_draft=notes_draft, physical_description_draft=physical_description_draft,
                      background_draft=background_draft, allow_long_rest=True):
@@ -623,50 +730,85 @@ def build_character_context(campaign_slug, character_slug, *, enabled,
     if page == "inventory" and request.values.get("confirm_rest", "").strip():
         return None
     can_edit = auth.has_session_mode_access(campaign_slug, character_slug)
-    requested_mode = request.values.get("mode", "").strip().lower()
+    if page == "controls" and (not can_edit or build_controls is None):
+        # Preserve the ordinary sheet's page selection for a read-only viewer.
+        return None
     confirm_rest = request.values.get("confirm_rest", "").strip().lower()
     rest_preview = None
     inventory_manager = None
     equipment_manager = None
+    header_actions = None
+    character_controls = None
     with _snapshot() as db:
-        campaign = _campaign(db, campaign_slug, required=page not in {"inventory", "equipment"})
+        campaign = _campaign(db, campaign_slug, required=not profile_page and page not in {"inventory", "equipment"})
         if campaign is None:
             return None
         if character_slug not in _source_slugs(db, campaign_slug, character_slug):
             abort(404)
-        if page == "inventory":
+        if profile_page:
+            candidate = _standalone_profile_candidate(db, campaign, character_slug, page)
+            if candidate is None:
+                return None
+            metadata, _token, character, header_actions = candidate
+            if page == "controls":
+                source = db.execute("""SELECT revision FROM main.committed_source_current
+                    WHERE campaign_slug=? AND object_kind='character' AND object_ref=?""",
+                    (campaign_slug, character_slug)).fetchone()
+                definition_revision = source[0] if source is not None else None
+                state_revision = character["state_revision"]
+                if (type(definition_revision) is not int or definition_revision < 1
+                        or metadata.get("committed_revision") != definition_revision
+                        or type(state_revision) is not int or state_revision < 1):
+                    return None
+                controls = build_controls(campaign_slug, character_slug)
+                character_controls = dict(controls)
+                if controls["can_delete_character"]:
+                    character_controls.update(delete_committed_revision=definition_revision,
+                                              delete_state_revision=state_revision)
+                g.prepared_controls_observation = (build_controls, campaign_slug, character_slug, controls)
+        elif page == "inventory":
             candidate = _full_inventory_candidate(db, campaign, character_slug)
             if candidate is None:
                 return None
             metadata, _token, character, inventory_manager = candidate
-            _consume_character(campaign_slug, character_slug, _token, tuple(metadata["_live_observation"]))
         elif page == "equipment":
             candidate = _full_equipment_candidate(db, campaign, character_slug)
             if candidate is None:
                 return None
             metadata, _token, character, equipment_manager = candidate
-            _consume_character(campaign_slug, character_slug, _token, tuple(metadata["_live_observation"]))
             g.prepared_full_equipment_admitted = True
         else:
-            metadata, _token = _metadata(db, campaign_slug, character_slug, campaign_context=campaign)
+            ordinary_quick = (page == "quick" and not force_session_mode
+                              and character_quick_source_read_request(campaign_slug))
+            metadata, _token = _metadata(db, campaign_slug, character_slug, campaign_context=campaign, consume=False,
+                allow_stale_state_fallback=ordinary_quick, currency_scope="quick" if ordinary_quick else None)
+            if metadata is None:
+                return None
+        if can_edit and header_actions is None:
+            header_actions = _standalone_header_actions(metadata)
+            if header_actions is None:
+                return None
         include_spells = bool(metadata.get("shell", {}).get("include_spellcasting"))
         if page == "spellcasting" and not include_spells:
             page = "quick"
-        if page not in {"inventory", "equipment"}:
+        if not profile_page and page not in {"inventory", "equipment"}:
             character = _selected(db, campaign_slug, character_slug, metadata, page)
         if can_edit and (force_session_mode or requested_mode == "session") and confirm_rest == "long":
             rest_preview = _rest_preview(db, campaign_slug, character_slug,
                                          metadata, metadata["private_live_state"])
             if rest_preview is None:
                 raise LiveOverlayUnavailable()
+        _consume_campaign(campaign_slug, campaign._prepared_token, False)
+        _consume_character(campaign_slug, character_slug, _token, tuple(metadata["_live_observation"]))
     _attach_portrait_url(character, campaign_slug, character_slug)
     labels = {key: value for key, value in _READ_LABELS.items()
               if key != "spellcasting" or include_spells}
     if can_edit:
         labels["controls"] = "Controls"
-    labels["issues"] = "Issues (" + str(int(metadata.get("issue_count", 0))) + ")"
-    readiness = metadata.get("level_up_readiness") if can_edit else None
-    requested_mode = request.values.get("mode", "").strip().lower()
+    if not profile_page:
+        labels["issues"] = "Issues (" + str(int(metadata.get("issue_count", 0))) + ")"
+    readiness = header_actions["level_up_readiness"] if can_edit else None
+    linked_authoring = header_actions["linked_feature_authoring"] if can_edit else {}
     return {
         "campaign": campaign, "character": character, "character_subpage": page,
         "character_subpages": _links(labels, "character_read_view", campaign_slug,
@@ -678,10 +820,11 @@ def build_character_context(campaign_slug, character_slug, *, enabled,
         "can_level_up": bool(can_edit and readiness and readiness.get("status") == "ready"),
         "can_prepare_level_up": bool(auth.can_manage_campaign_session(campaign_slug)
             and readiness and readiness.get("status") == "repairable"),
-        "can_use_xianxia_cultivation": False, "can_retrain": False,
-        "level_up_readiness": readiness, "linked_feature_authoring_message": "",
+        "can_use_xianxia_cultivation": False, "can_retrain": bool(can_edit and header_actions["can_retrain"]),
+        "level_up_readiness": readiness, "linked_feature_authoring_message": (
+            linked_authoring.get("message", "") if not linked_authoring.get("supported") else ""),
         "rest_preview": rest_preview,
-        "character_controls": None, "inventory_manager": inventory_manager if can_edit else None,
+        "character_controls": character_controls, "inventory_manager": inventory_manager if can_edit else None,
         "equipment_state_manager": equipment_manager, "spell_manager": _prepared_spell_manager(
             character, campaign_slug=campaign_slug, character_slug=character_slug, can_edit=can_edit),
         **_management(campaign_slug, character_slug, page),
@@ -691,19 +834,28 @@ def build_character_context(campaign_slug, character_slug, *, enabled,
 def build_session_context(campaign_slug, *, enabled, session_service,
                           selected_character_slug=None, requested_subpage=None,
                           requested_confirm_rest=None, notes_draft=None,
-                          physical_description_draft=None, background_draft=None):
+                          physical_description_draft=None, background_draft=None,
+                          allow_currency_dependency=False):
     """Return existing Session Character context without loading source records."""
     page = str(request.args.get("page", "") if requested_subpage is None
                else requested_subpage).strip().lower() or "overview"
-    if not _eligible(enabled, page, {"overview", "features", "spells", "issues", "resources", "notes", "equipment", "inventory"},
+    if not _eligible(enabled, page, {"overview", "features", "spells", "issues", "resources", "notes", "equipment",
+                                    "inventory", "abilities_skills", "personal"},
                      requested_confirm_rest=requested_confirm_rest, notes_draft=notes_draft,
                      physical_description_draft=physical_description_draft,
                      background_draft=background_draft, allow_long_rest=True):
         return None
     confirm_rest = str(request.args.get("confirm_rest", "") if requested_confirm_rest is None
                        else requested_confirm_rest).strip().lower()
+    abilities_page = page == "abilities_skills"
+    post_rest = page == "overview" and post_rest_overview_request()
+    optional_section = "quick" if abilities_page else "session_overview" if post_rest else None
+    if optional_section is not None:
+        access = getattr(g, "prepared_access_observation", None)
+        if not access or access[0] != campaign_slug:
+            return None
     # Rest confirmation remains on its existing native Equipment surface.
-    if page in {"equipment", "inventory"} and confirm_rest:
+    if page in {"equipment", "inventory", "personal"} and confirm_rest:
         return None
     rest_preview = None
     can_manage = auth.can_manage_campaign_session(campaign_slug)
@@ -716,12 +868,13 @@ def build_session_context(campaign_slug, *, enabled, session_service,
     requested = str(request.args.get("character", "") if selected_character_slug is None
                     else selected_character_slug).strip()
     close_requested = selected_character_slug is None and can_manage and request.args.get("closed") == "1"
+    personal_page = page == "personal"
+    requires_preparation = optional_section is None and page not in {"equipment", "inventory", "personal"}
     with _snapshot() as db:
-        campaign = _campaign(db, campaign_slug, required=page not in {"equipment", "inventory"},
-                             include_directory=True)
+        campaign = _campaign(db, campaign_slug, required=requires_preparation, include_directory=True)
         if campaign is None:
             return None
-        directory = _directory(campaign, required=page not in {"equipment", "inventory"})
+        directory = _directory(campaign, required=requires_preparation)
         if directory is None:
             return None
         identities = {row["slug"]: row for row in directory
@@ -730,6 +883,16 @@ def build_session_context(campaign_slug, *, enabled, session_service,
             abort(403)
         selected = "" if close_requested else requested or next(
             (slug for slug in identities if slug in owned), "")
+        optional_payload = None
+        if selected and optional_section is not None:
+            # Decline before consuming any selected data when the optional
+            # section is absent or its signature does not verify.
+            optional_payload = read_section(db, campaign_slug, selected, optional_section)
+            if not isinstance(optional_payload, dict):
+                return None
+        compare_characters = bool(can_manage and selected and len(identities) > 1
+                                  and request.args.get("compare") == "1")
+        currency_comparison = compare_characters and allow_currency_dependency and not confirm_rest
         equipment_candidate = None
         equipment_manager = None
         inventory_candidate = None
@@ -743,31 +906,44 @@ def build_session_context(campaign_slug, *, enabled, session_service,
             equipment_candidate = _equipment_candidate(db, campaign, selected, identities[selected])
             if equipment_candidate is None:
                 return None
+        personal_candidate = None
+        if personal_page:
+            if not selected:
+                return None
+            personal_candidate = _personal_candidate(db, campaign, selected, identities[selected],
+                comparison_scope="personal" if currency_comparison else None)
+            if personal_candidate is None:
+                return None
+        selected_candidate = equipment_candidate or inventory_candidate or personal_candidate
+        if equipment_candidate is not None:
+            equipment_manager = equipment_candidate[3]
         roster = {}
         for slug, identity_card in identities.items():
             if slug == selected:
-                if equipment_candidate is not None:
-                    item, token, _equipment_character, equipment_manager = equipment_candidate
-                    _consume_character(campaign_slug, slug, token, tuple(item["_live_observation"]))
-                elif inventory_candidate is not None:
-                    item, token, _inventory_character = inventory_candidate
-                    _consume_character(campaign_slug, slug, token, tuple(item["_live_observation"]))
+                if selected_candidate is not None:
+                    item, token = selected_candidate[:2]
                 else:
-                    item, token = _metadata(db, campaign_slug, slug, campaign_context=campaign)
-                if item.get("status") != "active" or item.get("name") != identity_card["name"]:
-                    abort(503, description=_PREPARING)
-                roster[slug] = (item, token)
-            else:
-                try:
+                    retained_scope = "session_overview" if page == "overview" and currency_comparison else None
                     item, token = _metadata(db, campaign_slug, slug, campaign_context=campaign,
-                                            include_notes=False)
-                    if item.get("status") != "active" or item.get("name") != identity_card["name"]:
+                                            required=requires_preparation, consume=False, currency_scope=retained_scope)
+                    if item is None:
+                        return None
+                if item.get("status") != "active" or item.get("name") != identity_card["name"]:
+                    raise PreparedDisplayUnavailable
+                roster[slug] = (item, token)
+            elif compare_characters:
+                try:
+                    retained_scope = "card" if currency_comparison else None
+                    item, token = _metadata(db, campaign_slug, slug, campaign_context=campaign,
+                                            include_notes=False, required=not personal_page, consume=False,
+                                            currency_scope=retained_scope)
+                    if item is not None and (item.get("status") != "active" or item.get("name") != identity_card["name"]):
                         item, token = None, None
-                except HTTPException as exc:
-                    if exc.code != 503:
-                        raise
+                except (PreparedDisplayUnavailable, LiveOverlayUnavailable):
                     item, token = None, None
-                except LiveOverlayUnavailable:
+                except HTTPException as exc:
+                    if not (personal_page and exc.code == 404):
+                        raise
                     item, token = None, None
                 roster[slug] = (item, token)
         character = None
@@ -777,15 +953,25 @@ def build_session_context(campaign_slug, *, enabled, session_service,
             include_spells = bool(metadata.get("shell", {}).get("include_spellcasting"))
             if page == "spells" and not include_spells:
                 page = "overview"
-            section = {"overview": "session_overview", "spells": "session_spells"}.get(page, page)
-            character = (inventory_candidate[2] if inventory_candidate is not None
-                         else equipment_candidate[2] if equipment_candidate is not None
-                         else _selected(db, campaign_slug, selected, metadata, section))
+            # Quick already carries the effective ability, save, skill and
+            # proficiency display, including its live Avatar variant.
+            section = {"overview": "session_overview", "spells": "spellcasting",
+                       "abilities_skills": "quick"}.get(page, page)
+            character = (selected_candidate[2] if selected_candidate is not None
+                         else _selected(db, campaign_slug, selected, metadata, section,
+                                        prepared_payload=optional_payload))
+            if page == "spells":
+                character["presentation_scope"] = "spells"
             if confirm_rest == "long":
                 rest_preview = _rest_preview(db, campaign_slug, selected,
                                              metadata, metadata["private_live_state"])
                 if rest_preview is None:
                     raise LiveOverlayUnavailable()
+        # Record only the directory, selected pane and ready cards used by this response.
+        _consume_campaign(campaign_slug, campaign._prepared_token, True)
+        for slug, (item, token) in roster.items():
+            if item is not None:
+                _consume_character(campaign_slug, slug, token, tuple(item["_live_observation"]))
     active_record = session_service.get_active_session(campaign_slug)
     active_session = None
     if active_record is not None and can_view_workspace:
@@ -796,20 +982,24 @@ def build_session_context(campaign_slug, *, enabled, session_service,
                    (can_manage or (role == "player" and selected in owned)))
     can_view_full = bool(selected and (auth.can_access_campaign_scope(campaign_slug, "characters")
                         or auth.can_access_own_character(campaign_slug, selected)))
-    cards = [{**identities[slug], **(dict(item.get("roster") or {}) if item else {}),
-              "slug": slug, "name": identities[slug]["name"],
-              "details_pending": item is None, "is_selected": slug == selected,
-              "href": url_for("campaign_play_view", view="character", campaign_slug=campaign_slug, character=slug)}
-             for slug, (item, _token) in roster.items()]
+    cards = []
+    for slug, card_identity in identities.items():
+        item, _token = roster.get(slug, (None, None))
+        cards.append({**card_identity, **(dict(item.get("roster") or {}) if compare_characters and item else {}),
+                      "slug": slug, "name": card_identity["name"],
+                      "details_pending": compare_characters and item is None,
+                      "is_selected": slug == selected,
+                      "href": url_for("campaign_play_view", view="character", campaign_slug=campaign_slug, character=slug)})
     links = []
     if selected:
         counts = dict(metadata.get("section_counts") or {})
         counts["equipment"] = int(counts.get("equipment", 0)) + int(metadata.get("equipment_state_row_count", 0))
-        if page == "equipment":
+        if page == "equipment" or abilities_page:
             counts["personal"] = int(counts.get("personal", 0)) + int(bool(metadata.get("portrait")))
         labels = {key: value for key, value in _SESSION_LABELS.items()
                   if key != "spells" or include_spells}
-        labels["issues"] = "Issues"
+        if not abilities_page:
+            labels["issues"] = "Issues"
         links = _links(labels, "campaign_play_view", campaign_slug,
                        selected, page, session=True, counts=counts)
     _attach_portrait_url(character, campaign_slug, selected)
@@ -819,33 +1009,39 @@ def build_session_context(campaign_slug, *, enabled, session_service,
                        character=selected or None, page=page if selected else None, **extra)
     access = (int(getattr(getattr(g, "authenticated_user", None), "id", 0) or 0),
               int(getattr(user, "id", 0) or 0), str(getattr(g, "current_auth_source", "") or ""),
-              role or "", can_manage, editing, tuple(sorted(roster)))
+              role or "", can_manage, editing, tuple(sorted(identities)))
     identity = {"character": selected, "page": page if selected else "",
                 "state_revision": metadata["state_revision"] if selected else 0,
                 "active_session_id": int(active_record.id) if active_record is not None else 0,
-                "projection": hashlib.sha256(json.dumps([campaign._prepared_token,
+                "projection": hashlib.sha256(json.dumps([campaign._prepared_token, compare_characters,
+                    [(slug, card["name"]) for slug, card in identities.items()],
                     [(slug, item["_live_observation"] if item else "pending", baseline)
                      for slug, (item, baseline) in sorted(roster.items())]],
                     sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
                 "access": hashlib.sha256(repr(access).encode()).hexdigest() if selected else ""}
-    read_page = {"overview": "quick", "spells": "spellcasting", "resources": "quick"}.get(page, page)
+    read_page = {"overview": "quick", "spells": "spellcasting", "resources": "quick",
+                 "abilities_skills": "quick"}.get(page, page)
     read_anchor = {"overview": "#character-quick-overview",
-                   "resources": "#character-quick-resources"}.get(page, "")
+                   "resources": "#character-quick-resources",
+                   "abilities_skills": "#character-quick-abilities-skills"}.get(page, "")
     editor_href = url_for("character_edit_view", campaign_slug=campaign_slug,
                           character_slug=selected) if selected else ""
+    empty_title, empty_message = session_character_empty_state(
+        role=role, can_manage_session=can_manage, has_accessible_characters=bool(identities),
+    ) if not selected else ("", "")
     return {
         "campaign": campaign, "active_session": active_session,
         "active_session_id": active_record.id if active_record is not None else None,
         "can_manage_session": can_manage, "can_view_session_workspace": can_view_workspace,
-        "session_subpage": "character", "show_session_character_tab": bool(roster),
-        "session_character_switch_href": surface_url() if roster else "",
-        "session_character_fragment_href": surface_url(fragment="1") if roster else "",
+        "session_subpage": "character", "show_session_character_tab": bool(identities),
+        "session_character_switch_href": surface_url() if identities else "",
+        "session_character_fragment_href": surface_url(fragment="1") if identities else "",
         "session_character_cards": cards, "session_character_can_close": bool(can_manage and selected),
+        "session_character_compare_open": compare_characters,
         "session_character_close_href": url_for("campaign_play_view", view="character",
             campaign_slug=campaign_slug, closed="1") if can_manage and selected else "",
-        "session_character_empty_state_title": "No character is open" if roster else "No assigned character",
-        "session_character_empty_state_message": "Choose a character to open its sheet." if roster else
-            "Ask the DM or an admin to assign an active character to this account.",
+        "session_character_empty_state_title": empty_title,
+        "session_character_empty_state_message": empty_message,
         "character": character, "character_subpage": page, "character_subpages": links,
         "equipment_state_manager": equipment_manager, "spell_manager": _prepared_spell_manager(
             character, campaign_slug=campaign_slug, character_slug=selected, can_edit=editing),

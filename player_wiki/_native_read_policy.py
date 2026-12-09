@@ -63,19 +63,31 @@ def _class_recipe_matches(recipe):
     return all(namespace.get(name, _MISSING) is value for name, value in entries)
 
 
-def _capture_function_recipe(function):
+def _capture_function_recipe(function, *, allow_empty_tuple=False):
     """Finite import-time recipe for skipped stock read interpretation only."""
     if type(function) is not FunctionType or function.__closure__ is not None:
         return None
     defaults = function.__defaults__
     keywords = function.__kwdefaults__
     atoms = (type(None), bool, int, float, str, bytes)
+
+    def supported_default(value):
+        return type(value) in atoms or (allow_empty_tuple and type(value) is tuple and not value)
+
     if ((defaults is not None and (type(defaults) is not tuple
-            or any(type(value) not in atoms for value in defaults)))
+            or any(not supported_default(value) for value in defaults)))
             or (keywords is not None and (type(keywords) is not dict
-                or any(type(key) is not str or type(value) not in atoms
+                or any(type(key) is not str or not supported_default(value)
                        for key, value in keywords.items())))):
         return None
+    binding_recipe = _capture_function_bindings(function)
+    if binding_recipe is None:
+        return None
+    return (function, function.__code__, defaults, keywords,
+            tuple((keywords or {}).items()), *binding_recipe)
+
+
+def _capture_function_bindings(function):
     namespace, builtins = function.__globals__, function.__builtins__
     if type(namespace) is not dict or type(builtins) is not dict:
         return None
@@ -87,8 +99,7 @@ def _capture_function_recipe(function):
     bindings = tuple((name, name in namespace,
         namespace[name] if name in namespace else builtins.get(name, _MISSING))
         for name in sorted(names))
-    return (function, function.__code__, defaults, keywords,
-            tuple((keywords or {}).items()), namespace, builtins, bindings)
+    return namespace, builtins, bindings
 
 
 def _function_recipe_matches(recipe, function):
@@ -106,3 +117,52 @@ def _function_recipe_matches(recipe, function):
     return all((name in namespace) is local
         and (namespace[name] if local else builtins.get(name, _MISSING)) is value
         for name, local, value in bindings)
+
+
+def _group_function_recipes(providers):
+    """Keep every function check and consolidate shared namespace bindings."""
+    functions = []
+    binding_recipes = []
+    for provider_namespace, name, recipe in providers:
+        if recipe is None:
+            return None
+        functions.append((provider_namespace, name, (*recipe[:-1], ())))
+        binding_recipes.append(recipe[-3:])
+    return tuple(functions), _group_function_bindings(binding_recipes)
+
+
+def _group_function_bindings(recipes):
+    bindings_by_namespace = {}
+    for recipe in recipes:
+        if recipe is None:
+            return None
+        namespace, builtins, bindings = recipe
+        group = bindings_by_namespace.setdefault((id(namespace), id(builtins)), (namespace, builtins, {}))
+        for binding in bindings:
+            name, local, value = binding
+            group[2][name, local, id(value)] = binding
+    return tuple(
+        (namespace, builtins, tuple(bindings.values()))
+        for namespace, builtins, bindings in bindings_by_namespace.values()
+    )
+
+
+def _function_recipe_group_matches(group):
+    if group is None:
+        return False
+    functions, namespace_bindings = group
+    for namespace, name, recipe in functions:
+        if not _function_recipe_matches(recipe, namespace.get(name)):
+            return False
+    return _function_binding_groups_match(namespace_bindings)
+
+
+def _function_binding_groups_match(groups):
+    if groups is None:
+        return False
+    for namespace, builtins, bindings in groups:
+        for name, local, value in bindings:
+            if ((name in namespace) is not local
+                    or (namespace[name] if local else builtins.get(name, _MISSING)) is not value):
+                return False
+    return True

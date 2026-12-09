@@ -220,7 +220,9 @@ def _classify_obsidian_targets(markdown_text):
     return tuple(targets)
 
 
-_small_obsidian_targets = lru_cache(maxsize=256)(_classify_obsidian_targets)
+# A large campaign can traverse several hundred short bodies between the
+# authoring and sheet reads. Keep the exact-body cache bounded across that scan.
+_small_obsidian_targets = lru_cache(maxsize=512)(_classify_obsidian_targets)
 
 
 def extract_obsidian_targets(markdown_text: str) -> list[str]:

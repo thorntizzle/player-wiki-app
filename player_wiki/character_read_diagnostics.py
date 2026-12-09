@@ -2,11 +2,17 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+import json
 import math
 import time
 from typing import Iterator
 
-from flask import current_app, g, request
+from flask import current_app, g, has_app_context, request
+
+
+def emit_character_preparation_diagnostic(event: str, **fields) -> None:
+    if has_app_context() and current_app.config.get("LIVE_DIAGNOSTICS"):
+        print(json.dumps({"event": event, **fields}, sort_keys=True), flush=True)
 
 
 CHARACTER_READ_COMPONENTS = (

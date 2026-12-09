@@ -33,12 +33,15 @@ def _committed_visible_records(
         if campaign_slug != phase.owner.campaign_slug:
             from .character_source_reads import SourceReadConflict
             raise SourceReadConflict("Cross-campaign Character page selection.")
-        return phase.page_records(include_body=include_body)
+        return phase.page_records(include_body=include_body, sections=builder_sections)
     from . import committed_publication as publication
     from .committed_publication import (
-        CommittedSourceConflict, compact_combat_source_snapshot, _MAPPER_STAMP_PROVIDERS,
-        _stock_page_rows_supported, config, current, page_rows, read_snapshot,
+        CommittedSourceConflict, committed_campaign_page_basis, compact_combat_source_snapshot, _MAPPER_STAMP_PROVIDERS,
+        _page_batch_supported, _page_row_facts, _stock_page_rows_supported,
+        character_authoring_request,
+        config, current, page_rows, read_snapshot,
     )
+    from flask import request
     from .character_reconstruction_inputs import current_input_scope
     from .db import get_db
     from .models import page_sort_key
@@ -54,16 +57,17 @@ def _committed_visible_records(
     def select() -> list[Any]:
         connection = get_db()
 
-        def reusable_snapshot():
-            proof = compact_combat_source_snapshot(connection) if include_body and builder_sections is None else None
-            if (proof is not None and current_input_scope() is None
+        def stock_reusable_pages():
+            return (current_input_scope() is None
                     and deepcopy is _COPY_COMBAT_PAGE_RECORDS and _native_page_record_mapping(page_store)
                     and _class_recipe_matches(_COMBAT_PAGE_RECORD)
                     and _stock_page_memo_providers(page_store) and _stock_page_rows_supported(campaign_slug, connection)
                     and _stock_wiki_graph_providers()
-                    and all(vars(publication).get(name) is provider for name, provider in _MAPPER_STAMP_PROVIDERS)):
-                return proof
-            return None
+                    and all(vars(publication).get(name) is provider for name, provider in _MAPPER_STAMP_PROVIDERS))
+
+        def reusable_snapshot():
+            proof = compact_combat_source_snapshot(connection) if include_body and builder_sections is None else None
+            return proof if proof is not None and stock_reusable_pages() else None
 
         settings_source, settings = config(campaign_slug)
         proof = reusable_snapshot()
@@ -71,11 +75,27 @@ def _committed_visible_records(
             saved_store, saved_slug, records = proof.character_pages
             if saved_store is page_store and saved_slug == campaign_slug:
                 return deepcopy(records)
+        authoring = character_authoring_request(campaign_slug)
+        authoring_basis = None
+        if authoring and include_body and builder_sections is None and stock_reusable_pages():
+            # The snapshot proves the same committed sources even when the next
+            # read runs inside a publication reservation. No authority is kept.
+            authoring_basis = committed_campaign_page_basis(campaign_slug, connection)
+            saved = getattr(request, "_cpw_authoring_character_pages", None)
+            if (authoring_basis is not None and saved is not None and saved[0] is page_store
+                    and saved[1] == authoring_basis):
+                return deepcopy(saved[2])
         sections = (builder_sections if builder_sections is not None
                     and _native_page_record_mapping(page_store)
                     and _stock_page_rows_supported(campaign_slug, connection) else None)
+        batched = (authoring and _native_page_record_mapping(page_store)
+                   and _page_batch_supported(campaign_slug, connection)
+                   and _stock_page_rows_supported(campaign_slug, connection))
+        facts = _page_row_facts(campaign_slug, connection=connection) if batched else (
+            (row, None) for row in page_rows(campaign_slug)
+        )
         records = []
-        for row in page_rows(campaign_slug):
+        for row, source in facts:
             # Stock committed projections already prove the mapped section.
             if sections is not None and str(row["section"] or "").strip() not in sections:
                 continue
@@ -84,16 +104,20 @@ def _committed_visible_records(
             if (page is None or not page.published or page.is_deprecated_wiki_overview
                     or page.reveal_after_session > int(settings.get("current_session", 0))):
                 continue
-            source = current(campaign_slug, "page", record.page_ref)
+            if not batched:
+                source = current(campaign_slug, "page", record.page_ref)
             if source is None:
                 continue
             page.committed_revision = int(source["revision"])
             page.committed_config_revision = int(settings_source["revision"])
             records.append(record)
         records.sort(key=lambda record: (*page_sort_key(record.page), record.page_ref))
-        if (proof is not None and reusable_snapshot() is proof and len(records) <= 512
+        if ((proof is not None or authoring_basis is not None) and len(records) <= 512
                 and sum(len(record.body_markdown or "") for record in records) <= 4 * 1024 * 1024):
-            proof.character_pages = page_store, campaign_slug, deepcopy(records)
+            if proof is not None and reusable_snapshot() is proof:
+                proof.character_pages = page_store, campaign_slug, deepcopy(records)
+            if authoring_basis is not None and stock_reusable_pages():
+                request._cpw_authoring_character_pages = page_store, authoring_basis, deepcopy(records)
         return records
 
     return select()
@@ -106,15 +130,13 @@ def list_builder_campaign_page_records(
     *,
     relevant_sections: Iterable[str],
 ) -> list[object]:
-    from flask import request
-    from .committed_publication import active, character_browser_campaign_request
+    from .committed_publication import active, character_authoring_request
 
     allowed_sections = _normalized_sections(relevant_sections)
     from .character_source_reads import phase_of
     phase = phase_of(page_store)
     if phase is not None or active():
-        narrow = (phase is None and character_browser_campaign_request(campaign_slug)
-                  and request.endpoint == "character_create_view")
+        narrow = phase is not None or character_authoring_request(campaign_slug)
         return [record for record in _committed_visible_records(
                     page_store, campaign_slug, include_body=False,
                     builder_sections=allowed_sections if narrow else None,

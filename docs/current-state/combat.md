@@ -110,6 +110,14 @@ Last updated: 2026-11-29
   fragment in the URL. The Setup controller updates its own controls. Retired
   carousel navigation and rich Status fragment application are inactive in the
   browser. The legacy endpoints still serialize their original fragments.
+  The Character chooser can reuse its display fields for matching definition and
+  import bytes. Each read still verifies current admission, holds, portrait,
+  Character state, and tracker membership. Setup can also use the Play board's
+  numeric Character projection when the same source and state proofs hold after
+  a Combat write. When Setup builds a stock numeric projection on a cold read,
+  it can share detached page and history decoding inside that verified source
+  snapshot. Adding a Character or applying a preset checks current inputs in
+  the existing mutation path.
 - The player-facing `/combat/character` remains a separate compatibility family. An explicit
   `combatant` takes precedence over an authorized legacy `character=<slug>`;
   its existing access, empty-state, and invalid-target denial behavior remains
@@ -432,13 +440,21 @@ Last updated: 2026-11-29
   CSRF precedes campaign-object disclosure; campaign scope, manager, and
   supported-system checks precede service authorization and bounded payload
   parsing. The service reauthorizes before opening `BEGIN IMMEDIATE`. Inside that
-  transaction it reloads the guarded preset/tracker baseline, rebuilds the
+  transaction the browser apply rechecks the current credential, membership,
+  visibility and campaign rules, then reloads the guarded preset/tracker baseline, rebuilds the
   materialized review, and compares the review digest before writing. It refuses
   an empty or zero-combatant result; missing, disabled, drifted, inaccessible, or
   cross-campaign sources; duplicate Characters within the proposal; a Character
   already on the tracker; stale preset, tracker, source, Character-state,
   authorization, or digest state; and campaign, manager, View As, authentication,
   or CSRF failures. These refusals do not partially write the candidate roster.
+- Encounter Setup monster search, source-backed NPC additions, Play NPC edits,
+  and preset application can reuse verified campaign facts within a request.
+  Reuse requires a current committed settings and page observation. Each action
+  runs its own authorization and uses the existing response or redirect. The
+  versioned Advance response can read its selected Character in an owned source
+  phase. If that phase conflicts, only the response is rebuilt through the
+  ordinary path. The completed turn action is issued once.
 - A successful apply adds every expanded combatant plus its source-derived
   counters and notes in that single transaction, then bumps the tracker revision
   once and records one sanitized audit event. Existing combatants and dependent

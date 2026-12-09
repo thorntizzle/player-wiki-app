@@ -1699,6 +1699,7 @@ def record_confirmed_native_level_up_witness(
     advancement_intent: Any = None,
     acquisition_context: Any = None,
     prior_record: Any = None,
+    _verify_committed_sources: bool = False,
 ) -> bool:
     """Record one new owner batch only after a revisioned level-up readback."""
     from .character_source_authority import numeric_target_values, numeric_value_digest
@@ -1753,20 +1754,37 @@ def record_confirmed_native_level_up_witness(
     if (set(source_basis_digests) != {marker["target_id"] for marker in markers}
             or not all(_sha256_hex(value) for value in source_basis_digests.values())):
         return False
-    if any(marker.get("target_kind") == "resource" and marker.get("target_id", "").startswith("resource:")
-           and not marker.get("target_id", "").startswith("resource:campaign-option-tracker:") for marker in markers):
+    has_native_resources = any(
+        marker.get("target_kind") == "resource" and marker.get("target_id", "").startswith("resource:")
+        and not marker.get("target_id", "").startswith("resource:campaign-option-tracker:")
+        for marker in markers
+    )
+    if has_native_resources:
         from .character_source_authority import NativeAdvancementIntent
         if (systems_service is None or prior_definition is None
                 or not isinstance(advancement_intent, NativeAdvancementIntent)
                 or not advancement_intent.matches_resource_readback(prior_definition, readback_definition)):
             return False
+    if has_native_resources or _verify_committed_sources:
         try:
-            from .character_source_authority import build_reconciled_source_authority, validate_native_managed_resource_templates
+            from .character_source_authority import build_reconciled_source_authority
+
             authority = build_reconciled_source_authority(
                 definition=readback_definition, state=readback_state, state_revision=revision,
                 systems_service=systems_service, campaign_page_records=campaign_page_records,
                 verified_manual_actions=verified_manual_actions, verified_numeric_actions=verified_numeric_actions,
             )
+            if _verify_committed_sources and (
+                    authority.source_snapshot_digest != source_snapshot_digest
+                    or any(authority.numeric_basis_digest(target_id) != basis
+                           for target_id, basis in source_basis_digests.items())):
+                return False
+        except (TypeError, ValueError):
+            return False
+    if has_native_resources:
+        try:
+            from .character_source_authority import validate_native_managed_resource_templates
+
             prior_authority = build_reconciled_source_authority(
                 definition=prior_definition, state=readback_state, state_revision=prior_revision,
                 systems_service=systems_service, campaign_page_records=campaign_page_records,

@@ -522,8 +522,6 @@ def main() -> None:
         if args.command == "prepare-character-reads":
             import time
             from player_wiki.prepared_character_compiler import CampaignSummaryRetry, drain_pending
-            if not app.config.get("PREPARED_CHARACTER_READS"):
-                raise SystemExit("Enable prepared character reads for this local target first.")
             if not 1 <= args.limit <= 256 or not 0 <= args.watch_seconds <= 300:
                 raise SystemExit("Use limit 1..256 and watch-seconds 0..300.")
             deadline = time.monotonic() + args.watch_seconds

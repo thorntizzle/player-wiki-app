@@ -1,3 +1,6 @@
+(() => {
+  let dmTasks = null;
+
   (() => {
     const shellRoot = document.querySelector("[data-session-shell-root]");
     if (!shellRoot || shellRoot.querySelector("[data-play-combat-character]")) {
@@ -135,6 +138,7 @@
       pane.dataset.sessionShellPaneLoaded = "1";
       delete pane.dataset.sessionShellPaneStale;
       initPane(pane);
+      if (target === "dm") initDmTasks(pane);
       return true;
     };
 
@@ -232,6 +236,8 @@
           }
           url.searchParams.delete("fragment");
           setRestConfirmation(url, identity?.confirmRest);
+        if (identity?.comparison) url.searchParams.set("compare", "1");
+        else url.searchParams.delete("compare");
           return `${url.pathname}${url.search}${url.hash}`;
         } catch (_error) {
           // Try the next server-rendered canonical candidate.
@@ -248,6 +254,7 @@
         character: String(root.dataset.sessionCharacterCharacter || ""),
         page: String(root.dataset.sessionCharacterPage || ""),
         confirmRest: root.dataset.sessionCharacterConfirmRest || "",
+        comparison: root.dataset.sessionCharacterComparison === "1",
         revision: String(root.dataset.sessionCharacterRevision || ""),
         activeSession: String(root.dataset.sessionCharacterActiveSession || ""),
         projection: String(root.dataset.sessionCharacterProjection || ""),
@@ -1362,6 +1369,7 @@
         play.searchParams.set("character", identity.character);
         play.searchParams.set("page", identity.page);
         setRestConfirmation(play, identity.confirmRest);
+        if (identity.comparison) play.searchParams.set("compare", "1");
         play.hash = canonical.hash;
         url = `${play.pathname}${play.search}${play.hash}`;
       }
@@ -2153,7 +2161,7 @@
       if (nextTarget === "character" && url && shellRoot.hasAttribute("data-play-shell")) {
         const original = new URL(url, window.location.origin);
         const play = new URL(shellRoot.dataset.playUrl, window.location.origin);
-        for (const key of ["character", "page", "closed"]) {
+        for (const key of ["character", "page", "closed", "compare"]) {
           if (original.searchParams.has(key)) play.searchParams.set(key, original.searchParams.get(key));
         }
         setRestConfirmation(play, restConfirmationFromUrl(original));
@@ -2177,14 +2185,16 @@
         const identity = currentCharacterIdentity(characterPane);
         const explicitTarget = intentUrl.searchParams.has("character") || intentUrl.searchParams.has("closed");
         const confirmRest = restConfirmationFromUrl(intentUrl);
+        const comparison = intentUrl.searchParams.get("compare") === "1";
         const leavingConfirmation = Boolean(identity?.confirmRest && !confirmRest);
         if (leavingConfirmation || (explicitTarget && (intentUrl.searchParams.get("character") !== identity?.character
             || intentUrl.searchParams.get("closed") === "1"
             || (intentUrl.searchParams.get("page") || "overview") !== identity?.page
+            || comparison !== Boolean(identity?.comparison)
             || confirmRest !== identity?.confirmRest || (fromHistory && confirmRest)))) {
           if (blockCharacterSectionNavigation(characterPane)) return false;
           const native = new URL(shellRoot.dataset.playCharacterUrl, window.location.origin);
-          for (const key of ["character", "page", "closed"]) {
+          for (const key of ["character", "page", "closed", "compare"]) {
             if (intentUrl.searchParams.has(key)) native.searchParams.set(key, intentUrl.searchParams.get(key));
           }
           if (leavingConfirmation && !explicitTarget) {
@@ -2258,6 +2268,10 @@
           if (identity) {
             nextState.sessionCharacterPage = identity.page;
           }
+        }
+        if (nextTarget === "dm") {
+          const activeTask = dmTasks?.root.querySelector("[data-session-dm-switch][aria-current='page']");
+          if (activeTask instanceof HTMLAnchorElement) url = activeTask.href;
         }
         if (shellRoot.hasAttribute("data-play-shell") && nextTarget === "character") {
           const identity = currentCharacterIdentity();
@@ -2532,13 +2546,25 @@
       status.textContent = "Loading passive scores…";
       let failed = false;
       try {
-        for (const slot of slots) {
+        for (let start = 0; start < slots.length;) {
           if (!visible()) return;
+          // Show the first card promptly, then let the server share source
+          // observations across a small group of cards.
+          const group = slots.slice(start, start + (start === 0 ? 1 : 4));
+          start += group.length;
+          const url = new URL(group[0].dataset.sessionPassiveScoreUrl, document.baseURI);
+          const batch = group.length > 1;
+          if (batch) {
+            url.searchParams.set("passive_score_batch", "1");
+            for (const slot of group.slice(1)) {
+              url.searchParams.append("passive_score_character", slot.dataset.sessionPassiveScoreCharacter);
+            }
+          }
           const controller = new AbortController();
-          const timeout = window.setTimeout(() => controller.abort(), 30000);
-          let card = null;
+          const timeout = window.setTimeout(() => controller.abort(), 30000 * group.length);
+          const cards = new Map();
           try {
-            const response = await fetch(slot.dataset.sessionPassiveScoreUrl, {
+            const response = await fetch(url, {
               headers: { "X-Requested-With": "XMLHttpRequest" },
               cache: "no-store",
               credentials: "same-origin",
@@ -2551,20 +2577,30 @@
             if (response.ok) {
               const fragment = document.createElement("template");
               fragment.innerHTML = await response.text();
-              if (fragment.content.childElementCount === 1
-                  && fragment.content.firstElementChild.matches("article.session-passive-score-card")) {
-                card = fragment.content.firstElementChild;
+              if (batch) {
+                for (const result of fragment.content.children) {
+                  if (result.dataset.sessionPassiveScoreResult && result.childElementCount === 1
+                      && result.firstElementChild.matches("article.session-passive-score-card")) {
+                    cards.set(result.dataset.sessionPassiveScoreResult, result.firstElementChild);
+                  }
+                }
+              } else if (fragment.content.childElementCount === 1
+                         && fragment.content.firstElementChild.matches("article.session-passive-score-card")) {
+                cards.set(group[0].dataset.sessionPassiveScoreCharacter, fragment.content.firstElementChild);
               }
             }
           } finally {
             window.clearTimeout(timeout);
           }
           if (!visible()) return;
-          if (card) {
-            slot.replaceChildren(card);
-            slot.hidden = false;
-          } else {
-            failed = true;
+          for (const slot of group) {
+            const card = cards.get(slot.dataset.sessionPassiveScoreCharacter);
+            if (card) {
+              slot.replaceChildren(card);
+              slot.hidden = false;
+            } else {
+              failed = true;
+            }
           }
         }
         link.textContent = "Refresh passive scores";
@@ -2590,11 +2626,15 @@
     });
   })();
 
-  (() => {
-    const dmShellRoot = document.querySelector("[data-session-dm-shell-root]");
+  function initDmTasks(scope) {
+    const dmShellRoot = scope.querySelector("[data-session-dm-shell-root]");
+    if (dmTasks?.root === dmShellRoot) return;
+    dmTasks?.dispose();
+    dmTasks = null;
     if (!(dmShellRoot instanceof HTMLElement)) {
       return;
     }
+    const listeners = new AbortController();
     const dmLiveRoot = dmShellRoot.closest("[data-session-live-root]");
 
     const switchLinks = Array.from(
@@ -2989,6 +3029,16 @@
       navigationRequestId += 1;
     };
 
+    dmTasks = {
+      root: dmShellRoot,
+      dispose() {
+        invalidatePendingDmNavigation();
+        listeners.abort();
+        delete window.__playerWikiSessionStagedState;
+        delete window.__playerWikiSessionArticleStoreState;
+      },
+    };
+
     const normalizeTarget = (target) => {
       const normalized = String(target || "").trim().toLowerCase();
       return panes.has(normalized) ? normalized : "";
@@ -3270,7 +3320,7 @@
         if (target && target !== "dm") {
           invalidatePendingDmNavigation();
         }
-      });
+      }, { signal: listeners.signal });
     }
 
     const managerStateEventRoot = dmLiveRoot instanceof HTMLElement ? dmLiveRoot : dmShellRoot;
@@ -3283,9 +3333,12 @@
       }
     });
 
+    const toolsLink = switchLinks.find((link) => link.dataset.sessionDmSwitchTarget === "tools");
+    const dmPathname = toolsLink ? new URL(toolsLink.href).pathname : "";
     window.addEventListener("popstate", () => {
       const currentUrl = new URL(window.location.href);
-      const target = normalizeTarget(currentUrl.searchParams.get("dm_view") || "");
+      if (currentUrl.pathname !== dmPathname) return;
+      const target = normalizeTarget(currentUrl.searchParams.get("dm_view") || "tools");
       if (!target) {
         return;
       }
@@ -3296,7 +3349,7 @@
       }).catch(() => {
         window.location.assign(currentUrl.href);
       });
-    });
+    }, { signal: listeners.signal });
 
     const initialTarget = normalizeTarget(dmShellRoot.dataset.sessionDmActive || "");
     if (initialTarget) {
@@ -3312,4 +3365,7 @@
         );
       }
     }
-  })();
+  }
+
+  initDmTasks(document);
+})();

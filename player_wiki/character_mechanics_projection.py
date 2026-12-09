@@ -862,6 +862,27 @@ def build_character_numeric_projection(
     )
 
 
+def build_character_header_definition(
+    campaign: Campaign,
+    record: CharacterRecord,
+    *,
+    systems_service: Any,
+    campaign_page_records: list[Any],
+) -> CharacterDefinition:
+    """Use the same effective definition as the sheet before display finishing."""
+    return build_effective_character_values(
+        campaign=campaign,
+        definition=record.definition,
+        state=record.state_record.state or {},
+        state_revision=record.state_record.revision,
+        systems_service=systems_service,
+        campaign_page_records=campaign_page_records,
+        selected_components=FULL_CHARACTER_MECHANICS_COMPONENTS,
+        selected_catalogs=FULL_CHARACTER_MECHANICS_CATALOGS,
+        selected_derivation_components=FULL_DND_DERIVATION_COMPONENTS,
+    )["definition"]
+
+
 def build_character_mechanics_projection(
     *,
     campaign: Campaign,
@@ -950,8 +971,10 @@ def build_checked_dnd_passive_scores(campaign, record, *, systems_service, campa
         _derive_passive_score_values, _extract_character_effect_keys, _normalize_feature_payloads,
         _proficiency_bonus_for_level, _resolve_native_character_level,
     )
+    from .character_read_foundation import checked_session_score_catalogs
     from .character_source_authority import _qualified_spell_capacity_scores_from_context
     from .character_source_repair import load_verified_manual_actions, load_verified_numeric_actions
+    from .committed_source_store import session_score_history_mappings
 
     phase = phase_of(systems_service)
     if phase is None:
@@ -960,13 +983,14 @@ def build_checked_dnd_passive_scores(campaign, record, *, systems_service, campa
     with bind(campaign.slug):
         source_definition, warnings = effective_definition(definition, state)
         pages = _normalization_page_records(campaign_page_records, campaign=campaign)
-        authority = build_source_authority(definition=source_definition, state=state,
-            systems_service=systems_service, campaign_page_records=pages,
-            verified_manual_actions=load_verified_manual_actions(campaign.slug, definition.character_slug,
-                                                               connection=phase.connection),
-            verified_numeric_actions=load_verified_numeric_actions(campaign.slug, definition.character_slug,
-                                                                 connection=phase.connection),
-            state_revision=record.state_record.revision, _canonical_phase_pages=True, _passive_read=True)
+        manual = load_verified_manual_actions(campaign.slug, definition.character_slug, connection=phase.connection)
+        with session_score_history_mappings(phase):
+            numeric = load_verified_numeric_actions(campaign.slug, definition.character_slug, connection=phase.connection)
+        with checked_session_score_catalogs(phase):
+            authority = build_source_authority(definition=source_definition, state=state,
+                systems_service=systems_service, campaign_page_records=pages,
+                verified_manual_actions=manual, verified_numeric_actions=numeric,
+                state_revision=record.state_record.revision, _canonical_phase_pages=True, _passive_read=True)
         context = authority._numeric_context(source_definition, state)
         recipe_scores = _qualified_spell_capacity_scores_from_context(authority, source_definition, context)
         projected = authority.effective_definition(source_definition, _passive_read=True)
@@ -1003,6 +1027,22 @@ def build_checked_dnd_passive_scores(campaign, record, *, systems_service, campa
 
 def build_dnd_passive_score_projection(campaign, record, *, systems_service, campaign_page_records):
     """Keep numeric authority and warnings without building a Character workspace."""
+    return _build_dnd_numeric_display_projection(
+        campaign, record, systems_service=systems_service,
+        campaign_page_records=campaign_page_records, include_roster_values=False,
+    )
+
+
+def build_dnd_roster_projection(campaign, record, *, systems_service, campaign_page_records):
+    """Return the verified values, resource roles and warnings used by roster cards."""
+    return _build_dnd_numeric_display_projection(
+        campaign, record, systems_service=systems_service,
+        campaign_page_records=campaign_page_records, include_roster_values=True,
+    )
+
+
+def _build_dnd_numeric_display_projection(campaign, record, *, systems_service,
+                                          campaign_page_records, include_roster_values):
     definition = record.definition
     state = record.state_record.state
     effective = build_effective_character_values(
@@ -1012,6 +1052,32 @@ def build_dnd_passive_score_projection(campaign, record, *, systems_service, cam
         selected_catalogs=FULL_CHARACTER_MECHANICS_CATALOGS,
         selected_derivation_components=FULL_DND_DERIVATION_COMPONENTS,
     )
+    return _finish_dnd_numeric_display_projection(
+        campaign, record, systems_service=systems_service, effective=effective,
+        include_roster_values=include_roster_values,
+    )
+
+
+def prepare_dnd_roster_projection(campaign, record, *, systems_service, effective_values):
+    """Finish display values without changing the worker's numeric write inputs."""
+    from flask import has_request_context
+    if has_request_context():
+        raise ValueError("Prepared roster projection requires a worker context.")
+    display = {
+        **effective_values,
+        "definition": deepcopy(effective_values["definition"]),
+        "projection_warnings": list(effective_values["projection_warnings"]),
+        "_avatar_preparation_basis": None,
+    }
+    return _finish_dnd_numeric_display_projection(
+        campaign, record, systems_service=systems_service, effective=display,
+        include_roster_values=True,
+    )
+
+
+def _finish_dnd_numeric_display_projection(campaign, record, *, systems_service,
+                                            effective, include_roster_values):
+    definition, state = record.definition, record.state_record.state
     projected = effective["definition"]
     authority = effective["source_authority"]
     warnings = effective["projection_warnings"]
@@ -1038,7 +1104,16 @@ def build_dnd_passive_score_projection(campaign, record, *, systems_service, cam
     from .character_spell_slots import spell_slot_contributions
     spell_slot_contributions(projected.spellcasting, effective["state"], authority)
     _mark_unavailable_attack_numbers(definition, authority, attacks, warnings)
-    return {"definition": projected, "source_authority": authority, "projection_warnings": warnings}
+    result = {"definition": projected, "source_authority": authority, "projection_warnings": warnings}
+    if include_roster_values:
+        from .character_feature_capacities import resource_roles
+        from .character_feature_values import build_feature_value_presentations
+
+        source_definition = effective["source_authority_definition"]
+        feature_values = build_feature_value_presentations(source_definition, state, authority, systems_service)
+        result["state"] = effective["state"]
+        result["capacity_resource_roles"] = resource_roles(source_definition, state, feature_values)
+    return result
 
 
 def _apply_spellcasting_projection(definition, effective_values, *, include_avatar):
@@ -1272,7 +1347,9 @@ def _finish_character_mechanics_projection(
 
 
 def _avatar_refusal(stage, **details):
-    print(__import__("json").dumps({"event": "avatar_variant_refusal", "stage": stage, **details}), flush=True)
+    from .character_read_diagnostics import emit_character_preparation_diagnostic
+
+    emit_character_preparation_diagnostic("avatar_variant_refusal", stage=stage, **details)
     return None
 
 
@@ -1803,35 +1880,15 @@ def project_item_use_action(
     requires_attunement = bool(action_payload.get("requires_attunement", requires_attunement))
     is_equipped = bool(inventory_item.get("is_equipped", False))
     is_attuned = bool(inventory_item.get("is_attuned", False))
-    enabled = True
-    disabled_reason = ""
-    if not activation_current:
-        enabled = False
-        disabled_reason = "Equipment activation needs manager repair before using this action."
-    elif requires_equipped and not is_equipped:
-        enabled = False
-        disabled_reason = "Equip this item before using this action."
-    elif requires_attunement and not is_attuned:
-        enabled = False
-        disabled_reason = "Attune this item before using this action."
-
     filtered_slot_options = _filter_item_action_slot_options(
         spell_slot_options,
         dict(action_payload.get("slot_cost") or {}),
     )
-    if enabled and not any(int(option.get("available") or 0) > 0 for option in filtered_slot_options):
-        enabled = False
-        disabled_reason = "No matching spell slots are available."
-
     choices = project_item_action_choices(
         action_payload,
         character_spell_save_dc=character_spell_save_dc,
     )
-    if enabled and not any(bool(choice.get("is_supported")) for choice in choices):
-        enabled = False
-        disabled_reason = "No modeled choices are available for this action."
-
-    return {
+    action = {
         "id": action_id,
         "kind": kind,
         "label": str(action_payload.get("label") or "Use item").strip() or "Use item",
@@ -1844,9 +1901,42 @@ def project_item_use_action(
         "choices": choices,
         "slot_cost": dict(action_payload.get("slot_cost") or {}),
         "slot_options": filtered_slot_options,
-        "enabled": enabled,
-        "disabled_reason": disabled_reason,
     }
+    action["disabled_reason"] = _item_action_disabled_reason(action, activation_current)
+    action["enabled"] = not action["disabled_reason"]
+    return action
+
+
+_ITEM_ACTION_REPAIR = "Equipment activation needs manager repair before using this action."
+
+
+def _item_action_disabled_reason(action, activation_current):
+    if not activation_current:
+        return _ITEM_ACTION_REPAIR
+    if action["requires_equipped"] and not action["is_equipped"]:
+        return "Equip this item before using this action."
+    if action["requires_attunement"] and not action["is_attuned"]:
+        return "Attune this item before using this action."
+    if not any(int(option.get("available") or 0) > 0 for option in action["slot_options"]):
+        return "No matching spell slots are available."
+    if not any(bool(choice.get("is_supported")) for choice in action["choices"]):
+        return "No modeled choices are available for this action."
+    return ""
+
+
+def project_item_action_slot_usage(action, spell_slot_options):
+    """Apply the item action's existing display rules to current slot choices."""
+    current = {**action, "slot_options": _filter_item_action_slot_options(
+        spell_slot_options, action["slot_cost"])}
+    active = action["disabled_reason"] != _ITEM_ACTION_REPAIR
+    current["disabled_reason"] = _item_action_disabled_reason(current, active)
+    current["enabled"] = not current["disabled_reason"]
+    return current
+
+
+def stock_item_action_slot_usage():
+    return all(_function_recipe_matches(recipe, globals().get(name))
+               for name, recipe in _ITEM_ACTION_SLOT_RECIPES)
 
 
 def project_item_action_choices(
@@ -2673,6 +2763,25 @@ from .systems_service import SystemsService, ordinary_reconstruction_systems_ser
 from .systems_store import SystemsStore
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 
+_CHARACTER_MECHANICS_PROJECTION = _capture_function_recipe(build_character_mechanics_projection)
+_CHARACTER_MECHANICS_FINISH = _capture_function_recipe(_finish_character_mechanics_projection)
+
+
+def ordinary_character_mechanics_projection(projector) -> bool:
+    return (
+        _function_recipe_matches(_CHARACTER_MECHANICS_PROJECTION, projector)
+        and _function_recipe_matches(_CHARACTER_MECHANICS_FINISH, _finish_character_mechanics_projection)
+    )
+
+
+_ITEM_ACTION_SLOT_RECIPES = tuple((name, _capture_function_recipe(globals()[name]))
+    for name in ("project_item_use_actions", "project_item_use_action", "project_item_action_choices",
+                 "project_item_action_slot_usage", "_item_action_disabled_reason",
+                 "_filter_item_action_slot_options", "_character_spell_save_dc", "_support_state_label",
+                 "_metadata_requires_attunement_for_projection", "resolve_projected_item_metadata",
+                 "normalize_page_ref_slug", "campaign_item_character_metadata",
+                 "is_campaign_item_mechanics_metadata"))
+
 _LINKED_NUMERIC_FACADES = tuple(
     (name, _capture_function_recipe(globals()[name]))
     for name in ("_build_scoped_item_catalog", "builder_source_reader")
@@ -2739,3 +2848,35 @@ def ordinary_qualified_prefix():
     return (all(globals().get(name) is original for name, original in _QUALIFIED_PREFIX_RECIPE)
         and all(getattr(_qualification_history, name, None) is original
                 for name, original in _QUALIFIED_HISTORY_RECIPE))
+
+
+# The Session recipe deliberately imports these at use time. A prepared row
+# skips those calls, so capture the stock bindings without invoking overrides.
+from . import campaign_rules_settings as _score_rules, character_adjustments as _score_adjustments
+from . import character_builder_derivation as _score_derivation, character_source_authority as _score_authority
+from . import character_read_foundation as _score_catalogs
+from . import committed_source_store as _score_history
+
+_CHECKED_SCORE_DEPENDENCIES = tuple(
+    (namespace, name, vars(namespace)[name])
+    for namespace, names in (
+        (_score_rules, ("bind", "resolve", "policy")),
+        (_score_adjustments, ("apply_manual_stat_adjustments", "strip_manual_stat_adjustments")),
+        (_score_derivation, ("_derive_ability_input_frame", "_derive_definition_skills", "_derive_passive_score_values",
+            "_extract_character_effect_keys", "_normalize_feature_payloads", "_proficiency_bonus_for_level",
+            "_resolve_native_character_level", "_effect_passive_bonus", "_effect_skill_bonus_map", "_ability_modifier")),
+        (_score_authority, ("SourceAuthority", "_qualified_spell_capacity_scores_from_context")),
+        (_score_authority.SourceAuthority, ("_numeric_context", "effective_definition", "active_item_effect_entries",
+            "_projected_numeric_field_rows", "field_status")),
+        (_score_catalogs, ("checked_session_score_catalogs", "reconstruction_artisan_arguments")),
+        (_score_history, ("session_score_history_mappings",)),
+    ) for name in names
+)
+_CHECKED_SCORE_ABILITIES = tuple(_score_derivation.PASSIVE_CHECK_ABILITIES.items())
+
+
+def ordinary_checked_passive_score_inputs():
+    callbacks_current = all(vars(namespace).get(name) is original
+                            for namespace, name, original in _CHECKED_SCORE_DEPENDENCIES)
+    abilities = vars(_score_derivation).get("PASSIVE_CHECK_ABILITIES")
+    return callbacks_current and type(abilities) is dict and tuple(abilities.items()) == _CHECKED_SCORE_ABILITIES

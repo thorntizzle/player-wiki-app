@@ -118,6 +118,8 @@ Last updated: 2026-10-02
   editable draft values and shows the saved values beside them. The enhanced
   form also summarizes setting changes and before-and-after audiences beside
   Save visibility, including sections affected by the Campaign setting.
+  On recovery, the browser rechecks current management access and builds the
+  form and its signed baseline from current settings in a read-only snapshot.
   Successful saves
   clear the request visibility cache. The browser redirects to the Control Panel
   and names any resulting wider audiences. JSON partial updates continue to

@@ -81,7 +81,9 @@ Last updated: 2026-10-02
   Vitals and rest so the selected section's controls can come first. The
   player sheet fills the Play workspace and offers a switcher next to the
   current Character when multiple sheets are assigned. The DM can switch
-  sheets from the same location and use the detailed chooser for comparison.
+  sheets from the same location and open **Compare characters** for roster
+  vitals and resource previews. The default chooser and switcher use the
+  authorized names without building mechanics for the other sheets.
   A rest action focuses its review and Cancel returns to the invoking rest
   action. Open full sheet takes an authorized viewer to the corresponding
   standalone sheet section.
@@ -155,22 +157,45 @@ Last updated: 2026-10-02
   `dm_view=tools`; generated links use only those five keys. Session controls
   (`tools`) puts chat status and the Begin or Close action first. DND-5E
   managers can load or refresh the passive-score cards in the disclosure below
-  the controls. The browser requests one card at a time, and the same link
-  opens Tools with all scores when JavaScript is disabled. Each card checks
-  current manager access and the selected Character's visibility. The stock
+  the controls. The browser requests the first card separately, then loads
+  the remaining cards in groups of up to four. The same link opens Tools
+  with all scores when JavaScript is disabled. Each request checks current
+  manager access and the requested Characters' visibility. A grouped response
+  checks both again after the score reads. The stock
   Tools reader checks the effective Perception, Insight, and Investigation
   bonuses and passive adjustments in an owned Character source phase. It uses
   the Character rules for each score and accepts fixed values only when their
   authority is verified. A source conflict leaves the row marked for repair.
   These cards show score and source warnings. Malformed retained spell slots
-  use the established repair path. The versioned Session response retains
-  its complete authority identity and warning projection. Each task uses
-  the full Session workspace, with columns within the task where its content fits.
+  use the established repair path. The stock roster reads can reuse campaign
+  page projections and interpreted Systems rows within a request after
+  proving the same inputs. The checked browser projection indexes page facts
+  from its verified snapshot and loads the item catalog only for a retained
+  artisan-tool choice that needs it. Stock browser score reads can also reuse
+  detached parsing of identical Character history bytes. Each Character keeps its own
+  state, history and closing checks. When Character preparation is enabled,
+  the worker can save the three display scores and warnings separately from the
+  sheet.
+  Editing player Notes text keeps those scores ready. Changes to mechanical
+  inputs or source authority make the worker refresh the affected scores.
+  Session Tools uses the ordinary calculation while that work is pending or
+  when a prepared score cannot be verified. The versioned Session response
+  retains its complete authority identity and warning projection. Its optional
+  prepared score binds the exact Character state revision and source token, so a
+  Notes edit can leave the browser score ready while the versioned row falls
+  back to the live calculation. The Character worker refreshes the optional
+  versioned values after ordinary sheet and browser score work. During an
+  optional refresh, both source phases reuse interpretation of matching
+  catalog rows and sanitized text while rechecking current source facts.
+  Each task uses the full Session workspace, with columns where its content fits.
 - One nested DM shell navigation controller owns switching among those five
   views inside exactly one enclosing `data-session-live-root`; a separate
   single Session DM polling controller owns live updates for that root.
-  The requested view is server-rendered. An authorized first switch to another
-  view fetches its fragment and retains the mounted pane. A manager-state change
+  The navigation controller starts on a direct load and when Live chat first
+  loads the DM pane. Switching between DM tasks keeps Live chat and its unsent
+  composer draft mounted. The requested view is server-rendered.
+  An authorized first switch to another view fetches its fragment and retains
+  the mounted pane. A manager-state change
   marks a hidden pane stale for its next activation. If the change arrives while
   a fragment is loading, the shell makes one fresh request before mounting it.
   A further change during that request keeps the pane marked stale. A newer
@@ -333,24 +358,12 @@ Last updated: 2026-10-02
   and manager equivalence. These local prototype contracts do not establish
   deployed support or performance for every Equipment shape.
 
-- In the isolated prototype, an ordinary native Session Equipment fallback can
-  reuse current prepared chooser cards for already-authorized visible roster
-  identities. Each accepted card binds its current source and complete live
-  state/revision and participates in closing freshness. Missing, stale or
-  unsupported cards use their native numeric presentation, preserving order,
-  HP/resource previews and unknown labels. The hidden single-player chooser
-  remains a directory. Management, rest/draft/conflict and other surfaces keep
-  their original paths. Selected mechanical rendering and write authority stay
-  native; this does not implement incremental numeric derivation.
-
-- The isolated native Session Equipment read can derive its shell and section
-  counts from one ordinary counts projection inside the current selected read
-  phase. The two consumers share the same effective numeric recipe and reduce
-  independent display data after one finishing pass. Equipment itself retains
-  its distinct scoped calculation. Custom recipes and other surfaces retain
-  the original separate producers; current access, source closing, unknown
-  values and warning behavior remain authoritative. This is local computation
-  reuse, with no cross-request authority or incremental state cache.
+- Ordinary native DND-5E Play Character reads can derive their shell and
+  section counts from one counts projection inside the selected read phase.
+  This includes Overview, Notes, Features, Spells, Resources, Personal,
+  Abilities and Skills, Equipment, and Inventory. Selected sections continue
+  to run their scoped calculation. The shared shell/counts recipe requires
+  the stock provider and current actor, source and record bindings.
 
 - Isolated Character read diagnostics separate the Session chooser from source
   phase opening, finishing, cleanup, Campaign hydration and page materialization
@@ -497,6 +510,11 @@ Last updated: 2026-10-02
   Character roster, Combat DM controls, or DM Content Player Wiki only when
   their existing access/capability gates permit; they never perform those
   workflows' mutations or resolve an item automatically.
+- Stock Closeouts hub and detail reads share the current manager access and
+  selected campaign graph within one read snapshot. Configured closeout or
+  Session readers use ordinary document rendering. Opening a closeout
+  rechecks current credential, Campaign Content and Session authority after
+  reserving the write.
 - Mutations use campaign-confined `BEGIN IMMEDIATE` transactions, revision
   guards, and atomic audit writes. Closeout-only changes do not bump the live
   Session polling revision. Audit records identifiers, transitions, bounded
@@ -528,6 +546,10 @@ Last updated: 2026-10-02
   soon as the query changes. A result becomes selectable only while its search
   is current. A short or empty query leaves the source selection disabled.
 - Staged articles are hidden from wiki/search until converted or saved through the Player Wiki editor.
+- The versioned article image read shares checked campaign access with the
+  selected article's audience lookup. Managers can read staged images, and
+  other Session viewers can read an image only after reveal in the active
+  Session. Authorization and the image read use one snapshot.
 - DMs/admins can update unrevealed staged article title, body, image alt/caption, or replacement image from Session DM or DM Content -> `Staged Articles`. Each edit carries the original article conflict baseline; title, body, image and image metadata commit together. An unchanged save leaves the article unchanged. A stale, revealed, or deleted article refuses the edit. Native and enhanced forms retain entered drafts after refusal, and replacement files must be selected again. When a response leaves the outcome uncertain, refresh the committed article before another edit.
 - Revealed session articles render into the session chat feed and remain visible in stored DM chat logs.
 - Session article conversion shows publish settings beside the preview above 900 px and above the preview at narrower widths. Links move focus between settings and preview while retaining the form draft. The publication outcome appears immediately before Publish to wiki.
@@ -567,20 +589,27 @@ Last updated: 2026-10-02
 - Ordinary signed-in player polls use one checked campaign access observation
   for route admission and the revision and view-token checks. The short read
   snapshot also checks the current credential and membership. It closes before
-  any changed-response rendering. The active player interval is three seconds.
+  rendering the response templates. The active player interval is three seconds.
 - A stock browser can identify its mounted composer on a conditional player
-  poll. When the active Session and view token still match and the visible
-  window contains plain chat, the same snapshot prepares the authorized chat
-  window and status. The response keeps the mounted composer and its draft.
-  Rich handouts, a replaced Session, different permissions or preferences, and
-  forced refreshes use the complete response.
-- Changed DM live responses use a manager-only context scope for polling and
-  asynchronous manager mutations. They obtain the active chat-entry count from
+  poll. When the active Session and view token still match, the same snapshot
+  prepares the authorized chat window and status. For revealed handouts it
+  reads the referenced articles and image labels and uses the current committed
+  Wiki pages to resolve visible links. The response keeps the mounted composer
+  and its draft. Unsupported handouts, a replaced Session, different permissions
+  or preferences, and forced refreshes use the complete response.
+- Changed DM polls and full manager replies use a manager-only context scope.
+  They obtain the active chat-entry count from
   the authorized aggregate query without listing or presenting message bodies
   or rendering player chat/composer fragments. Status, controls, all staged and
   revealed articles, closed-log summaries and manager tokens remain complete.
   Player responses and lazy DM task fragments retain their existing scopes;
   matching revision/view-token polls still bypass projection and rendering.
+- Begin, Reveal and Close verify the current manager and credential inside
+  their write reservation. A stock DM browser on Tools or Staged can request
+  a compact Begin or Reveal reply. The server verifies the committed Session
+  and action in a separate read, then returns current status and the visible
+  pane. A later poll reconciles the manager projection. Validation and older
+  clients use the full response. Close redirects to the stored Session log.
 - The DM browser establishes a manager projection token during a complete
   poll. A matching token allows a chat change to return current Session
   status and its chat count. The article, controls and log panes stay
@@ -669,7 +698,9 @@ Last updated: 2026-10-02
   established revision-conflict message and retry behavior are preserved.
 - Session timings are active/idle `3000/6000 ms` for Player Session and
   Session Character, and `2000/5000 ms` for Session DM, with a `30000 ms`
-  idle threshold and read timeout. `session-live.js` owns polling, response
+  idle threshold and read timeout. Successful active Player Session polls
+  schedule from the previous request start, with at most one poll in flight.
+  `session-live.js` owns polling, response
   application, retry/status state, and pause/resume; `session-shell.js` owns
   History API pane navigation, lazy fragment loading, retained/stale pane
   activation, and canonical full-GET fallback. Shell navigation does not own
@@ -832,20 +863,42 @@ focus and viewport stay in place; a delayed response for an older section
 cannot replace that latest choice. This no-op selection adds no fetch, history
 entry or state write and does not interrupt the mutation queue.
 
-### Optional prepared Inventory chooser cards
+### Optional prepared Play Character comparison cards
 
-In the isolated opt-in prepared-character prototype, ordinary Session Inventory
-GET/HEAD reads may reuse current prepared display cards in the character
-chooser. The authorized native directory still governs selection, visibility
-and card order. Campaign facts and the selected Inventory model, source/numeric
-checks, repair warnings, item managers and forms remain native.
+Play Abilities and Skills can use the signed Quick projection for ability
+scores, saving throws, skills and proficiencies. The reader applies the same
+live-state checks and supported overlays as Quick. The full-sheet link opens
+Quick at the matching section. If the selected prepared baseline is missing,
+the pane can still use the ordinary Character read.
 
-Inventory captures a separate optional access observation. Each adopted card
-uses signed current metadata with a detached current play overlay and remains
-subject to fresh token, live-state and access checks after rendering. A ready
-header on this mixed response describes consumed chooser facts; it does not
-mean that the selected Inventory model is prepared. Missing, stale or unsupported
-cards retain their ordinary native producer. Custom presenters/providers,
-manage/rest/draft responses and ambient transactions retain native behavior
-before optional consumption. Once a card is consumed, failed closing freshness
-checks retain the unavailable/no-store response rather than replaying a renderer.
+A DM's explicit Play comparison can reuse each eligible prepared card while
+the selected pane uses its current read. The authorized roster governs
+selection, visibility and card order.
+Each adopted card uses signed current metadata and a detached live overlay.
+The response closes with fresh token, live-state and access checks. A ready
+header on a mixed response describes the prepared comparison cards consumed.
+
+Cards with missing, stale or unsupported data use their ordinary numeric
+producer. The ordinary chooser remains a directory. Manage, rest, draft,
+Combat-linked, custom-presenter and ambient-transaction paths retain the
+ordinary read. A failed closing freshness check after any card was consumed
+returns the unavailable, no-store response.
+
+An ordinary Play Personal pane can use the current signed Character header
+and render the saved physical description and background from live state.
+It uses the prepared campaign's verified visible link index and the same
+Markdown renderer. The pane and any comparison cards carry fresh access and
+state checks. Personal comparison uses this path when every visible card is
+enrolled and the selected pane is ready. Unready secondary cards retain their
+identity and place in the roster and show that details are awaiting
+preparation. An unavailable selected pane or an unenrolled comparison
+Character uses the ordinary pane and its per-card fallback.
+
+After an ordinary coin balance edit, comparison can keep a card ready from
+its signed prepared data while the worker refreshes the whole sheet. It
+checks the current state, exact Character source and history inputs, and
+the current live revision. The same proof can keep the selected Overview
+or Personal pane ready during comparison. Inventory still follows its own
+currency refresh rules. A Character with an older artifact lacking the
+comparison proof keeps the previous fallback until preparation publishes
+the new proof.

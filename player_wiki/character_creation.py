@@ -7,6 +7,7 @@ from typing import Any
 from .auth import has_current_character_manager_authority
 from .character_builder import CharacterBuildError
 from .character_models import CharacterDefinition, CharacterImportMetadata, CharacterRecord
+from .character_request_context import character_authoring_source_reads
 from .character_source_repair import (
     SourceRepairError,
     prepare_native_creation_authorizations,
@@ -75,12 +76,13 @@ def prepare_dnd5e_creation(
     """Prepare proof from the proposed Character and its initial state."""
     try:
         systems_service, page_records = load_source_context()
-        definition, markers, basis_digests, source_digest = prepare_native_creation_authorizations(
-            definition, initial_state,
-            systems_service=systems_service,
-            campaign_page_records=page_records,
-            acquisition_context=acquisition_context,
-        )
+        with character_authoring_source_reads(definition.campaign_slug, systems_service):
+            definition, markers, basis_digests, source_digest = prepare_native_creation_authorizations(
+                definition, initial_state,
+                systems_service=systems_service,
+                campaign_page_records=page_records,
+                acquisition_context=acquisition_context,
+            )
     except SourceRepairError:
         from .committed_publication import active
 

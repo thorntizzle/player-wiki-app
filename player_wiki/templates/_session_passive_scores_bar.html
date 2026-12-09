@@ -22,6 +22,7 @@
         <div class="session-passive-score-list">
           {% for record in session_dm_passive_score_records %}
             <div data-session-passive-score-url="{{ url_for('campaign_session_dm_view', campaign_slug=campaign.slug, dm_view='tools', passive_score_character=record.definition.character_slug) }}"
+                 data-session-passive-score-character="{{ record.definition.character_slug }}"
                  {% if not session_dm_passive_scores_loaded %}hidden{% endif %}>
               {% if session_dm_passive_scores_loaded %}
                 {% with character = session_dm_passive_scores[loop.index0] %}

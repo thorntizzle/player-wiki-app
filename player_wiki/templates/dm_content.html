@@ -251,7 +251,7 @@
             <button type="submit">Search</button>
           </form>
           {% else %}
-            <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page if result_page > 1 else none, _anchor='dm-content-player-wiki-results') }}">Back to Wiki pages</a>
+            <a class="ghost-button" href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page if result_page > 1 else none, _anchor='dm-content-player-wiki-results') }}">{{ "Back to search results" if player_wiki_query else "Back to Wiki pages" }}</a>
           {% endif %}
 
           {% if player_wiki_edit_record %}
@@ -304,7 +304,7 @@
                 {% endif %}
               </div>
 
-              {% if player_wiki_edit_record or player_wiki_edit_conflict %}
+              {% if player_wiki_catalog|default(true) and (player_wiki_edit_record or player_wiki_edit_conflict) %}
                 {% set matching_page = (player_wiki_pages | selectattr('page_ref', 'equalto', player_wiki_edit_record.page_ref) | first) if player_wiki_edit_record else none %}
                 {% set results_anchor = ('wiki-page-' ~ matching_page.dom_id) if matching_page else 'dm-content-player-wiki-results' %}
                 <a href="{{ url_for('campaign_dm_content_subpage_view', campaign_slug=campaign.slug, dm_content_subpage='player-wiki', q=player_wiki_query or none, page=result_page, _anchor=results_anchor) }}">{{ "Back to search results" if player_wiki_query else "Back to Wiki pages" }}</a>

@@ -134,6 +134,26 @@ def _public_summary(campaign_slug, facts, model):
     return {"exists": True, "health": "ready", "campaign": fields}
 
 
+def _summary_payload(app, campaign, db):
+    changes = db.total_changes
+    repository = app.extensions["repository_store"]
+    facts = repository.get_campaign_access_facts(campaign)
+    # Missing facts already produce the normal campaign 404. Avoid allowing
+    # an unrelated campaign's repository load to change it.
+    model = repository.get().get_campaign(campaign) if facts is not None else None
+    summary = _public_summary(campaign, facts, model)
+    if summary["exists"]:
+        summary["directory_schema"] = 1
+        summary["character_directory"] = character_directory(app, campaign)
+    if db.total_changes != changes:
+        raise RuntimeError("Campaign summary computation performed a database write.")
+    encoded = json.dumps(summary, ensure_ascii=False, allow_nan=False,
+        sort_keys=True, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > _MAX_SUMMARY_BYTES:
+        raise ValueError("Campaign summary exceeds its storage budget.")
+    return encoded
+
+
 def prepare_summary(app, campaign) -> bool:
     """Prove ordinary campaign health, then publish with a fresh-epoch CAS.
 
@@ -143,6 +163,7 @@ def prepare_summary(app, campaign) -> bool:
     read. Truly absent, blocked or tombstoned config has no publishable token.
     """
     # Keep migration SQL imports independent of db.py's migrations import.
+    from .committed_publication import preparation_page_reads, read_snapshot
     from .db import get_db
 
     if has_request_context():
@@ -155,33 +176,21 @@ def prepare_summary(app, campaign) -> bool:
             raise RuntimeError("Campaign summary preparation requires its own snapshot.")
         if read_summary(db, campaign) is not None:
             return True
-        token = None
+        @read_snapshot
+        def compute(*, connection):
+            token = campaign_token(connection, campaign)
+            if token is None:
+                return None
+            return token, _summary_payload(app, campaign, connection)
+
         try:
-            db.execute("BEGIN")
-            try:
-                token = campaign_token(db, campaign)
-                if token is None:
-                    return False
-                changes = db.total_changes
-                repository = app.extensions["repository_store"]
-                facts = repository.get_campaign_access_facts(campaign)
-                # Missing facts already produce the normal campaign 404. Avoid
-                # allowing an unrelated campaign's repository load to change it.
-                model = repository.get().get_campaign(campaign) if facts is not None else None
-                summary = _public_summary(campaign, facts, model)
-                if summary["exists"]:
-                    summary["directory_schema"] = 1
-                    summary["character_directory"] = character_directory(app, campaign)
-                if db.total_changes != changes:
-                    raise RuntimeError("Campaign summary computation performed a database write.")
-                encoded = json.dumps(summary, ensure_ascii=False, allow_nan=False,
-                    sort_keys=True, separators=(",", ":"))
-                if len(encoded.encode("utf-8")) > _MAX_SUMMARY_BYTES:
-                    raise ValueError("Campaign summary exceeds its storage budget.")
-            finally:
-                db.rollback()
+            with preparation_page_reads(app, campaign, db):
+                computed = compute(connection=db)
         except (ValueError, sqlite3.Error, OSError):
             return False
+        if computed is None:
+            return False
+        token, encoded = computed
         # Computation's read snapshot has closed. No stale read transaction is
         # upgraded, and publication cannot invalidate its own source token.
         with owned_write(db):

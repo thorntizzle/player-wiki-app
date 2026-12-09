@@ -13,6 +13,18 @@ from .auth import (
     get_repository,
 )
 from .campaign_dm_content_service import CampaignDMContentValidationError, build_statblock_parser_feedback
+from .manager_content_read import manager_wiki_page_count
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
+
+
+_SUMMARY_RENDERERS = tuple((name, _capture_function_recipe(globals()[name])) for name in (
+    "get_repository", "can_manage_campaign_content", "can_manage_campaign_session", "can_manage_campaign_systems",
+    "can_manage_campaign_dm_content", "build_statblock_parser_feedback", "jsonify",
+))
+
+
+def native_dm_content_summary_renderers():
+    return all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _SUMMARY_RENDERERS)
 
 
 def register_dm_content_api(
@@ -26,6 +38,7 @@ def register_dm_content_api(
     serialize_datetime: Callable[..., Any],
     _campaign_session_service: Callable[..., Any],
     build_dm_content_systems_payload: Callable[..., Any],
+    read_content: Callable = lambda view: view,
 ) -> None:
     def serialize_dm_statblock(statblock) -> dict[str, Any]:
         return {
@@ -72,7 +85,7 @@ def register_dm_content_api(
         conditions = service.list_condition_definitions(campaign_slug)
         session_service = _campaign_session_service()
         systems_service = current_app.extensions.get("systems_service")
-        player_wiki_page_count = len(campaign.pages) if can_manage_content else 0
+        player_wiki_page_count = manager_wiki_page_count(campaign) if can_manage_content else 0
         staged_article_count = (
             session_service.count_staged_articles(campaign_slug)
             if can_manage_session and session_service is not None
@@ -102,6 +115,7 @@ def register_dm_content_api(
 
 
     @api.get("/campaigns/<campaign_slug>/dm-content")
+    @read_content
     @api_campaign_scope_access_required("dm_content")
     def dm_content_state(campaign_slug: str):
         return jsonify({"ok": True, **build_dm_content_payload(campaign_slug)})

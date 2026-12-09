@@ -13,6 +13,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from player_wiki.config import Config
 from player_wiki.local_export_output import export_destination, staged_export
+from player_wiki.migrations import preparation_registry_validation
 from player_wiki.sqlite_safety import SQLiteSnapshotError, snapshot_sqlite_database
 
 
@@ -67,6 +68,7 @@ def _destination(args, database: Path, campaigns_dir: Path) -> Path | None:
     return export_destination(path, database=database, source_roots=(campaigns_dir,))
 
 
+@preparation_registry_validation()
 def _read_sheets(args, database: Path, campaigns_dir: Path, destination: Path | None):
     from player_wiki.app import create_app
     from player_wiki.character_markdown_exporter import character_export_stems, render_dnd_character_markdown
@@ -74,6 +76,7 @@ def _read_sheets(args, database: Path, campaigns_dir: Path, destination: Path | 
     from player_wiki.character_repository import load_campaign_character_config
     from player_wiki.db import init_database
     from player_wiki.system_policy import is_dnd_5e_system
+    from player_wiki.systems_service import operator_systems_read_cache
 
     with TemporaryDirectory(prefix="cpw-character-export-input-") as workspace:
         working_db = Path(workspace) / "character-export.sqlite3"
@@ -117,13 +120,15 @@ def _read_sheets(args, database: Path, campaigns_dir: Path, destination: Path | 
                 app.extensions["campaign_page_store"], args.campaign_slug, campaign,
                 include_body=True, excluded_sections={"Sessions"},
             )
-            sheets = {
-                record.definition.character_slug: render_dnd_character_markdown(
-                    campaign, record, systems_service=app.extensions["systems_service"],
-                    campaign_page_records=pages,
-                )
-                for record in records
-            }
+            systems_service = app.extensions["systems_service"]
+            with operator_systems_read_cache(systems_service):
+                sheets = {
+                    record.definition.character_slug: render_dnd_character_markdown(
+                        campaign, record, systems_service=systems_service,
+                        campaign_page_records=pages,
+                    )
+                    for record in records
+                }
     return sheets, filenames, source_roots
 
 

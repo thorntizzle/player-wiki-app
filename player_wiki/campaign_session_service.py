@@ -54,6 +54,24 @@ class SessionArticleEditConflictError(CampaignSessionValidationError):
     """The submitted prep draft no longer describes the stored aggregate."""
 
 
+def _require_browser_management_write(connection, campaign_slug, actor_id, endpoint, *, reserve=False):
+    from flask import abort
+    from . import auth
+    from .committed_publication import session_management_action_request
+
+    if not session_management_action_request(campaign_slug, {endpoint}):
+        return
+    if reserve:
+        connection.execute("BEGIN IMMEDIATE")
+    auth.clear_campaign_visibility_cache(campaign_slug)
+    actor = auth.get_authenticated_user()
+    if (actor is None or actor.id != actor_id or auth.get_current_user() != actor
+            or auth.get_current_auth_source() == "view_as" or not auth.has_current_request_read_identity()
+            or not auth.can_manage_campaign_session(campaign_slug)
+            or (endpoint == "campaign_session_closeout_open" and not auth.can_manage_campaign_content(campaign_slug))):
+        abort(403)
+
+
 def validate_session_article_base_token(base_token: object) -> str:
     if not isinstance(base_token, str) or re.fullmatch(r"v1:[0-9a-f]{64}", base_token) is None:
         raise CampaignSessionValidationError(
@@ -446,7 +464,9 @@ class CampaignSessionService:
         if self.store.get_active_session(campaign_slug) is not None:
             raise CampaignSessionValidationError(already_running)
         try:
-            with get_db():
+            with get_db() as connection:
+                _require_browser_management_write(connection, campaign_slug, started_by_user_id,
+                                                  "campaign_session_start", reserve=True)
                 session_record = self.store.create_session(
                     campaign_slug,
                     started_by_user_id=started_by_user_id,
@@ -470,6 +490,8 @@ class CampaignSessionService:
     ) -> CampaignSessionRecord:
         try:
             with get_db() as connection:
+                _require_browser_management_write(connection, campaign_slug, ended_by_user_id,
+                                                  "campaign_session_close", reserve=True)
                 active_session = self.store.get_active_session(campaign_slug)
                 if active_session is None:
                     if expected_session_id is not None:
@@ -892,6 +914,8 @@ class CampaignSessionService:
         try:
             with get_db() as connection:
                 connection.execute("BEGIN IMMEDIATE")
+                _require_browser_management_write(connection, campaign_slug, revealed_by_user_id,
+                                                  "campaign_session_reveal_article")
                 current_session = self.store.get_active_session(campaign_slug)
                 if current_session is None or current_session.id != active_session.id:
                     raise CampaignSessionValidationError(
@@ -1012,6 +1036,8 @@ class CampaignSessionCloseoutService:
         connection = get_db()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            _require_browser_management_write(connection, campaign_slug, context.actor_user_id,
+                                              "campaign_session_closeout_open")
             self._require_closed_session(campaign_slug, parsed_session_id)
             existing = self.store.get_closeout(campaign_slug, parsed_session_id)
             if existing is not None:

@@ -138,7 +138,7 @@ class CharacterStateService:
                 or type(apply) is not bool
                 or not is_dnd_5e_system(record.definition.system)
                 or record.definition.status != "active"
-                or not current_app.config.get("PREPARED_CHARACTER_READS")
+                or not current_app.config.get("PREPARED_CHARACTER_EXPLICIT_READS")
                 or record.definition.campaign_slug not in current_app.config.get("PREPARED_CHARACTER_CAMPAIGNS", ())
                 or record.definition.character_slug not in current_app.config.get("PREPARED_CHARACTER_SLUGS", ())):
             raise ValueError("Explicit normalization is unavailable for this target.")
@@ -2203,7 +2203,7 @@ class CharacterStateService:
                 or any(value is not None for value in (item_spell_intent, slot_grant_intent,
                     initial_item_charge_id, item_action_intent, prepared_item_intent))):
             raise ValueError("An assignment action owns one authenticated, exclusive ledger transition.")
-        from .character_request_context import _consume_checked_hp_authority
+        from .character_request_context import _consume_checked_hp_authority, recheck_state_action_authority
         authority = _consume_checked_hp_authority(self, record, state)
         if authority is None:
             authority = self.current_authority(record)
@@ -2222,11 +2222,12 @@ class CharacterStateService:
                 previous_state=record.state_record.state,
                 initial_item_charge_id=initial_item_charge_id,
             )
-            refreshed = self.current_authority(record)
-            if external_observation:
-                refreshed = self._bind_external_spell_observation(record, refreshed, spell_params)
-            if refreshed.identity != authority.identity:
-                raise CharacterStateConflictError("Character source authority changed before saving.")
+            if external_observation or not recheck_state_action_authority(self, record, state, authority):
+                refreshed = self.current_authority(record)
+                if external_observation:
+                    refreshed = self._bind_external_spell_observation(record, refreshed, spell_params)
+                if refreshed.identity != authority.identity:
+                    raise CharacterStateConflictError("Character source authority changed before saving.")
         write_kwargs: dict[str, Any] = {
             "expected_revision": expected_revision,
             "updated_by_user_id": updated_by_user_id,
@@ -2520,6 +2521,7 @@ def _committed_state_action(method):
                 return method(self, record, *args, **kwargs)
         owns_reservation = not get_db().in_transaction
         native_notes_invocation = False
+        recheck_notes = False
         native_vitals_invocation = False
         native_resource_invocation = False
         native_resource_id = None
@@ -2558,10 +2560,11 @@ def _committed_state_action(method):
                 raise CharacterStateConflictError("Character state changed before the requested action.")
             from .character_request_context import ordinary_state_action_observation
             if owns_reservation and native_routine and method.__name__ == "update_player_notes":
-                from flask import has_request_context
+                from flask import has_request_context, request
                 if has_request_context():
                     from .prepared_character_writes import _native_policies, _native_notes_policies
                     native_notes_invocation = _native_policies(self) and _native_notes_policies(self)
+                    recheck_notes = native_notes_invocation and request.endpoint == "character_session_notes"
             if owns_reservation and native_routine and method.__name__ == "update_vitals":
                 from flask import has_request_context, request
                 absolute_values = (kwargs.get("current_hp"), kwargs.get("temp_hp"))
@@ -2688,11 +2691,11 @@ def _committed_state_action(method):
                                     native_inventory_receipt_invocation = True
                                     native_inventory_item_id = item_id
                                     native_inventory_quantity = submitted_quantity
-            # Proven native absolute edits may share reserved source facts;
-            # every numeric producer and fresh prewrite guard still runs.
+            # These edits retain the fresh source checks inside the reservation.
             with ordinary_state_action_observation(self, current, enabled=(
                     (owns_reservation and native_routine) or native_avatar
-                    or native_resource_invocation or native_inventory_quantity_invocation)):
+                    or native_resource_invocation or native_inventory_quantity_invocation),
+                    recheck_issued_authority=recheck_notes or native_vitals_invocation):
                 if native_inventory_quantity_invocation:
                     g.pop("prepared_inventory_quantity_consumed", None)
                     g.prepared_inventory_quantity_invocation = (

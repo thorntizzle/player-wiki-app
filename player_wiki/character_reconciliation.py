@@ -9,11 +9,15 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock, RLock
+from types import MethodType
 from typing import Any, Callable
 
 from flask import has_app_context, has_request_context
 import yaml
 
+from ._native_read_policy import (
+    _capture_class_recipe, _capture_function_recipe, _class_recipe_matches, _function_recipe_matches,
+)
 from .auth_store import AuthStore, isoformat, serialize_audit_metadata, utcnow
 from .character_importer import PdfImportSourceBasis, render_character_yaml, require_current_pdf_import_sources
 from .character_assets import (
@@ -891,6 +895,7 @@ class PendingNativeLevelUpAuthority:
         desired_state: dict[str, Any], authority: Any,
         markers: tuple[dict[str, Any], ...], refresh: Callable[[], Any],
         prior_authority: Any | None = None, advancement_intent: Any | None = None,
+        prior_authority_loader: Callable[[], Any] | None = None,
         actor_id: int | None = None, systems_service: Any | None = None,
         campaign_page_records: list[Any] | None = None,
         prepare_audit: Callable[[], dict[str, Any]] | None = None,
@@ -924,6 +929,8 @@ class PendingNativeLevelUpAuthority:
                     or not advancement_intent.matches_resource_readback(prior_record.definition, definition)):
                 raise NativeAdvancementValidationError(
                     "This advancement could not be validated. Review its choices.")
+            if prior_authority is None and prior_authority_loader is not None:
+                prior_authority = prior_authority_loader()
             decisions = validate_native_spell_choice_decision_transition(
                 prior_record, definition, desired_state, prior_authority=prior_authority,
                 actor_id=actor_id, operation_kind="interactive_update", allow_progression=True,
@@ -971,10 +978,10 @@ class PendingNativeLevelUpAuthority:
             prepare_audit=prepare_audit, advancement_intent=advancement_intent,
         )
 
-    def recheck(
+    def require_frame(
         self, prior_record: CharacterRecord, definition: CharacterDefinition,
         desired_state: dict[str, Any],
-    ) -> Any:
+    ) -> None:
         from .character_equipment_activation import definition_digest
         from .character_source_authority import numeric_target_values, numeric_value_digest
 
@@ -992,11 +999,31 @@ class PendingNativeLevelUpAuthority:
             for marker in self.markers
         ):
             raise CharacterStateConflictError("Native level-up value changed before publication.")
+
+    def recheck(self, prior_record: CharacterRecord, definition: CharacterDefinition,
+                desired_state: dict[str, Any]) -> Any:
+        self.require_frame(prior_record, definition, desired_state)
         authority = self.refresh()
         if (authority is None or authority.identity != self.authority_identity
                 or authority.source_snapshot_digest != self.source_snapshot_digest):
             raise CharacterStateConflictError("Native level-up source changed before publication.")
         return authority
+
+
+_NATIVE_LEVEL_UP_PROOF = PendingNativeLevelUpAuthority
+_NATIVE_LEVEL_UP_PROOF_CLASS = _capture_class_recipe(_NATIVE_LEVEL_UP_PROOF,
+    functions=("claim", "require_frame", "recheck"), inherited=("__new__", "__getattribute__"),
+    absent=("__getattr__", "__dict__"), slots=True)
+_NATIVE_LEVEL_UP_PROOF_METHODS = tuple((name, _capture_function_recipe(vars(_NATIVE_LEVEL_UP_PROOF)[name]))
+    for name in ("claim", "require_frame", "recheck"))
+
+
+def _stock_pending_level_up_proof(proof):
+    return (PendingNativeLevelUpAuthority is _NATIVE_LEVEL_UP_PROOF
+            and type(proof) is _NATIVE_LEVEL_UP_PROOF
+            and _class_recipe_matches(_NATIVE_LEVEL_UP_PROOF_CLASS)
+            and all(_function_recipe_matches(recipe, vars(_NATIVE_LEVEL_UP_PROOF).get(name))
+                    for name, recipe in _NATIVE_LEVEL_UP_PROOF_METHODS))
 
 
 def validate_native_spell_choice_capacity(prior_record, definition, state, *,
@@ -1043,7 +1070,8 @@ def validate_native_grant_transition(prior_record, definition, state, *,
                                      trusted_spell_choice_authoring=False,
                                      prior_authority_provider=None, source_context_provider=None,
                                      capacity_snapshots=None, source_read_owner=None,
-                                     source_read_context_provider=None, _replacement_preview_target=""):
+                                     source_read_context_provider=None, _replacement_preview_target="",
+                                     _deferred_pending_refresh=None):
     """Keep ordinary writes from silently erasing or manufacturing grant custody."""
     from .character_spell_grants import grant_model_digest, validate_native_grant_model
     from .character_feature_composition import validate_retained_replacement_transition
@@ -1190,7 +1218,15 @@ def validate_native_grant_transition(prior_record, definition, state, *,
             if plan is not None and plan.get("schema_version") in {2, 3, 4, 5}:
                 return decisions
         if present and isinstance(pending_numeric_authority, PendingNativeLevelUpAuthority):
-            pending_numeric_authority.recheck(prior_record, definition, state)
+            if (_deferred_pending_refresh is not None
+                    and reviewed_source_proof is None and operation_kind == "interactive_update"
+                    and _stock_pending_level_up_proof(pending_numeric_authority)
+                    and ((connection is None and not get_db().in_transaction)
+                         or (connection is get_db() and connection.in_transaction))):
+                pending_numeric_authority.require_frame(prior_record, definition, state)
+                _deferred_pending_refresh.append(pending_numeric_authority)
+            else:
+                pending_numeric_authority.recheck(prior_record, definition, state)
             return decisions
     except SourceReadConnectionFatal:
         raise
@@ -1466,6 +1502,7 @@ class CharacterPublicationCoordinator:
         _replacement_preview_target: str = "",
         _feature_association_preview: Any | None = None,
         _resource_restoration_preview: Any | None = None,
+        _deferred_pending_refresh=None,
     ) -> bool:
         """Shared current-input checks; publication still rechecks under reservation."""
         from .character_spell_slots import require_slot_grants_preserved
@@ -1522,13 +1559,18 @@ class CharacterPublicationCoordinator:
             prior_authority=load_prior_authority, import_metadata=import_metadata,
             systems_service_provider=get_systems_service,
             language_proof=(reviewed_source_proof.native_elective_decision if reviewed_source_proof is not None else None))
+        if _deferred_pending_refresh is not None and not _function_recipe_matches(
+                _NATIVE_GRANT_TRANSITION_RECIPE, validate_native_grant_transition):
+            raise CharacterStateConflictError("Native level-up preflight changed before publication.")
         validate_native_grant_transition(prior_record, definition, desired_state,
             reviewed_source_proof=reviewed_source_proof, pending_numeric_authority=pending_numeric_authority,
             actor_id=updated_by_user_id, operation_kind=operation_kind,
             trusted_spell_choice_authoring=trusted_spell_choice_authoring,
             prior_authority_provider=load_prior_authority,
             source_context_provider=self.native_choice_source_context_provider,
-            _replacement_preview_target=_replacement_preview_target)
+            _replacement_preview_target=_replacement_preview_target,
+            **({"_deferred_pending_refresh": _deferred_pending_refresh}
+               if _deferred_pending_refresh is not None else {}))
         reconstruction = (reviewed_source_proof.native_reconstruction
                           if reviewed_source_proof is not None else None)
         elective = (reviewed_source_proof.native_elective_decision
@@ -1917,7 +1959,17 @@ class CharacterPublicationCoordinator:
                 native_lifetime = reviewed_source_proof._requires_native_custody()
                 if native_lifetime:
                     reviewed_source_proof._require_native_complete_binding(prior_record, updated_by_user_id)
-            committed_mode = self._validate_update_preconditions(
+            validate_preconditions = self._validate_update_preconditions
+            deferred_args = {}
+            if (type(self) is CharacterPublicationCoordinator and operation_kind == "interactive_update"
+                    and reviewed_source_proof is None and _stock_pending_level_up_proof(pending_numeric_authority)
+                    and type(validate_preconditions) is MethodType and validate_preconditions.__self__ is self
+                    and _function_recipe_matches(_UPDATE_PRECONDITIONS_RECIPE, validate_preconditions.__func__)):
+                from .committed_character_publication import publish_update, _stock_level_up_preflight
+
+                if _stock_level_up_preflight(publish_update, definition, pending_numeric_authority):
+                    deferred_args = {"_deferred_pending_refresh": []}
+            committed_mode = validate_preconditions(
                 prior_record, definition, import_metadata, desired_state,
                 expected_revision=expected_revision, updated_by_user_id=updated_by_user_id,
                 operation_kind=operation_kind, audit_event_type=audit_event_type,
@@ -1928,9 +1980,13 @@ class CharacterPublicationCoordinator:
                 reconcile_reimport_state=reconcile_reimport_state,
                 reimport_source_authority=reimport_source_authority,
                 audit_metadata=audit_metadata,
+                **deferred_args,
             )
             if committed_mode:
                 from .committed_character_publication import publish_update
+
+                if deferred_args and not _stock_level_up_preflight(publish_update, definition, pending_numeric_authority):
+                    raise CharacterStateConflictError("Native level-up preflight changed before publication.")
                 return publish_update(
                     self, prior_record, definition, import_metadata, desired_state,
                     expected_revision=expected_revision, updated_by_user_id=updated_by_user_id,
@@ -1948,6 +2004,7 @@ class CharacterPublicationCoordinator:
                     ritual_retraining_proof=ritual_retraining_proof,
                     pdf_source_basis=pdf_source_basis,
                     require_structured_editor_access=require_structured_editor_access,
+                    **deferred_args,
                 )
             if ritual_retraining_proof is not None:
                 raise CharacterStateConflictError("Ritual Retraining needs committed publication.")
@@ -4797,3 +4854,7 @@ def _classify_publication_file(
     if is_create:
         return _classify_create_file(path, desired_digest)
     return _classify_update_file(path, previous_digest, desired_digest)
+
+
+_NATIVE_GRANT_TRANSITION_RECIPE = _capture_function_recipe(validate_native_grant_transition)
+_UPDATE_PRECONDITIONS_RECIPE = _capture_function_recipe(CharacterPublicationCoordinator._validate_update_preconditions)

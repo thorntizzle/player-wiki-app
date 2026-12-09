@@ -1,0 +1,5 @@
+{% for slug, character in cards.items() %}
+  <div data-session-passive-score-result="{{ slug }}">
+    {% include '_session_passive_score_card.html' %}
+  </div>
+{% endfor %}

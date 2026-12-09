@@ -427,7 +427,8 @@ def register_db(app: Flask) -> None:
 
 def get_db() -> sqlite3.Connection | _InstrumentedConnection:
     require_usable_source_connection()
-    if "db_connection" not in g:
+    app_globals = g._get_current_object()
+    if "db_connection" not in app_globals:
         db_path = Path(current_app.config["DB_PATH"])
         db_path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(db_path, timeout=30.0)
@@ -436,9 +437,9 @@ def get_db() -> sqlite3.Connection | _InstrumentedConnection:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA synchronous = NORMAL")
         connection.execute("PRAGMA foreign_keys = ON")
-        g.db_connection = _InstrumentedConnection(connection)
+        app_globals.db_connection = _InstrumentedConnection(connection)
 
-    return g.db_connection
+    return app_globals.db_connection
 
 
 @contextmanager

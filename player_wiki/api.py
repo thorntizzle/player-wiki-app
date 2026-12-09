@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, abort, current_app, g, jsonify, redirect, request, url_for
+from flask.json.provider import DefaultJSONProvider
+
 from . import auth as _auth
 from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .api_errors import API_V1_PREFIX, json_error
@@ -328,8 +330,10 @@ from .character_mechanics_projection import (
 from .character_models import CharacterRecord, CharacterStateRecord
 from .character_presenter import (
     build_character_entry_href,
-    present_character_detail,
+    ordinary_character_detail_formatter,
     present_character_roster,
+    present_versioned_character_detail,
+    present_xianxia_cultivation_character,
     resolve_item_description_html,
 )
 from .themes import get_theme_preset, is_valid_theme_key, list_theme_presets
@@ -453,7 +457,13 @@ from .xianxia_character_model import (
 )
 
 
+
 from .repository_store import public_wiki_pages, public_wiki_read
+from .manager_content_read import (
+    dm_content_summary_providers, manager_content_active, manager_content_document,
+    manager_wiki_files, manager_wiki_source_links, native_manager_page_store, native_wiki_removal_builder,
+    wiki_removal_providers,
+)
 
 _WIKI_API_REPOSITORY = get_repository
 _ASSET_DOWNLOAD_PROVIDERS = tuple(
@@ -461,10 +471,19 @@ _ASSET_DOWNLOAD_PROVIDERS = tuple(
     for name in ("get_repository", "get_repository_store", "can_manage_campaign_content",
                  "get_campaign_asset_file_record")
 )
+_MANAGER_CONTENT_API_PROVIDERS = tuple((name, _capture_function_recipe(globals()[name])) for name in (
+    "get_repository", "get_repository_store", "get_current_user", "can_access_campaign_scope",
+    "can_access_campaign_route_scope", "can_manage_campaign_content", "can_manage_campaign_session",
+    "list_campaign_page_files", "get_campaign_page_file", "access_decision", "jsonify",
+))
+_MANAGER_CONTENT_JSON = tuple((name, _capture_function_recipe(getattr(DefaultJSONProvider, name))) for name in (
+    "response", "_prepare_response_obj", "dumps", "default",
+))
 
 
 _NATIVE_CHARACTER_FILE_PROJECTION = build_character_mechanics_projection
 _NATIVE_CHARACTER_FILE_PROJECTION_CODE = build_character_mechanics_projection.__code__
+_VERSIONED_CHARACTER_PRESENTER = _capture_function_recipe(present_versioned_character_detail)
 
 
 def _ordinary_asset_download_auth():
@@ -1209,11 +1228,14 @@ def register_api(app) -> None:
         campaign_slug: str,
         campaign,
         page_records: list[object],
+        *,
+        source_links=None,
     ) -> dict[str, dict[str, object]]:
         session_service = _campaign_session_service()
         character_repository = _character_repository()
         session_articles = (
-            list(session_service.list_articles(campaign_slug))
+            list(session_service.list_article_provenance(campaign_slug) if manager_content_active(campaign_slug)
+                 else session_service.list_articles(campaign_slug))
             if session_service is not None
             else []
         )
@@ -1228,6 +1250,7 @@ def register_api(app) -> None:
             page_records,
             session_articles=session_articles,
             character_records=character_records,
+            **({"source_links": source_links} if source_links is not None else {}),
         )
 
     def _build_content_page_file_payload(
@@ -3379,10 +3402,9 @@ def register_api(app) -> None:
         )
 
     def build_xianxia_cultivation_parts(campaign_slug: str, campaign, record: CharacterRecord) -> dict[str, Any]:
-        character = present_character_detail(
+        character = present_xianxia_cultivation_character(
             campaign,
             record,
-            include_player_notes_section=True,
             systems_service=current_app.extensions["systems_service"],
             campaign_page_records=list_visible_character_page_records(campaign_slug, campaign),
         )
@@ -4133,7 +4155,12 @@ def register_api(app) -> None:
 
     def serialize_character_record(campaign_slug: str, record: CharacterRecord) -> dict[str, Any]:
         from .character_equipment_activation import update_safe_definition
-        campaign = get_repository().get_campaign(campaign_slug)
+        from .character_request_context import selected_character_read_context
+        from .committed_publication import character_api_campaign_request
+
+        selected_read = request.endpoint == "api.character_detail" and character_api_campaign_request(campaign_slug)
+        campaign = (get_character_api_campaign(campaign_slug) if selected_read
+                    else get_repository().get_campaign(campaign_slug))
         can_view_manager_metadata = can_manage_campaign_content(campaign_slug)
         definition_payload = record.definition.to_dict()
         if not can_view_manager_metadata:
@@ -4143,19 +4170,36 @@ def register_api(app) -> None:
                 spellcasting_payload = dict(spellcasting_payload)
                 spellcasting_payload.pop("manual_authorizations", None)
                 definition_payload["spellcasting"] = spellcasting_payload
-        campaign_page_records = (
-            list_visible_character_page_records(campaign_slug, campaign) if campaign is not None else []
-        )
-        presented_character = (
-            present_character_detail(
-                campaign,
-                record,
-                systems_service=current_app.extensions["systems_service"],
-                campaign_page_records=campaign_page_records,
-            )
-            if campaign is not None
-            else {}
-        )
+        campaign_page_records = []
+        presented_character = {}
+        if campaign is not None:
+            systems_service = current_app.extensions["systems_service"]
+            page_store = get_campaign_page_store() if selected_read else None
+            with selected_character_read_context(
+                record, campaign=campaign, systems_service=systems_service, page_store=page_store,
+                enabled=(selected_read and is_dnd_5e_system(campaign.system)
+                         and is_dnd_5e_system(record.definition.system)),
+                can_open=lambda: (
+                    ordinary_character_detail_formatter()
+                    and _function_recipe_matches(_VERSIONED_CHARACTER_PRESENTER, present_versioned_character_detail)
+                    and native_character_page_source_reader(
+                        page_store, source_reader=list_character_source_page_records,
+                        visible_reader=list_visible_character_page_records_for_store,
+                    )
+                ),
+                retry_on_basis_change=True,
+            ) as (read_systems, read_pages):
+                campaign_page_records = (
+                    list_visible_character_page_records(campaign_slug, campaign) if read_pages is page_store
+                    else list_character_source_page_records(
+                        read_pages, campaign_slug, campaign,
+                        visible_page_reader=list_visible_character_page_records_for_store,
+                    )
+                )
+                presented_character = present_versioned_character_detail(
+                    campaign, record, systems_service=read_systems,
+                    campaign_page_records=campaign_page_records,
+                )
         equipment_state = build_character_equipment_state_payload(
             campaign_slug,
             record,
@@ -4881,17 +4925,51 @@ def register_api(app) -> None:
             }
         )
 
+    def read_manager_content(view):
+        from .committed_publication import native_manager_page_repairs
+        from .dm_content_api import native_dm_content_summary_renderers
+        from .session_api_routes import native_session_api_image_renderer
+        from .session_staged_read import native_session_article_connection
+
+        def qualified():
+            provider = current_app.json
+            if (type(provider) is not DefaultJSONProvider
+                    or not all(name not in vars(provider)
+                               and _function_recipe_matches(recipe, getattr(DefaultJSONProvider, name, None))
+                               for name, recipe in _MANAGER_CONTENT_JSON)
+                    or not all(_function_recipe_matches(recipe, globals().get(name))
+                               for name, recipe in _MANAGER_CONTENT_API_PROVIDERS)):
+                return False
+            if request.endpoint == "api.dm_content_state":
+                return native_dm_content_summary_renderers() and dm_content_summary_providers()
+            if request.endpoint == "api.session_article_image":
+                return (native_session_api_image_renderer()
+                        and native_session_article_connection(_campaign_session_service()) is not None)
+            return (native_manager_page_store(get_campaign_page_store()) and wiki_removal_providers()
+                    and native_wiki_removal_builder(build_dm_player_wiki_removal_safety_index)
+                    and native_session_article_connection(_campaign_session_service()) is not None
+                    and (request.endpoint != "api.content_page_list" or native_manager_page_repairs()))
+
+        def deny_identity():
+            message = ("You do not have permission to manage campaign content."
+                       if request.endpoint in {"api.content_page_list", "api.content_page_detail"}
+                       else "You do not have access to this campaign scope.")
+            return json_error(message, 403, code="forbidden")
+
+        return manager_content_document(view, qualified=qualified, identity_denied=deny_identity)
+
     @api.get("/campaigns/<campaign_slug>/content/pages")
+    @read_manager_content
     @api_campaign_content_management_required
     def content_page_list(campaign_slug: str):
         campaign = get_repository().get_campaign(campaign_slug)
         if campaign is None:
             abort(404)
 
-        page_records = list_campaign_page_files(
-            campaign,
-            page_store=get_campaign_page_store(),
-        )
+        page_store = get_campaign_page_store()
+        page_records = manager_wiki_files(campaign, page_store)
+        if page_records is None:
+            page_records = list_campaign_page_files(campaign, page_store=page_store)
         removal_safety = _build_content_page_removal_safety(
             campaign_slug,
             campaign,
@@ -4924,6 +5002,7 @@ def register_api(app) -> None:
         return response
 
     @api.get("/campaigns/<campaign_slug>/content/pages/<path:page_ref>")
+    @read_manager_content
     @api_campaign_content_management_required
     def content_page_detail(campaign_slug: str, page_ref: str):
         campaign = get_repository().get_campaign(campaign_slug)
@@ -4941,14 +5020,14 @@ def register_api(app) -> None:
         if record is None:
             abort(404)
 
-        page_records = list_campaign_page_files(
-            campaign,
-            page_store=get_campaign_page_store(),
-        )
+        source_links = manager_wiki_source_links(campaign)
+        page_records = ([record] if source_links is not None else
+                        list_campaign_page_files(campaign, page_store=get_campaign_page_store()))
         removal_safety = _build_content_page_removal_safety(
             campaign_slug,
             campaign,
             page_records,
+            source_links=source_links,
         )
         return jsonify(
             {
@@ -4956,6 +5035,7 @@ def register_api(app) -> None:
                 "page_file": _build_content_page_file_payload(
                     campaign_slug,
                     record,
+                    campaign=campaign if source_links is not None else None,
                     removal_safety=removal_safety.get(record.page_ref),
                     include_body=True,
                 ),
@@ -5474,6 +5554,7 @@ def register_api(app) -> None:
 
     register_session_api_read_routes(
         api,
+        read_image=read_manager_content,
         dependencies=SessionApiReadDependencies(
             session_scope_access_required=api_campaign_scope_access_required("session"),
             login_required=api_login_required,
@@ -5553,6 +5634,7 @@ def register_api(app) -> None:
 
     register_dm_content_api(
         api,
+        read_content=read_manager_content,
         api_campaign_scope_access_required=api_campaign_scope_access_required,
         api_login_required=api_login_required,
         json_error=json_error,
@@ -5715,6 +5797,7 @@ def register_api(app) -> None:
             json_error=json_error,
             load_character_record=load_character_record,
             get_repository=lambda: get_repository(),
+            get_campaign=get_character_api_campaign,
             serialize_character_record=serialize_character_record,
             serialize_character_links=serialize_character_links,
         ),

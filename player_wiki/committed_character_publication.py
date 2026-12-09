@@ -8,8 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePath
+from threading import Lock
 from uuid import uuid4
 
 import yaml
@@ -21,13 +23,14 @@ from .auth_store import serialize_audit_metadata
 from .character_importer import render_character_yaml, require_current_pdf_import_sources
 from .character_models import CharacterDefinition, CharacterImportMetadata, CharacterRecord
 from .character_path_safety import validate_character_slug
+from .character_profile import profile_class_level_text
 from .character_store import CharacterStateConflictError, CharacterStateUnavailableError
 from .committed_publication import (
     CommittedSourceConflict, _phase_page_function_state, _prove_current_row, _reserve,
     attempt_mirror_replay, config, current, read_snapshot,
 )
 from .committed_source_store import _now, _character_system_code, append_publication_rows
-from .db import _InstrumentedConnection, get_db
+from .db import SourceReadConnectionFatal, _InstrumentedConnection, get_db
 from .system_policy import (
     XIANXIA_MECHANICS_PAUSED_MESSAGE, character_mechanics_paused, normalize_system_code,
     require_character_mechanics_write,
@@ -995,10 +998,7 @@ def _prove_character_pair(campaign_slug, character_slug, row):
         )):
             raise CommittedSourceConflict("Character tombstone proof is invalid.")
         return row, None, None
-    secondary = row["secondary_bytes"]
-    if (not isinstance(secondary, bytes) or not secondary or len(secondary) > MAX_PAIR_BYTES
-            or _sha(secondary) != row["secondary_sha256"]):
-        raise CommittedSourceConflict("Committed Character import proof failed; manager repair required.")
+    secondary = _prove_character_secondary(row)
     try:
         definition = _load_committed_yaml(row["primary_bytes"])
         imported = _load_committed_yaml(secondary, character_import=True)
@@ -1020,6 +1020,14 @@ def _prove_character_pair(campaign_slug, character_slug, row):
             or not all(isinstance(value, str) for value in imported["warnings"])):
         raise CommittedSourceConflict("Committed Character identity failed; manager repair required.")
     return row, definition, imported
+
+
+def _prove_character_secondary(row):
+    secondary = row["secondary_bytes"]
+    if (not isinstance(secondary, bytes) or not secondary or len(secondary) > MAX_PAIR_BYTES
+            or _sha(secondary) != row["secondary_sha256"]):
+        raise CommittedSourceConflict("Committed Character import proof failed; manager repair required.")
+    return secondary
 
 
 def portrait_bytes(campaign_slug: str, character_slug: str, *, connection=None):
@@ -1189,6 +1197,69 @@ def can_read_encounter_setup_characters(connection):
             and all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _SETUP_STOCK_SOURCE_READS))
 
 
+_SETUP_CHOICE_LIMIT = 64
+_setup_choice_lock = Lock()
+_setup_choices_by_source = OrderedDict()
+
+
+def read_encounter_setup_choice(repository, connection, campaign_slug, slug, revision, settings, *, tracked):
+    """Verify live admission and reuse only the display fields of matching source bytes."""
+    try:
+        _reject_journals(connection, campaign_slug, slug)
+        source = current(campaign_slug, "character", slug, connection=connection, allow_tombstone=True)
+    except (CharacterImportOwnershipConflict, CharacterOperationHeld):
+        return None
+    if source is None or source["revision"] != revision:
+        raise CommittedSourceConflict("Committed Character proof needs repair.")
+    if source["tombstone"]:
+        _prove_character_pair(campaign_slug, slug, source)
+        return None
+    key = (campaign_slug, slug, source["system_code"], source["primary_sha256"], source["secondary_sha256"], tracked)
+    with _setup_choice_lock:
+        saved = _setup_choices_by_source.get(key)
+        if saved is not None:
+            _setup_choices_by_source.move_to_end(key)
+    if saved is not None:
+        _prove_character_secondary(source)
+        if source["system_code"] != normalize_system_code(settings.get("system")):
+            raise CommittedSourceConflict("Committed Character proof needs repair.")
+        portrait_ref, choice = saved
+        _verify_character_portrait(connection, campaign_slug, slug, source, {"profile": {"portrait_asset_ref": portrait_ref}})
+        if repository.state_store.get_state(campaign_slug, slug) is None:
+            raise CharacterStateUnavailableError("Committed Character has no mutable state; manager repair required.")
+        return dict(choice) if choice else None
+
+    try:
+        _, definition, imported = _prove_character_pair(campaign_slug, slug, source)
+    except CharacterImportOwnershipConflict:
+        return None
+    if _character_system_code(definition) != normalize_system_code(settings.get("system")):
+        raise CommittedSourceConflict("Committed Character proof needs repair.")
+    _verify_character_portrait(connection, campaign_slug, slug, source, definition)
+    record = _committed_character_record(repository, campaign_slug, slug, source, definition, imported)
+    choice = () if tracked or not repository.is_character_visible(record) else (
+        ("slug", slug), ("name", record.definition.name),
+        ("subtitle", profile_class_level_text(record.definition.profile).strip()),
+        ("initiative_bonus", str(int(record.definition.stats.get("initiative_bonus") or 0))),
+    )
+    portrait_ref = str((definition.get("profile") or {}).get("portrait_asset_ref") or "").strip()
+    if len(portrait_ref) + sum(len(value) for _, value in choice) <= 4096:
+        with _setup_choice_lock:
+            _setup_choices_by_source[key] = (portrait_ref, choice)
+            _setup_choices_by_source.move_to_end(key)
+            while len(_setup_choices_by_source) > _SETUP_CHOICE_LIMIT:
+                _setup_choices_by_source.popitem(last=False)
+    return dict(choice) if choice else None
+
+
+def can_read_encounter_setup_choices(connection):
+    return (can_read_encounter_setup_characters(connection)
+            and all(_function_recipe_matches(recipe, globals().get(name)) for name, recipe in _SETUP_CHOICE_READS)
+            and all(vars(model).get("from_dict") is method
+                    and _function_recipe_matches(recipe, method.__func__)
+                    for model, method, recipe in _SETUP_CHOICE_MODELS))
+
+
 def _pair(definition, import_metadata):
     primary = render_character_yaml("definition.yaml", definition.to_dict()).encode("utf-8")
     secondary = render_character_yaml("import.yaml", import_metadata.to_dict()).encode("utf-8")
@@ -1291,7 +1362,8 @@ _CONTENT_PAIR_HOLD_RECIPE = _capture_function_recipe(_content_pair_hold_provider
 _CONTENT_CHARACTER_PAIR_RECIPES = tuple(
     (name, _capture_function_recipe(globals()[name]))
     for name in ("exact_character", "portrait_bytes", "_portrait_bytes_in_snapshot",
-                 "_verified_character_pair", "_reject_journals", "_verify_character_portrait", "current")
+                 "_verified_character_pair", "_prove_character_pair", "_reject_journals",
+                 "_verify_character_portrait", "current")
 )
 
 
@@ -2870,7 +2942,13 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                    reconcile_reimport_state=False, reimport_source_authority=None, source_read_owner=None,
                    activation_repair_intent=None, ritual_retraining_proof=None,
                    _activation_preparation=None, pdf_source_basis=None,
-                   require_structured_editor_access=False):
+                   require_structured_editor_access=False, _deferred_pending_refresh=None):
+    from .systems_service import level_up_systems_facts_enrolled, reset_level_up_systems_facts
+
+    level_up_systems_phase = (level_up_systems_facts_enrolled()
+                              and _stock_level_up_preflight(publish_update, definition, pending_numeric_authority))
+    if level_up_systems_phase:
+        reset_level_up_systems_facts(definition.campaign_slug)
     from .character_equipment_activation import (validate_activation_repair_intent,
                                                  definition_identity_repair_disposition,
                                                  activation_frame_digest)
@@ -3027,8 +3105,15 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
         )
     original_definition, original_state = definition, desired_state
     from .character_reconciliation import (
+        PendingNativeLevelUpAuthority, _NATIVE_GRANT_TRANSITION_RECIPE,
         validate_native_grant_transition, validate_native_spell_choice_authorizations,
     )
+    if _deferred_pending_refresh is not None and (
+            type(_deferred_pending_refresh) is not list or len(_deferred_pending_refresh) > 1
+            or any(proof is not pending_numeric_authority for proof in _deferred_pending_refresh)
+            or operation_kind != "interactive_update" or reviewed_source_proof is not None
+            or not _stock_level_up_preflight(publish_update, definition, pending_numeric_authority)):
+        raise CharacterStateConflictError("Native level-up preflight changed before publication.")
     load_prior_authority = _prior_numeric_authority_loader(coordinator, prior_record, source_read_owner=source_read_owner)
     # These are comparison facts only. The reserved phase rebuilds both pools
     # from authenticated original custody and freshly loaded current sources.
@@ -3042,6 +3127,7 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
         capacity_snapshots=choice_capacity,
         source_read_owner=source_read_owner,
         source_read_context_provider=getattr(coordinator, "source_read_native_choice_context_provider", None),
+        **({"_deferred_pending_refresh": _deferred_pending_refresh} if _deferred_pending_refresh is not None else {}),
     )
     from .character_external_proficiencies import validate_transition as validate_external_proficiency
     from .auth import get_systems_service
@@ -3054,11 +3140,23 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
         actor_id=updated_by_user_id, metadata=audit_metadata, audit_event_type=audit_event_type,
         audit_actor_id=audit_actor_user_id,
         operation_kind=operation_kind, prior_authority=load_prior_authority, import_metadata=import_metadata)
-    authority = _update_numeric_authority(
-        coordinator, prior_record, definition, desired_state,
-        pending_numeric_authority=pending_numeric_authority, reviewed_source_proof=reviewed_source_proof,
-        source_read_owner=source_read_owner,
-    )
+    # The grant gates still check the exact pending frame. This refresh is the
+    # sole source result used by preflight, and the reservation refreshes anew.
+    if _deferred_pending_refresh is not None and not _stock_level_up_preflight(
+            publish_update, definition, pending_numeric_authority):
+        raise CharacterStateConflictError("Native level-up preflight changed before publication.")
+    try:
+        authority = _update_numeric_authority(
+            coordinator, prior_record, definition, desired_state,
+            pending_numeric_authority=pending_numeric_authority, reviewed_source_proof=reviewed_source_proof,
+            source_read_owner=source_read_owner,
+        )
+    except SourceReadConnectionFatal:
+        raise
+    except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+        if _deferred_pending_refresh:
+            raise CharacterStateConflictError("Native grant custody changed before publication.") from exc
+        raise
     if identity_disposition is not None and authority is None:
         raise CharacterStateConflictError("Definition-ID repair needs current source authority.")
     if reviewed_source_proof is not None:
@@ -3318,6 +3416,8 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                            or association is not None or restoration is not None or ordinary_item_reads)
     _reserve(connection, source_read_cleanup=scoped_source_reads)
     try:
+        if level_up_systems_phase:
+            reset_level_up_systems_facts(definition.campaign_slug, reserved=True)
         if require_structured_editor_access:
             from .auth import has_current_structured_character_editor_access
             if not has_current_structured_character_editor_access(
@@ -3406,6 +3506,14 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                 raise CharacterStateConflictError("The Character's import history changed under reservation.")
             secondary = maintenance_secondary
         locked_capacity = []
+        # The reserved numeric read below still refreshes this exact proof
+        # against current sources before the first publication write.
+        deferred_pending_refresh = [] if (
+            authority is not None and type(pending_numeric_authority) is PendingNativeLevelUpAuthority
+            and reviewed_source_proof is None
+            and _function_recipe_matches(_NATIVE_GRANT_TRANSITION_RECIPE, validate_native_grant_transition)
+            and _function_recipe_matches(_UPDATE_NUMERIC_AUTHORITY_RECIPE, _update_numeric_authority)
+        ) else None
         locked_choices = validate_native_grant_transition(
             prior_record, definition, desired_state, reviewed_source_proof=reviewed_source_proof,
             pending_numeric_authority=pending_numeric_authority, actor_id=updated_by_user_id,
@@ -3416,6 +3524,7 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
             capacity_snapshots=locked_capacity,
             source_read_owner=source_read_owner,
             source_read_context_provider=getattr(coordinator, "source_read_native_choice_context_provider", None),
+            **({"_deferred_pending_refresh": deferred_pending_refresh} if deferred_pending_refresh is not None else {}),
         )
         if locked_capacity != choice_capacity:
             raise CharacterStateConflictError("Character spell choice capacity changed before publication.")
@@ -3429,13 +3538,20 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
             raise CharacterStateConflictError("Character assignment changed before publication.")
         refreshed = authority
         if authority is not None:
-            refreshed = _update_numeric_authority(
-                coordinator, prior_record, definition, desired_state,
-                pending_numeric_authority=pending_numeric_authority,
-                reviewed_source_proof=(reviewed_source_proof if not item_baseline[0] else None),
-                prepublication=False,
-                source_read_owner=source_read_owner,
-            )
+            try:
+                refreshed = _update_numeric_authority(
+                    coordinator, prior_record, definition, desired_state,
+                    pending_numeric_authority=pending_numeric_authority,
+                    reviewed_source_proof=(reviewed_source_proof if not item_baseline[0] else None),
+                    prepublication=False,
+                    source_read_owner=source_read_owner,
+                )
+            except SourceReadConnectionFatal:
+                raise
+            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+                if deferred_pending_refresh:
+                    raise CharacterStateConflictError("Native grant custody changed before publication.") from exc
+                raise
             if (refreshed is None or refreshed.identity != authority.identity
                     or refreshed.source_snapshot_digest != authority.source_snapshot_digest):
                 raise CharacterStateConflictError("Character source proof changed before publication.")
@@ -3717,11 +3833,45 @@ def publish_update(coordinator, prior_record, definition, import_metadata, desir
                 raise primary from cleanup
         raise
     finally:
+        if level_up_systems_phase:
+            reset_level_up_systems_facts(definition.campaign_slug, suspend=True)
         if source_read_owner is not None:
             source_read_owner.close()
     coordinator.repository.invalidate_character(definition.campaign_slug, definition.character_slug)
     attempt_mirror_replay(coordinator.campaigns_dir, campaign_slug=definition.campaign_slug)
     return result
+
+
+_PUBLISH_UPDATE = publish_update
+_PUBLISH_UPDATE_CODE = publish_update.__code__
+_PUBLISH_UPDATE_BODY = publish_update.__wrapped__
+_PUBLISH_UPDATE_DISPATCH_CELL = publish_update.__closure__[_PUBLISH_UPDATE_CODE.co_freevars.index("function")]
+
+
+def _stock_level_up_preflight(publisher, definition, pending):
+    """Admit the one browser path whose publisher owns the later refresh."""
+    from flask import request
+    from .character_advancement import _current_level_up_refresh
+    from .character_reconciliation import _NATIVE_GRANT_TRANSITION_RECIPE, validate_native_grant_transition
+    from .committed_publication import character_authoring_post_request
+
+    try:
+        dispatch_target = _PUBLISH_UPDATE_DISPATCH_CELL.cell_contents
+    except ValueError:
+        return False
+    return (publisher is _PUBLISH_UPDATE and publisher.__code__ is _PUBLISH_UPDATE_CODE
+            and dispatch_target is _PUBLISH_UPDATE_BODY
+            and getattr(publisher, "__wrapped__", None) is _PUBLISH_UPDATE_BODY
+            and _function_recipe_matches(_PUBLISH_UPDATE_BODY_RECIPE, dispatch_target)
+            and _function_recipe_matches(_PUBLICATION_ITEM_SCOPE_RECIPE, _ordinary_item_source_reads)
+            and _function_recipe_matches(_NATIVE_GRANT_TRANSITION_RECIPE, validate_native_grant_transition)
+            and _function_recipe_matches(_UPDATE_NUMERIC_AUTHORITY_RECIPE, _update_numeric_authority)
+            and _current_level_up_refresh(pending)
+            and type(definition) is CharacterDefinition
+            and character_authoring_post_request(definition.campaign_slug)
+            and request.endpoint == "character_level_up_view"
+            and request.view_args.get("character_slug") == definition.character_slug
+            and not get_db().in_transaction)
 
 
 def publish_delete(coordinator, campaign_slug, character_slug, *, operation_kind,
@@ -4189,3 +4339,13 @@ _SETUP_STOCK_SOURCE_READS = tuple(
     (name, _capture_function_recipe(globals()[name]))
     for name in ("exact_character", "load_for_write", "_verified_character_pair", "_prove_character_pair")
 )
+_SETUP_CHOICE_READS = tuple(
+    (name, _capture_function_recipe(globals()[name]))
+    for name in ("current", "_reject_journals", "_prove_character_secondary", "_verify_character_portrait",
+                 "_committed_character_record", "profile_class_level_text")
+)
+_SETUP_CHOICE_MODELS = tuple((model, method, _capture_function_recipe(method.__func__))
+    for model in (CharacterDefinition, CharacterImportMetadata) for method in (vars(model)["from_dict"],))
+_PUBLICATION_ITEM_SCOPE_RECIPE = _capture_function_recipe(_ordinary_item_source_reads)
+_UPDATE_NUMERIC_AUTHORITY_RECIPE = _capture_function_recipe(_update_numeric_authority)
+_PUBLISH_UPDATE_BODY_RECIPE = _capture_function_recipe(_PUBLISH_UPDATE_BODY)

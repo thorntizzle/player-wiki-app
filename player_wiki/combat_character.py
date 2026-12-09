@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from flask import abort, flash, jsonify, make_response, render_template, request, url_for
+from flask import abort, flash, has_request_context, jsonify, make_response, render_template, request, url_for
 
+from ._native_read_policy import _capture_function_recipe, _function_recipe_matches
 from .auth import (
     can_access_campaign_scope,
     can_access_own_character,
@@ -17,7 +19,10 @@ from .campaign_combat_service import CampaignCombatValidationError
 from .character_assets import build_character_item_catalog as build_shared_character_item_catalog
 from .character_editor import CharacterEditValidationError
 from .character_page_records import list_visible_character_page_records as list_visible_character_page_records_for_store
-from .character_presenter import present_character_detail
+from .character_presenter import (
+    ordinary_character_detail_formatter,
+    present_combat_character_workspace,
+)
 from .character_reconciliation import CharacterPublicationConflict, CharacterPublicationCoordinator
 from .character_service import CharacterStateValidationError
 from .character_store import CharacterStateConflictError
@@ -28,7 +33,10 @@ from .help_presenter import COMBAT_AND_SESSION_COMBAT_SCOPE, COMBAT_AND_SESSION_
 from .live_presenter import build_combat_live_view_token as build_shared_combat_live_view_token
 from .play_combat_read import CombatReadObservation
 from .repository_store import play_linked_repository_active
-from .system_policy import supports_combat_tracker
+from .system_policy import is_dnd_5e_system, supports_combat_tracker
+
+
+_COMBAT_WORKSPACE_PRESENTER = _capture_function_recipe(present_combat_character_workspace)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,17 +160,65 @@ class CombatCharacterReads:
 
         return selected_target
 
-    def build_combat_character_detail_context(self, campaign_slug: str, campaign, record) -> dict[str, object]:
-        with self.get_systems_service().combat_detail_read(
-            campaign_slug, self.get_campaign_page_store(),
-        ) as prepared:
+    def build_combat_character_detail_context(self, campaign_slug: str, campaign, record, *,
+                                              allow_prepared=False) -> dict[str, object]:
+        from .character_request_context import selected_character_read_context
+        from .committed_publication import active
+        from .systems_service import ordinary_combat_detail_service
+
+        systems = self.get_systems_service()
+        page_store = self.get_campaign_page_store()
+        stock_presenter = (ordinary_character_detail_formatter()
+                           and _function_recipe_matches(_COMBAT_WORKSPACE_PRESENTER, present_combat_character_workspace))
+        if allow_prepared:
+            from flask import current_app
+            from .character_page_records import (
+                list_character_source_page_records, native_character_page_source_reader,
+            )
+            from .character_request_context import _stock_provider
+            from .db import get_db
+            from .prepared_character_reader import stock_full_equipment_builder
+            from .prepared_combat_character import read_workspace
+
+            app = current_app._get_current_object()
+            if (stock_presenter
+                    and ordinary_combat_detail_service(systems)
+                    and _stock_provider(systems, page_store=page_store)
+                    and native_character_page_source_reader(page_store,
+                        source_reader=list_character_source_page_records,
+                        visible_reader=list_visible_character_page_records_for_store)
+                    and self.build_character_equipment_state_context
+                        is app.extensions.get("prepared_character_equipment_manager_builder")):
+                builder = stock_full_equipment_builder(app)
+                if builder is not None:
+                    workspace = read_workspace(get_db(), campaign, record)
+                    if workspace is not None and stock_full_equipment_builder(app) is builder:
+                        return self._combat_character_workspace_context(
+                            campaign_slug, campaign, record, *workspace)
+        scoped_workspace = (stock_presenter and is_dnd_5e_system(campaign.system)
+                            and is_dnd_5e_system(record.definition.system))
+        selected_read = (
+            has_request_context() and request.method in {"GET", "HEAD"}
+            and request.endpoint in {"campaign_combat_live_state", "campaign_combat_character_view",
+                                     "campaign_combat_character_live_state"}
+            and (request.view_args or {}).get("campaign_slug") == campaign_slug
+            and scoped_workspace
+            and ordinary_combat_detail_service(systems)
+        )
+        with ExitStack() as stack:
+            read_systems, read_pages = stack.enter_context(selected_character_read_context(
+                record, campaign=campaign, systems_service=systems, page_store=page_store,
+                enabled=selected_read, retry_on_basis_change=True,
+            ))
+            if read_pages is page_store:
+                read_pages = stack.enter_context(systems.combat_detail_read(campaign_slug, page_store))
+                read_systems = read_pages.systems_service
             campaign_page_records = list_visible_character_page_records_for_store(
-                prepared, campaign_slug, campaign, include_body=True,
+                read_pages, campaign_slug, campaign, include_body=True,
                 excluded_sections={"Sessions"},
             )
-            from .committed_publication import active
 
-            item_page_store = prepared
+            item_page_store = read_pages
             if active():
                 class _VisibleCombatPageStore:
                     def list_page_records(self, requested_campaign_slug, *, include_body=False):
@@ -171,23 +227,23 @@ class CombatCharacterReads:
 
                 item_page_store = _VisibleCombatPageStore()
             item_catalog = build_shared_character_item_catalog(
-                prepared.systems_service, item_page_store, campaign_slug,
+                read_systems, item_page_store, campaign_slug,
             )
-            character_detail = present_character_detail(
-                campaign,
-                record,
-                include_player_notes_section=False,
-                systems_service=prepared.systems_service,
-                campaign_page_records=campaign_page_records,
-            )
+            character_detail = present_combat_character_workspace(campaign, record,
+                systems_service=read_systems, campaign_page_records=campaign_page_records)
             equipment_state_manager = self.build_character_equipment_state_context(
                 campaign_slug,
                 campaign,
                 record,
                 item_catalog=item_catalog,
                 campaign_page_records=campaign_page_records,
-                systems_service=prepared.systems_service,
+                systems_service=read_systems,
             )
+        return self._combat_character_workspace_context(
+            campaign_slug, campaign, record, character_detail, equipment_state_manager)
+
+    def _combat_character_workspace_context(self, campaign_slug, campaign, record,
+                                            character_detail, equipment_state_manager):
         workspace_sections, workspace_default_section = build_combat_character_workspace_sections(
             character_detail,
             equipment_state_manager,
@@ -401,10 +457,11 @@ class CombatCharacterReads:
         return context
 
     def build_committed_play_combat_character_context(self, campaign_slug: str, *, read_character, admit_read):
-        from dataclasses import replace
-
         from .auth import get_current_memberships
-        from .campaign_combat_service import project_player_combatant
+        from .campaign_combat_service import (
+            apply_player_combat_snapshot, parse_combat_movement_total, project_player_combatant,
+        )
+        from .character_combat_facts import LinkedCombatDisplay
         from .character_source_reads import SourceReadConflict
         from .play_navigation import PlayCombatCharacterCapability
 
@@ -434,27 +491,40 @@ class CombatCharacterReads:
 
         admit_read()
         # Broken source/state proof is a conflict, not a historic HP fallback.
-        record, authority = read_character(campaign_slug, slug, linked=True)
+        record, observation = read_character(campaign_slug, slug, linked=True)
         if record is None:
             abort(403)
         historical = False
-        try:
-            combatant = project_player_combatant(combatant, record, source_authority=authority)
-        except CampaignCombatValidationError:
-            historical = True
+        prepared_display = observation if isinstance(observation, LinkedCombatDisplay) else None
+        if prepared_display is not None:
+            order, quick = prepared_display.order, prepared_display.quick
+            combatant = apply_player_combat_snapshot(combatant, {
+                "display_name": order.name, "initiative_bonus": quick.initiative_bonus,
+                "dexterity_modifier": order.dexterity_modifier, "current_hp": quick.current_hp,
+                "max_hp": quick.max_hp, "temp_hp": quick.temp_hp,
+                "movement_total": parse_combat_movement_total(quick.speed),
+            })
+        else:
+            try:
+                combatant = project_player_combatant(combatant, record, source_authority=observation)
+            except CampaignCombatValidationError:
+                historical = True
 
         tracker_view = present_combat_tracker(
             tracker, [combatant],
             service.list_conditions_by_combatant(campaign_slug, combatant_ids=[combatant_id]),
             character_records_by_slug={slug: record}, owned_character_slugs=owned_slugs,
-            can_manage_combat=manager, linked_character_observation=(authority, historical),
+            can_manage_combat=manager,
+            linked_character_observation=(observation, historical) if prepared_display is None else None,
+            linked_character_display=prepared_display,
         )
         if tracker.current_combatant_id not in {None, combatant_id}:
             current_turn = service.get_combatant(campaign_slug, tracker.current_combatant_id)
             if current_turn is not None:
                 tracker_view.update(current_turn_label=current_turn.display_name, has_current_turn=True)
         selected = tracker_view["combatants"][0]
-        context = self.build_combat_character_detail_context(campaign_slug, campaign, record)
+        context = self.build_combat_character_detail_context(
+            campaign_slug, campaign, record, allow_prepared=True)
         route_values = dict(campaign_slug=campaign_slug, view="character",
                             character=slug, combatant=combatant_id)
         context.update(

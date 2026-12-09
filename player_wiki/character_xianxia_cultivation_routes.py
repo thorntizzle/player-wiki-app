@@ -40,7 +40,7 @@ class CharacterXianxiaCultivationRouteDependencies:
     confirm_xianxia_realm_ascension_definition: Callable[..., object]
     build_managed_character_import_metadata: Callable[..., object]
     merge_state_with_definition: Callable[..., dict[str, object]]
-    present_character_detail: Callable[..., dict[str, object]]
+    present_cultivation_character: Callable[..., dict[str, object]]
     list_xianxia_generic_technique_learning_options: Callable[..., list[dict[str, object]]]
     build_character_entry_href: Callable[..., str | None]
     present_xianxia_cultivation_context: Callable[..., dict[str, object]]
@@ -416,10 +416,9 @@ def register_character_xianxia_cultivation_route(
                 )
             )
 
-        character = dependencies.present_character_detail(
+        character = dependencies.present_cultivation_character(
             campaign,
             record,
-            include_player_notes_section=True,
             systems_service=dependencies.get_systems_service(),
             campaign_page_records=(
                 dependencies.list_visible_character_page_records(

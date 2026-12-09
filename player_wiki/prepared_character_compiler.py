@@ -8,7 +8,6 @@ never an authority object or permission to write.
 from __future__ import annotations
 
 import math
-import json
 import sqlite3
 import time
 from typing import Any
@@ -31,12 +30,15 @@ _INVENTORY_PACKAGE_NAMESPACE = (vars(_INVENTORY_PACKAGE)
 from markupsafe import Markup
 
 from . import prepared_character_store as store
-from .character_models import CharacterDefinition, CharacterRecord
+from .prepared_comparison_currency import build_dependency as build_comparison_currency_dependency
+from .character_models import CharacterDefinition, CharacterImportMetadata, CharacterRecord
+from .character_read_diagnostics import emit_character_preparation_diagnostic
 from .character_repository import CharacterRepository
 from .character_store import CharacterStateStore
 from .character_source_authority import preparation_authority_row_indexes
 from .character_source_reads import SourceReadConflict, native_character_source_context
 from .db import SourceReadConnectionFatal, get_db
+from .migrations import preparation_registry_validation
 from .rich_text import preparation_rich_html_cache
 from ._native_read_policy import _capture_function_recipe
 from . import prepared_character_equipment_full as _full_equipment
@@ -196,7 +198,7 @@ def _native_services(app):
     return repository, service
 
 
-def _native_record(record):
+def _read_only_import(record):
     if (type(record) is not CharacterRecord or type(record.definition) is not CharacterDefinition
             or type(record.state_record.state) is not dict
             or type(record.state_record.revision) is not int
@@ -205,12 +207,23 @@ def _native_record(record):
     from .system_policy import is_dnd_5e_system
 
     definition = record.definition
-    if (not is_dnd_5e_system(definition.system) or type(definition.source) is not dict
-            or not (definition.source.get("source_type") == "native_character_builder"
-                    or type(definition.source.get("native_reconstruction_choices")) is dict)):
+    if not is_dnd_5e_system(definition.system) or type(definition.source) is not dict:
         raise PreparedCompileError("unsupported_character")
+    source_type = definition.source.get("source_type")
+    native = (source_type == "native_character_builder"
+              or type(definition.source.get("native_reconstruction_choices")) is dict)
+    if not native:
+        from .character_builder_constants import IMPORTED_CHARACTER_SOURCE_TYPES
+
+        imported = record.import_metadata
+        if (type(source_type) is not str or source_type not in IMPORTED_CHARACTER_SOURCE_TYPES
+                or type(imported) is not CharacterImportMetadata
+                or imported.campaign_slug != definition.campaign_slug
+                or imported.character_slug != definition.character_slug):
+            raise PreparedCompileError("unsupported_character")
     _json_value(definition.to_dict())
     _json_value(record.state_record.state)
+    return not native
 
 
 def _selected_dto(presented, scope, *, fields=None):
@@ -382,7 +395,7 @@ def _avatar_manager_display(manager, ledger):
 
 
 def _avatar_refusal(stage, **details):
-    print(__import__("json").dumps({"event": "avatar_variant_refusal", "stage": stage, **details}), flush=True)
+    emit_character_preparation_diagnostic("avatar_variant_refusal", stage=stage, **details)
     return None
 
 
@@ -440,8 +453,6 @@ def _avatar_numeric_variants(campaign, record, projection, sections, *, reader, 
                 if scope == "quick":
                     variants[kind]["header"] = _avatar_numeric_patches(
                         sections["metadata"]["header"], selected, header=True)
-        for variant in variants.values():
-            variant["sections"]["session_spells"] = variant["sections"]["spellcasting"]
     except PreparedCompileError as error:
         if error.code.startswith("avatar_variant_"):
             return _avatar_refusal("patch_rejection", scope=scope, kind=kind, code=error.code)
@@ -604,7 +615,11 @@ def _compile_inventory_full(app, campaign, record, *, reader, pages, inventory, 
         raise
 
 
+@preparation_registry_validation()
 def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None):
+    from .committed_publication import preparation_page_reads
+    from .committed_source_store import preparation_history_mappings
+
     connection = _require_worker_context(app)
     repository, service = _native_services(app)
     token = store.current_token(connection, campaign_slug, character_slug)
@@ -620,14 +635,15 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
     record = repository.get_character(campaign_slug, character_slug)
     if record is None:
         raise PreparedCompileError("source_unavailable")
-    _native_record(record)
+    read_only_import = _read_only_import(record)
 
-    from .character_mechanics_projection import build_character_mechanics_projection
+    from .character_mechanics_projection import build_character_mechanics_projection, build_character_numeric_projection
     from .character_presenter import (
         DND_SECTION_DEPENDENCY_MANIFEST,
         present_dnd_character_section,
         present_dnd_character_section_counts,
-        present_character_roster,
+        prepare_character_roster_values,
+        prepare_versioned_roster_card,
     )
     from .character_read_projection import build_dnd_character_read_shell_projection
     from .character_builder import _build_targeted_item_support_catalog
@@ -637,8 +653,10 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
     with (
         native_character_source_context(
             record, systems_service=service, purpose="selected-character-read",
-        ) as (phase, reader, pages, _owner),
+        ) as (phase, reader, pages, owner),
+        preparation_page_reads(app, campaign_slug, connection, source_owner=owner),
         preparation_authority_row_indexes(),
+        preparation_history_mappings(phase),
     ):
         if phase is None or not ordinary_selected_character_phase(reader):
             raise PreparedCompileError("unsupported_source_context")
@@ -700,16 +718,32 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
         equipment_state_row_count = sum(
             1 for support in equipment_support.values()
             if bool(dict(support or {}).get("supports_equipped_state")))
-        roster_cards = present_character_roster([record], campaign=campaign,
-            systems_service=reader, campaign_page_records=pages, use_source_phases=False)
-        if len(roster_cards) != 1 or any(field not in roster_cards[0] for field in _ROSTER_FIELDS):
+        from .character_combat_facts import has_native_rules_basis
+        from .prepared_character_api import versioned_values
+        from .session_presenter import ordinary_versioned_passive_score_recipe
+        native_rules = has_native_rules_basis(connection, campaign_slug)
+        # Use the existing full numeric recipe for writes and the canonical
+        # roster/Session values. Its write inputs stay singular and detached.
+        numeric = build_character_numeric_projection(
+            campaign=campaign, definition=record.definition,
+            state=record.state_record.state, state_revision=record.state_record.revision,
+            systems_service=reader, campaign_page_records=pages,
+            _prepare_avatar=True,
+        )
+        roster_card, api_scores = prepare_character_roster_values(
+            campaign, record, systems_service=reader, campaign_page_records=pages,
+            effective_values=numeric, prepare_api_scores=(native_rules and ordinary_versioned_passive_score_recipe()),
+        )
+        if any(field not in roster_card for field in _ROSTER_FIELDS):
             raise PreparedCompileError("invalid_roster_output")
-        roster = _json_value({field: roster_cards[0][field] for field in _ROSTER_FIELDS}, allow_markup=True)
+        roster = _json_value({field: roster_card[field] for field in _ROSTER_FIELDS}, allow_markup=True)
         # The application exposes its actual portrait helper, including the
         # committed portrait-byte proof. Missing portraits retain its ordinary
         # early-return behavior; configured portraits require the real helper.
+        from .app import prepare_character_read_header_actions, ordinary_profile_portrait_provider
         from .character_assets import character_portrait_profile
         portrait_builder = app.extensions.get("prepared_character_portrait_builder")
+        stock_profile_portrait = ordinary_profile_portrait_provider(app, portrait_builder)
         if callable(portrait_builder):
             display = portrait_builder(campaign, record.definition)
             portrait = _json_value({field: display[field] for field in ("asset_ref", "alt", "caption")},
@@ -754,9 +788,6 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
                              for section in manager["sections"]],
             }
         sections["spellcasting"]["prepared_spell_manager"] = _json_value(manager, allow_markup=True)
-        sections["session_spells"] = {
-            **_json_value(sections["spellcasting"]), "presentation_scope": "spells",
-        }
         # Pane warnings retain the native scoped message/order. The separate
         # Issues section still reports union-scope repair work.
         sections["issues"] = {"count": len(issues), "entries": _json_value(issues)}
@@ -781,6 +812,20 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
             "inactive_avatar_gate": _inactive_avatar_gate(record, projection, shell),
         }
         sections["metadata"]["section_counts"]["issues"] = len(issues)
+        try:
+            profile_actions = prepare_character_read_header_actions(
+                campaign, record, systems_service=reader, page_records=metadata_pages,
+            )
+            if profile_actions is not None:
+                sections["metadata"]["standalone_profile_actions"] = _json_value(profile_actions)
+                if stock_profile_portrait and ordinary_profile_portrait_provider(app, portrait_builder):
+                    sections["metadata"]["standalone_profile_portrait"] = True
+        except SourceReadConflict:
+            raise
+        except (PreparedCompileError, TypeError, ValueError, KeyError, RecursionError):
+            # The optional profile reader can use the ordinary header when
+            # authoring facts cannot be prepared for this record.
+            pass
         from .prepared_character_notes import prepare_notes_model
         sections["metadata"]["notes_live_model"] = prepare_notes_model(campaign, sections["notes"])
         sections["metadata"]["avatar_numeric_variants"] = _avatar_numeric_variants(
@@ -791,8 +836,11 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
             record.state_record.state, section="equipment", campaign=campaign)
         equipment_diagnostic = {}
         # Capture eligibility BEFORE the scoped projection/presenter is entered.
+        from .character_mechanics_projection import stock_item_action_slot_usage
+
         full_equipment_builder = (_full_equipment_builder(app)
             if _inventory_recipe_matches(_FULL_EQUIPMENT_BUILDER_RECIPE, _full_equipment_builder) else None)
+        stock_combat_actions = stock_item_action_slot_usage()
         equipment, equipment_projection = _compile_equipment(app, campaign, record,
             reader=reader, pages=equipment_pages, shell=shell, item_catalog=item_catalog,
             avatar_capability=sections["metadata"]["avatar_numeric_variants"],
@@ -816,9 +864,8 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
                     raise
         if full_equipment is not None:
             sections["equipment_full"] = full_equipment
-        print(json.dumps({"event": "prepared_full_equipment_eligibility",
-            "character_slug": character_slug,
-            "status": "ready" if full_equipment is not None else "native"}, sort_keys=True), flush=True)
+        emit_character_preparation_diagnostic("prepared_full_equipment_eligibility",
+            character_slug=character_slug, status="ready" if full_equipment is not None else "native")
         inventory_pages = materialize_dnd_character_read_page_records(phase.page_store(),
             campaign_slug, shell_pages or metadata_pages, record.definition,
             record.state_record.state, section="inventory", campaign=campaign)
@@ -830,10 +877,9 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
             reader=reader, pages=inventory_pages, inventory=inventory, projection=inventory_projection)
         if full_inventory is not None:
             sections["inventory_full"] = full_inventory
-        print(json.dumps({"event": "prepared_inventory_eligibility",
-            "character_slug": character_slug,
-            "status": "ready" if inventory is not None else "native",
-            "full_status": "ready" if full_inventory is not None else "native"}, sort_keys=True), flush=True)
+        emit_character_preparation_diagnostic("prepared_inventory_eligibility",
+            character_slug=character_slug, status="ready" if inventory is not None else "native",
+            full_status="ready" if full_inventory is not None else "native")
         # Preserve all existing issues, and include any additional scoped item
         # producer warnings without replacing their native pane messages.
         issue_ids = {tuple(issue["id"]) for issue in issues}
@@ -852,18 +898,13 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
         # Read invalidation also consumes the resource plan, independently of
         # whether this app enables prepared writes. Qualify with the full native
         # numeric recipe, not the selected display component union.
-        from .character_mechanics_projection import build_character_numeric_projection
         from .prepared_character_writes import build_constraints, _basis as write_basis
         from .prepared_character_resources import build_supported_live_model
-        numeric = build_character_numeric_projection(
-            campaign=campaign, definition=record.definition,
-            state=record.state_record.state, state_revision=record.state_record.revision,
-            systems_service=reader, campaign_page_records=pages,
-            _prepare_avatar=True,
-        )
-        constraints = build_constraints(record, numeric, systems_service=reader,
-            campaign_page_records=pages,
-            avatar_capability=sections["metadata"]["avatar_numeric_variants"])
+        constraints = None
+        if not read_only_import:
+            constraints = build_constraints(record, numeric, systems_service=reader,
+                campaign_page_records=pages,
+                avatar_capability=sections["metadata"]["avatar_numeric_variants"])
         sections["metadata"]["write_readiness"] = {
             "status": "ready" if constraints is not None else "native",
             "reason": "" if constraints is not None else (
@@ -881,6 +922,13 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
             constraints["state_basis_digest"] = write_basis(record.state_record.state,
                 constraints["slot_plan"], constraints["max_hp"], supported_plan, constraints["avatar_proof"])
         sections["metadata"]["resource_live_model"] = resource_model
+        comparison_live = store.current_live_state(connection, campaign_slug, character_slug, strict=True)
+        if (comparison_live is not None and comparison_live["revision"] == record.state_record.revision
+                and store._encode(comparison_live["state"]) == store._encode(record.state_record.state)):
+            comparison_dependency = build_comparison_currency_dependency(
+                connection, campaign_slug, character_slug, sections["metadata"], comparison_live)
+            if comparison_dependency is not None:
+                sections["metadata"]["comparison_currency_dependency"] = comparison_dependency
         dependency_diagnostic = {"status": "declined", "stage": (
             "equipment_unavailable" if equipment is None else "constraints_unavailable")}
         if equipment is not None and constraints is not None:
@@ -931,16 +979,14 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
                 else:
                     quantity_diagnostic["stage"] = "producer_policy"
         sections["metadata"]["inventory_quantity_dependency"] = quantity_plan
-        print(json.dumps({"event": "prepared_inventory_quantity_eligibility",
-            "character_slug": character_slug,
+        emit_character_preparation_diagnostic("prepared_inventory_quantity_eligibility",
+            character_slug=character_slug,
             **{key: quantity_diagnostic.get(key) for key in (
-                "status", "stage", "candidate_count", "certified_count", "decline_counts", "candidates")}},
-            sort_keys=True), flush=True)
+                "status", "stage", "candidate_count", "certified_count", "decline_counts", "candidates")})
         # One bounded ordinary-worker census, never an HTTP producer or a new
         # eligibility authority. No source contents, names or exception text.
-        print(json.dumps({"event": "prepared_equipment_eligibility",
-            "character_slug": character_slug, "equipment": equipment_diagnostic,
-            "dependency": dependency_diagnostic}, sort_keys=True), flush=True)
+        emit_character_preparation_diagnostic("prepared_equipment_eligibility",
+            character_slug=character_slug, equipment=equipment_diagnostic, dependency=dependency_diagnostic)
         # Separate one-shot write purpose: display candidates alone never
         # authorize a mutation. Revalidate the actual full old native frame.
         # Resolve only the retained authentic completed app's raw namespace.
@@ -995,20 +1041,75 @@ def _compile_sections(app, campaign_slug, character_slug, *, expected_token=None
             if quantity_callback_ready:
                 constraints["quantity_plan"] = quantity_callback(
                     record, numeric, constraints, quantity_plan, diagnostics=quantity_write_diagnostic)
-        print(json.dumps({"event": "prepared_inventory_quantity_write_eligibility",
-            "character_slug": character_slug, **quantity_write_diagnostic}, sort_keys=True), flush=True)
+        emit_character_preparation_diagnostic("prepared_inventory_quantity_write_eligibility",
+            character_slug=character_slug, **quantity_write_diagnostic)
         # Bind rest effects to the FINAL certificate: unsupported display
         # counters were narrowed above and may not be silently treated covered.
         from .prepared_character_rest import build_rest_plan
         sections["metadata"]["rest_plan"] = build_rest_plan(record, numeric, constraints)
         if app.config.get("PREPARED_CHARACTER_WRITES"):
             sections["write_constraints"] = constraints
+        combat_equipment = None
+        if not native_rules and record.definition.status == "active" and inventory is not None:
+            # A retained override build must refresh its stock Combat workspace
+            # when the active Rules selection is deactivated.
+            sections[store.COMBAT_RULES_DEFERRED] = True
+        if (native_rules and record.definition.status == "active" and inventory is not None
+                and full_equipment_builder is not None and stock_combat_actions
+                and _full_equipment_builder(app) is full_equipment_builder):
+            from .character_presenter import present_prepared_dnd_character_section
+            from .prepared_combat_character import (
+                EQUIPMENT_FIELDS, equipment_state_digest, supports_equipment_slot_refresh,
+            )
+
+            equipment_display = present_prepared_dnd_character_section(campaign, record,
+                section="equipment", mechanics_projection=equipment_projection,
+                systems_service=reader, campaign_page_records=equipment_pages)
+            if equipment is not None:
+                manager = equipment["manager"]
+            else:
+                build_manager = app.extensions["prepared_character_equipment_manager_builder"]
+                manager = build_manager(campaign_slug, campaign, record, item_catalog=item_catalog,
+                    campaign_page_records=equipment_pages, systems_service=reader)
+            if (_full_equipment_builder(app) is full_equipment_builder
+                    and stock_item_action_slot_usage()):
+                from .character_combat_facts import QUICK_SECTION
+
+                hp_independent = QUICK_SECTION in sections
+                live_slots = hp_independent and supports_equipment_slot_refresh(
+                    equipment_display["item_use_actions"], equipment_projection["item_use_actions"],
+                    sections["spellcasting"]["spellcasting"])
+                try:
+                    combat_equipment = _json_value({
+                        "state_digest": equipment_state_digest(
+                            record.state_record.state, hp_independent=hp_independent, live_slots=live_slots),
+                        "hp_independent": hp_independent,
+                        "live_slots": live_slots,
+                        "detail": {field: equipment_display[field] for field in EQUIPMENT_FIELDS},
+                        "manager": manager,
+                    }, allow_markup=True)
+                except PreparedCompileError as error:
+                    if error.code != "unsupported_representation":
+                        raise
         sections = _json_value(sections, allow_markup=True)
     # Context exit closes the computation snapshot and repeats the complete
     # source/history/Systems closing proof freshly. Also close the epoch gap;
     # publication will compare this same token once more under its own reserve.
     if connection.in_transaction:
         raise PreparedCompileError("retained_read_transaction")
+    if native_rules and len(sections) < store.MAX_SECTIONS:
+        api_values = {}
+        if api_scores is not None:
+            api_values["scores"] = api_scores
+        api_roster = prepare_versioned_roster_card(
+            campaign_slug, record, systems_service=service, connection=connection,
+        )
+        if api_roster is not None and api_roster.get("numeric_owner") == "current_source_authority":
+            api_values["roster"] = api_roster
+        if api_values:
+            sections[store.VERSIONED_API_SECTION] = _json_value(versioned_values(record, live_observation, api_values))
+    if combat_equipment is not None and len(sections) < store.MAX_SECTIONS:
+        sections[store.COMBAT_EQUIPMENT_SECTION] = combat_equipment
     if store.current_token(connection, campaign_slug, character_slug) != token:
         raise SourceReadConflict("Prepared Character inputs changed after compilation.")
     if store.current_live_observation(connection, campaign_slug, character_slug) != live_observation:
@@ -1084,8 +1185,10 @@ def _attempt_pending_head(app, connection, campaign, character, expected_token, 
     token = store.claim(connection, campaign, character, owner, expected_token=expected_token)
     if token is None:
         return "skipped"
+    from .committed_publication import preparation_page_reads
+
     try:
-        with preparation_rich_html_cache():
+        with preparation_rich_html_cache(), preparation_page_reads(app, campaign, connection):
             sections, issues, live = _compile_sections(app, campaign, character, expected_token=token)
         published = store.publish(connection, campaign, character, owner, token, sections, issues,
                                   live_observation=live)
@@ -1144,17 +1247,20 @@ def drain_pending(app, limit: int = 2, *, campaign_slug: str | None = None,
         campaign_slug=campaign_slug, character_slugs=character_slugs,
         deferred_campaigns=summary_retry.deferred_campaigns(connection, campaign_slug),
         after_campaign=summary_retry.campaign_cursor if campaign_slug is None else None)
-    for head in selected_heads:
-        summary["examined"] += 1
-        campaign, character = head["campaign_slug"], head["character_slug"]
-        if campaign_slug is None:
-            summary_retry.last_broad_campaign = campaign
-        if campaign not in prepared_campaigns:
-            prepared_campaigns[campaign] = summary_retry.prepare(app, connection, campaign)
-        if not prepared_campaigns[campaign]:
-            summary["skipped"] += 1
-            continue
-        outcome = _attempt_pending_head(app, connection, campaign, character, head["token"], worker_id)
-        summary["claimed"] += int(outcome != "skipped")
-        summary[outcome] += 1
+    from .systems_store import preparation_catalog_content
+
+    with preparation_catalog_content(app, connection):
+        for head in selected_heads:
+            summary["examined"] += 1
+            campaign, character = head["campaign_slug"], head["character_slug"]
+            if campaign_slug is None:
+                summary_retry.last_broad_campaign = campaign
+            if campaign not in prepared_campaigns:
+                prepared_campaigns[campaign] = summary_retry.prepare(app, connection, campaign)
+            if not prepared_campaigns[campaign]:
+                summary["skipped"] += 1
+                continue
+            outcome = _attempt_pending_head(app, connection, campaign, character, head["token"], worker_id)
+            summary["claimed"] += int(outcome != "skipped")
+            summary[outcome] += 1
     return summary

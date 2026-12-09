@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from flask import current_app, has_app_context
 
+from .character_combat_facts import LinkedCombatDisplay
 from .character_hit_dice import hit_dice_summary_from_state
 from .character_models import CharacterRecord
 from .character_profile import profile_class_level_text
@@ -63,6 +64,7 @@ def present_combat_tracker(
     can_manage_combat: bool,
     character_snapshots: dict[int, tuple[object | None, bool]] | None = None,
     linked_character_observation: tuple[object | None, bool] | None = None,
+    linked_character_display: LinkedCombatDisplay | None = None,
 ) -> dict[str, object]:
     resource_counters_by_combatant = resource_counters_by_combatant or {}
     resource_notes_by_combatant = resource_notes_by_combatant or {}
@@ -89,7 +91,10 @@ def present_combat_tracker(
         movement_safe = not historical_snapshot
         hp_safe = not historical_snapshot
         authority = None
-        if linked_character_observation is not None:
+        if linked_character_display is not None:
+            historical_snapshot = False
+            movement_safe = hp_safe = True
+        elif linked_character_observation is not None:
             # One already checked selected-PC seed. Never reissue authority or
             # enable vitals editing over a historical row with failed bounds.
             authority, historical_snapshot = linked_character_observation
@@ -164,7 +169,11 @@ def present_combat_tracker(
             if character_record is not None
             else {"pools": [], "value": "", "full_value": "", "regain_on_long_rest": 0}
         )
-        if combatant.is_player_character and authority is not None:
+        if linked_character_display is not None:
+            prepared_dice = linked_character_display.quick.hit_dice
+            hit_dice = {**prepared_dice, "pools": [
+                {**pool, "raw_max": pool["max"]} for pool in prepared_dice["pools"]]}
+        elif combatant.is_player_character and authority is not None:
             hit_dice = dict(hit_dice)
             hit_dice["pools"] = [
                 {**pool, "raw_max": pool["max"],
@@ -189,6 +198,13 @@ def present_combat_tracker(
         source_kind = combatant.source_kind or (
             COMBAT_SOURCE_KIND_CHARACTER if combatant.character_slug else COMBAT_SOURCE_KIND_MANUAL_NPC
         )
+        if linked_character_display is not None:
+            warnings = linked_character_display.warnings
+            speed = linked_character_display.quick.speed
+        else:
+            warnings = authority.warnings if authority is not None and show_detail else ()
+            speed = (authority.field_status("stats.speed").effective
+                     if authority is not None and show_detail and movement_safe else stats.get("speed"))
         presented_combatants.append(
             {
                 "id": combatant.id,
@@ -212,8 +228,8 @@ def present_combat_tracker(
                     authority.identity if authority is not None and show_detail else ""
                 ),
                 "source_warnings": (
-                    [{"code": code, "message": message} for code, message in authority.warnings]
-                    if authority is not None and show_detail else []
+                    [{"code": code, "message": message} for code, message in warnings]
+                    if show_detail else []
                 ),
                 "snapshot_note": (
                     "Historical table-managed Combat snapshot; Character numeric owners need repair before automatic refresh."
@@ -237,8 +253,7 @@ def present_combat_tracker(
                 "movement_remaining": combatant.movement_remaining if show_detail else None,
                 "speed_label": (
                     (f"Raw {combatant.movement_total} ft. · NEEDS REPAIR" if not movement_safe else
-                     str((authority.field_status("stats.speed").effective if authority is not None else
-                          stats.get("speed")) or f"{combatant.movement_total} ft.").strip())
+                     str(speed or f"{combatant.movement_total} ft.").strip())
                     if show_detail
                     else ""
                 ),

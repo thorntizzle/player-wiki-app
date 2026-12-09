@@ -42,9 +42,12 @@ class Config:
     DEBUG = APP_ENV == "development"
     TESTING = APP_ENV == "testing"
     LIVE_DIAGNOSTICS = env_bool("PLAYER_WIKI_LIVE_DIAGNOSTICS", False)
-    PREPARED_CHARACTER_READS = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_READS", False)
-    PREPARED_CHARACTER_WORKER = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_WORKER", False)
-    PREPARED_CHARACTER_WRITES = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_WRITES", False)
+    # Existing operator opt-in for scoped writes and legacy state normalization.
+    PREPARED_CHARACTER_EXPLICIT_READS = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_READS", False)
+    PREPARED_CHARACTER_WORKER = env_bool("PLAYER_WIKI_PREPARED_CHARACTER_WORKER", True)
+    PREPARED_CHARACTER_WRITES = (
+        env_bool("PLAYER_WIKI_PREPARED_CHARACTER_WRITES", False) and PREPARED_CHARACTER_EXPLICIT_READS
+    )
     PREPARED_CHARACTER_CAMPAIGNS = tuple(value.strip() for value in
         os.getenv("PLAYER_WIKI_PREPARED_CHARACTER_CAMPAIGNS", "").split(",") if value.strip())
     PREPARED_CHARACTER_SLUGS = tuple(value.strip() for value in
